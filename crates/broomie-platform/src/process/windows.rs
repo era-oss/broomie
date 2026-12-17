@@ -1056,6 +1056,16 @@ mod native {
         map
     }
 
+    pub fn collect_listening_ports_by_pid(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+        if pids.is_empty() {
+            return HashMap::new();
+        }
+        let wanted: std::collections::HashSet<u32> = pids.iter().copied().collect();
+        let mut ports = collect_listening_ports_tcp();
+        ports.retain(|pid, _| wanted.contains(pid));
+        ports
+    }
+
     fn collect_listening_ports_tcp() -> HashMap<u32, Vec<u16>> {
         let mut result: HashMap<u32, Vec<u16>> = HashMap::new();
         collect_tcp_table_ports::<MIB_TCPROW_OWNER_PID, _>(
@@ -1162,10 +1172,11 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    WindowsJobGuard, inspect_process_light, inspect_process_light_with_system, is_process_alive,
-    is_realtime_priority, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, lower_priority_class, matches_live_process_identity,
-    query_process_aumid, read_current_nice, request_graceful_close, send_signal, send_signal_pgid,
+    WindowsJobGuard, collect_listening_ports_by_pid, inspect_process_light,
+    inspect_process_light_with_system, is_process_alive, is_realtime_priority, list_processes,
+    list_processes_light, list_processes_light_with_system, list_processes_with_system,
+    lower_priority_class, matches_live_process_identity, query_process_aumid, read_current_nice,
+    request_graceful_close, send_signal, send_signal_pgid,
 };
 
 #[cfg(test)]

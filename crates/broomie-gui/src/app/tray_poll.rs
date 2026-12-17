@@ -10,7 +10,7 @@ use broomie_core::{
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
     AppHandle, Chord, FieldMenuRequest, FileDialogOptions, KeyEvent, PopupMenuRequest, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WakeKey,
 };
 use tokio::sync::mpsc;
 
@@ -36,6 +36,74 @@ pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const MIN_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) const WAKE_LIVE_POLL: WakeKey = WakeKey::new(1);
+pub(crate) const WAKE_TOAST_PRUNE: WakeKey = WakeKey::new(2);
+pub(super) const WAKE_COUNTDOWN: WakeKey = WakeKey::new(3);
+pub(super) const WAKE_JOBS_DRAWER: WakeKey = WakeKey::new(4);
+pub(super) const WAKE_COMPLETED_NOTICE: WakeKey = WakeKey::new(5);
+pub(super) const WAKE_TRAY_POLL: WakeKey = WakeKey::new(6);
+
+pub(super) fn should_track_resources_fp(window_visible: bool, section: GuiSection) -> bool {
+    window_visible && matches!(section, GuiSection::Dashboard | GuiSection::Monitor)
+}
+
+pub(super) fn should_track_agents_fp(window_visible: bool, section: GuiSection) -> bool {
+    window_visible && matches!(section, GuiSection::Agents | GuiSection::Dashboard)
+}
+
+pub(super) fn should_track_process_network_fp(
+    window_visible: bool,
+    section: GuiSection,
+    subview: MonitorSubView,
+) -> bool {
+    window_visible && section == GuiSection::Monitor && subview == MonitorSubView::Network
+}
+
+pub(super) fn remaining_poll_delay(
+    last_poll: Instant,
+    interval: Duration,
+    now: Instant,
+) -> Duration {
+    interval.saturating_sub(now.saturating_duration_since(last_poll))
+}
+
+pub(super) fn should_poll_process_network(
+    last_network_poll: Option<Instant>,
+    monitor_cadence: Duration,
+    now: Instant,
+) -> bool {
+    let min_interval = monitor_cadence.max(MIN_NETWORK_POLL_INTERVAL);
+    last_network_poll.is_none_or(|prev| now.duration_since(prev) >= min_interval)
+}
+
+pub(super) fn is_live_poll_section(section: GuiSection) -> bool {
+    matches!(
+        section,
+        GuiSection::Dashboard | GuiSection::Monitor | GuiSection::Agents
+    )
+}
+
+pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instant) {
+    if s.window_visible && s.gui.monitor_live && is_live_poll_section(s.gui.section) {
+        let interval = live_section_poll_interval(&s.gui);
+        let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
+        tx.wake_after_key(WAKE_LIVE_POLL, remaining);
+        tx.cancel_wake(WAKE_TRAY_POLL);
+    } else if let Some((interval, _)) = overlay_poll_plan(&s.gui) {
+        let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
+        tx.wake_after_key(WAKE_LIVE_POLL, remaining);
+        tx.cancel_wake(WAKE_TRAY_POLL);
+    } else if !s.window_visible && s.tray.is_some() {
+        let remaining = remaining_poll_delay(s.last_tray_poll, TRAY_POLL_INTERVAL, now);
+        tx.wake_after_key(WAKE_TRAY_POLL, remaining);
+        tx.cancel_wake(WAKE_LIVE_POLL);
+    } else {
+        tx.cancel_wake(WAKE_LIVE_POLL);
+        tx.cancel_wake(WAKE_TRAY_POLL);
+    }
+}
 
 /// Drains newly recorded live diagnostics from `store` into `gui` using a lock-free,
 /// zero-allocation atomic watermark fast path when no new entries exist.
@@ -192,9 +260,11 @@ pub(crate) fn should_hide_to_tray(minimize_to_tray: bool, has_tray: bool) -> boo
     minimize_to_tray && has_tray
 }
 
-pub(super) fn schedule_toast_prune(gui: &GuiState, tx: &mut Tx) {
+pub(crate) fn schedule_toast_prune(gui: &GuiState, tx: &mut Tx) {
     if let Some(ms) = gui.next_toast_expiry_ms(now_epoch_ms()) {
-        tx.wake_after(Duration::from_millis(ms));
+        tx.wake_after_key(WAKE_TOAST_PRUNE, Duration::from_millis(ms));
+    } else {
+        tx.cancel_wake(WAKE_TOAST_PRUNE);
     }
 }
 
@@ -327,7 +397,7 @@ impl RuneAppState {
             self.app_handle.focus();
             self.window_visible = true;
             self.sync_tray_menu();
-            tx.wake_after(live_section_poll_interval(&self.gui));
+            sync_live_or_tray_wakes(self, tx, Instant::now());
         }
         false
     }
@@ -676,18 +746,19 @@ impl RuneAppState {
         }
     }
 
-    pub(super) fn sync_tray_menu(&mut self) {
-        self.tray_overlays.sync_from_gui(&self.gui);
+    pub(super) fn sync_tray_menu(&mut self) -> bool {
+        let overlay_changed = self.tray_overlays.sync_from_gui(&self.gui);
         let Some(tray) = &self.tray else {
             self.last_tray_fingerprint = None;
-            return;
+            return overlay_changed;
         };
         let next = TrayFingerprint::from_gui(&self.gui, self.window_visible);
         if !should_sync_tray(&mut self.last_tray_fingerprint, next) {
-            return;
+            return overlay_changed;
         }
         tray.set_menu(build_tray_menu(&self.gui));
         tray.set_tooltip(build_tray_tooltip(&self.gui));
+        true
     }
 
     fn drain_tray_events(&mut self, tx: &mut Tx) {
@@ -803,13 +874,20 @@ impl RuneAppState {
             }
             let status = status_res.ok();
             let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
-            handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
-                s.gui.daemon_status = status;
-                let prev_jobs = std::mem::take(&mut s.gui.background_jobs);
-                super::notifications::notify_daemon_jobs_if_minimized(s, &prev_jobs, &jobs);
-                s.gui.background_jobs = jobs;
+            handle.update_if(move |s: &mut RuneAppState, _tx: &mut Tx| {
+                let status_changed = s.gui.daemon_status != status;
+                let jobs_changed = s.gui.background_jobs != jobs;
+                if status_changed {
+                    s.gui.daemon_status = status;
+                }
+                if jobs_changed {
+                    let prev_jobs = std::mem::take(&mut s.gui.background_jobs);
+                    super::notifications::notify_daemon_jobs_if_minimized(s, &prev_jobs, &jobs);
+                    s.gui.background_jobs = jobs;
+                }
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
-                s.sync_tray_menu();
+                let _ = s.sync_tray_menu();
+                s.window_visible && (status_changed || jobs_changed)
             });
         });
     }
@@ -1204,8 +1282,12 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         dispatch_live(s, tx, GuiAction::TickIrreversibleCountdown);
         changed = true;
         if s.gui.pending_irreversible_countdown.is_some() {
-            tx.wake_after(Duration::from_millis(200));
+            tx.wake_after_key(WAKE_COUNTDOWN, Duration::from_millis(200));
+        } else {
+            tx.cancel_wake(WAKE_COUNTDOWN);
         }
+    } else {
+        tx.cancel_wake(WAKE_COUNTDOWN);
     }
 
     if s.window_visible
@@ -1219,21 +1301,31 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     }
 
     let now = Instant::now();
-    let is_live_section = matches!(
-        s.gui.section,
-        GuiSection::Dashboard | GuiSection::Monitor | GuiSection::Agents
-    );
+    let is_live_section = is_live_poll_section(s.gui.section);
     if s.window_visible && s.gui.monitor_live && is_live_section {
         let poll_interval = live_section_poll_interval(&s.gui);
         if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
-            let cmds = live_section_poll_commands(&s.gui);
-            let _ = s.tasks.try_spawn_commands(
+            let mut cmds = live_section_poll_commands(&s.gui);
+            let wants_net = s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == MonitorSubView::Network;
+            if wants_net
+                && !should_poll_process_network(s.tasks.last_network_poll, poll_interval, now)
+            {
+                cmds.retain(|c| !matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+            }
+            let spawned_net = cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+            let outcome = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 cmds,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if spawned_net && outcome == SpawnOutcome::Spawned {
+                s.tasks.last_network_poll = Some(now);
+            }
             if s.gui.section == GuiSection::Monitor
                 && s.gui.monitor_subview == MonitorSubView::Processes
                 && s.gui.widgets.inspector_pane.is_open()
@@ -1248,7 +1340,6 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             }
             s.sync_task_state();
         }
-        tx.wake_after(poll_interval);
     } else if let Some((poll_interval, poll_cmd)) = overlay_poll_plan(&s.gui) {
         if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
@@ -1260,38 +1351,38 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             );
             s.sync_task_state();
         }
-        tx.wake_after(poll_interval);
-    } else if !s.window_visible && s.tray.is_some() {
-        if now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL {
-            s.last_tray_poll = now;
-            let include_analytics = should_fetch_tray_analytics(&s.gui, now);
-            let cmds = hidden_tray_poll_commands(include_analytics);
-            if include_analytics {
-                s.gui.last_space_reclaimed_fetch = Some(now);
-                s.gui.tray_analytics_dirty = false;
-            }
+    } else if !s.window_visible
+        && s.tray.is_some()
+        && now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL
+    {
+        s.last_tray_poll = now;
+        let include_analytics = should_fetch_tray_analytics(&s.gui, now);
+        let cmds = hidden_tray_poll_commands(include_analytics);
+        if include_analytics {
+            s.gui.last_space_reclaimed_fetch = Some(now);
+            s.gui.tray_analytics_dirty = false;
+        }
+        let _ = s.tasks.try_spawn_commands(
+            TaskSlot::MonitorTick,
+            cmds,
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        );
+        if s.gui.section == GuiSection::Monitor
+            && s.gui.monitor_subview == MonitorSubView::Processes
+            && s.gui.widgets.inspector_pane.is_open()
+            && let Some(pid) = s.gui.selected_process_pid
+        {
             let _ = s.tasks.try_spawn_commands(
-                TaskSlot::MonitorTick,
-                cmds,
+                TaskSlot::MonitorProcessInspect,
+                vec![CoreCommand::InspectProcessDetail { pid }],
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
-            if s.gui.section == GuiSection::Monitor
-                && s.gui.monitor_subview == MonitorSubView::Processes
-                && s.gui.widgets.inspector_pane.is_open()
-                && let Some(pid) = s.gui.selected_process_pid
-            {
-                let _ = s.tasks.try_spawn_commands(
-                    TaskSlot::MonitorProcessInspect,
-                    vec![CoreCommand::InspectProcessDetail { pid }],
-                    SpawnPolicy::IgnoreIfRunning,
-                    &[],
-                );
-            }
-            s.sync_task_state();
         }
-        tx.wake_after(TRAY_POLL_INTERVAL);
+        s.sync_task_state();
     }
+    sync_live_or_tray_wakes(s, tx, now);
 
     changed |= s.maybe_spawn_automatic_update_check(now);
 
@@ -1299,20 +1390,26 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         s.tray_overlays.sync_from_gui(&s.gui);
     }
 
-    let res_fp = s.gui.resources_fingerprint();
-    if res_fp != s.gui.last_resources_fp {
-        s.gui.last_resources_fp = res_fp;
-        changed = true;
+    if should_track_resources_fp(s.window_visible, s.gui.section) {
+        let res_fp = s.gui.resources_fingerprint();
+        if res_fp != s.gui.last_resources_fp {
+            s.gui.last_resources_fp = res_fp;
+            changed = true;
+        }
     }
-    let agents_fp = s.gui.agents_fingerprint();
-    if agents_fp != s.gui.last_agents_fp {
-        s.gui.last_agents_fp = agents_fp;
-        changed = true;
+    if should_track_agents_fp(s.window_visible, s.gui.section) {
+        let agents_fp = s.gui.agents_fingerprint();
+        if agents_fp != s.gui.last_agents_fp {
+            s.gui.last_agents_fp = agents_fp;
+            changed = true;
+        }
     }
-    let net_fp = s.gui.process_network_fingerprint();
-    if net_fp != s.gui.last_network_fp {
-        s.gui.last_network_fp = net_fp;
-        changed = true;
+    if should_track_process_network_fp(s.window_visible, s.gui.section, s.gui.monitor_subview) {
+        let net_fp = s.gui.process_network_fingerprint();
+        if net_fp != s.gui.last_network_fp {
+            s.gui.last_network_fp = net_fp;
+            changed = true;
+        }
     }
 
     let now_ms = now_epoch_ms();
@@ -1333,17 +1430,28 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     s.gui.last_progress_elapsed_sec = elapsed_sec;
                     changed = true;
                 }
-                tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
+                tx.wake_after_key(WAKE_JOBS_DRAWER, JOBS_DRAWER_TICK_INTERVAL);
             } else if s.gui.jobs_drawer_open {
-                tx.wake_after(JOBS_DRAWER_POLL_INTERVAL);
+                let remaining =
+                    remaining_poll_delay(s.tasks.last_jobs_poll, JOBS_DRAWER_POLL_INTERVAL, now);
+                tx.wake_after_key(WAKE_JOBS_DRAWER, remaining);
             }
+        } else {
+            tx.cancel_wake(WAKE_JOBS_DRAWER);
         }
         if let Some(notice) = &s.gui.last_completed_job {
             let remaining_ms = notice.expires_at_ms.saturating_sub(now_ms);
             if remaining_ms > 0 {
-                tx.wake_after(Duration::from_millis(remaining_ms));
+                tx.wake_after_key(WAKE_COMPLETED_NOTICE, Duration::from_millis(remaining_ms));
+            } else {
+                tx.cancel_wake(WAKE_COMPLETED_NOTICE);
             }
+        } else {
+            tx.cancel_wake(WAKE_COMPLETED_NOTICE);
         }
+    } else {
+        tx.cancel_wake(WAKE_JOBS_DRAWER);
+        tx.cancel_wake(WAKE_COMPLETED_NOTICE);
     }
 
     changed

@@ -13,7 +13,7 @@ use broomie_core::{
     SupportedAgentLiveStatus, resolve_supported_coding_agents,
 };
 use broomie_i18n::{format_datetime, format_time, tr, tr_args, tr_fmt, tr_plural_fmt};
-use rune::{Color, Cx, El, LineCap, LoopSpec, Shape, Tx, canvas_with, col, el, row, spacer, text};
+use rune::{Color, Cx, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput, glyphs};
 
 use crate::components::charts::thermal_load_color;
@@ -659,13 +659,7 @@ fn render_agent_tree_list<S: GuiHost>(
         let selected =
             state.selected_agent_pid == Some(r.pid) || selected_fallback_pid == Some(r.pid);
         table_col = table_col.child(render_agent_row(
-            theme,
-            lang,
-            r,
-            selected,
-            max_ram,
-            reduced_motion,
-            dispatch,
+            theme, lang, r, selected, max_ram, dispatch,
         ));
     }
     table_col
@@ -678,7 +672,6 @@ fn render_agent_row<S: GuiHost>(
     r: &FlatAgentRow,
     selected: bool,
     max_ram: u64,
-    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -686,11 +679,8 @@ fn render_agent_row<S: GuiHost>(
     let st_color = theme.agent_state_color(r.state);
     let eco_color = theme.ecosystem_color_by_key(&r.harness_id);
 
-    // Leading: crisp SVG tree connector for children + status dot (pulsing when Active).
-    let mut dot = el().size(8.0, 8.0).radius(4.0).fill(st_color).a11y_hidden();
-    if r.state == AgentState::Active && !reduced_motion && !theme.is_high_contrast() {
-        dot = dot.looping(LoopSpec::opacity(2.0, 0.0, 0.45, 1.0));
-    }
+    // Leading: crisp SVG tree connector for children + static status dot (0 Hz idle).
+    let dot = el().size(8.0, 8.0).radius(4.0).fill(st_color).a11y_hidden();
 
     let mut leading = row().gap(6.0).center_y().a11y_hidden();
     if r.depth > 0 {

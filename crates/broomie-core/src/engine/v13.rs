@@ -77,14 +77,14 @@ struct CachedMmdb {
     reader: Arc<MmdbReader>,
 }
 
-fn embedded_service_port_catalog() -> Option<&'static ServicePortCatalog> {
+pub(super) fn embedded_service_port_catalog() -> Option<&'static ServicePortCatalog> {
     static CATALOG: OnceLock<Option<ServicePortCatalog>> = OnceLock::new();
     CATALOG
         .get_or_init(|| ServicePortCatalog::embedded().ok())
         .as_ref()
 }
 
-fn open_mmdb_cached(path: &Path) -> Option<Arc<MmdbReader>> {
+pub(super) fn open_mmdb_cached(path: &Path) -> Option<Arc<MmdbReader>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedMmdb>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     open_mmdb_cached_in(cache, path)
@@ -1268,7 +1268,7 @@ impl RealCoreBackend {
         let report =
             tokio::task::spawn_blocking(move || -> Result<ProBalancePassReport, BroomieError> {
                 let procs = inspector
-                    .list_processes()
+                    .list_processes_light()
                     .map_err(|e| BroomieError::Other(e.to_string()))?;
                 let protected = compute_protected_ancestors(std::process::id(), &procs);
                 let fg_pid = probalance_foreground_pid(inspector.as_ref());
@@ -1328,14 +1328,17 @@ impl RealCoreBackend {
 
         tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
             let procs = inspector
-                .list_processes()
+                .list_processes_light()
                 .map_err(|e| BroomieError::Other(e.to_string()))?;
             let snapshot = {
                 let mut guard = sampler.lock().map_err(|_| {
                     BroomieError::Other("bandwidth sampler mutex poisoned".to_string())
                 })?;
-                guard.sample(inspector.as_ref(), packet_probe)
+                guard.sample_with_processes(&procs, packet_probe)
             };
+            if snapshot.processes.is_empty() {
+                return Ok(0);
+            }
             let app_groups = aggregate_processes_by_app(&procs, Some(&snapshot), None, true);
             let mut app_groups_by_pid = HashMap::new();
             for grp in app_groups {
@@ -1354,6 +1357,9 @@ impl RealCoreBackend {
                 country_db.as_deref(),
                 asn_db.as_deref(),
             );
+            if records.is_empty() {
+                return Ok(0);
+            }
             Ok(db.insert_network_flow_rollups_batch(&records)?)
         })
         .await
@@ -1448,7 +1454,7 @@ impl RealCoreBackend {
                 BroomieError,
             > {
                 let procs = inspector
-                    .list_processes()
+                    .list_processes_light()
                     .map_err(|e| BroomieError::Other(e.to_string()))?;
                 let sockets = sample_process_network_connections_with_processes(&procs, 5000);
                 let (wifi, lan) = if probe_wifi_and_lan {
@@ -3636,5 +3642,66 @@ mod tests {
 
         // Release the background blocking thread cleanly so test teardown doesn't wait.
         release_tx.send(()).ok();
+    }
+
+    #[tokio::test]
+    async fn v13_ticks_use_single_light_process_scan_without_listening_ports() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let mock = Arc::new(broomie_platform::MockProcessBackend::new(
+            vec![broomie_platform::ProcessInfo {
+                pid: 4242,
+                ppid: Some(1),
+                pgid: Some(4242),
+                name: "nonexistent-test-proc".to_string(),
+                cmd: vec!["nonexistent-test-proc".to_string()],
+                exe: None,
+                cwd: None,
+                status: broomie_platform::ProcessStatus::Sleeping,
+                cpu_percent: 0.0,
+                memory_bytes: 1024,
+                written_bytes: 0,
+                start_time_secs: 100,
+                run_time_secs: 10,
+                listening_ports: vec![8080],
+            }],
+            9999,
+        ));
+        let backend = RealCoreBackend::with_context(
+            broomie_platform::PlatformProfile::detect(),
+            paths,
+            crate::config::BroomieConfig::default(),
+            Some(db),
+        )
+        .expect("real backend")
+        .with_process_backends(mock.clone(), mock.clone());
+
+        let _ = backend
+            .run_v13_probalance_pass(true)
+            .await
+            .expect("probalance pass");
+        assert_eq!(mock.list_full_calls(), 0);
+        assert_eq!(mock.list_light_calls(), 1);
+
+        let _ = backend
+            .run_v13_network_rollup_tick()
+            .await
+            .expect("network rollup tick");
+        assert_eq!(mock.list_full_calls(), 0);
+        assert_eq!(
+            mock.list_light_calls(),
+            2,
+            "network rollup tick must only scan processes once"
+        );
+
+        let _ = backend
+            .evaluate_network_anomalies_live(false)
+            .await
+            .expect("network anomaly tick");
+        assert_eq!(mock.list_full_calls(), 0);
+        assert_eq!(mock.list_light_calls(), 3);
     }
 }

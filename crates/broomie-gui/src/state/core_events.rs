@@ -140,21 +140,23 @@ impl GuiState {
             CoreEvent::ResourceTick(snapshot) => {
                 let lang = self.active_lang();
                 self.push_resource_history(&snapshot);
-                self.status_message = tr_fmt(
-                    lang,
-                    "gui_m.core.resources",
-                    &[
-                        ("cpu", &format!("{:.1}", snapshot.cpu_total_percent)),
-                        (
-                            "used",
-                            &format_bytes_localized(lang, snapshot.mem_used_bytes),
-                        ),
-                        (
-                            "total",
-                            &format_bytes_localized(lang, snapshot.mem_total_bytes),
-                        ),
-                    ],
-                );
+                if self.section == GuiSection::Monitor {
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.resources",
+                        &[
+                            ("cpu", &format!("{:.1}", snapshot.cpu_total_percent)),
+                            (
+                                "used",
+                                &format_bytes_localized(lang, snapshot.mem_used_bytes),
+                            ),
+                            (
+                                "total",
+                                &format_bytes_localized(lang, snapshot.mem_total_bytes),
+                            ),
+                        ],
+                    );
+                }
                 self.resources = Some(*snapshot);
                 self.rebuild_process_cache();
                 self.mark_section_loaded(GuiSection::Monitor);

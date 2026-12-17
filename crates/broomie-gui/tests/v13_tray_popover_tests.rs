@@ -83,7 +83,8 @@ fn overlay_options_match_v13_contracts() {
     let flt = floating_mini_widget_overlay_options();
     assert!(matches!(flt.placement, Some(OverlayPlacement::Edge { .. })));
     assert_eq!(flt.keys, KeyPolicy::None);
-    assert_eq!(flt.input, OverlayInput::Regions);
+    // Entire ContentSizing::Fit pill is clickable; OverlayInput::All avoids Rune's 120 Hz macOS pointer poll.
+    assert_eq!(flt.input, OverlayInput::All);
 
     let sc = screen_clean_overlay_options();
     assert!(matches!(sc.placement, Some(OverlayPlacement::FullScreen)));

@@ -51,16 +51,16 @@ fn open_enrichment_context(
     cfg: &crate::config::BroomieConfig,
     paths: &broomie_platform::StandardPaths,
 ) -> (
-    Option<ServicePortCatalog>,
-    Option<MmdbReader>,
-    Option<MmdbReader>,
+    Option<&'static ServicePortCatalog>,
+    Option<Arc<MmdbReader>>,
+    Option<Arc<MmdbReader>>,
 ) {
     let (country_path, asn_path) = super::v13::resolve_mmdb_paths(cfg, paths);
-    let catalog = ServicePortCatalog::embedded().ok();
+    let catalog = super::v13::embedded_service_port_catalog();
     let country_db = country_path
         .as_deref()
-        .and_then(|p| MmdbReader::open(p).ok());
-    let asn_db = asn_path.as_deref().and_then(|p| MmdbReader::open(p).ok());
+        .and_then(super::v13::open_mmdb_cached);
+    let asn_db = asn_path.as_deref().and_then(super::v13::open_mmdb_cached);
     (catalog, country_db, asn_db)
 }
 
@@ -97,6 +97,7 @@ impl RealCoreBackend {
 
         // `ResourceMonitor` owns `sysinfo::Gpus` (which holds a `!Send` NVML handle on Linux),
         // so it lives exclusively on a dedicated worker thread.
+        let io_tracker = Arc::clone(&self.io_tracker);
         let (tx, rx) = std::sync::mpsc::channel::<MonitorReq>();
         std::thread::Builder::new()
             .name("broomie-resource-monitor".to_string())
@@ -105,9 +106,17 @@ impl RealCoreBackend {
                 while let Ok(req) = rx.recv() {
                     let sample_fn = |m: &mut ResourceMonitor| {
                         if req.lite {
-                            m.sample_lite()
+                            (m.sample_lite(), Vec::new())
                         } else {
-                            m.sample()
+                            let snap = m.sample();
+                            let samples = if req.collect_io
+                                && let Ok(mut tracker) = io_tracker.lock()
+                            {
+                                m.feed_io_tracker(&mut tracker)
+                            } else {
+                                Vec::new()
+                            };
+                            (snap, samples)
                         }
                     };
                     let res = match monitor.as_mut() {
@@ -144,10 +153,20 @@ impl RealCoreBackend {
         &self,
         lite: bool,
     ) -> Result<ResourceSnapshot, BroomieError> {
+        let io_batcher = if !lite && !self.read_only {
+            self.storage
+                .as_ref()
+                .and_then(|db| self.get_or_init_process_write_batcher(db))
+        } else {
+            None
+        };
+        let collect_io_direct = io_batcher.is_some() && !self.has_custom_inspector;
+
         let tx = self.ensure_monitor_sender()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let req = MonitorReq {
             lite,
+            collect_io: collect_io_direct,
             reply: reply_tx,
         };
         let reply_rx = match tx.send(req) {
@@ -158,6 +177,7 @@ impl RealCoreBackend {
                 let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
                 let retry_req = MonitorReq {
                     lite,
+                    collect_io: collect_io_direct,
                     reply: retry_tx,
                 };
                 drop(send_err);
@@ -168,18 +188,23 @@ impl RealCoreBackend {
             }
         };
 
-        let snapshot = reply_rx.await.map_err(|_| {
+        let (snapshot, direct_io_samples) = reply_rx.await.map_err(|_| {
             BroomieError::Other("resource monitor reply channel closed".to_string())
         })??;
 
-        if !lite {
-            let tracker_arc = self.io_tracker.clone();
-            let inspector = self.inspector.clone();
-            let storage = self.storage.clone();
-            if !self.read_only
-                && let Some(db) = storage
-                && let Some(batcher) = self.get_or_init_process_write_batcher(&db)
-                && let Err(err) = tokio::task::spawn_blocking(move || {
+        if let Some(batcher) = io_batcher {
+            if collect_io_direct {
+                if !direct_io_samples.is_empty()
+                    && let Err(err) = batcher.enqueue(&direct_io_samples)
+                {
+                    tracing::debug!(%err, "failed to enqueue process write samples");
+                }
+            } else {
+                // Only fall back to `inspector.list_processes_light()` when a custom inspector
+                // (e.g., `MockProcessBackend` / `SpyProcessBackend`) was injected.
+                let tracker_arc = self.io_tracker.clone();
+                let inspector = self.inspector.clone();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
                     if let Ok(procs) = inspector.list_processes_light()
                         && let Ok(mut tracker) = tracker_arc.lock()
                     {
@@ -192,8 +217,9 @@ impl RealCoreBackend {
                     }
                 })
                 .await
-            {
-                tracing::debug!(%err, "io tracker task join error");
+                {
+                    tracing::debug!(%err, "io tracker task join error");
+                }
             }
         }
 
@@ -376,9 +402,9 @@ impl RealCoreBackend {
             for summary in &mut summaries {
                 summary.enriched_remotes = enrich_socket_remote_endpoints(
                     summary,
-                    catalog.as_ref(),
-                    country_db.as_ref(),
-                    asn_db.as_ref(),
+                    catalog,
+                    country_db.as_deref(),
+                    asn_db.as_deref(),
                 );
             }
             summaries
@@ -961,9 +987,9 @@ impl RealCoreBackend {
             let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
             sample_socket_inspection(
                 inspector.as_ref(),
-                catalog.as_ref(),
-                country_db.as_ref(),
-                asn_db.as_ref(),
+                catalog,
+                country_db.as_deref(),
+                asn_db.as_deref(),
             )
         })
         .await
@@ -1447,9 +1473,9 @@ impl RealCoreBackend {
                 let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
                 snap.enriched_remotes = enrich_endpoint_strings(
                     &snap.remote_endpoints,
-                    catalog.as_ref(),
-                    country_db.as_ref(),
-                    asn_db.as_ref(),
+                    catalog,
+                    country_db.as_deref(),
+                    asn_db.as_deref(),
                 );
             }
             Ok::<_, BroomieError>(detail)
@@ -2078,5 +2104,53 @@ mod tests {
                 .await,
             Err(BroomieError::ReadOnly(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn default_sample_resources_feeds_io_tracker_from_resource_monitor_directly() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = broomie_platform::StandardPaths::for_home(home);
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let backend = RealCoreBackend::with_context(
+            broomie_platform::PlatformProfile::detect(),
+            paths,
+            crate::config::BroomieConfig::default(),
+            Some(db),
+        )
+        .expect("real backend");
+
+        assert!(!backend.has_custom_inspector);
+        let snap1 = backend
+            .sample_resources_snapshot()
+            .await
+            .expect("first sample");
+        assert!(!snap1.top_processes.is_empty());
+        let tracked_after_first = backend
+            .io_tracker
+            .lock()
+            .expect("io_tracker lock")
+            .tracked_pid_count();
+        assert!(
+            tracked_after_first > 0,
+            "default SampleResources must feed IoTracker directly from ResourceMonitor"
+        );
+    }
+
+    #[test]
+    fn open_enrichment_context_reuses_cached_catalog_across_calls() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = broomie_platform::StandardPaths::for_home(tmp.path().join("home"));
+        let cfg = crate::config::BroomieConfig::default();
+
+        let (cat1, _, _) = open_enrichment_context(&cfg, &paths);
+        let (cat2, _, _) = open_enrichment_context(&cfg, &paths);
+        let c1 = cat1.expect("embedded catalog 1");
+        let c2 = cat2.expect("embedded catalog 2");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "open_enrichment_context must reuse the OnceLock-cached ServicePortCatalog"
+        );
     }
 }

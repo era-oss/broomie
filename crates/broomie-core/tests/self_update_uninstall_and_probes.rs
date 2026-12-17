@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use broomie_core::analyzer::{AppRemnant, RemnantConfidence, RemnantKind};
 use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
+use broomie_core::recovery::PreMutationSnapshotProvider;
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
@@ -28,6 +29,12 @@ fn linux_x86_64_profile() -> PlatformProfile {
         toolchains: Vec::new(),
         elevation_tools: Vec::new(),
     }
+}
+
+fn cow_vault_test_config() -> BroomieConfig {
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cfg
 }
 
 async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
@@ -394,7 +401,7 @@ async fn real_core_backend_handles_orphan_outdated_hw_net_read_only_and_keep_dat
     // Verify UninstallApp { keep_data: true } in RealCoreBackend deletes cache but preserves personal data.
     let storage = StorageDb::open(&paths.broomie_telemetry_db()).expect("open telemetry db");
     let rw_backend =
-        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(storage))
+        RealCoreBackend::with_context(profile, paths, cow_vault_test_config(), Some(storage))
             .expect("rw backend");
 
     let uninst_evs = dispatch(
@@ -465,7 +472,7 @@ async fn scan_app_leftovers_and_selective_uninstall_deletes_only_checked_paths()
 
     let paths = StandardPaths::for_home(home.clone());
     let profile = linux_x86_64_profile();
-    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+    let backend = RealCoreBackend::with_context(profile, paths, cow_vault_test_config(), None)
         .expect("backend");
 
     let scan_evs = dispatch(

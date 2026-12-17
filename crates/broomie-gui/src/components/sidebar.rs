@@ -536,10 +536,7 @@ pub fn render_sidebar<S: GuiHost>(
         .radius(3.0)
         .fill(dot_color)
         .a11y_hidden();
-    if (is_daemon || active_jobs > 0)
-        && !reduced_motion
-        && state.active_theme() != ThemeKind::HighContrast
-    {
+    if should_animate_runtime_status_dot(active_jobs, reduced_motion, state.active_theme()) {
         status_dot = status_dot.looping(LoopSpec::opacity(1.8, 0.0, 0.45, 1.0));
     }
     let runtime_pill = row()
@@ -707,4 +704,49 @@ pub fn render_sidebar<S: GuiHost>(
     }
 
     container
+}
+
+/// Returns `true` only when the sidebar runtime status dot should attach a continuous
+/// opacity loop (`active_jobs > 0`, reduced motion disabled, non-HighContrast theme).
+/// Idle daemon mode (`active_jobs == 0`) stays static at 0 Hz.
+pub(crate) fn should_animate_runtime_status_dot(
+    active_jobs: usize,
+    reduced_motion: bool,
+    theme: ThemeKind,
+) -> bool {
+    active_jobs > 0 && !reduced_motion && theme != ThemeKind::HighContrast
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_daemon_status_dot_does_not_loop_when_zero_active_jobs() {
+        assert!(!should_animate_runtime_status_dot(
+            0,
+            false,
+            ThemeKind::Adaptive
+        ));
+        assert!(!should_animate_runtime_status_dot(
+            0,
+            false,
+            ThemeKind::StudioLight
+        ));
+        assert!(should_animate_runtime_status_dot(
+            1,
+            false,
+            ThemeKind::Adaptive
+        ));
+        assert!(!should_animate_runtime_status_dot(
+            1,
+            true,
+            ThemeKind::Adaptive
+        ));
+        assert!(!should_animate_runtime_status_dot(
+            1,
+            false,
+            ThemeKind::HighContrast
+        ));
+    }
 }

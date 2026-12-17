@@ -15,10 +15,11 @@ use broomie_core::platform::{
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     AutoStartMode, BroomieConfig, CoreBackend, CoreCommand, CoreEvent, CustomDiskActionHook,
-    DeletionMode, PROPOSAL_DEFAULT_TTL_SECS, ProposalVerifyStatus, RealCoreBackend,
-    SIGNATURE_KIND_UNSIGNED_NO_KEY, SafetyGuard, ScanProfile, SignedCleanupProposal,
-    build_cleanup_plan, build_signed_cleanup_proposal, clean_item_from_hygiene_path,
-    ensure_proposal_device_key, proposal_to_storage_record, verify_signed_cleanup_proposal,
+    DeletionMode, PROPOSAL_DEFAULT_TTL_SECS, PreMutationSnapshotProvider, ProposalVerifyStatus,
+    RealCoreBackend, SIGNATURE_KIND_UNSIGNED_NO_KEY, SafetyGuard, ScanProfile,
+    SignedCleanupProposal, build_cleanup_plan, build_signed_cleanup_proposal,
+    clean_item_from_hygiene_path, ensure_proposal_device_key, proposal_to_storage_record,
+    verify_signed_cleanup_proposal,
 };
 #[cfg(unix)]
 use broomie_core::{PROPOSAL_KEY_FILENAME, load_proposal_device_key};
@@ -640,6 +641,9 @@ async fn core05_run_custom_disk_hook_enforces_persisted_config_hook_and_template
 async fn core09_core15_mcp01_proposal_replay_downgrade_symlink_readonly_and_json_apply() {
     let tmp = TempDir::new().expect("tempdir");
     let paths = make_isolated_paths(tmp.path());
+    let mut cow_cfg = BroomieConfig::default();
+    cow_cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cow_cfg.save(&paths).expect("save cow_vault test config");
     ensure_proposal_device_key(&paths).expect("create proposal.key");
     let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
     let cancel = CancellationToken::new();

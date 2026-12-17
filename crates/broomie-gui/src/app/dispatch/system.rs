@@ -20,8 +20,9 @@ use crate::app::tasks::{
     SpawnOutcome, TaskSlot, build_section_commands, drain_batched_events, on_slot_cancelled,
 };
 use crate::app::tray_poll::{
-    RuneAppState, handle_pick_export_report_path, handle_pick_file, handle_pick_folder,
-    handle_pick_save_disk_image, is_daemon_ipc_disconnect_error, schedule_toast_prune,
+    RuneAppState, WAKE_COMPLETED_NOTICE, WAKE_JOBS_DRAWER, handle_pick_export_report_path,
+    handle_pick_file, handle_pick_folder, handle_pick_save_disk_image,
+    is_daemon_ipc_disconnect_error, schedule_toast_prune,
 };
 use crate::state::{
     ElevationTarget, GuiAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiSection,
@@ -300,6 +301,14 @@ pub(in crate::app) fn submit_daemon_job_helper(
                         );
                     }
                     app.sync_tray_menu();
+                    if app.window_visible
+                        && (app.gui.jobs_drawer_open
+                            || app.gui.active_jobs_and_tasks_count() > 0
+                            || app.gui.update_applying)
+                    {
+                        app.tasks.last_jobs_poll = Instant::now();
+                        tx.wake_after_key(WAKE_JOBS_DRAWER, Duration::from_secs(1));
+                    }
                     schedule_toast_prune(&app.gui, tx);
                 });
             }
@@ -1624,8 +1633,12 @@ pub(super) fn try_dispatch_live(
                     .expires_at_ms
                     .saturating_sub(crate::state::now_epoch_ms());
                 if remaining_ms > 0 {
-                    tx.wake_after(Duration::from_millis(remaining_ms));
+                    tx.wake_after_key(WAKE_COMPLETED_NOTICE, Duration::from_millis(remaining_ms));
+                } else {
+                    tx.cancel_wake(WAKE_COMPLETED_NOTICE);
                 }
+            } else {
+                tx.cancel_wake(WAKE_COMPLETED_NOTICE);
             }
             let lang = s.gui.active_lang();
             s.gui.status_message = tr_fmt(
@@ -1634,11 +1647,13 @@ pub(super) fn try_dispatch_live(
                 &[("label", slot.default_label(lang))],
             );
         }
-        GuiAction::ToggleJobsDrawer | GuiAction::OpenJobsDrawer => {
+        GuiAction::ToggleJobsDrawer | GuiAction::OpenJobsDrawer | GuiAction::CloseJobsDrawer => {
             if s.gui.jobs_drawer_open {
                 s.tasks.last_jobs_poll = Instant::now();
                 s.refresh_daemon_jobs_async();
-                tx.wake_after(Duration::from_secs(1));
+                tx.wake_after_key(WAKE_JOBS_DRAWER, Duration::from_secs(1));
+            } else if s.gui.active_jobs_and_tasks_count() == 0 && !s.gui.update_applying {
+                tx.cancel_wake(WAKE_JOBS_DRAWER);
             }
         }
         GuiAction::SetThemePreview(tk) => {

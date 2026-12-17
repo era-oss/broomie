@@ -1198,6 +1198,7 @@ fn spawn_v13_rollup_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()>
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
                     if has_clients_or_persistent(&state)
                         && state.backend.config().network_time_machine_enabled
+                        && state.backend.storage_arc().is_some()
                         && let Err(err) = state.backend.run_v13_network_rollup_tick().await
                     {
                         tracing::debug!(%err, "v0.13 network rollup tick failed");

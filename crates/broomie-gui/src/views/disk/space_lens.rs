@@ -1114,7 +1114,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
     }
 
     let active_node = state.active_disk_node();
-    let is_initial_scanning = active_node.is_none() && (state.busy || state.active_slot_count > 0);
+    let is_initial_scanning = active_node.is_none() && state.busy;
     let now_utc = Utc::now();
     let (nested_rects, cached_colors, hovered_meta) = if let Some(active) = active_node {
         state.treemap_cache.cached_v3_render_data(

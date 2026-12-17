@@ -81,4 +81,57 @@ if env -i "${credentials[@]}" MACOS_SIGNING_MODE=developer-id bash "$signing" 2>
   exit 1
 fi
 
-echo 'Release eligibility and signing preflight cases passed.'
+# Verify bump_version.sh updates Cargo.toml and re-reads the bumped version in post-bump check_all.
+bump_repo="$tmp/bump-repo"
+bump_bin="$tmp/bump-bin"
+mkdir -p "$bump_repo/scripts/release" "$bump_repo/scripts/audit" "$bump_repo/fuzz" \
+  "$bump_repo/packaging/man" "$bump_repo/crates/broomie-gui/wix" "$bump_bin"
+cp scripts/release/bump_version.sh "$bump_repo/scripts/release/bump_version.sh"
+cp scripts/release/update_packaging_manifests.py "$bump_repo/scripts/release/update_packaging_manifests.py"
+cp scripts/audit/lockfile_check.sh "$bump_repo/scripts/audit/lockfile_check.sh"
+cp Cargo.toml Cargo.lock flake.nix snapcraft.yaml "$bump_repo/"
+cp fuzz/Cargo.toml fuzz/Cargo.lock "$bump_repo/fuzz/"
+cp -a packaging/. "$bump_repo/packaging/"
+cp -a crates/broomie-gui/wix/. "$bump_repo/crates/broomie-gui/wix/"
+
+cat >"$bump_bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  metadata)
+    exit 0
+    ;;
+  run)
+    ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+    printf '.TH BROOMIE 1 "" "broomie %s" "User Commands"\n' "$ver"
+    exit 0
+    ;;
+  *)
+    echo "unexpected stubbed cargo subcommand: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$bump_bin/cargo"
+
+bump_target="9.9.9"
+if ! PATH="$bump_bin:$PATH" bash "$bump_repo/scripts/release/bump_version.sh" --date 2026-01-02 "$bump_target" >"$tmp/bump.log" 2>&1; then
+  echo "error: bump_version.sh failed in isolated temp tree:" >&2
+  cat "$tmp/bump.log" >&2
+  exit 1
+fi
+bumped_cargo_ver="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$bump_repo/Cargo.toml")"
+if [[ "$bumped_cargo_ver" != "$bump_target" ]]; then
+  echo "error: expected bumped Cargo.toml version ${bump_target}, got ${bumped_cargo_ver}" >&2
+  exit 1
+fi
+PATH="$bump_bin:$PATH" bash "$bump_repo/scripts/release/bump_version.sh" --check >"$tmp/bump-check.log" 2>&1
+PATH="$bump_bin:$PATH" bash "$bump_repo/scripts/release/bump_version.sh" --check "$bump_target" >>"$tmp/bump-check.log" 2>&1
+PATH="$bump_bin:$PATH" bash "$bump_repo/scripts/release/bump_version.sh" --dry-run 9.9.10 >>"$tmp/bump-check.log" 2>&1
+after_dry_run_ver="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$bump_repo/Cargo.toml")"
+if [[ "$after_dry_run_ver" != "$bump_target" ]]; then
+  echo "error: bump_version.sh --dry-run mutated Cargo.toml (${after_dry_run_ver} != ${bump_target})" >&2
+  exit 1
+fi
+
+echo 'Release eligibility, signing preflight, and bump_version cases passed.'

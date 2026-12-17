@@ -18,6 +18,14 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY \
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
+ci_tools_bin="${BROOMIE_CI_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/broomie-ci-tools}/bin"
+if [ -d "$ci_tools_bin" ]; then
+  case ":${PATH}:" in
+    *":${ci_tools_bin}:"*) ;;
+    *) export PATH="${ci_tools_bin}:${PATH}" ;;
+  esac
+fi
+
 full=1
 reuse_verified_tree=0
 for arg in "$@"; do
@@ -229,13 +237,11 @@ cargo build --workspace --locked
 cargo build -p broomie-gui --no-default-features --locked
 
 step 'test (workspace + headless GUI, CI profile)'
-cargo nextest run --workspace --locked --profile ci
+cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
 cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
 
-step 'test (v1.0.0 GA audit suites, as the CI Linux job runs them)'
-cargo nextest run -p broomie-cli -p broomie-core --locked --profile ci -E 'binary(/^v100_/)'
-cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
-cargo test --locked -p broomie-core --test v100_supply_chain_audit
+step 'test (v1.0.0 GA audit suites, CI profile)'
+cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
 
 step 'audit (cargo deny)'
 if have cargo-deny; then

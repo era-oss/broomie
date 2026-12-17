@@ -299,38 +299,193 @@ fn check_against_forbidden(path: &Path, forbidden: &[PathBuf]) -> Result<(), Rec
     Ok(())
 }
 
-/// Case-insensitive Windows path prefix check that normalizes `\\?\` and `\\?\UNC\` verbatim
-/// prefixes as well as forward/backslash separators.
-#[must_use]
-pub fn windows_path_starts_with_ci(path: &str, prefix: &str) -> bool {
-    let path_comps = windows_path_components_ci(path);
-    let prefix_comps = windows_path_components_ci(prefix);
-    !prefix_comps.is_empty() && path_comps.starts_with(&prefix_comps)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsPathRoot {
+    Relative,
+    Rooted,
+    DriveAbs(u8),
+    DriveRel(u8),
+    Unc { server: String, share: String },
+    Device,
 }
 
-fn windows_path_components_ci(raw: &str) -> Vec<String> {
-    let unified = raw.replace('/', "\\");
-    let (is_unc, rest) = if unified.len() >= 8 && unified[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        (true, &unified[8..])
-    } else if let Some(after) = unified.strip_prefix(r"\\?\") {
-        (false, after)
-    } else if let Some(after) = unified.strip_prefix(r"\\") {
-        (true, after)
+/// Case-insensitive Windows path prefix check that normalizes `\\?\`, `\\.\`, and `\\?\UNC\`
+/// prefixes, forward/backslash separators, `.` / `..` segments, and Unicode-aware NTFS case
+/// folding.
+#[must_use]
+pub fn windows_path_starts_with_ci(path: &str, prefix: &str) -> bool {
+    let (Some((path_root, path_parts)), Some((prefix_root, prefix_parts))) = (
+        windows_path_components_ci(path),
+        windows_path_components_ci(prefix),
+    ) else {
+        return false;
+    };
+    if path_root != prefix_root {
+        return false;
+    }
+    match prefix_root {
+        WindowsPathRoot::Relative | WindowsPathRoot::DriveRel(_) => {
+            if prefix_parts.is_empty() {
+                return path_parts.is_empty();
+            }
+        }
+        WindowsPathRoot::Device => {
+            if prefix_parts.is_empty() {
+                return false;
+            }
+        }
+        WindowsPathRoot::Unc { .. } | WindowsPathRoot::Rooted | WindowsPathRoot::DriveAbs(_) => {}
+    }
+    path_parts.starts_with(&prefix_parts)
+}
+
+fn windows_path_components_ci(raw: &str) -> Option<(WindowsPathRoot, Vec<String>)> {
+    let unified = raw.replace('\\', "/");
+    let (is_unc, is_verbatim, had_namespace_prefix, rest) = if unified
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"//?/unc/"))
+    {
+        (true, true, true, &unified[8..])
+    } else if unified
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"//./unc/"))
+    {
+        (true, false, true, &unified[8..])
+    } else if let Some(after) = unified.strip_prefix("//?/") {
+        (false, true, true, after)
+    } else if let Some(after) = unified.strip_prefix("//./") {
+        (false, false, true, after)
+    } else if let Some(after) = unified.strip_prefix("//") {
+        (true, false, false, after)
     } else {
-        (false, unified.as_str())
+        (false, false, false, unified.as_str())
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (root, body) = if is_unc {
+        let mut segs = rest.splitn(3, '/');
+        let server = segs.next().unwrap_or("");
+        let share = segs.next().unwrap_or("");
+        if server.is_empty()
+            || server == "."
+            || server == ".."
+            || share.is_empty()
+            || share == "."
+            || share == ".."
+        {
+            return None;
+        }
+        let remainder = segs.next().unwrap_or("");
+        (
+            WindowsPathRoot::Unc {
+                server: server.to_lowercase(),
+                share: share.to_lowercase(),
+            },
+            remainder,
+        )
+    } else if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        let drive = rest.as_bytes()[0].to_ascii_lowercase();
+        let after_drive = &rest[2..];
+        if after_drive.starts_with('/') {
+            (WindowsPathRoot::DriveAbs(drive), after_drive)
+        } else if had_namespace_prefix {
+            (WindowsPathRoot::Device, rest)
+        } else {
+            (WindowsPathRoot::DriveRel(drive), after_drive)
+        }
+    } else if had_namespace_prefix {
+        (WindowsPathRoot::Device, rest)
+    } else if rest.starts_with('/') {
+        (WindowsPathRoot::Rooted, rest)
+    } else {
+        (WindowsPathRoot::Relative, rest)
     };
 
-    let mut out = Vec::new();
-    if is_unc {
-        out.push("unc:".to_string());
-    }
-    for seg in rest.split('\\') {
-        if seg.is_empty() || seg == "." {
-            continue;
+    let is_relative = matches!(
+        root,
+        WindowsPathRoot::Relative | WindowsPathRoot::DriveRel(_)
+    );
+    let mut parts: Vec<String> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| last != "..") {
+                    parts.pop();
+                } else if is_relative {
+                    parts.push("..".to_string());
+                }
+            }
+            other => {
+                if is_verbatim {
+                    parts.push(other.to_lowercase());
+                } else {
+                    let cleaned = other.trim_end_matches(['.', ' ']);
+                    if cleaned.is_empty() {
+                        parts.push(other.to_lowercase());
+                    } else {
+                        parts.push(cleaned.to_lowercase());
+                    }
+                }
+            }
         }
-        out.push(seg.to_ascii_lowercase());
     }
-    out
+    if matches!(root, WindowsPathRoot::Device) && parts.is_empty() {
+        return None;
+    }
+    Some((root, parts))
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn posix_path_components(path: &Path) -> (bool, Vec<std::ffi::OsString>) {
+    let mut is_abs = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                is_abs = true;
+                parts.push(p.as_os_str().to_os_string());
+            }
+            Component::RootDir => {
+                is_abs = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_os_string());
+            }
+        }
+    }
+    (is_abs, parts)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn posix_path_starts_with(path: &Path, prefix: &Path) -> bool {
+    if path.as_os_str().is_empty() || prefix.as_os_str().is_empty() {
+        return false;
+    }
+    let (path_abs, path_parts) = posix_path_components(path);
+    let (prefix_abs, prefix_parts) = posix_path_components(prefix);
+    if path_abs != prefix_abs {
+        return false;
+    }
+    if !prefix_abs && prefix_parts.is_empty() {
+        return path_parts.is_empty();
+    }
+    path_parts.starts_with(&prefix_parts)
 }
 
 #[cfg(windows)]
@@ -340,7 +495,7 @@ pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
 
 #[cfg(not(windows))]
 pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix)
+    posix_path_starts_with(path, prefix)
 }
 
 /// Validates a relative path inside a snapshot or archive, rejecting absolute paths,
@@ -737,4 +892,149 @@ pub(crate) fn canonicalize_safe_restore_prefix(path: &Path) -> Result<PathBuf, R
         resolved.push(seg);
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{path_starts_with, posix_path_starts_with, windows_path_starts_with_ci};
+
+    #[test]
+    fn windows_path_starts_with_ci_handles_multibyte_utf8_at_byte_8_without_panicking() {
+        // Byte index 8 lands inside a multi-byte UTF-8 character in each case:
+        // - `C:\日本語\...`: `C:\` (3B) + `日` (3B) + `本` (3B -> spans bytes 6..9)
+        // - `/Users/đức/...`: `/Users/` (7B) + `đ` (2B -> spans bytes 7..9)
+        // - `/home/日本語/...`: `/home/` (6B) + `日` (3B -> spans bytes 6..9)
+        assert!(windows_path_starts_with_ci(
+            r"C:\日本語\subdir\file.txt",
+            r"c:\日本語",
+        ));
+        assert!(windows_path_starts_with_ci(
+            r"\\?\C:\日本語\subdir\file.txt",
+            r"C:\日本語",
+        ));
+        assert!(windows_path_starts_with_ci(
+            "/Users/đức/Library/Caches/broomie",
+            "/users/đức",
+        ));
+        assert!(windows_path_starts_with_ci(
+            "/home/日本語/vault/batches/item",
+            "/home/日本語",
+        ));
+        assert!(windows_path_starts_with_ci(
+            r"\\?\UNC\Server\日本語\vault\item",
+            r"\\server\日本語",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"C:\日本語Extra\file.txt",
+            r"c:\日本語",
+        ));
+    }
+
+    #[test]
+    fn path_starts_with_rejects_parent_traversal_and_edge_cases() {
+        // Windows `..` traversal must never pass vault containment.
+        assert!(!windows_path_starts_with_ci(
+            r"C:\vault\..\..\victim.txt",
+            r"C:\vault",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\?\C:\vault\..\..\victim.txt",
+            r"C:\vault",
+        ));
+        assert!(windows_path_starts_with_ci(
+            r"C:\vault\sub\..\item.bin",
+            r"C:\vault",
+        ));
+        assert!(!windows_path_starts_with_ci(r"..\vault\item.bin", r"vault",));
+
+        // Unix/POSIX `..` traversal must never pass vault containment.
+        assert!(!posix_path_starts_with(
+            Path::new("/vault/../../victim.txt"),
+            Path::new("/vault"),
+        ));
+        assert!(posix_path_starts_with(
+            Path::new("/vault/sub/../item.bin"),
+            Path::new("/vault"),
+        ));
+        assert!(!posix_path_starts_with(
+            Path::new("../vault/item.bin"),
+            Path::new("vault"),
+        ));
+        assert!(!posix_path_starts_with(
+            Path::new("/foo/bar"),
+            Path::new("foo"),
+        ));
+        assert!(!path_starts_with(
+            Path::new("/vault/../../victim.txt"),
+            Path::new("/vault"),
+        ));
+
+        // (a) Rooted `\foo\bar` must NOT match relative `foo` (and vice versa).
+        assert!(!windows_path_starts_with_ci(r"\foo\bar", "foo"));
+        assert!(!windows_path_starts_with_ci(r"foo\bar", r"\foo"));
+        assert!(windows_path_starts_with_ci(r"\foo\bar", r"\foo"));
+        assert!(windows_path_starts_with_ci(r"foo\bar", "foo"));
+
+        // (b) Bare `\\` and incomplete UNC `\\server` must NOT match `\\server\share`.
+        assert!(!windows_path_starts_with_ci(r"\\server\share", r"\\"));
+        assert!(!windows_path_starts_with_ci(
+            r"\\server\share\sub",
+            r"\\server",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\server\share\sub",
+            r"\\server\",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\server\share\..\..\other\share",
+            r"\\other\share",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\server\share\vault\..\..\victim.txt",
+            r"\\server\share\vault",
+        ));
+
+        // (c) Win32 device namespace `\\.\C:\foo` must NOT be misclassified as UNC.
+        assert!(windows_path_starts_with_ci(r"\\.\C:\foo\bar", r"C:\foo"));
+        assert!(!windows_path_starts_with_ci(r"\\.\C:\foo", r"\\C:\foo"));
+        assert!(!windows_path_starts_with_ci(
+            r"\\.\C:\foo",
+            r"\\server\share",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\.\PhysicalDrive0",
+            "PhysicalDrive0",
+        ));
+        assert!(!windows_path_starts_with_ci(r"\\.\C:\foo", r"\\.\"));
+
+        // (d) Unicode-aware NTFS case folding (e.g. `Đ` / `đ`).
+        assert!(windows_path_starts_with_ci(r"C:\Đức\file", r"c:\đức"));
+        assert!(windows_path_starts_with_ci(
+            r"\\?\UNC\Server\Đức\vault\item",
+            r"\\server\đức",
+        ));
+
+        // Verbatim `\\?\` paths preserve trailing `.` and ` ` (distinct NTFS entry).
+        assert!(!windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice.",
+            r"C:\Users\Alice",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice.\file.txt",
+            r"C:\Users\Alice",
+        ));
+        assert!(!windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice ",
+            r"C:\Users\Alice",
+        ));
+        assert!(windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice.\file.txt",
+            r"\\?\C:\Users\Alice.",
+        ));
+
+        // Bare drive-relative `C:` must not match drive-absolute `C:\Users\Alice`.
+        assert!(!windows_path_starts_with_ci(r"C:\Users\Alice", "C:"));
+    }
 }

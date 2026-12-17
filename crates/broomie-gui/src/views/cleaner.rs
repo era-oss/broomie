@@ -10,8 +10,6 @@
 //!   `Permanent`/`Shred`, `skeleton_table_rows` shimmer while scanning, `render_post_clean_impact_card`
 //!   after live cleans, and CleanupPlan JSON export + SHA-256 verification.
 
-use std::time::Duration;
-
 use broomie_core::analyzer::{PermissionCategory, SecretFindingKind, SecretSeverity};
 use broomie_core::cleaners::privacy::MetadataFormat;
 use broomie_core::cleaners::{CleanMethod, CleanerCategory};
@@ -46,7 +44,7 @@ use crate::state::{
     CleanerCategoryFilter, CleanerSortBy, CleanerSubView, ExternalSortBy, FilePickTarget,
     FolderPickTarget, GuiAction, GuiListKind, GuiState, GuiToastLevel, RiskFilter, TaskSlot,
     format_bytes_localized, format_cleaner_category_localized, format_deletion_mode_localized,
-    format_pup_severity_localized, format_scan_profile_localized, now_epoch_ms,
+    format_pup_severity_localized, format_scan_profile_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner_storage::{
@@ -1496,9 +1494,7 @@ fn render_cleanup_plan_card<S: GuiHost>(
                                 );
                             }
                         }
-                        if let Some(ms) = s.gui().next_toast_expiry_ms(now_epoch_ms()) {
-                            tx.wake_after(Duration::from_millis(ms));
-                        }
+                        crate::app::schedule_toast_prune(s.gui(), tx);
                     }
                 })
                 .build(k)

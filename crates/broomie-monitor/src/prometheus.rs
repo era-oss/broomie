@@ -1808,16 +1808,36 @@ mod tests {
             .enable_all()
             .build()?;
         rt.block_on(async {
+            let reactor_tid = std::thread::current().id();
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let cancel = CancellationToken::new();
             let server_cancel = cancel.clone();
 
+            let state_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            let state_entered_cb = std::sync::Arc::clone(&state_entered);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let state_ran_off_reactor =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state_ran_off_reactor_cb = std::sync::Arc::clone(&state_ran_off_reactor);
+
             let server = tokio::spawn(async move {
                 serve_prometheus_metrics_on_listener(
                     listener,
-                    || {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    move || {
+                        state_ran_off_reactor_cb.store(
+                            std::thread::current().id() != reactor_tid,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        state_entered_cb.notify_one();
+                        // Block this worker thread until the single-threaded async reactor
+                        // proves it can still make forward progress and releases us.
+                        release_rx
+                            .lock()
+                            .expect("release_rx lock")
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("unblocker must release state_fn");
                         PrometheusMetricsSnapshot::default()
                     },
                     server_cancel,
@@ -1825,10 +1845,17 @@ mod tests {
                 .await
             });
 
-            let ticker = tokio::spawn(async {
-                let start = std::time::Instant::now();
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                start.elapsed()
+            // Wait on the single-threaded async reactor for `state_fn` to enter and block;
+            // if `state_fn` ran inline on the reactor thread instead of the blocking pool,
+            // this task could never wake to release it.
+            let unblocker = tokio::spawn(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), state_entered.notified())
+                    .await
+                    .expect("state_fn must enter while reactor remains responsive");
+                tokio::task::yield_now().await;
+                release_tx
+                    .send(())
+                    .expect("release blocked state_fn worker");
             });
 
             let mut stream = TcpStream::connect(addr).await?;
@@ -1846,8 +1873,11 @@ mod tests {
             }
             let resp = String::from_utf8_lossy(&out);
             assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-            let elapsed = ticker.await?;
-            assert!(elapsed < std::time::Duration::from_millis(55));
+            unblocker.await?;
+            assert!(
+                state_ran_off_reactor.load(std::sync::atomic::Ordering::SeqCst),
+                "state_fn must execute on tokio's blocking pool, not the current_thread reactor"
+            );
             cancel.cancel();
             drop(server.await);
             Ok::<(), Box<dyn std::error::Error>>(())

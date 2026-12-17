@@ -544,7 +544,7 @@ impl InputReaderHandle {
             .name("broomie-tui-input".to_string())
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
-                    match crossterm::event::poll(Duration::from_millis(50)) {
+                    match crossterm::event::poll(Duration::from_millis(150)) {
                         Ok(true) => match crossterm::event::read() {
                             Ok(evt) => {
                                 let mut pending = Some(evt);
@@ -718,6 +718,25 @@ pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
     }
 }
 
+const MIN_TUI_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) fn should_poll_resource_tick(state: &AppState) -> bool {
+    match state.active_tab {
+        TabId::Monitor => !state.monitor_paused,
+        TabId::Dashboard => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn should_poll_tui_process_network(
+    last_poll: Option<tokio::time::Instant>,
+    cadence: Duration,
+    now: tokio::time::Instant,
+) -> bool {
+    let min_interval = cadence.max(MIN_TUI_NETWORK_POLL_INTERVAL);
+    last_poll.is_none_or(|prev| now.duration_since(prev) >= min_interval)
+}
+
 /// Runs the interactive 9-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
 pub async fn run_tui(
     backend: Arc<dyn CoreBackend>,
@@ -819,6 +838,7 @@ pub async fn run_tui_with_language(
 
     let mut next_resource_tick = tokio::time::Instant::now() + state.monitor_cadence.duration();
     let mut last_resource_cadence = state.monitor_cadence;
+    let mut last_network_poll: Option<tokio::time::Instant> = None;
     let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
     let mut next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
 
@@ -1446,6 +1466,7 @@ pub async fn run_tui_with_language(
                 next_resource_tick = desired_res;
             }
         }
+        let resource_tick_due = should_poll_resource_tick(&state);
         let daemon_poll_due = !daemon_jobs_in_flight
             && should_poll_daemon_jobs(&state)
             && backend.daemon_control().is_some();
@@ -1853,17 +1874,21 @@ pub async fn run_tui_with_language(
                 state.apply_clipboard_result(&clip_res.cmd, clip_res.result);
                 needs_redraw = true;
             }
-            _ = tokio::time::sleep_until(next_resource_tick) => {
+            _ = tokio::time::sleep_until(next_resource_tick), if resource_tick_due => {
                 let cadence_dur = if state.active_tab == TabId::Monitor {
                     state.monitor_cadence.duration()
                 } else {
                     Duration::from_secs(5)
                 };
-                next_resource_tick = tokio::time::Instant::now() + cadence_dur;
+                let now = tokio::time::Instant::now();
+                next_resource_tick = now + cadence_dur;
                 if state.active_tab == TabId::Monitor {
                     if !state.monitor_paused {
                         tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
-                        if state.monitor_subview == crate::app::MonitorSubView::Network {
+                        if state.monitor_subview == crate::app::MonitorSubView::Network
+                            && should_poll_tui_process_network(last_network_poll, cadence_dur, now)
+                        {
+                            last_network_poll = Some(now);
                             tracker.spawn(
                                 backend.clone(),
                                 CoreCommand::SampleProcessNetwork { top: 10 },
@@ -2208,5 +2233,47 @@ mod m3_runtime_tests {
         let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
         let prep = prepare_normal_update_backend_only(backend).await;
         assert!(prep.is_none());
+    }
+
+    #[test]
+    fn resource_tick_disabled_on_non_live_tabs_and_network_throttled() {
+        let backend = MockCoreBackend::new();
+        let mut state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            backend.paths(),
+            Some(TabId::Dashboard),
+        );
+        assert!(super::should_poll_resource_tick(&state));
+
+        state.active_tab = TabId::Cleaner;
+        assert!(!super::should_poll_resource_tick(&state));
+
+        state.active_tab = TabId::Monitor;
+        assert!(super::should_poll_resource_tick(&state));
+        state.monitor_paused = true;
+        assert!(!super::should_poll_resource_tick(&state));
+
+        let t0 = tokio::time::Instant::now();
+        assert!(super::should_poll_tui_process_network(
+            None,
+            Duration::from_secs(1),
+            t0
+        ));
+        assert!(!super::should_poll_tui_process_network(
+            Some(t0),
+            Duration::from_secs(1),
+            t0 + Duration::from_millis(1000)
+        ));
+        assert!(super::should_poll_tui_process_network(
+            Some(t0),
+            Duration::from_secs(1),
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!super::should_poll_tui_process_network(
+            Some(t0),
+            Duration::from_secs(5),
+            t0 + Duration::from_secs(3)
+        ));
     }
 }

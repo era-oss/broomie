@@ -3590,6 +3590,16 @@ fn mise_resolved_retry_prepends_version_bin_dir_for_sibling_wrapper_binaries() {
     );
 }
 
+fn long_macos_like_temp_dir() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().expect("tempdir");
+    // Pad >= 100 chars to mirror macOS `/private/var/folders/.../T/.tmpXXXXXX` depth on Linux.
+    let nested = tmp.path().join(
+        "private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/.tmpMacOsLikePad00000000000000000000000000",
+    );
+    std::fs::create_dir_all(&nested).expect("create long macOS-like temp subdir");
+    (tmp, nested)
+}
+
 #[test]
 fn format_cli_fallback_context_preserves_retry_reason_for_long_macos_and_windows_paths() {
     let initial_err = BroomieError::CommandFailed {
@@ -3620,6 +3630,328 @@ fn format_cli_fallback_context_preserves_retry_reason_for_long_macos_and_windows
         assert!(
             !context.contains("also failed: command `"),
             "retry detail must not duplicate the full executable path: {context}"
+        );
+    }
+}
+
+#[test]
+fn long_macos_like_temp_dir_error_truncation_preserves_actionable_tails() {
+    let (_tmp, long_dir) = long_macos_like_temp_dir();
+    assert!(
+        long_dir.to_string_lossy().chars().count() >= 100,
+        "helper must exceed 100 chars: {}",
+        long_dir.display()
+    );
+    let long_bin = long_dir.join("home/.local/share/mise/installs/go/1.27.5/bin/go");
+    let long_target = long_dir.join("home/.aws/credentials");
+
+    // 1. Non-CommandFailed initial & retry errors (`SafetyViolation(Io)`, `SafetyViolation(ProtectedPath)`, `BroomieError::Io`).
+    let initial_io = BroomieError::SafetyViolation(SafetyError::Io {
+        path: long_bin.clone(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "executable permission denied on shim fallback",
+        ),
+    });
+    let retry_protected = BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+        path: long_target.clone(),
+        reason: "protected entry encountered in cleanup root".to_string(),
+    });
+    let ctx_safety = format_cli_fallback_context(
+        "go",
+        &initial_io,
+        Some(&(long_bin.clone(), retry_protected)),
+    );
+    assert!(
+        ctx_safety.contains("executable permission denied on shim fallback"),
+        "non-CommandFailed initial Io reason was crowded out by long path: {ctx_safety}"
+    );
+    assert!(
+        ctx_safety.contains(".aws/credentials")
+            && ctx_safety.contains("protected entry encountered in cleanup root"),
+        "non-CommandFailed retry ProtectedPath reason was crowded out: {ctx_safety}"
+    );
+
+    // 2. Plain `BroomieError::Io` & `SafetyViolation(SymlinkEscape)` with embedded long paths.
+    let raw_io = BroomieError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{}: operation not permitted by sandbox", long_bin.display()),
+    ));
+    let retry_escape = BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+        path: long_bin.clone(),
+        target: long_target,
+        allowed_root: long_dir.join("home/.local/share/mise/installs/go"),
+    });
+    let ctx_raw_io =
+        format_cli_fallback_context("go", &raw_io, Some(&(long_bin.clone(), retry_escape)));
+    assert!(
+        ctx_raw_io.contains("operation not permitted by sandbox"),
+        "BroomieError::Io trailing reason was crowded out by long path: {ctx_raw_io}"
+    );
+    assert!(
+        ctx_raw_io.contains("symlink escape rejected") && ctx_raw_io.contains("outside"),
+        "SymlinkEscape context was lost: {ctx_raw_io}"
+    );
+
+    // 3. `sanitize_cli_shim_error` with a >=100-char path prefix before the mise error tail.
+    let shim_err = BroomieError::CommandFailed {
+        program: "go".to_string(),
+        reason: format!(
+            "mise ERROR {}: No version is set for shim: go. Run `mise use -g go@1.27.5`.",
+            long_dir.join("home/.config/mise/config.toml").display()
+        ),
+    };
+    let sanitized = sanitize_cli_shim_error("go", shim_err);
+    let sanitized_msg = sanitized.to_string();
+    assert!(
+        sanitized_msg.contains("No version is set for shim: go")
+            && sanitized_msg.contains("mise use -g go@1.27.5"),
+        "sanitize_cli_shim_error dropped trailing mise hint after long path: {sanitized_msg}"
+    );
+}
+
+#[test]
+fn path_starts_with_for_mode_and_mise_data_dirs_handle_windows_verbatim_and_case_on_linux() {
+    // Windows mode: verbatim `\\?\`, drive-letter case mismatch, UNC, and boundary checks.
+    assert!(path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\Alice\AppData\Local\mise\installs\go\1.27.5\bin"),
+        Path::new(r"c:\users\alice\appdata\local\mise"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new(r"c:\users\alice\appdata\local\mise\installs\go"),
+        Path::new(r"\\?\C:\Users\Alice\AppData\Local\mise"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new(r"\\?\UNC\Server\Share\mise\installs"),
+        Path::new(r"\\server\share\mise"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\AliceExtra\mise"),
+        Path::new(r"c:\users\alice"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"C:\Users\Alice\..\Bob\mise"),
+        Path::new(r"c:\users\alice"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new("../etc"),
+        Path::new("etc"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    // Bare drive-relative `C:` must be DriveRel, never DriveAbs (`C:\`).
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"C:\Users\Alice"),
+        Path::new("C:"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new("C:"),
+        Path::new("C:"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new("C:Users\\Alice"),
+        Path::new("C:"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    // Verbatim `\\?\` paths preserve trailing `.` / ` ` (distinct NTFS entry outside `C:\Users\Alice`).
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\Alice."),
+        Path::new(r"C:\Users\Alice"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\Alice.\mise"),
+        Path::new(r"C:\Users\Alice"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\Alice "),
+        Path::new(r"C:\Users\Alice"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new(r"\\?\C:\Users\Alice.\mise"),
+        Path::new(r"\\?\C:\Users\Alice."),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    // UNC `..` traversal must never pop `server` or `share` past the share root.
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\server\share\..\..\other\share"),
+        Path::new(r"\\other\share"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\server\share\..\other_share\file"),
+        Path::new(r"\\server\other_share"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\server\share"),
+        Path::new(r"\\server\share\..\..\server\share"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new(r"\\server\share\..\..\server\share"),
+        Path::new(r"\\server\share\server\share"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\server\share\vault\..\..\victim.txt"),
+        Path::new(r"\\server\share\vault"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"\\server\share\.."),
+        Path::new(r"\\server\share\sub"),
+        PathMatchMode::WindowsCaseInsensitive,
+    ));
+
+    // macOS mode: case-insensitive on `/` components, but `\` and trailing `.`/` ` stay literal
+    // (must never bypass `allowed_root` via sibling `/tmp/allowed\escape`).
+    assert!(path_starts_with_for_mode(
+        Path::new("/Users/Alice/foo"),
+        Path::new("/users/alice"),
+        PathMatchMode::MacosCaseInsensitive,
+    ));
+    assert!(path_starts_with_for_mode(
+        Path::new(r"/tmp/allowed/sub\dir"),
+        Path::new("/tmp/allowed"),
+        PathMatchMode::MacosCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"/tmp/allowed\escape"),
+        Path::new("/tmp/allowed"),
+        PathMatchMode::MacosCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new("/tmp/allowed."),
+        Path::new("/tmp/allowed"),
+        PathMatchMode::MacosCaseInsensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new("/Users/Alice/../Bob/mise"),
+        Path::new("/users/alice"),
+        PathMatchMode::MacosCaseInsensitive,
+    ));
+
+    // Linux case-sensitive mode: never weaken case sensitivity, keep `\` literal, reject `..` escape.
+    assert!(!path_starts_with_for_mode(
+        Path::new("/tmp/Home/mise"),
+        Path::new("/tmp/home"),
+        PathMatchMode::LinuxCaseSensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new("/tmp/home/../other/mise"),
+        Path::new("/tmp/home"),
+        PathMatchMode::LinuxCaseSensitive,
+    ));
+    assert!(!path_starts_with_for_mode(
+        Path::new(r"/tmp/allowed\escape"),
+        Path::new("/tmp/allowed"),
+        PathMatchMode::LinuxCaseSensitive,
+    ));
+
+    // Empty paths must return `false` consistently across all modes.
+    for mode in [
+        PathMatchMode::LinuxCaseSensitive,
+        PathMatchMode::MacosCaseInsensitive,
+        PathMatchMode::WindowsCaseInsensitive,
+    ] {
+        assert!(!path_starts_with_for_mode(
+            Path::new(""),
+            Path::new(""),
+            mode
+        ));
+        assert!(!path_starts_with_for_mode(
+            Path::new("/tmp"),
+            Path::new(""),
+            mode
+        ));
+        assert!(!path_starts_with_for_mode(
+            Path::new(""),
+            Path::new("/tmp"),
+            mode
+        ));
+    }
+
+    // `collect_mise_data_dirs` with `scope_env_to_home = true` accepts Windows case/verbatim
+    // matches under `home` and rejects paths outside `home`.
+    let win_home = Path::new(r"\\?\C:\Users\Alice");
+    let dirs = collect_mise_data_dirs(win_home, true, true, false, |key| match key {
+        "MISE_DATA_DIR" => Some(std::ffi::OsString::from(r"c:\users\alice\custom\mise")),
+        "XDG_DATA_HOME" => Some(std::ffi::OsString::from(r"c:\users\bob\xdg")),
+        "LOCALAPPDATA" => Some(std::ffi::OsString::from(
+            r"\\?\C:\USERS\ALICE\AppData\Local",
+        )),
+        _ => None,
+    });
+    assert!(
+        dirs.contains(&PathBuf::from(r"c:\users\alice\custom\mise")),
+        "scoped MISE_DATA_DIR with drive-case/verbatim difference must be accepted: {dirs:?}"
+    );
+    assert!(
+        !dirs.iter().any(|d| d.to_string_lossy().contains("bob")),
+        "out-of-home XDG_DATA_HOME must still be rejected: {dirs:?}"
+    );
+    assert!(
+        dirs.contains(&PathBuf::from(r"\\?\C:\USERS\ALICE\AppData\Local").join("mise")),
+        "scoped LOCALAPPDATA under verbatim home must be accepted: {dirs:?}"
+    );
+
+    // macOS `collect_mise_data_dirs` accepts case-folded descendants under `home` but rejects
+    // sibling paths using literal `\` (e.g. `/Users/alice\evil`).
+    let mac_home = Path::new("/Users/Alice");
+    let mac_dirs = collect_mise_data_dirs(mac_home, true, false, true, |key| match key {
+        "MISE_DATA_DIR" => Some(std::ffi::OsString::from(r"/Users/alice\evil")),
+        "XDG_DATA_HOME" => Some(std::ffi::OsString::from("/users/alice/.config-data")),
+        _ => None,
+    });
+    assert!(
+        !mac_dirs
+            .iter()
+            .any(|d| d.to_string_lossy().contains("evil")),
+        "macOS scoped MISE_DATA_DIR with literal backslash sibling must be rejected: {mac_dirs:?}"
+    );
+    assert!(
+        mac_dirs.contains(&PathBuf::from("/users/alice/.config-data").join("mise")),
+        "macOS scoped XDG_DATA_HOME with case-only difference must be accepted: {mac_dirs:?}"
+    );
+}
+
+#[test]
+fn compact_path_display_handles_multibyte_utf8_at_byte_8_without_panicking() {
+    // Byte index 8 lands mid-char in each path:
+    // - `/Users/đức/...`: `/Users/` (7B) + `đ` (bytes 7..9)
+    // - `/home/日本語/...`: `/home/` (6B) + `日` (bytes 6..9)
+    // - `C:\日本語\...`: `C:\` (3B) + `日` (3B) + `本` (bytes 6..9)
+    let paths = [
+        Path::new(
+            "/Users/đức/Library/Caches/some-really-long-cache-directory-name/subdir/item.bin",
+        ),
+        Path::new("/home/日本語/very/long/cache/directory/path/for/broomie/testing/artifact.tmp"),
+        Path::new(
+            r"C:\日本語\Users\LongDirectoryName\AppData\Local\Temp\broomie\cache\payload.dat",
+        ),
+    ];
+    for path in paths {
+        let compacted = compact_path_display(path, 48);
+        assert!(
+            compacted.chars().count() <= 48,
+            "compacted path exceeded max_chars: {compacted:?}"
+        );
+        let embedded = compact_embedded_long_paths(&format!(
+            "cannot remove {} because target is busy",
+            path.display()
+        ));
+        assert!(
+            embedded.contains("cannot remove ") && embedded.contains(" because target is busy"),
+            "compact_embedded_long_paths mangled surrounding error text: {embedded:?}"
         );
     }
 }

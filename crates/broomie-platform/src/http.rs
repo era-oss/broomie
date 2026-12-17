@@ -1382,6 +1382,8 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
+        let (first_write_tx, first_write_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -1400,11 +1402,30 @@ mod tests {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial",
                 ));
                 drop(stream.flush());
-                thread::sleep(Duration::from_millis(80));
-                cancel_trigger.cancel();
-                thread::sleep(Duration::from_millis(250));
+                if first_write_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    cancel_trigger.cancel();
+                }
+                let _done_timed_out = done_rx.recv_timeout(Duration::from_secs(5)).is_err();
             }
         });
+
+        struct FirstWriteSignalingWriter<'a> {
+            inner: &'a mut Vec<u8>,
+            first_write: Option<std::sync::mpsc::Sender<()>>,
+        }
+        impl io::Write for FirstWriteSignalingWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !buf.is_empty()
+                    && let Some(tx) = self.first_write.take()
+                {
+                    let _send_failed = tx.send(()).is_err();
+                }
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
 
         let mut opts = HttpRequestOptions::get(format!("http://{addr}/slow"));
         opts.https_only = false;
@@ -1412,7 +1433,13 @@ mod tests {
         opts.timeout = Duration::from_secs(5);
 
         let mut sink = Vec::new();
-        let err = stream_to_writer(&opts, &mut sink, &cancel).expect_err("cancelled request fails");
+        let mut writer = FirstWriteSignalingWriter {
+            inner: &mut sink,
+            first_write: Some(first_write_tx),
+        };
+        let err =
+            stream_to_writer(&opts, &mut writer, &cancel).expect_err("cancelled request fails");
+        drop(done_tx);
         assert!(
             matches!(err, HttpClientError::Cancelled),
             "expected Cancelled, got {err:?}"

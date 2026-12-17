@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::recovery::PreMutationSnapshotProvider;
 use broomie_core::{
     AccessClass, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend, PolicyEnvelopeDraft,
     PolicyEnvelopeStatus, PolicyEnvelopeTickOutcome, PreMutationGuard, PreMutationMode,
@@ -79,6 +80,7 @@ fn decision_9_enforces_all_six_fail_closed_invariants() {
     pm_policy.mode = PreMutationMode::ForceSnapshot;
     pm_policy.allow_cow_vault_fallback = true;
     pm_policy.vault_root_override = Some(paths.state_dir.join("vault"));
+    pm_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
     let pm_guard = PreMutationGuard::new(&paths, pm_policy);
     let cancel = CancellationToken::new();
 

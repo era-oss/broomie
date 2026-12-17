@@ -36,10 +36,11 @@ pub(crate) use dispatch::dispatch_headless;
 use dispatch::dispatch_live;
 use tasks::build_dashboard_startup_hydration_commands;
 pub use tasks::{GuiTaskManager, TaskSlot};
+pub(crate) use tray_poll::schedule_toast_prune;
 pub use tray_poll::{DATASET_PACK_EXTENSIONS, RuneAppState};
 use tray_poll::{
-    TRAY_POLL_INTERVAL, handle_global_key_capture, live_section_poll_interval, poll_app_state,
-    should_hide_to_tray,
+    WAKE_COMPLETED_NOTICE, WAKE_JOBS_DRAWER, handle_global_key_capture, poll_app_state,
+    should_hide_to_tray, sync_live_or_tray_wakes,
 };
 
 const EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie-256.png");
@@ -809,6 +810,8 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
         .titlebar(Titlebar::new(38.0))
         .tab_visits_controls(true)
         .color_scheme(initial_theme.color_scheme())
+        .ambient_fps(30.0)
+        .unfocused_fps(10.0)
         .keep_running()
         .on_key_capture(handle_global_key_capture)
         .on_popup_menu(|s: &mut RuneAppState, req: PopupMenuRequest, _tx| {
@@ -835,7 +838,11 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     );
                     s.sync_task_state();
                 }
-                tx.wake_after(live_section_poll_interval(&s.gui));
+                sync_live_or_tray_wakes(s, tx, Instant::now());
+            } else {
+                tx.cancel_wake(WAKE_JOBS_DRAWER);
+                tx.cancel_wake(WAKE_COMPLETED_NOTICE);
+                sync_live_or_tray_wakes(s, tx, Instant::now());
             }
         })
         .on_reopen(
@@ -898,7 +905,9 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 ) {
                     s.window_visible = false;
                     s.sync_tray_menu();
-                    tx.wake_after(TRAY_POLL_INTERVAL);
+                    tx.cancel_wake(WAKE_JOBS_DRAWER);
+                    tx.cancel_wake(WAKE_COMPLETED_NOTICE);
+                    sync_live_or_tray_wakes(s, tx, Instant::now());
                     return CloseResponse::Close;
                 }
                 tracing::warn!(

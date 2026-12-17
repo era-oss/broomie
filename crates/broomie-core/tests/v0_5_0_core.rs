@@ -16,8 +16,8 @@ use broomie_core::platform::{
     ElevationTool, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
 use broomie_core::recovery::{
-    DdrescueOptions, LostPartitionStatus, PartitionDiscoverySource, RecoveryScanConfig,
-    RecoverySourceKind, ScanCategories, ScanMode,
+    DdrescueOptions, LostPartitionStatus, PartitionDiscoverySource, PreMutationSnapshotProvider,
+    RecoveryScanConfig, RecoverySourceKind, ScanCategories, ScanMode,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
@@ -47,6 +47,12 @@ fn linux_profile() -> PlatformProfile {
         toolchains: Vec::new(),
         elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
     }
+}
+
+fn cow_vault_test_config() -> BroomieConfig {
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cfg
 }
 
 async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
@@ -634,7 +640,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
 
     // 2. Real backend refuses `.ssh` via SafetyGuard
     let rw_backend =
-        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(linux_profile(), paths, cow_vault_test_config(), Some(db))
             .expect("rw backend");
     let (tx, _rx) = mpsc::channel(8);
     let ssh_err = rw_backend
@@ -1559,7 +1565,7 @@ async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_viol
     let paths = StandardPaths::for_home(home.clone());
     let db = StorageDb::open_in_memory().expect("in-memory db");
     let backend =
-        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(linux_profile(), paths, cow_vault_test_config(), Some(db))
             .expect("rw backend");
 
     let dry_evs = dispatch(
@@ -1696,7 +1702,7 @@ async fn inspect_and_clean_collector_basket_enforces_confirmation_and_hard_floor
     let paths = StandardPaths::for_home(home.clone());
     let db = StorageDb::open_in_memory().expect("db");
     let backend =
-        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(linux_profile(), paths, cow_vault_test_config(), Some(db))
             .expect("backend");
 
     // 1. InspectCollectorBasketRisks is a read-only background-eligible IPC command.

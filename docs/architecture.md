@@ -71,7 +71,7 @@ CLI, TUI, and Desktop GUI share a single per-user background daemon by default (
 
 - Compile-time OS gating via `#[cfg(target_os = "linux" | "macos" | "windows")]`.
 - Runtime capability filtering via `CleanerModule::support_status(&PlatformProfile)` returning `Supported`, `Unavailable { reason }`, or `NeedsElevation(ElevationPlan)`.
-- Pure cross-OS parsers (e.g., `$MFT`, FAT/exFAT, APFS, Btrfs, XFS, HFS+, BitLocker, FileVault, LUKS2, `Winapp2.ini`, Windows `.reg`/MSI/`tracert`/PowerShell, macOS `tmutil`/`diskutil`/`ioreg`/`nettop`/`launchd`/firmlinks, Linux `statx`/`proc`/`btrfs`/`snapper`/`systemd`) execute natively on Linux CI and locally, alongside native 3-OS CI builds (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+- Pure cross-OS parsers (e.g., `$MFT`, FAT/exFAT, APFS, Btrfs, XFS, HFS+, BitLocker, FileVault, LUKS2, `Winapp2.ini`, Windows `.reg`/MSI/`tracert`/PowerShell, macOS `tmutil`/`diskutil`/`ioreg`/`nettop`/`launchd`/firmlinks, Linux `statx`/`proc`/`btrfs`/`snapper`/`systemd`) execute natively on Linux CI and locally, alongside native 3-OS CI builds (`ubuntu-latest`, `macos-15`, `windows-latest`).
 
 ## Related Guides
 

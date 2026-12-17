@@ -13,7 +13,7 @@ use broomie_core::monitor::{
     TriggerMetric,
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
-use rune::{Align, Color, Cx, El, LoopSpec, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, MenuEntry, MenuItem, Placement, Popover,
     ScrollBar as _, SortDir, Switch, Table, TableColumn, TableStyle, TextInput, glyphs,
@@ -84,8 +84,7 @@ pub fn render<S: GuiHost>(
     let lang = state.active_lang();
     let reduced_motion = cx.is_reduced_motion();
     let health = state.health_score();
-    let trailing_chrome =
-        render_chrome_trailing(state, theme, lang, reduced_motion, layer, dispatch);
+    let trailing_chrome = render_chrome_trailing(state, theme, lang, layer, dispatch);
 
     let proc_count = state
         .resources
@@ -301,7 +300,6 @@ fn render_chrome_trailing<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    reduced_motion: bool,
     layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -312,15 +310,12 @@ fn render_chrome_trailing<S: GuiHost>(
     } else {
         k.c.text_faint
     };
-    let mut status_dot = el()
+    let status_dot = el()
         .key("monitor-live-dot")
         .size(7.0, 7.0)
         .radius(3.5)
         .fill(live_dot_color)
         .a11y_hidden();
-    if state.monitor_live && !reduced_motion && !theme.is_high_contrast() {
-        status_dot = status_dot.looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0));
-    }
     let live_status_text = if state.monitor_live {
         tr_fmt(
             lang,

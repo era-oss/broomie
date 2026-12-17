@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -57,6 +58,12 @@ impl IoTracker {
         self.config
     }
 
+    /// Returns the number of live PIDs currently tracked in the internal baseline map.
+    #[must_use]
+    pub fn tracked_pid_count(&self) -> usize {
+        self.prev_written.len()
+    }
+
     /// Computes write deltas since the previous tick and returns bounded top [`ProcessWriteSample`]s.
     ///
     /// On the very first call, establishes the baseline map and returns an empty `Vec`.
@@ -64,6 +71,27 @@ impl IoTracker {
     /// reused PIDs with a changed `start_time_secs` establish a fresh baseline, and deltas
     /// below `min_delta_bytes` or outside the top `max_samples_per_tick` writers are omitted.
     pub fn tick(&mut self, processes: &[ProcessInfo]) -> Vec<ProcessWriteSample> {
+        self.tick_with_entries(
+            processes.len(),
+            processes.iter().map(|proc| {
+                (
+                    proc.pid,
+                    Cow::Borrowed(proc.name.as_str()),
+                    proc.start_time_secs,
+                    proc.written_bytes,
+                )
+            }),
+        )
+    }
+
+    /// Computes write deltas directly from lightweight `(pid, name, start_time_secs, written_bytes)`
+    /// tuples (e.g. from [`crate::ResourceMonitor`]'s already-refreshed process map) without
+    /// allocating full [`ProcessInfo`] records or spawning a second OS process scan.
+    pub fn tick_with_entries<'a>(
+        &mut self,
+        count_hint: usize,
+        entries: impl IntoIterator<Item = (u32, Cow<'a, str>, u64, u64)>,
+    ) -> Vec<ProcessWriteSample> {
         let now_wall = Utc::now();
         let now_mono = Instant::now();
         let elapsed_secs = self
@@ -72,29 +100,28 @@ impl IoTracker {
             .unwrap_or(1.0);
 
         let had_baseline = self.prev_tick_at.is_some();
-        let mut next_written = HashMap::with_capacity(processes.len());
+        let mut next_written = HashMap::with_capacity(count_hint);
         let mut samples = Vec::new();
 
-        for proc in processes {
-            next_written.insert(proc.pid, (proc.start_time_secs, proc.written_bytes));
+        for (pid, name, start_time_secs, written_bytes) in entries {
+            next_written.insert(pid, (start_time_secs, written_bytes));
             if !had_baseline {
                 continue;
             }
-            if let Some(&(prev_start, prev_bytes)) = self.prev_written.get(&proc.pid) {
-                let same_instance = prev_start == 0
-                    || proc.start_time_secs == 0
-                    || prev_start == proc.start_time_secs;
-                if same_instance && proc.written_bytes > prev_bytes {
-                    let delta = proc.written_bytes - prev_bytes;
+            if let Some(&(prev_start, prev_bytes)) = self.prev_written.get(&pid) {
+                let same_instance =
+                    prev_start == 0 || start_time_secs == 0 || prev_start == start_time_secs;
+                if same_instance && written_bytes > prev_bytes {
+                    let delta = written_bytes - prev_bytes;
                     if delta < self.config.min_delta_bytes {
                         continue;
                     }
                     let rate = delta as f64 / elapsed_secs;
                     samples.push(ProcessWriteSample {
                         captured_at: now_wall,
-                        pid: proc.pid,
-                        process_name: proc.name.clone(),
-                        app_group: classify_app_group(&proc.name),
+                        pid,
+                        app_group: classify_app_group(name.as_ref()),
+                        process_name: name.into_owned(),
                         bytes_written_delta: delta,
                         rate_bytes_per_sec: rate,
                     });

@@ -13,7 +13,7 @@ use broomie_core::platform::{
     ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
     StandardPaths,
 };
-use broomie_core::recovery::ScanMode;
+use broomie_core::recovery::{PreMutationSnapshotProvider, ScanMode};
 use broomie_core::storage::{SentinelEventRecord, StorageDb};
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
@@ -54,6 +54,12 @@ fn windows_profile() -> PlatformProfile {
         toolchains: Vec::new(),
         elevation_tools: vec![ElevationTool::WindowsUac],
     }
+}
+
+fn cow_vault_test_config() -> BroomieConfig {
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cfg
 }
 
 async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
@@ -293,7 +299,7 @@ async fn f01_zero_loss_dedupe_validates_safety_executes_hardlink_and_audits() {
     let backend = RealCoreBackend::with_context(
         linux_profile(),
         paths.clone(),
-        BroomieConfig::default(),
+        cow_vault_test_config(),
         Some(db),
     )
     .expect("real backend");

@@ -591,7 +591,7 @@ pub fn sample_process_network_connections(
         return Vec::new();
     }
 
-    let Ok(processes) = inspector.list_processes() else {
+    let Ok(processes) = inspector.list_processes_light() else {
         return Vec::new();
     };
 
@@ -928,7 +928,7 @@ pub fn sample_socket_inspection(
     country_db: Option<&MmdbReader>,
     asn_db: Option<&MmdbReader>,
 ) -> SocketInspectionSnapshot {
-    let Ok(processes) = inspector.list_processes() else {
+    let Ok(processes) = inspector.list_processes_light() else {
         return SocketInspectionSnapshot::default();
     };
     sample_socket_inspection_with_processes(&processes, catalog, country_db, asn_db)
@@ -2088,8 +2088,28 @@ impl BandwidthSampler {
             };
         };
 
+        self.sample_with_processes_at(captured_at, now, &processes, enable_packet_probe)
+    }
+
+    /// Samples live per-process and per-host network bandwidth from an already-fetched
+    /// process list without re-scanning the OS process table.
+    pub fn sample_with_processes(
+        &mut self,
+        processes: &[ProcessInfo],
+        enable_packet_probe: bool,
+    ) -> ProcessBandwidthSnapshot {
+        self.sample_with_processes_at(Utc::now(), Instant::now(), processes, enable_packet_probe)
+    }
+
+    fn sample_with_processes_at(
+        &mut self,
+        captured_at: DateTime<Utc>,
+        now: Instant,
+        processes: &[ProcessInfo],
+        enable_packet_probe: bool,
+    ) -> ProcessBandwidthSnapshot {
         let pid_to_name: HashMap<u32, String> =
-            processes.into_iter().map(|p| (p.pid, p.name)).collect();
+            processes.iter().map(|p| (p.pid, p.name.clone())).collect();
         if pid_to_name.is_empty() {
             self.reset_state(now);
             return ProcessBandwidthSnapshot {
@@ -4468,5 +4488,46 @@ Active Connections
             classify_macos_proc_pidinfo_result(-1, Some(0)),
             MacOsProcPidInfoOutcome::Error
         );
+    }
+
+    #[test]
+    fn socket_samplers_use_light_process_enumeration_without_listening_port_scan() {
+        use broomie_platform::{MockProcessBackend, ProcessStatus};
+
+        let mock = MockProcessBackend::new(
+            vec![ProcessInfo {
+                pid: 4242,
+                ppid: Some(1),
+                pgid: Some(4242),
+                name: "nonexistent-test-proc".to_string(),
+                cmd: vec!["nonexistent-test-proc".to_string()],
+                exe: None,
+                cwd: None,
+                status: ProcessStatus::Sleeping,
+                cpu_percent: 0.0,
+                memory_bytes: 1024,
+                written_bytes: 0,
+                start_time_secs: 100,
+                run_time_secs: 10,
+                listening_ports: vec![8080],
+            }],
+            9999,
+        );
+
+        let _ = sample_process_network_connections(&mock, 8);
+        let _ = sample_socket_inspection(&mock, None, None, None);
+
+        assert_eq!(mock.list_full_calls(), 0);
+        assert_eq!(mock.list_light_calls(), 2);
+    }
+
+    #[test]
+    fn bandwidth_sampler_sample_with_processes_handles_empty_and_non_empty_inputs() {
+        let mut sampler = BandwidthSampler::new();
+        let empty = sampler.sample_with_processes(&[], false);
+        assert_eq!(empty.capture_mode, BandwidthCaptureMode::KernelZeroDriver);
+        assert!(empty.processes.is_empty());
+        assert_eq!(empty.total_rx_bytes_per_sec, 0);
+        assert_eq!(empty.total_tx_bytes_per_sec, 0);
     }
 }

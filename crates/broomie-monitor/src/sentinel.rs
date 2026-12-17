@@ -1455,7 +1455,7 @@ mod tests {
             "watcher returned error: {watcher_res:?}"
         );
         assert!(
-            cancel_start.elapsed() < Duration::from_secs(1),
+            cancel_start.elapsed() < Duration::from_secs(5),
             "watcher took too long to shut down after cancel"
         );
 

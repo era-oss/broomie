@@ -133,8 +133,21 @@ async fn core13_flight_rewind_kills_agent_before_atomic_restore_and_preserves_ex
     let child_pid = child.id();
     let mut child_guard = ChildKillGuard(Some(child));
 
-    // Wait briefly so the writer has definitely dirtied `main.rs`.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait deterministically until the runaway writer has dirtied `main.rs`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = fs::read(&target)
+                && bytes
+                    .windows(b"CORRUPTED_BY_AGENT".len())
+                    .any(|w| w == b"CORRUPTED_BY_AGENT")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("runaway python3 writer should dirty target within 5s");
 
     let session_id = "flight-term-runaway".to_string();
     let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open db");

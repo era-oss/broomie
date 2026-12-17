@@ -11,7 +11,8 @@ Instructions for coding agents working in this repository. Human-facing setup li
 format, lockfiles, typos, clippy, build, tests, audit, packaging, cargo-dist plan, the headless GUI
 smoke, and macOS/Windows target type-checks.
 Never commit or push with `--no-verify`. If a gate skipped because a tool is missing, run
-`mise install` and re-run; a `SKIP:` line is not a pass. A gate that cannot run exits 77, so
+`mise run doctor:ci` to inspect missing host tools and exact install commands, `mise install` for
+mise-managed tools, and re-run; a `SKIP:` line is not a pass. A gate that cannot run exits 77, so
 `mise run verify` reports the skip in its final line and never claims every gate ran.
 
 ## Before you say a change is done
@@ -49,6 +50,19 @@ not evidence.
 - Never interpolate `Path::display()` directly into raw JSON/TOML/YAML test strings (Windows
   backslashes break string escaping); always use `serde_json::json!` or `serde_json::to_string`,
   and include Windows-style (`C:\...`) path cases in parser tests.
+- Never hit live OS snapshot services in tests: tests using `RealCoreBackend` or
+  `PreMutationGuard` MUST inject a mock `PreMutationCommandRunner` or
+  `preferred_provider: Some(CowVault)` unless explicitly testing live OS snapshots (in which case
+  they must live in a `max-threads = 1` nextest group and accept `CowVault` fallback).
+- Never use raw `Path::starts_with` on user, vault, or temp paths (use `path_starts_with` for
+  verbatim `\\?\` and Windows case-insensitive matching), and never assert `.contains(&path)` or
+  `.contains(&id)` on raw JSON/TOML strings — always deserialize first.
+- Never use bare `sleep(...)` for readiness or task-execution ordering in tests: synchronize via
+  `oneshot`/`Notify` readiness channels or bounded polling loops (`timeout(2-5s, ...)`).
+- Test error-truncation logic against `>= 100`-char `/private/var/folders/...`-length paths on
+  Linux so macOS long-path truncation bugs fail locally.
+- Run `bash scripts/audit/windows_check.sh` and `bash scripts/audit/macos_check.sh` immediately
+  whenever touching any `#[cfg(...)]` block instead of deferring cross-checks to the final commit.
 
 ## GUI layout & visual audit rules
 

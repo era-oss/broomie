@@ -811,6 +811,37 @@ impl ResourceMonitor {
         self.sample_with_force(false)
     }
 
+    /// Refreshes live telemetry and feeds `tracker` directly from this monitor's already-refreshed
+    /// `sysinfo::System` process map without triggering a second OS process scan.
+    pub fn sample_with_io_tracker(
+        &mut self,
+        tracker: &mut crate::junk_radar::IoTracker,
+    ) -> (ResourceSnapshot, Vec<broomie_storage::ProcessWriteSample>) {
+        let snapshot = self.sample();
+        let samples = self.feed_io_tracker(tracker);
+        (snapshot, samples)
+    }
+
+    /// Feeds `tracker` from this monitor's currently cached `sysinfo::System` process map without
+    /// refreshing OS processes again.
+    pub fn feed_io_tracker(
+        &self,
+        tracker: &mut crate::junk_radar::IoTracker,
+    ) -> Vec<broomie_storage::ProcessWriteSample> {
+        let procs = self.system.processes();
+        tracker.tick_with_entries(
+            procs.len(),
+            procs.iter().map(|(&sys_pid, proc)| {
+                (
+                    sys_pid.as_u32(),
+                    proc.name().to_string_lossy(),
+                    proc.start_time(),
+                    proc.disk_usage().total_written_bytes,
+                )
+            }),
+        )
+    }
+
     /// Refreshes CPU usage, memory/swap, and throttled disks/networks/sensors WITHOUT scanning
     /// OS processes (`with_processes(...)`), keeping idle Dashboard and Tray polling lightweight.
     pub fn sample_lite(&mut self) -> ResourceSnapshot {
@@ -3409,5 +3440,20 @@ Pages occupied by compressor:              5000.
         assert_eq!(po, Some(50.0));
         assert_eq!(si, Some(6.0));
         assert_eq!(so, Some(0.0));
+    }
+
+    #[test]
+    fn resource_monitor_feeds_io_tracker_directly_from_refreshed_processes() {
+        let mut monitor = ResourceMonitor::new().expect("resource monitor");
+        let mut tracker = crate::junk_radar::IoTracker::new();
+
+        let (snap1, samples1) = monitor.sample_with_io_tracker(&mut tracker);
+        assert!(!snap1.top_processes.is_empty());
+        assert!(samples1.is_empty(), "first tick establishes baseline only");
+        assert!(tracker.tracked_pid_count() > 0);
+
+        let (snap2, _samples2) = monitor.sample_with_io_tracker(&mut tracker);
+        assert!(!snap2.top_processes.is_empty());
+        assert!(tracker.tracked_pid_count() > 0);
     }
 }

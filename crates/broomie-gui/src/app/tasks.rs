@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
 use crate::app_icons::AppIconLoader;
 use crate::state::{
-    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes_localized, now_epoch_ms,
+    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, MonitorSubView,
+    format_bytes_localized, now_epoch_ms,
 };
 pub use crate::state::{RunningTaskInfo, TaskSlot};
 
@@ -65,6 +66,7 @@ pub struct GuiTaskManager {
     next_gen: u64,
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
+    pub(super) last_network_poll: Option<Instant>,
     icon_loader: AppIconLoader,
     pub(super) lang: Language,
 }
@@ -94,6 +96,7 @@ impl GuiTaskManager {
             next_gen: 1,
             last_diag_id,
             last_jobs_poll: Instant::now(),
+            last_network_poll: None,
             icon_loader,
             lang: Language::En,
         }
@@ -438,7 +441,7 @@ impl GuiTaskManager {
                         cmd_feature,
                     );
                 }
-                if step_idx > 0 {
+                if step_idx > 0 && !slot.is_silent_on_bottom_bar() {
                     let step_handle = handle.clone();
                     let detail = cmd_feature.to_string();
                     step_handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
@@ -532,28 +535,79 @@ impl GuiTaskManager {
                         .map(|mut q| q.drain(..).collect())
                         .unwrap_or_default();
                     let next_fan_rpm = sampled_fan_drain.lock().ok().and_then(|mut g| g.take());
-                    handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                        if s.tasks.is_current(slot, gen_id) {
-                            if let Some(rpm) = next_fan_rpm {
-                                s.gui.fan_rpm = rpm;
-                            }
-                            for (p, w, h, rgba) in decoded_batch {
-                                s.gui.insert_media_thumbnail_rgba(p, w, h, rgba);
-                            }
-                            if let Some((frac, detail)) = prog
-                                .as_ref()
-                                .and_then(|p| progress_update_from_event(s.gui.active_lang(), p))
+                    let is_silent_slot = slot.is_silent_on_bottom_bar();
+                    handle_ref.update_if(move |s: &mut RuneAppState, tx: &mut Tx| {
+                        if !s.tasks.is_current(slot, gen_id) {
+                            return false;
+                        }
+                        let show_res = is_silent_slot
+                            && super::tray_poll::should_track_resources_fp(
+                                s.window_visible,
+                                s.gui.section,
+                            );
+                        let show_agents = is_silent_slot
+                            && super::tray_poll::should_track_agents_fp(
+                                s.window_visible,
+                                s.gui.section,
+                            );
+                        let show_net = is_silent_slot
+                            && super::tray_poll::should_track_process_network_fp(
+                                s.window_visible,
+                                s.gui.section,
+                                s.gui.monitor_subview,
+                            );
+                        let prev_res_fp = if show_res {
+                            s.gui.resources_fingerprint()
+                        } else {
+                            0
+                        };
+                        let prev_agents_fp = if show_agents {
+                            s.gui.agents_fingerprint()
+                        } else {
+                            0
+                        };
+                        let prev_net_fp = if show_net {
+                            s.gui.process_network_fingerprint()
+                        } else {
+                            0
+                        };
+                        let mut silent_visual_changed = false;
+
+                        if let Some(rpm) = next_fan_rpm {
+                            s.gui.fan_rpm = rpm;
+                        }
+                        if !decoded_batch.is_empty() {
+                            silent_visual_changed = true;
+                        }
+                        for (p, w, h, rgba) in decoded_batch {
+                            s.gui.insert_media_thumbnail_rgba(p, w, h, rgba);
+                        }
+                        if let Some((frac, detail)) = prog
+                            .as_ref()
+                            .and_then(|p| progress_update_from_event(s.gui.active_lang(), p))
+                        {
+                            s.tasks.update_slot_progress(slot, gen_id, frac, detail);
+                            sync_task_state(&mut s.gui, &s.tasks);
+                        }
+                        if let Some(p) = prog {
+                            s.gui.apply_event(p);
+                        }
+                        if !candidates.is_empty() {
+                            silent_visual_changed = true;
+                            s.gui.apply_recovery_candidate_batch(candidates);
+                        }
+                        if let Some(ev) = ev {
+                            if is_silent_slot
+                                && !matches!(
+                                    &ev,
+                                    CoreEvent::ResourceTick(_)
+                                        | CoreEvent::AgentTick(_)
+                                        | CoreEvent::ProcessNetworkReady(_)
+                                        | CoreEvent::MediaThumbnailReady { .. }
+                                )
                             {
-                                s.tasks.update_slot_progress(slot, gen_id, frac, detail);
-                                sync_task_state(&mut s.gui, &s.tasks);
+                                silent_visual_changed = true;
                             }
-                            if let Some(p) = prog {
-                                s.gui.apply_event(p);
-                            }
-                            if !candidates.is_empty() {
-                                s.gui.apply_recovery_candidate_batch(candidates);
-                            }
-                            if let Some(ev) = ev {
                                 let refresh_disk_root = match &ev {
                                     CoreEvent::CleanCompleted(summary)
                                         if summary.mode != broomie_core::DeletionMode::DryRun
@@ -697,7 +751,32 @@ impl GuiTaskManager {
                             if has_ev {
                                 schedule_toast_prune(&s.gui, tx);
                             }
+                        if !is_silent_slot {
+                            return true;
                         }
+                        if show_res {
+                            let next_res_fp = s.gui.resources_fingerprint();
+                            if next_res_fp != prev_res_fp {
+                                s.gui.last_resources_fp = next_res_fp;
+                                silent_visual_changed = true;
+                            }
+                        }
+                        if show_agents {
+                            let next_agents_fp = s.gui.agents_fingerprint();
+                            if next_agents_fp != prev_agents_fp {
+                                s.gui.last_agents_fp = next_agents_fp;
+                                silent_visual_changed = true;
+                            }
+                        }
+                        if show_net {
+                            let next_net_fp = s.gui.process_network_fingerprint();
+                            if next_net_fp != prev_net_fp {
+                                s.gui.last_network_fp = next_net_fp;
+                                silent_visual_changed = true;
+                            }
+                        }
+                        let _ = s.sync_tray_menu();
+                        s.window_visible && silent_visual_changed
                     });
                 })
                 .await;
@@ -813,12 +892,32 @@ impl GuiTaskManager {
 
             let diags = drain_live_diagnostics(&last_diag_id);
             let was_cancelled = cancel.is_cancelled();
-            handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+            let is_silent_slot = slot.is_silent_on_bottom_bar();
+            handle.update_if(move |s: &mut RuneAppState, tx: &mut Tx| {
+                let prev_busy = s.gui.busy;
+                let prev_loading_empty = s.window_visible
+                    && slot == TaskSlot::MonitorTick
+                    && s.gui.active_slot_count > 0
+                    && match (s.gui.section, s.gui.monitor_subview) {
+                        (
+                            GuiSection::Monitor,
+                            MonitorSubView::Overview | MonitorSubView::Processes,
+                        ) => s.gui.resources.is_none(),
+                        (GuiSection::Monitor, MonitorSubView::Network) => {
+                            s.gui.resources.is_none()
+                                && s.gui.process_bandwidth.is_none()
+                                && s.gui.process_network.is_empty()
+                        }
+                        (GuiSection::Agents, _) => s.gui.agents.is_none(),
+                        _ => false,
+                    };
+                let prev_media_req =
+                    is_silent_slot && !s.gui.media_thumbnails_requested.is_empty();
                 let finished_info = s.tasks.finish_slot(slot, gen_id);
                 sync_task_state(&mut s.gui, &s.tasks);
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
-                push_live_diagnostics(&mut s.gui, diags);
+                let diag_changed = push_live_diagnostics(&mut s.gui, diags);
                 if finished_info.is_some() {
                     handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
                 }
@@ -831,8 +930,21 @@ impl GuiTaskManager {
                         Some(tx),
                     );
                 }
-                s.sync_tray_menu();
+                let _ = s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
+                if !is_silent_slot {
+                    return true;
+                }
+                let media_req_cleared =
+                    prev_media_req && s.gui.media_thumbnails_requested.is_empty();
+                let loading_empty_cleared = prev_loading_empty && s.gui.active_slot_count == 0;
+                s.window_visible
+                    && (saw_error
+                        || failed_disconnect
+                        || diag_changed
+                        || s.gui.busy != prev_busy
+                        || media_req_cleared
+                        || loading_empty_cleared)
             });
         });
     }
@@ -934,7 +1046,10 @@ pub(super) fn record_completed_job_notice_if_last(
         expires_at_ms: now_ms.saturating_add(COMPLETION_NOTICE_DURATION_MS),
     });
     if let Some(tx) = tx {
-        tx.wake_after(Duration::from_millis(COMPLETION_NOTICE_DURATION_MS));
+        tx.wake_after_key(
+            super::tray_poll::WAKE_COMPLETED_NOTICE,
+            Duration::from_millis(COMPLETION_NOTICE_DURATION_MS),
+        );
     }
 }
 
@@ -1996,6 +2111,7 @@ mod tests {
             inner: MockCoreBackend,
             release_cleaner: Arc<Notify>,
             cleaner_spawns: Arc<AtomicUsize>,
+            cleaner_exits: Arc<AtomicUsize>,
             disk_spawns: Arc<AtomicUsize>,
             mutation_spawns: Arc<AtomicUsize>,
             daemon_submits: Arc<AtomicUsize>,
@@ -2152,11 +2268,14 @@ mod tests {
                     } => {
                         self.cleaner_spawns.fetch_add(1, Ordering::SeqCst);
                         let release = Arc::clone(&self.release_cleaner);
+                        let exits = Arc::clone(&self.cleaner_exits);
                         Box::pin(async move {
-                            tokio::select! {
+                            let res = tokio::select! {
                                 _ = release.notified() => Ok(()),
                                 _ = cancel.cancelled() => Err(BroomieError::Cancelled),
-                            }
+                            };
+                            exits.fetch_add(1, Ordering::SeqCst);
+                            res
                         })
                     }
                     CoreCommand::ScanDisk { .. } => {
@@ -2206,6 +2325,7 @@ mod tests {
 
         let release_cleaner = Arc::new(Notify::new());
         let cleaner_spawns = Arc::new(AtomicUsize::new(0));
+        let cleaner_exits = Arc::new(AtomicUsize::new(0));
         let disk_spawns = Arc::new(AtomicUsize::new(0));
         let mutation_spawns = Arc::new(AtomicUsize::new(0));
         let daemon_submits = Arc::new(AtomicUsize::new(0));
@@ -2213,6 +2333,7 @@ mod tests {
             inner: MockCoreBackend::new(),
             release_cleaner: Arc::clone(&release_cleaner),
             cleaner_spawns: Arc::clone(&cleaner_spawns),
+            cleaner_exits: Arc::clone(&cleaner_exits),
             disk_spawns: Arc::clone(&disk_spawns),
             mutation_spawns: Arc::clone(&mutation_spawns),
             daemon_submits: Arc::clone(&daemon_submits),
@@ -2359,7 +2480,16 @@ mod tests {
                 CoreCommand::SaveConfig(s.gui.config.clone()),
             );
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cleaner_spawns.load(Ordering::SeqCst) < 1
+                || disk_spawns.load(Ordering::SeqCst) < 1
+                || mutation_spawns.load(Ordering::SeqCst) < 1
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("spawned tasks should reach backend within 2s");
         rt.frame(0.0);
         assert_eq!(cleaner_spawns.load(Ordering::SeqCst), 1);
         assert_eq!(disk_spawns.load(Ordering::SeqCst), 1);
@@ -2398,7 +2528,16 @@ mod tests {
             assert!(s.tasks.cancel_slot(TaskSlot::CleanerScan));
             sync_task_state(&mut s.gui, &s.tasks);
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cleaner_exits.load(Ordering::SeqCst) < 1
+                || rt.state.tasks.is_slot_active(TaskSlot::CleanerScan)
+            {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled CleanerScan should settle within 2s");
         rt.frame(0.0);
         assert_eq!(
             cleaner_spawns.load(Ordering::SeqCst),
@@ -2426,7 +2565,13 @@ mod tests {
                 .expect("fresh CleanerScan");
             assert!(slot.gen_id > initial_gen);
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cleaner_spawns.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fresh CleanerScan should reach backend within 2s");
         assert_eq!(cleaner_spawns.load(Ordering::SeqCst), 2);
         release_cleaner.notify_waiters();
         Ok(())
@@ -3084,5 +3229,865 @@ mod tests {
             rt.state.gui.status_message
         );
         Ok(())
+    }
+
+    #[test]
+    fn silent_resource_tick_on_dashboard_skips_status_mutation_and_jitter_redraw() {
+        use broomie_core::CoreEvent;
+        use broomie_core::monitor::ResourceSnapshot;
+
+        use crate::GuiAdapter;
+
+        let backend = Arc::new(MockCoreBackend::new());
+        let mut gui = GuiAdapter::new(backend).initial_state();
+        gui.section = GuiSection::Dashboard;
+        gui.status_message = "Ready".to_string();
+
+        let base = ResourceSnapshot {
+            captured_at: chrono::Utc::now(),
+            cpu_total_percent: 12.1,
+            cpu_per_core: vec![12.1],
+            load_avg: [0.31, 0.28, 0.25],
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            mem_used_bytes: 4 * 1024 * 1024 * 1024,
+            mem_available_bytes: 12 * 1024 * 1024 * 1024,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 1200.0,
+            net_tx_bytes_per_sec: 400.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            process_energy: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        };
+        gui.apply_event(CoreEvent::ResourceTick(Box::new(base.clone())));
+        assert_eq!(gui.status_message, "Ready");
+        let fp_base = gui.resources_fingerprint();
+
+        let jitter = ResourceSnapshot {
+            cpu_total_percent: 12.2,
+            ..base
+        };
+        gui.apply_event(CoreEvent::ResourceTick(Box::new(jitter)));
+        assert_eq!(gui.status_message, "Ready");
+        assert_eq!(gui.resources_fingerprint(), fp_base);
+    }
+
+    #[test]
+    fn keyed_poll_wakes_and_network_throttle_prevent_duplicate_echoes() {
+        use super::super::tray_poll::{
+            remaining_poll_delay, should_poll_process_network, sync_live_or_tray_wakes,
+        };
+        use crate::GuiAdapter;
+        use crate::state::GuiSection;
+
+        let now = Instant::now();
+        let last = now - Duration::from_millis(600);
+        assert_eq!(
+            remaining_poll_delay(last, Duration::from_secs(1), now),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            remaining_poll_delay(now - Duration::from_secs(2), Duration::from_secs(1), now),
+            Duration::ZERO
+        );
+
+        assert!(should_poll_process_network(
+            None,
+            Duration::from_millis(500),
+            now
+        ));
+        assert!(!should_poll_process_network(
+            Some(now - Duration::from_millis(1500)),
+            Duration::from_millis(500),
+            now
+        ));
+        assert!(should_poll_process_network(
+            Some(now - Duration::from_secs(2)),
+            Duration::from_millis(500),
+            now
+        ));
+        assert!(!should_poll_process_network(
+            Some(now - Duration::from_secs(3)),
+            Duration::from_secs(5),
+            now
+        ));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let mut gui = GuiAdapter::new(Arc::clone(&backend)).initial_state();
+        gui.section = GuiSection::Dashboard;
+        gui.monitor_live = true;
+        let spec = rune::AppSpec::new(
+            "test-keyed-wakes",
+            (1024.0, 768.0),
+            || unreachable!(),
+            super::super::view_app_state,
+        );
+        let app = rune::App::new(spec);
+        let app_handle = app.handle();
+        let tasks = GuiTaskManager::new(
+            rt.handle().clone(),
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let app_state = RuneAppState {
+            gui,
+            backend,
+            rt_handle: rt.handle().clone(),
+            tasks,
+            home_dir: PathBuf::from("/tmp"),
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: true,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            quitting_for_update: false,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        let mut rune_rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+        rune_rt.frame(0.0);
+        // Repeated poll syncs on Dashboard keep at most 1 keyed wake (zero unkeyed echoes).
+        for _ in 0..5 {
+            rune_rt.update(|s, tx| {
+                sync_live_or_tray_wakes(s, tx, Instant::now());
+            });
+            rune_rt.frame(0.0);
+            assert!(
+                rune_rt.wake_deadline().is_some(),
+                "Dashboard must keep WAKE_LIVE_POLL armed"
+            );
+        }
+        // Navigating away from Dashboard to Cleaner cancels WAKE_LIVE_POLL cleanly.
+        rune_rt.update(|s, tx| {
+            s.gui.section = GuiSection::Cleaner;
+            sync_live_or_tray_wakes(s, tx, Instant::now());
+        });
+        rune_rt.frame(0.0);
+        assert!(
+            rune_rt.wake_deadline().is_none(),
+            "Cleaner must cancel WAKE_LIVE_POLL when no tray/toast wake is active"
+        );
+
+        // Cached Navigate round-trip (Dashboard -> Cleaner -> Dashboard within 30s TTL)
+        // must re-arm WAKE_LIVE_POLL even when Navigate hits the cache EarlyReturn path.
+        rune_rt.update(|s, tx| {
+            s.gui.mark_section_loaded(GuiSection::Dashboard);
+            s.gui.mark_section_loaded(GuiSection::Cleaner);
+            super::super::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::Navigate(GuiSection::Dashboard),
+            );
+        });
+        rune_rt.frame(0.0);
+        assert!(
+            rune_rt.wake_deadline().is_some(),
+            "cached Navigate back to Dashboard must re-arm WAKE_LIVE_POLL on EarlyReturn"
+        );
+        rune_rt.update(|s, tx| {
+            super::super::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::Navigate(GuiSection::Cleaner),
+            );
+        });
+        rune_rt.frame(0.0);
+        assert!(
+            rune_rt.wake_deadline().is_none(),
+            "cached Navigate back to Cleaner must cancel WAKE_LIVE_POLL on EarlyReturn"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_monitor_tick_skips_redraw_on_dashboard_and_hidden_or_non_telemetry_tabs() {
+        use std::cell::Cell;
+
+        use broomie_core::MockCoreBackend;
+        use broomie_core::monitor::ResourceSnapshot;
+
+        thread_local! {
+            static VIEW_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn counting_view(s: &RuneAppState, cx: &mut rune::Cx<RuneAppState>) -> rune::El {
+            VIEW_CALLS.with(|c| c.set(c.get() + 1));
+            super::super::view_app_state(s, cx)
+        }
+
+        struct TelemetryTickBackend {
+            inner: MockCoreBackend,
+            snapshot: Mutex<ResourceSnapshot>,
+        }
+
+        impl CoreBackend for TelemetryTickBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                match cmd {
+                    CoreCommand::SampleResourcesLite => {
+                        let snap = self.snapshot.lock().expect("lock snap").clone();
+                        Box::pin(async move {
+                            events
+                                .send(CoreEvent::ResourceTick(Box::new(snap)))
+                                .await
+                                .map_err(|err| BroomieError::Other(err.to_string()))
+                        })
+                    }
+                    other => self.inner.execute(other, events, cancel),
+                }
+            }
+
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> broomie_core::BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                self.inner.paths()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+                self.inner.runtime_info()
+            }
+        }
+
+        let base_snap = ResourceSnapshot {
+            captured_at: chrono::Utc::now(),
+            cpu_total_percent: 18.0,
+            cpu_per_core: vec![18.0],
+            load_avg: [0.4, 0.3, 0.2],
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            mem_used_bytes: 4 * 1024 * 1024 * 1024,
+            mem_available_bytes: 12 * 1024 * 1024 * 1024,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 1024.0,
+            net_tx_bytes_per_sec: 512.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            process_energy: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        };
+
+        let tick_backend = Arc::new(TelemetryTickBackend {
+            inner: MockCoreBackend::new(),
+            snapshot: Mutex::new(base_snap.clone()),
+        });
+        let backend: Arc<dyn CoreBackend> = Arc::clone(&tick_backend) as Arc<dyn CoreBackend>;
+
+        let mut gui = GuiState::from_backend(backend.as_ref());
+        gui.section = GuiSection::Dashboard;
+        gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
+        gui.last_resources_fp = gui.resources_fingerprint();
+        gui.last_agents_fp = gui.agents_fingerprint();
+        gui.last_network_fp = gui.process_network_fingerprint();
+        assert!(gui.agents.is_none());
+        assert!(gui.process_network.is_empty());
+
+        let spec = rune::AppSpec::new(
+            "test-silent-monitor-redraws",
+            (1024.0, 768.0),
+            || unreachable!(),
+            counting_view,
+        );
+        let app = rune::App::new(spec);
+        let app_handle = app.handle();
+        let rt_handle = tokio::runtime::Handle::current();
+        let app_state = RuneAppState {
+            gui,
+            backend: Arc::clone(&backend),
+            rt_handle: rt_handle.clone(),
+            tasks: GuiTaskManager::new(
+                rt_handle,
+                Arc::clone(&backend),
+                app_handle.clone(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            home_dir: backend.paths().home,
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: true,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            quitting_for_update: false,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        VIEW_CALLS.with(|c| c.set(0));
+        let mut rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let baseline_views = VIEW_CALLS.with(|c| c.get());
+        assert!(baseline_views >= 1);
+
+        // 1. Must-fix #1: On Dashboard (where agents is None and process_network is empty),
+        //    a silent MonitorTick completion with unchanged resources must NOT trigger
+        //    loading_empty_cleared or rebuild the view.
+        let outcome = rt.state.tasks.try_spawn_commands(
+            TaskSlot::MonitorTick,
+            vec![CoreCommand::SampleResourcesLite],
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        );
+        assert_eq!(outcome, SpawnOutcome::Spawned);
+        rt.state.sync_task_state();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.state.tasks.is_slot_active(TaskSlot::MonitorTick) {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Dashboard MonitorTick should finish within 2s");
+        rt.frame(0.0);
+        assert_eq!(
+            VIEW_CALLS.with(|c| c.get()),
+            baseline_views,
+            "unchanged Dashboard MonitorTick must not redraw even with agents=None and process_network=[]"
+        );
+
+        // 2. Should-fix #1a: On Cleaner (non-telemetry tab, e.g. with floating widget),
+        //    changed resources update gui.resources for overlays, keep last_resources_fp
+        //    unchanged, and do not redraw the main window.
+        *tick_backend.snapshot.lock().expect("lock snap") = ResourceSnapshot {
+            cpu_total_percent: 55.0,
+            ..base_snap.clone()
+        };
+        rt.update(|s, _| {
+            s.gui.section = GuiSection::Cleaner;
+            s.gui.config.tray_floating_widget_enabled = true;
+        });
+        rt.frame(0.0);
+        let cleaner_views = VIEW_CALLS.with(|c| c.get());
+        let saved_fp = rt.state.gui.last_resources_fp;
+        let outcome = rt.state.tasks.try_spawn_commands(
+            TaskSlot::MonitorTick,
+            vec![CoreCommand::SampleResourcesLite],
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        );
+        assert_eq!(outcome, SpawnOutcome::Spawned);
+        rt.state.sync_task_state();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.state.tasks.is_slot_active(TaskSlot::MonitorTick) {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Cleaner MonitorTick should finish within 2s");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.gui.resources.as_ref().map(|r| r.cpu_total_percent),
+            Some(55.0)
+        );
+        assert_eq!(
+            rt.state.gui.last_resources_fp, saved_fp,
+            "non-telemetry section must leave last_resources_fp unchanged"
+        );
+        assert_eq!(
+            VIEW_CALLS.with(|c| c.get()),
+            cleaner_views,
+            "Cleaner MonitorTick must not redraw main window"
+        );
+
+        // 3. Should-fix #1b: While hidden to tray (window_visible == false) on Dashboard,
+        //    even changed resources + EvaluateSmartCareContext + GetSpaceReclaimedAnalytics
+        //    must return false (no hidden-window dirty/redraw) and leave last_resources_fp
+        //    unchanged so reopening catches up cleanly.
+        *tick_backend.snapshot.lock().expect("lock snap") = ResourceSnapshot {
+            cpu_total_percent: 82.0,
+            ..base_snap
+        };
+        rt.state.gui.section = GuiSection::Dashboard;
+        rt.state.window_visible = false;
+        let hidden_views = VIEW_CALLS.with(|c| c.get());
+        let outcome = rt.state.tasks.try_spawn_commands(
+            TaskSlot::MonitorTick,
+            vec![
+                CoreCommand::SampleResourcesLite,
+                CoreCommand::EvaluateSmartCareContext {
+                    policy_override: None,
+                },
+                CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+            ],
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        );
+        assert_eq!(outcome, SpawnOutcome::Spawned);
+        rt.state.sync_task_state();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.state.tasks.is_slot_active(TaskSlot::MonitorTick) {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Hidden tray MonitorTick should finish within 2s");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.gui.resources.as_ref().map(|r| r.cpu_total_percent),
+            Some(82.0)
+        );
+        assert_eq!(
+            rt.state.gui.last_resources_fp, saved_fp,
+            "hidden MonitorTick must leave last_resources_fp unchanged"
+        );
+        assert_eq!(
+            VIEW_CALLS.with(|c| c.get()),
+            hidden_views,
+            "hidden MonitorTick must not mark hidden main window dirty"
+        );
+
+        // Reopening the window on Dashboard catches up via poll_app_state.
+        let mut reopened_changed = false;
+        rt.update(|s, tx| {
+            s.window_visible = true;
+            reopened_changed = super::super::tray_poll::poll_app_state(s, 0.0, tx);
+        });
+        assert!(
+            reopened_changed,
+            "reopening window should sync caught-up telemetry"
+        );
+        assert_ne!(rt.state.gui.last_resources_fp, saved_fp);
+    }
+
+    #[tokio::test]
+    async fn refresh_daemon_jobs_async_skips_redraw_when_status_and_jobs_unchanged() {
+        use std::cell::Cell;
+
+        use broomie_core::{
+            BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BackgroundJobState, DaemonControl,
+            DaemonStatusInfo, MockCoreBackend,
+        };
+
+        thread_local! {
+            static JOBS_VIEW_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn counting_view(s: &RuneAppState, cx: &mut rune::Cx<RuneAppState>) -> rune::El {
+            JOBS_VIEW_CALLS.with(|c| c.set(c.get() + 1));
+            super::super::view_app_state(s, cx)
+        }
+
+        struct StaticDaemonControl {
+            status: Mutex<DaemonStatusInfo>,
+            jobs: Mutex<Vec<BackgroundJobInfo>>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl DaemonControl for StaticDaemonControl {
+            fn daemon_status<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<DaemonStatusInfo, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let status = self.status.lock().expect("lock status").clone();
+                Box::pin(async move { Ok(status) })
+            }
+
+            fn list_background_jobs<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<BackgroundJobInfo>, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let jobs = self.jobs.lock().expect("lock jobs").clone();
+                Box::pin(async move { Ok(jobs) })
+            }
+
+            fn submit_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _label: String,
+                _cmd: CoreCommand,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<BackgroundJobInfo, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("unused".into())) })
+            }
+
+            fn attach_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<BackgroundJobInfo, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("unused".into())) })
+            }
+
+            fn cancel_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<bool, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn request_shutdown<'life0, 'async_trait>(
+                &'life0 self,
+                _graceful: bool,
+                _force: bool,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok((true, String::new())) })
+            }
+        }
+
+        struct DaemonBackendWrapper {
+            inner: MockCoreBackend,
+            ctrl: Arc<StaticDaemonControl>,
+            runtime_info_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl CoreBackend for DaemonBackendWrapper {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.execute(cmd, events, cancel)
+            }
+
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> broomie_core::BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                self.inner.paths()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn runtime_info(&self) -> BackendRuntimeInfo {
+                self.runtime_info_calls.fetch_add(1, Ordering::SeqCst);
+                BackendRuntimeInfo {
+                    mode: BackendMode::Daemon {
+                        pid: 4242,
+                        uptime_secs: 10,
+                        active_jobs: 0,
+                        persistent: true,
+                        socket_path: "/tmp/broomie-test.sock".to_string(),
+                    },
+                    build_id: "test".to_string(),
+                }
+            }
+
+            fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+                Some(Arc::clone(&self.ctrl) as Arc<dyn DaemonControl>)
+            }
+        }
+
+        let initial_status = DaemonStatusInfo {
+            pid: 4242,
+            binary_version: "1.0.0".to_string(),
+            build_id: "test".to_string(),
+            protocol_version: 1,
+            uptime_secs: 10,
+            persistent: true,
+            idle_timeout_secs: None,
+            connected_clients: 1,
+            active_commands: 0,
+            active_jobs: 0,
+            total_jobs: 1,
+            sentinel_embedded: true,
+            socket_path: "/tmp/broomie-test.sock".to_string(),
+            warm_telemetry_ready: true,
+        };
+        let initial_jobs = vec![BackgroundJobInfo {
+            job_id: "job-1".to_string(),
+            label: "Completed job".to_string(),
+            state: BackgroundJobState::Completed,
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            event_count: 1,
+            error: None,
+            dedup_key: None,
+        }];
+        let ctrl = Arc::new(StaticDaemonControl {
+            status: Mutex::new(initial_status.clone()),
+            jobs: Mutex::new(initial_jobs),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let wrapper = Arc::new(DaemonBackendWrapper {
+            inner: MockCoreBackend::new(),
+            ctrl: Arc::clone(&ctrl),
+            runtime_info_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn CoreBackend> = Arc::clone(&wrapper) as Arc<dyn CoreBackend>;
+
+        let mut gui = GuiState::from_backend(backend.as_ref());
+        gui.daemon_status = Some(initial_status);
+        gui.background_jobs = ctrl.jobs.lock().expect("lock jobs").clone();
+
+        let spec = rune::AppSpec::new(
+            "test-refresh-daemon-jobs",
+            (1024.0, 768.0),
+            || unreachable!(),
+            counting_view,
+        );
+        let app = rune::App::new(spec);
+        let app_handle = app.handle();
+        let rt_handle = tokio::runtime::Handle::current();
+        let app_state = RuneAppState {
+            gui,
+            backend: Arc::clone(&backend),
+            rt_handle: rt_handle.clone(),
+            tasks: GuiTaskManager::new(
+                rt_handle,
+                Arc::clone(&backend),
+                app_handle.clone(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            home_dir: backend.paths().home,
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: true,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            quitting_for_update: false,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        JOBS_VIEW_CALLS.with(|c| c.set(0));
+        let mut rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let baseline_views = JOBS_VIEW_CALLS.with(|c| c.get());
+
+        // 1. Identical status and jobs -> update_if runs and returns false -> no view rebuild.
+        let calls_before = wrapper.runtime_info_calls.load(Ordering::SeqCst);
+        rt.state.refresh_daemon_jobs_async();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ctrl.calls.load(Ordering::SeqCst) < 1
+                || wrapper.runtime_info_calls.load(Ordering::SeqCst) == calls_before
+            {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first refresh_daemon_jobs_async update_if executes");
+        rt.frame(0.0);
+        assert_eq!(
+            JOBS_VIEW_CALLS.with(|c| c.get()),
+            baseline_views,
+            "unchanged daemon_status and background_jobs must not redraw"
+        );
+
+        // 2. Changed daemon_status -> update_if returns true -> view rebuilds.
+        ctrl.status.lock().expect("lock status").uptime_secs = 12;
+        rt.state.refresh_daemon_jobs_async();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ctrl.calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second refresh_daemon_jobs_async completes");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt
+                .state
+                .gui
+                .daemon_status
+                .as_ref()
+                .is_none_or(|s| s.uptime_secs != 12)
+            {
+                rt.frame(0.0);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("updated daemon_status delivered");
+        rt.frame(0.0);
+        assert!(
+            JOBS_VIEW_CALLS.with(|c| c.get()) > baseline_views,
+            "changed daemon_status must trigger a redraw"
+        );
+    }
+
+    #[test]
+    fn silent_monitor_tick_does_not_strand_skeletons_on_hardware_or_disk_views() {
+        use broomie_core::MockCoreBackend;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+
+        for (section, monitor_subview, disk_subview, skeleton_key) in [
+            (
+                GuiSection::Monitor,
+                MonitorSubView::Hardware,
+                crate::state::DiskSubView::SpaceLens,
+                "monitor-hw-skeleton",
+            ),
+            (
+                GuiSection::Disk,
+                MonitorSubView::Overview,
+                crate::state::DiskSubView::SpaceLens,
+                "disk-treemap-skeleton",
+            ),
+            (
+                GuiSection::Disk,
+                MonitorSubView::Overview,
+                crate::state::DiskSubView::LargeOld,
+                "disk-large-loading-skeleton",
+            ),
+        ] {
+            let mut gui = GuiState::from_backend(backend.as_ref());
+            gui.section = section;
+            gui.monitor_subview = monitor_subview;
+            gui.disk_subview = disk_subview;
+            // Simulate a silent MonitorTick in flight (active_slot_count > 0, busy == false).
+            gui.active_slot_count = 1;
+            gui.busy = false;
+            gui.hardware_health = None;
+            gui.deep_sensors = None;
+            gui.disk_tree = None;
+            gui.large_files.clear();
+
+            let mut ui_rt = crate::new_headless_runtime(gui, (1280.0, 820.0));
+            ui_rt.frame(0.0);
+            ui_rt.frame(0.05);
+            assert!(
+                ui_rt.find(skeleton_key).is_none(),
+                "silent MonitorTick (active_slot_count > 0, busy = false) must not render {skeleton_key}"
+            );
+        }
     }
 }

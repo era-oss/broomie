@@ -13,6 +13,7 @@ use broomie_core::platform::{
     PrivilegeLevel, ProcessInfo, ProcessStatus, RecordedSignal, SignalKind, StandardPaths,
     extract_macos_app_bundle_name,
 };
+use broomie_core::recovery::PreMutationSnapshotProvider;
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     BlockingProcessKind, BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent,
@@ -1353,13 +1354,14 @@ async fn macos_cleaner_scan_and_clean_items_handles_brave_sparkle_symlink_end_to
     );
 
     let db = StorageDb::open_in_memory().expect("db");
-    let backend =
-        RealCoreBackend::with_context(mac_profile, paths, BroomieConfig::default(), Some(db))
-            .expect("backend")
-            .with_process_backends(
-                std::sync::Arc::new(MockProcessBackend::default()),
-                std::sync::Arc::new(MockProcessBackend::default()),
-            );
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    let backend = RealCoreBackend::with_context(mac_profile, paths, cfg, Some(db))
+        .expect("backend")
+        .with_process_backends(
+            std::sync::Arc::new(MockProcessBackend::default()),
+            std::sync::Arc::new(MockProcessBackend::default()),
+        );
 
     // 2. CleanItems in Permanent mode must succeed and remove com.brave.Browser cleanly.
     let (clean_tx, mut clean_rx) = tokio::sync::mpsc::channel(32);
@@ -1619,17 +1621,14 @@ async fn vanished_targets_skip_cleanly_without_failing_while_rejecting_missing_e
     assert!(!zed_cache.exists());
 
     let db = StorageDb::open_in_memory().expect("db");
-    let backend = RealCoreBackend::with_context(
-        mac_profile.clone(),
-        paths.clone(),
-        BroomieConfig::default(),
-        Some(db),
-    )
-    .expect("backend")
-    .with_process_backends(
-        std::sync::Arc::new(MockProcessBackend::default()),
-        std::sync::Arc::new(MockProcessBackend::default()),
-    );
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    let backend = RealCoreBackend::with_context(mac_profile.clone(), paths.clone(), cfg, Some(db))
+        .expect("backend")
+        .with_process_backends(
+            std::sync::Arc::new(MockProcessBackend::default()),
+            std::sync::Arc::new(MockProcessBackend::default()),
+        );
 
     // 1. ApplySmartCareSafe (dry_run: true and dry_run: false) skips vanished targets instead of failing.
     for dry_run in [true, false] {
@@ -3019,7 +3018,9 @@ async fn os_user_cache_git_clones_like_helm_clean_via_cleaner_while_real_repos_a
     std::fs::write(user_repo.join(".git/HEAD"), b"HEAD\n").expect("write user HEAD");
 
     let db = StorageDb::open_in_memory().expect("db");
-    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    let backend = RealCoreBackend::with_context(profile, paths, cfg, Some(db))
         .expect("backend")
         .with_process_backends(
             std::sync::Arc::new(MockProcessBackend::default()),

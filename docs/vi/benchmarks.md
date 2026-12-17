@@ -60,7 +60,7 @@ Broomie cô lập các bộ phân tích định dạng đặc thù OS vào các 
 GitHub Actions chạy biên dịch bản địa đầy đủ, `clippy --all-targets -- -D warnings`, GUI không màn hình (`--no-default-features`), `cargo deny check`, `cargo audit`, `typos`, và `cargo nextest run --workspace --locked --profile ci` trên:
 
 - **`ubuntu-latest`** (kèm `scripts/audit/supply_chain_audit.sh`, `taplo fmt --check`, `cargo machete`, kiểm thử khói GUI `xvfb-run`, đóng gói khói `.deb`/`.rpm`, và kiểm chứng kế hoạch `cargo-dist`)
-- **`macos-latest`** (CoreFoundation / DiskArbitration / IOKit / Security / telemetry Apple Silicon bản địa)
+- **`macos-15`** (CoreFoundation / DiskArbitration / IOKit / Security / telemetry Apple Silicon bản địa)
 - **`windows-latest`** (Win32 FFI, NTFS `$MFT`, Named Pipe SDDL, CredReadW, Windows Service & WiX MSI bản địa)
 
 > **Tại sao `cargo check` chéo mục tiêu trên Linux ngoại tuyến cần crate của mục tiêu đích:** Việc chạy `cargo check --target x86_64-pc-windows-msvc` hoặc `--target aarch64-apple-darwin` trên máy Linux ngoại tuyến đòi hỏi các crate `*-sys` đặc thù OS (như `anstyle-wincon`, `ntapi`, `winresource`, `core-foundation-sys`) phải được tải sẵn vào bộ đệm Cargo cho các triple đó. Trên máy Linux ngoại tuyến, `scripts/audit/supply_chain_audit.sh` giới hạn `cargo deny` theo `--target` của máy chủ, còn việc biên dịch Windows và macOS bản địa được xác thực trực tiếp trong ma trận CI 3 hệ điều hành.

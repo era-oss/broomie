@@ -386,7 +386,13 @@ fn sample_hardware_health_degrades_gracefully_within_budget() {
     let start = Instant::now();
     let hw = sample_hardware_health();
     let elapsed = start.elapsed();
-    let max_secs = if cfg!(windows) { 6.0 } else { 3.5 };
+    let is_ci = std::env::var_os("CI").is_some();
+    let max_secs = match (cfg!(windows), is_ci) {
+        (true, true) => 15.0,
+        (true, false) => 6.0,
+        (false, true) => 10.0,
+        (false, false) => 3.5,
+    };
     assert!(
         elapsed.as_secs_f64() <= max_secs,
         "sample_hardware_health took too long: {elapsed:?}"

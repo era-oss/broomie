@@ -17,7 +17,7 @@ use broomie_core::script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,
     escape_powershell_arg,
 };
-use broomie_core::{MockCoreBackend, RealCoreBackend};
+use broomie_core::{MockCoreBackend, PreMutationSnapshotProvider, RealCoreBackend};
 use broomie_platform::{MockProcessBackend, PrivilegeLevel, StandardPaths, sha256_hex};
 use broomie_recovery::ConflictPolicy;
 use broomie_storage::{StorageDb, TriggerRuleRecord};
@@ -298,6 +298,9 @@ async fn operations_log_and_whitelist_standard_paths_isolation() {
         "whitelisted path must be blocked by SafetyGuard::validate_path"
     );
 
+    let mut cow_cfg = BroomieConfig::default();
+    cow_cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cow_cfg.save(&paths).unwrap();
     let backend = RealCoreBackend::new_with_paths(paths.clone()).unwrap();
     let item = CleanItem {
         id: "test-clean-1".into(),

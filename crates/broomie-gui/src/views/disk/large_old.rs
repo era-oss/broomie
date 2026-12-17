@@ -421,8 +421,8 @@ pub(super) fn render_large_old<S: GuiHost>(
         dispatch,
     );
 
-    let is_loading = state.large_files.is_empty()
-        && (state.busy || state.active_slot_count > 0 || state.pending_large_files_root.is_some());
+    let is_loading =
+        state.large_files.is_empty() && (state.busy || state.pending_large_files_root.is_some());
 
     let list_col = if is_loading {
         skeleton_table_rows(
