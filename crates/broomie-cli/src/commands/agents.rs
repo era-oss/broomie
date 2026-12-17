@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use broomie_core::monitor::{
     AgentNode, AgentQuotaReport, AgentQuotaResourceKind, AgentRole, AgentState, AgentTreeSnapshot,
-    AgentUsageReport, DuplicateMcpAlert, ReapAction, ReapReport, UsageTokenTotals,
+    AgentUsageReport, DuplicateMcpAlert, McpAlertSeverity, McpFirewallReport, McpViolationKind,
+    ReapAction, ReapReport, UsageTokenTotals,
 };
 use broomie_core::{
     AgentFlightSessionSummary, CoreBackend, CoreCommand, CoreEvent, FlightRewindReport,
@@ -59,7 +60,112 @@ pub async fn run(
             run_flight(flight_args, json, confirm, backend, out).await
         }
         AgentsSubcommand::Quotas => run_quotas(json, backend, out).await,
+        AgentsSubcommand::Firewall => run_firewall(json, backend, out).await,
     }
+}
+
+fn firewall_severity_label(severity: McpAlertSeverity) -> &'static str {
+    match severity {
+        McpAlertSeverity::Medium => cli_tr("cli.common.sev_medium"),
+        McpAlertSeverity::High => cli_tr("cli.common.sev_high"),
+        McpAlertSeverity::Critical => cli_tr("cli.common.sev_critical"),
+    }
+}
+
+fn firewall_violation_label(kind: McpViolationKind) -> &'static str {
+    match kind {
+        McpViolationKind::SensitiveCredentialRead => {
+            cli_tr("cli.agents.firewall_kind_credential_read")
+        }
+        McpViolationKind::UnexpectedPublicOutboundSocket => {
+            cli_tr("cli.agents.firewall_kind_public_socket")
+        }
+        McpViolationKind::UnexpectedShellSpawn => cli_tr("cli.agents.firewall_kind_shell_spawn"),
+    }
+}
+
+/// `broomie agents firewall`: read-only MCP runtime behavioral firewall sample.
+async fn run_firewall(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::SampleMcpFirewall).await?;
+    let report: McpFirewallReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::McpFirewallReady(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "McpFirewallReady")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_firewall_human(out, &report)
+}
+
+fn write_firewall_human(out: &mut dyn Write, report: &McpFirewallReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.firewall_header",
+            &[
+                ("inspected", &format_number(report.inspected_mcp_count)),
+                ("alerts", &format_number(report.alerts.len())),
+                ("mode", &report.telemetry_mode),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if report.alerts.is_empty() {
+        writeln!(out, "{}", cli_tr("cli.agents.firewall_no_alerts")).into_diagnostic()?;
+        return Ok(());
+    }
+
+    for alert in &report.alerts {
+        writeln!(
+            out,
+            "  - {}",
+            cli_tr_fmt(
+                "cli.agents.firewall_alert_row",
+                &[
+                    ("severity", firewall_severity_label(alert.severity)),
+                    ("server", &alert.server_name),
+                    ("pid", &alert.mcp_pid.to_string()),
+                    ("offending", &alert.offending_pid.to_string()),
+                    ("harness", &alert.harness_id),
+                    ("violation", firewall_violation_label(alert.violation_kind)),
+                    ("target", &alert.target),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "      {}",
+            cli_tr_fmt(
+                "cli.agents.firewall_alert_detail",
+                &[
+                    ("detail", &alert.detail),
+                    ("hint", &alert.remediation_hint),
+                    ("source", &alert.telemetry_source),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
 }
 
 fn quota_kind_label(kind: AgentQuotaResourceKind) -> &'static str {

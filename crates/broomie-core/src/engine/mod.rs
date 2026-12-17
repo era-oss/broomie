@@ -797,6 +797,8 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AuditSecretHygieneAdvanced { .. }
         | CoreCommand::PinMcpBaseline { .. }
         | CoreCommand::MigrateMcpSecretToKeychain { .. }
+        | CoreCommand::DetectMcpClientTargets
+        | CoreCommand::InstallMcpClientConfigs { .. }
         | CoreCommand::SampleMcpFirewall
         | CoreCommand::ListAgentFlightSessions { .. }
         | CoreCommand::CaptureAgentFlightCheckpoint { .. }
@@ -1568,6 +1570,10 @@ impl RealCoreBackend {
                     events,
                 )
                 .await
+            }
+            CoreCommand::DetectMcpClientTargets => self.cmd_detect_mcp_client_targets(events).await,
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                self.cmd_install_mcp_client_configs(request, events).await
             }
             CoreCommand::SampleMcpFirewall => self.cmd_sample_mcp_firewall(events).await,
             CoreCommand::ListAgentFlightSessions { limit } => {

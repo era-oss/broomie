@@ -5,15 +5,18 @@ pub mod autostart;
 pub mod ci_clean;
 pub mod config;
 pub mod daemon;
+pub mod dataset_catalog;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
 pub mod explainer;
 pub mod hidden_insights;
+pub mod homebrew_zap;
 pub mod hygiene;
 pub mod llm;
 pub mod macos_signing;
+pub mod mcp_install;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
@@ -72,22 +75,30 @@ pub use config::{
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
     ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet,
     KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
-    MediaSelectionLearningConfig, OtlpDaemonConfig, PrometheusDaemonConfig, ScanProfile, ThemeKind,
-    UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles, detect_system_language,
+    MediaSelectionLearningConfig, OnboardingPersona, OtlpDaemonConfig, PrometheusDaemonConfig,
+    ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles,
+    detect_system_language,
 };
 pub use daemon::{
-    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
-    BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
-    DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
-    DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
-    GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame,
-    build_id, check_daemon_busy_for_self_update, connect_existing, connect_or_fallback,
-    connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
+    AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BROOMIE_DAEMON_CHILD_ENV,
+    BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo, BackgroundJobState,
+    BurnThreshold, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_EVENT_BUS_CAPACITY,
+    DAEMON_PROTOCOL_VERSION, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig,
+    DaemonCoreBackend, DaemonEndpoint, DaemonEvent, DaemonEventBus, DaemonEventEnvelope,
+    DaemonLock, DaemonPushEvent, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonTopic,
+    DaemonTopicSet, DaemonUpdatePrepOutcome, GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES,
+    MAX_PENDING_UPDATE_SAMPLE_NAMES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame, build_id,
+    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
+    daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
     evaluate_gui_daemon_teardown_policy, extract_safe_ndjson_envelope, force_stop_running_daemon,
-    init_startup_exe, is_idempotent_retryable_command, prepare_daemon_for_self_update,
-    resolve_daemon_endpoint, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
-    shutdown_gui_managed_daemon_on_quit, spawn_detached_daemon,
-    spawn_detached_daemon_with_headless, startup_exe,
+    init_startup_exe, is_idempotent_retryable_command, is_safe_update, pending_safe_updates_event,
+    prepare_daemon_for_self_update, resolve_daemon_endpoint, resolve_daemon_spawn_exe,
+    resolve_daemon_spawn_exe_with, resource_tick_event, shutdown_gui_managed_daemon_on_quit,
+    smart_grade_label, spawn_detached_daemon, spawn_detached_daemon_with_headless, startup_exe,
+};
+pub use dataset_catalog::{
+    CuratedDatasetCatalogEntry, curated_dataset_catalog, find_curated_dataset_entry,
+    verify_signed_dataset_payload,
 };
 pub use diagnostics::{
     BreadcrumbKind, BreadcrumbStore, CLEAN_FAILED_ERROR_CODE, DEFAULT_BREADCRUMB_CAPACITY,
@@ -119,12 +130,17 @@ pub use events::{
     WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{
-    ExplainerKind, PlainEnglishExplanation, explain_entity, explain_entity_with_cancel,
+    ExplainerCatalogStats, ExplainerKind, ExplainerProvenance, ExplainerTrust,
+    PlainEnglishExplanation, embedded_explainer_stats, explain_entity, explain_entity_with_cancel,
     explain_entity_with_client,
 };
 pub use hidden_insights::{
     HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance,
     HiddenSpaceInsightPlan, classify_hidden_space_insight,
+};
+pub use homebrew_zap::{
+    HomebrewZapCompileReport, HomebrewZapRejectedPath, compile_homebrew_casks_json,
+    serialize_blueprints_toml, validate_homebrew_zap_blueprints_toml, validate_homebrew_zap_path,
 };
 pub use hygiene::{
     DevCacheSweepCliStep, DevCacheSweepPlan, DevCacheSweepStepInfo, HygieneCliRunner,
@@ -154,6 +170,12 @@ pub use macos_signing::{
     parse_security_find_identity_matching, plan_update_signing_action, reset_macos_tcc_for_bundle,
     stabilize_installed_app_bundle, stabilize_installed_target,
     trust_local_signing_certificate_for_codesign,
+};
+pub use mcp_install::{
+    McpClientKind, McpClientSelection, McpClientTargetStatus, McpConfigFormat, McpInstallAction,
+    McpInstallOutcome, McpInstallReport, McpInstallRequest, McpInstallTargetReport,
+    detect_mcp_client_targets, install_mcp_client_configs, normalize_mcp_profile_name,
+    resolve_mcp_command_path,
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{

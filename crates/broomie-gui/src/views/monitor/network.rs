@@ -61,6 +61,25 @@ pub(super) fn render_network_subview<S: GuiHost>(
             tab_opts,
             dispatch,
         ));
+    } else {
+        let hidden_net = NetworkSubTab::ALL.len().saturating_sub(visible_tabs.len());
+        if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+            theme,
+            lang,
+            "monitor-net-show-power-chip",
+            hidden_net,
+            state.ui_mode.is_power(),
+            dispatch,
+        ) {
+            root = root.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(power_chip),
+            );
+        }
     }
 
     match active_tab {

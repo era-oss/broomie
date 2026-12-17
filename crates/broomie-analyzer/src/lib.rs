@@ -154,8 +154,9 @@ pub use install_trace::{
     default_install_trace_roots, diff_install_snapshots,
 };
 pub use malware_scan::{
-    PupFinding, PupFindingCategory, PupScanReport, PupSeverity, PupSignatureCatalog,
-    PupSignatureEntry, scan_local_pup_threats,
+    PUP_SIGNATURE_PACK_FILENAME, PupFinding, PupFindingCategory, PupScanReport, PupSeverity,
+    PupSignatureCatalog, PupSignatureEntry, PupSignaturePackValidation, scan_local_pup_threats,
+    validate_pup_signature_entry, validate_pup_signature_pack,
 };
 pub use mcp_security::{
     McpBaselineStatus, McpCapabilityTag, McpFindingCategory, McpManifestInput, McpPinnedBaseline,
@@ -254,6 +255,7 @@ pub use treemap::{
     NestedBarRow, NestedTreemapRect, TreemapRect, build_nested_bar_rows,
     compute_squarified_treemap, compute_squarified_treemap_v3, dynamic_treemap_tile_cap,
 };
+pub use uninstaller::blueprints::HOMEBREW_CASK_ZAP_PACK_FILENAME;
 pub use uninstaller::{
     AppBlueprintCatalog, AppBlueprintEntry, AppRemnant, AppSource, BatchUninstallItem,
     BatchUninstallItemResult, BatchUninstallQueuePlan, BatchUninstallReport, BatchUninstallStatus,

@@ -2246,6 +2246,7 @@ fn ui10_explainer_cache_is_bounded_with_deterministic_eviction() {
         source: "local".to_string(),
         used_network: false,
         ai_note: None,
+        trust: Default::default(),
     };
 
     for i in 0..(super::state::EXPLAINER_CACHE_CAP + 20) {
@@ -2480,6 +2481,7 @@ fn tui_explainer_keeps_offline_default_and_wires_alt_n_ask_ai() {
             source: "heuristic".to_string(),
             used_network: false,
             ai_note: None,
+            trust: Default::default(),
         },
     )));
 

@@ -39,8 +39,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .unwrap_or((false, false));
     let is_power = state.is_power_mode();
     let has_backup_banner = state.backup_health.is_some();
+    let has_first_run = state.show_first_run_hint;
     let banner_h: u16 = if area.height >= 18 {
-        u16::from(has_low_disk)
+        u16::from(has_first_run)
+            + u16::from(has_low_disk)
             + u16::from(has_defer)
             + u16::from(is_power)
             + u16::from(has_backup_banner)
@@ -53,6 +55,28 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .constraints([Constraint::Length(banner_h), Constraint::Min(12)])
             .split(area);
         let mut banner_lines = Vec::new();
+        if has_first_run {
+            let title = tr(state.language, "tui.first_run.title");
+            let hint = tr(state.language, "tui.first_run.hint");
+            let dismiss = tr(state.language, "tui.first_run.dismiss");
+            let reserved = display_width(title)
+                .saturating_add(display_width(dismiss))
+                .saturating_add(8);
+            let max_hint_w = usize::from(area.width).saturating_sub(reserved).max(16);
+            banner_lines.push(Line::from(vec![
+                Span::styled(format!(" {} {title} ", g.info), palette.pill_accent_style()),
+                Span::raw(" "),
+                Span::styled(truncate_display(hint, max_hint_w), palette.base_style()),
+                Span::raw("  "),
+                Span::styled(dismiss, palette.muted_style()),
+            ]));
+            state.first_run_banner_area = Rect::new(
+                banner_split[0].x,
+                banner_split[0].y,
+                banner_split[0].width,
+                1,
+            );
+        }
         if let Some(ctx) = &state.smart_care_context {
             if let Some(alert) = ctx.low_disk_alerts.first() {
                 let extra = if ctx.low_disk_alerts.len() > 1 {

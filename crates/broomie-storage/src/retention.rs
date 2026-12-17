@@ -11,8 +11,8 @@ use crate::error::StorageError;
 use crate::install_traces::format_utc_rfc3339;
 use crate::migrations::{AUTO_VACUUM_INCREMENTAL, read_auto_vacuum, table_columns};
 use crate::{
-    agent_flights, app_sleep, cleanup_proposals, disk_snapshots, media_cache, network_rollups,
-    quarantine, recovery, smart_samples, snapshots,
+    agent_flights, agent_ingest, app_sleep, app_sleep_units, cleanup_proposals, disk_snapshots,
+    media_cache, network_rollups, quarantine, recovery, smart_samples, snapshots,
 };
 
 /// Default retention window (days) for ephemeral telemetry and finished operational records.
@@ -106,10 +106,25 @@ pub struct RetentionPruneReport {
     pub deleted_signed_cleanup_proposals: usize,
     /// Deleted finished rows from `agent_flight_sessions`.
     pub deleted_agent_flight_sessions: usize,
-    /// Deleted rows from `network_flow_rollups`.
+    /// Deleted rows from `network_flow_rollups` (expired beyond 365-day retention).
     pub deleted_network_flow_rollups: usize,
+    /// Fine-grained `network_flow_rollups` rows rolled up into 3600s hourly buckets.
+    #[serde(default)]
+    pub downsampled_network_flow_rollups_3600s: usize,
+    /// Sub-daily `network_flow_rollups` rows rolled up into 86400s daily buckets.
+    #[serde(default)]
+    pub downsampled_network_flow_rollups_86400s: usize,
+    /// Deleted finished rows from `agent_ingest_sessions`.
+    #[serde(default)]
+    pub deleted_agent_ingest_sessions: usize,
+    /// Deleted rows from `agent_ingest_spans` (expired or cascaded from finished sessions).
+    #[serde(default)]
+    pub deleted_agent_ingest_spans: usize,
     /// Deleted woken rows from `app_sleep_state`.
     pub deleted_app_sleep_states: usize,
+    /// Deleted restored rows from `app_sleep_units`.
+    #[serde(default)]
+    pub deleted_app_sleep_units: usize,
     /// Deleted non-quarantined rows from `quarantine_entries`.
     pub deleted_quarantine_entries: usize,
     /// Deleted rows from `audit_logs`.
@@ -134,6 +149,7 @@ pub struct RetentionPruneReport {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RetentionCutoffs {
+    now: DateTime<Utc>,
     telemetry: DateTime<Utc>,
     audit_log: DateTime<Utc>,
     sentinel_event: DateTime<Utc>,
@@ -149,6 +165,7 @@ pub(crate) struct RetentionCutoffs {
 impl RetentionCutoffs {
     pub(crate) fn from_legacy_cutoff(now: DateTime<Utc>, cutoff: DateTime<Utc>) -> Self {
         Self {
+            now,
             telemetry: cutoff,
             audit_log: cutoff.min(now - Duration::days(DEFAULT_AUDIT_LOG_RETENTION_DAYS)),
             sentinel_event: cutoff.min(now - Duration::days(DEFAULT_SENTINEL_EVENT_RETENTION_DAYS)),
@@ -167,6 +184,7 @@ impl RetentionCutoffs {
     pub(crate) fn from_policy(now: DateTime<Utc>, policy: &RetentionPolicy) -> Self {
         let shift = |days: i64| now - Duration::days(days.max(0));
         Self {
+            now,
             telemetry: shift(policy.telemetry_days),
             audit_log: shift(policy.audit_log_days),
             sentinel_event: shift(policy.sentinel_event_days),
@@ -264,8 +282,27 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         cleanup_proposals::prune_non_pending_proposals_before(&tx, cutoffs.telemetry)?;
     let del_flights = agent_flights::prune_finished_flight_sessions_before(&tx, cutoffs.telemetry)?;
     let telemetry_ms = cutoffs.telemetry.timestamp_millis();
-    let del_net_rollups = network_rollups::prune_network_rollups_before(&tx, telemetry_ms)?;
+    let (del_ingest_sessions, del_ingest_spans) =
+        agent_ingest::prune_agent_ingest_before(&tx, telemetry_ms)?;
+    let raw_rollup_cutoff_ms = (cutoffs.now
+        - Duration::hours(network_rollups::NETWORK_ROLLUP_RAW_RETENTION_HOURS))
+    .timestamp_millis();
+    let hourly_rollup_cutoff_ms = (cutoffs.now
+        - Duration::days(network_rollups::NETWORK_ROLLUP_HOURLY_RETENTION_DAYS))
+    .timestamp_millis();
+    let daily_rollup_cutoff_ms = (cutoffs.now
+        - Duration::days(network_rollups::NETWORK_ROLLUP_DAILY_RETENTION_DAYS))
+    .timestamp_millis();
+    let net_rollup_counts = network_rollups::downsample_and_prune_network_rollups(
+        &tx,
+        raw_rollup_cutoff_ms,
+        hourly_rollup_cutoff_ms,
+        daily_rollup_cutoff_ms,
+    )?;
+    let del_net_rollups = net_rollup_counts.deleted_expired;
     let del_app_sleep = app_sleep::prune_woken_app_sleep_before(&tx, telemetry_ms)?;
+    let del_app_sleep_units =
+        app_sleep_units::prune_restored_app_sleep_units_before(&tx, telemetry_ms)?;
     let del_quarantine = quarantine::prune_non_quarantined_entries_before(&tx, telemetry_ms)?;
 
     let del_audit_logs = prune_audit_logs_before(&tx, cutoffs.audit_log.timestamp_millis())?;
@@ -297,8 +334,11 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         + del_smart_samples
         + del_proposals
         + del_flights
+        + del_ingest_sessions
+        + del_ingest_spans
         + del_net_rollups
         + del_app_sleep
+        + del_app_sleep_units
         + del_quarantine
         + del_audit_logs
         + del_sentinel_events
@@ -319,7 +359,12 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         deleted_signed_cleanup_proposals: del_proposals,
         deleted_agent_flight_sessions: del_flights,
         deleted_network_flow_rollups: del_net_rollups,
+        downsampled_network_flow_rollups_3600s: net_rollup_counts.downsampled_3600s,
+        downsampled_network_flow_rollups_86400s: net_rollup_counts.downsampled_86400s,
+        deleted_agent_ingest_sessions: del_ingest_sessions,
+        deleted_agent_ingest_spans: del_ingest_spans,
         deleted_app_sleep_states: del_app_sleep,
+        deleted_app_sleep_units: del_app_sleep_units,
         deleted_quarantine_entries: del_quarantine,
         deleted_audit_logs: del_audit_logs,
         deleted_sentinel_events: del_sentinel_events,

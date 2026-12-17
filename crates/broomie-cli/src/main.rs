@@ -1,5 +1,6 @@
 mod cli;
 mod commands;
+mod help_groups;
 mod output;
 
 use std::fs::OpenOptions;
@@ -219,7 +220,7 @@ fn main() {
     let (pre_json, pre_no_color, pre_lang) = raw_args_flags();
     let fallback_lang = resolve_cli_language(pre_lang, None);
 
-    let mut cmd = Cli::command();
+    let mut cmd = help_groups::grouped_command();
     if pre_no_color {
         cmd = cmd.color(ColorChoice::Never);
     }
@@ -334,7 +335,7 @@ async fn async_main(
     cli: Cli,
     opts: CliRuntimeOptions,
 ) -> Result<(), (miette::Report, broomie_i18n::Language)> {
-    let is_mcp = matches!(cli.command, Some(Commands::Mcp(_)));
+    let is_mcp = matches!(&cli.command, Some(Commands::Mcp(m)) if m.command.is_none());
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
     let is_daemon_run = matches!(

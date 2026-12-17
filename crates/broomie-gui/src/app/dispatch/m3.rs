@@ -267,6 +267,39 @@ pub(super) fn try_dispatch_sync(gui: &mut GuiState, action: &GuiAction) -> bool 
             gui.fleet_tag_filter = tag.clone();
             true
         }
+        GuiAction::SetPolicyCodePath(path) => {
+            gui.policy_code_path = path.clone();
+            true
+        }
+        GuiAction::SetPolicyEnvelopeIdDraft(id) => {
+            gui.policy_envelope_id_draft = id.clone();
+            true
+        }
+        GuiAction::SetPolicyEnvelopeCategoriesDraft(cats) => {
+            gui.policy_envelope_categories_draft = cats.clone();
+            true
+        }
+        GuiAction::SetPolicyEnvelopeMaxMbDraft(mb) => {
+            gui.policy_envelope_max_mb_draft = mb.clone();
+            true
+        }
+        GuiAction::SetPolicyEnvelopeDaysDraft(days) => {
+            gui.policy_envelope_days_draft = days.clone();
+            true
+        }
+        GuiAction::TogglePolicyEnvelopeRequireSnapshot => {
+            gui.policy_envelope_require_snapshot_draft =
+                !gui.policy_envelope_require_snapshot_draft;
+            true
+        }
+        GuiAction::SetCommunityRulePackSource(src) => {
+            gui.community_rule_pack_source = src.clone();
+            true
+        }
+        GuiAction::SetCommunityRulePackPubkey(pk) => {
+            gui.community_rule_pack_pubkey = pk.clone();
+            true
+        }
         _ => false,
     }
 }
@@ -339,7 +372,13 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::RunFleetProposals
         | GuiAction::InspectPolicyEnvelopes
         | GuiAction::EvaluatePolicyEnvelopeDryRun { .. }
-        | GuiAction::RevokePolicyEnvelope { .. } => DispatchOutcome::Handled,
+        | GuiAction::RevokePolicyEnvelope { .. }
+        | GuiAction::ValidatePolicyCode
+        | GuiAction::DiffPolicyCode
+        | GuiAction::SignPolicyEnvelopeDraft
+        | GuiAction::ImportFleetTargetsSsh
+        | GuiAction::ImportFleetTargetsTailscale
+        | GuiAction::SyncCommunityRulePack { .. } => DispatchOutcome::Handled,
         other => DispatchOutcome::Unhandled(other),
     }
 }
@@ -644,6 +683,120 @@ pub(super) fn try_dispatch_live(
                     CoreCommand::InspectPolicyEnvelopes,
                 ],
             );
+            DispatchOutcome::Handled
+        }
+        GuiAction::ValidatePolicyCode => {
+            let path = std::path::PathBuf::from(s.gui.policy_code_path.trim());
+            if !path.as_os_str().is_empty() {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::Plan,
+                    CoreCommand::ValidatePolicyCode {
+                        path,
+                        repo_root: None,
+                    },
+                    true,
+                );
+            }
+            DispatchOutcome::Handled
+        }
+        GuiAction::DiffPolicyCode => {
+            let path = std::path::PathBuf::from(s.gui.policy_code_path.trim());
+            if !path.as_os_str().is_empty() {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::Plan,
+                    CoreCommand::DiffPolicyCode {
+                        path,
+                        repo_root: None,
+                    },
+                    true,
+                );
+            }
+            DispatchOutcome::Handled
+        }
+        GuiAction::SignPolicyEnvelopeDraft => {
+            let envelope_id = s.gui.policy_envelope_id_draft.trim().to_string();
+            let allowed_categories: Vec<String> = s
+                .gui
+                .policy_envelope_categories_draft
+                .split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            let max_mb: u64 = s
+                .gui
+                .policy_envelope_max_mb_draft
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(2048)
+                .max(1);
+            let expires_days: u32 = s
+                .gui
+                .policy_envelope_days_draft
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(30)
+                .clamp(1, 365);
+            if !envelope_id.is_empty() && !allowed_categories.is_empty() {
+                let draft = broomie_core::PolicyEnvelopeDraft {
+                    envelope_id,
+                    enabled: true,
+                    allowed_categories,
+                    max_bytes_per_day: max_mb.saturating_mul(1024 * 1024),
+                    expires_at_utc: None,
+                    expires_days: Some(expires_days),
+                    require_snapshot: s.gui.policy_envelope_require_snapshot_draft,
+                    description: None,
+                };
+                s.gui.busy = true;
+                s.spawn_commands(
+                    TaskSlot::Mutation,
+                    vec![
+                        CoreCommand::SignPolicyEnvelope(draft),
+                        CoreCommand::InspectPolicyEnvelopes,
+                    ],
+                );
+            }
+            DispatchOutcome::Handled
+        }
+        GuiAction::ImportFleetTargetsSsh => {
+            s.gui.busy = true;
+            s.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::ImportFleetTargets {
+                    source: broomie_core::events::FleetImportSource::SshConfig { path: None },
+                    inventory_path: s.gui.config.fleet_inventory_path.clone(),
+                },
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::ImportFleetTargetsTailscale => {
+            s.gui.busy = true;
+            s.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::ImportFleetTargets {
+                    source: broomie_core::events::FleetImportSource::TailscaleStatus {
+                        json_path: None,
+                    },
+                    inventory_path: s.gui.config.fleet_inventory_path.clone(),
+                },
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::SyncCommunityRulePack { dry_run } => {
+            let source = s.gui.community_rule_pack_source.trim().to_string();
+            let pinned_pubkey_hex = (!s.gui.community_rule_pack_pubkey.trim().is_empty())
+                .then(|| s.gui.community_rule_pack_pubkey.trim().to_string());
+            if !source.is_empty() {
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::SyncCommunityRulePack {
+                        source,
+                        pinned_pubkey_hex,
+                        dry_run,
+                    },
+                );
+            }
             DispatchOutcome::Handled
         }
         other => DispatchOutcome::Unhandled(other),

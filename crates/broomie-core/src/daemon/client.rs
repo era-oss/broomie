@@ -10,14 +10,16 @@ use broomie_platform::{
     PlatformProfile, ProcessInspector, ProcessSignaler, SignalKind, StandardPaths,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::BroomieConfig;
 use crate::daemon::protocol::{
-    BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
-    FrameWriteError, ServerFrame, read_frame, write_frame, write_frame_typed,
+    BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonPushEvent,
+    DaemonStatusInfo, DaemonTopic, DaemonTopicSet, FrameWriteError, ServerFrame, read_frame,
+    write_frame, write_frame_typed,
 };
+use crate::daemon::pubsub::DAEMON_EVENT_BUS_CAPACITY;
 #[cfg(unix)]
 use crate::daemon::transport::ensure_secure_socket_dir;
 use crate::daemon::transport::{
@@ -190,6 +192,8 @@ fn client_frame_label(frame: &ClientFrame) -> &'static str {
         ClientFrame::CancelJob { .. } => "Daemon -> CancelJob",
         ClientFrame::DaemonStatus { .. } => "Daemon -> DaemonStatus",
         ClientFrame::DaemonShutdown { .. } => "Daemon -> DaemonShutdown",
+        ClientFrame::SubscribeEvents { .. } => "Daemon -> SubscribeEvents",
+        ClientFrame::UnsubscribeEvents { .. } => "Daemon -> UnsubscribeEvents",
     }
 }
 
@@ -497,6 +501,8 @@ struct DaemonSessionManager {
     reconnect_exec_lock: Mutex<()>,
     local_elevation_backend: Arc<OnceCell<(Arc<RealCoreBackend>, bool, bool)>>,
     local_in_ram_recovery_sessions: Arc<StdMutex<HashSet<String>>>,
+    push_tx: broadcast::Sender<DaemonPushEvent>,
+    subscribed_topics: Arc<StdMutex<DaemonTopicSet>>,
 }
 
 struct RawStreamHandshake {
@@ -546,6 +552,8 @@ impl DaemonSessionManager {
             reconnect_exec_lock: Mutex::new(()),
             local_elevation_backend: Arc::new(OnceCell::new()),
             local_in_ram_recovery_sessions: Arc::new(StdMutex::new(HashSet::new())),
+            push_tx: broadcast::channel(DAEMON_EVENT_BUS_CAPACITY).0,
+            subscribed_topics: Arc::new(StdMutex::new(DaemonTopicSet::EMPTY)),
         });
         let conn = session.install_handshake_connection(raw);
         if let Ok(mut guard) = session.slot.write() {
@@ -631,6 +639,7 @@ impl DaemonSessionManager {
         let reader_jobs = Arc::clone(&known_active_jobs);
         let reader_in_ram = Arc::clone(&self.local_in_ram_recovery_sessions);
         let reader_local_backend = Arc::clone(&self.local_elevation_backend);
+        let reader_push_tx = self.push_tx.clone();
         let reader_shutdown = closed.clone();
         let reader_slot = Arc::downgrade(&self.slot);
         tokio::spawn(async move {
@@ -648,6 +657,7 @@ impl DaemonSessionManager {
                             &reader_jobs,
                             &reader_in_ram,
                             &reader_local_backend,
+                            &reader_push_tx,
                         )
                         .await;
                     }
@@ -694,7 +704,7 @@ impl DaemonSessionManager {
             local.update_config_in_memory(snapshot.config);
         }
 
-        Arc::new(DaemonConnection {
+        let conn = Arc::new(DaemonConnection {
             generation,
             daemon_pid: snapshot.pid,
             daemon_build_id: snapshot.build_id,
@@ -707,7 +717,21 @@ impl DaemonSessionManager {
             write_tx,
             pending,
             closed,
-        })
+        });
+
+        // Restore active Pub/Sub subscriptions automatically after an IPC reconnect.
+        if let Ok(guard) = self.subscribed_topics.lock()
+            && !guard.is_empty()
+        {
+            let topics = guard.topics();
+            let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
+            drop(conn.write_tx.try_send(OutboundClientFrame {
+                frame: ClientFrame::SubscribeEvents { req_id, topics },
+                dispatched_to_socket: None,
+            }));
+        }
+
+        conn
     }
 
     fn current_connected(&self) -> Option<Arc<DaemonConnection>> {
@@ -1879,6 +1903,89 @@ impl DaemonSessionManager {
         }
     }
 
+    async fn subscribe_events(
+        self: &Arc<Self>,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        // Subscribe to the local broadcast channel before sending the wire frame so retained
+        // snapshots replayed immediately after `SubscriptionAck` are never missed.
+        let rx = self.push_tx.subscribe();
+        let cancel = CancellationToken::new();
+        let conn = match self.ensure_connected(None, false, &cancel).await? {
+            ConnectionAction::Connected(conn) => conn,
+            ConnectionAction::LocalFallback => {
+                return Err(self.local_fallback_error("daemon event subscription unavailable"));
+            }
+        };
+        let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let res = Self::single_rpc_on_conn(
+            &conn,
+            ClientFrame::SubscribeEvents {
+                req_id,
+                topics: topics.clone(),
+            },
+            req_id,
+            &dispatched,
+        )
+        .await;
+
+        match res {
+            Ok(ServerFrame::SubscriptionAck {
+                topics: active_topics,
+                ..
+            }) => {
+                if let Ok(mut guard) = self.subscribed_topics.lock() {
+                    *guard = DaemonTopicSet::from_topics(&active_topics);
+                }
+                Ok(rx)
+            }
+            Ok(other) => Err(BroomieError::Other(format!(
+                "unexpected response to SubscribeEvents: {other:?}"
+            ))),
+            Err(err) => Err(BroomieError::from(err)),
+        }
+    }
+
+    async fn unsubscribe_events(
+        self: &Arc<Self>,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        let Some(conn) = self.current_connected() else {
+            if let Ok(mut guard) = self.subscribed_topics.lock() {
+                let removed = DaemonTopicSet::from_topics_or_all(&topics);
+                *guard = guard.difference(removed);
+                return Ok(guard.topics());
+            }
+            return Ok(Vec::new());
+        };
+        let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let res = Self::single_rpc_on_conn(
+            &conn,
+            ClientFrame::UnsubscribeEvents { req_id, topics },
+            req_id,
+            &dispatched,
+        )
+        .await;
+
+        match res {
+            Ok(ServerFrame::SubscriptionAck {
+                topics: active_topics,
+                ..
+            }) => {
+                if let Ok(mut guard) = self.subscribed_topics.lock() {
+                    *guard = DaemonTopicSet::from_topics(&active_topics);
+                }
+                Ok(active_topics)
+            }
+            Ok(other) => Err(BroomieError::Other(format!(
+                "unexpected response to UnsubscribeEvents: {other:?}"
+            ))),
+            Err(err) => Err(BroomieError::from(err)),
+        }
+    }
+
     fn daemon_pid(&self) -> Option<u32> {
         self.current_connected().map(|c| c.daemon_pid)
     }
@@ -1957,6 +2064,20 @@ impl DaemonControl for SharedDaemonControl {
 
     fn is_gui_managed_child(&self) -> bool {
         self.0.is_gui_managed_child()
+    }
+
+    async fn subscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        self.0.subscribe_events(topics).await
+    }
+
+    async fn unsubscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        self.0.unsubscribe_events(topics).await
     }
 }
 
@@ -2355,6 +2476,22 @@ impl DaemonCoreBackend {
         self.session.cancel_background_job(job_id.into()).await
     }
 
+    /// Subscribes this client to daemon push events for `topics` (empty = all topics).
+    pub async fn subscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        self.session.subscribe_events(topics).await
+    }
+
+    /// Unsubscribes this client from daemon push events for `topics` (empty = all topics).
+    pub async fn unsubscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        self.session.unsubscribe_events(topics).await
+    }
+
     #[doc(hidden)]
     pub fn set_recovery_timings_for_test(&self, timings: RecoveryTimings) {
         self.session.set_recovery_timings_for_test(timings);
@@ -2412,6 +2549,20 @@ impl DaemonControl for DaemonCoreBackend {
 
     fn is_gui_managed_child(&self) -> bool {
         self.session.is_gui_managed_child()
+    }
+
+    async fn subscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        self.session.subscribe_events(topics).await
+    }
+
+    async fn unsubscribe_events(
+        &self,
+        topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        self.session.unsubscribe_events(topics).await
     }
 }
 
@@ -2653,6 +2804,7 @@ async fn dispatch_server_frame(
     active_jobs_counter: &AtomicUsize,
     local_in_ram_sessions: &StdMutex<HashSet<String>>,
     local_elevation_backend: &OnceCell<(Arc<RealCoreBackend>, bool, bool)>,
+    push_tx: &broadcast::Sender<DaemonPushEvent>,
 ) {
     match frame {
         ServerFrame::Event { req_id, event } => {
@@ -2792,6 +2944,24 @@ async fn dispatch_server_frame(
                     reason,
                 })));
             }
+        }
+        ServerFrame::SubscriptionAck { req_id, topics } => {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
+                drop(tx.send(Ok(ServerFrame::SubscriptionAck { req_id, topics })));
+            }
+        }
+        ServerFrame::PushEvent {
+            seq,
+            dropped,
+            event,
+        } => {
+            drop(push_tx.send(DaemonPushEvent {
+                seq,
+                dropped,
+                event: *event,
+            }));
         }
         ServerFrame::Error {
             req_id: Some(req_id),
@@ -4291,6 +4461,7 @@ mod tests {
             ..Default::default()
         };
 
+        let (push_tx, _push_rx) = broadcast::channel(8);
         dispatch_server_frame(
             ServerFrame::Event {
                 req_id: 1,
@@ -4301,6 +4472,7 @@ mod tests {
             &jobs,
             &in_ram,
             &local_cell,
+            &push_tx,
         )
         .await;
 

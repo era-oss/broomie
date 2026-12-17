@@ -116,11 +116,38 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = AppsSubView::ALL
+        .iter()
+        .filter(|v| !v.visible_in(state.ui_mode))
+        .count();
     let trailing_trash = matches!(
         state.apps_subview,
         AppsSubView::Uninstaller | AppsSubView::Orphans
     )
     .then(|| empty_trash_header_pill(state, theme, dispatch));
+    let power_chip = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "apps-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
+    let trailing = match (power_chip, trailing_trash) {
+        (Some(p), Some(t)) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .child(p)
+                .child(t),
+        ),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
 
     let header = el()
         .key("apps-summary")
@@ -130,7 +157,7 @@ pub fn render<S: GuiHost>(
             theme,
             "apps-subview-tabs",
             &tab_items,
-            trailing_trash,
+            trailing,
             reduced_motion,
             dispatch,
         ));

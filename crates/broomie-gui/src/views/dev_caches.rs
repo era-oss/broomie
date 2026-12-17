@@ -145,8 +145,35 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = DevCachesSubView::ALL
+        .iter()
+        .filter(|sv| !sv.visible_in(state.ui_mode))
+        .count();
     let trailing_trash = (state.dev_caches_subview == DevCachesSubView::GitHygiene)
         .then(|| empty_trash_header_pill(state, theme, dispatch));
+    let power_chip = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "dev-caches-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
+    let trailing = match (power_chip, trailing_trash) {
+        (Some(p), Some(t)) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .child(p)
+                .child(t),
+        ),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
 
     let subview_bar = el()
         .key("dev-caches-subview-bar")
@@ -156,7 +183,7 @@ pub fn render<S: GuiHost>(
             theme,
             "dev-caches-subview-tabs",
             &tab_specs,
-            trailing_trash,
+            trailing,
             reduced_motion,
             dispatch,
         ));

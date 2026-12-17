@@ -180,6 +180,108 @@ impl GuiState {
                 self.fleet_proposals = Some(report.clone());
                 self.busy = false;
             }
+            CoreEvent::FleetTargetsImported(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.fleet.import_done",
+                    &[
+                        ("imported", &report.imported_count.to_string()),
+                        ("total", &report.total_hosts.to_string()),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.fleet.title"),
+                    msg,
+                    None,
+                );
+                self.last_fleet_import = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::CommunityRulePackSynced(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.rules_pack.sync_done",
+                    &[
+                        ("name", &report.manifest.name),
+                        ("count", &report.rules_installed.to_string()),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.warnings.is_empty() {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "gui_m.rules_pack.title"),
+                    msg,
+                    None,
+                );
+                self.last_community_rule_pack_sync = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyCodeValidated(report) => {
+                let msg = if report.valid {
+                    tr_fmt(
+                        lang,
+                        "gui_m.policy_code.valid_ok",
+                        &[("path", &report.path.display().to_string())],
+                    )
+                } else {
+                    tr_fmt(
+                        lang,
+                        "gui_m.policy_code.valid_err",
+                        &[("count", &report.errors.len().to_string())],
+                    )
+                };
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.valid {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "gui_m.policy_code.title"),
+                    msg,
+                    None,
+                );
+                self.policy_code_validation = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyCodeDiffed(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.policy_code.diff_done",
+                    &[("count", &report.changes.len().to_string())],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "gui_m.policy_code.title"),
+                    msg,
+                    None,
+                );
+                self.policy_code_diff = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyEnvelopeSigned(signed) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.envelope.signed_status",
+                    &[("id", &signed.payload.envelope_id)],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.envelope.title"),
+                    msg,
+                    None,
+                );
+                self.last_signed_policy_envelope = Some(signed.clone());
+                self.busy = false;
+            }
             _ => {}
         }
     }

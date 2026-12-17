@@ -341,6 +341,9 @@ pub fn explainer_banner<S: GuiHost>(
                 .child(neutral_badge(theme, &exp.category))
                 .child(neutral_badge(theme, source_badge)),
         )
+        .child(crate::components::explainer_badge::explainer_trust_badges(
+            theme, lang, key, exp,
+        ))
         .child(
             text(format!(
                 "{}: {}",
@@ -684,6 +687,102 @@ pub fn hub_tabs_bar<S: 'static>(
         .map(|(label, active, action)| HubTabItem::new(label, *active, action.clone()))
         .collect();
     hub_tabs_bar_with_badges(theme, key, &items, trailing, reduced_motion, dispatch)
+}
+
+/// Renders an inline wrap-safe `"Show Power tools (+N)"` toggle chip on views that have
+/// Power-only sub-tabs hidden in Standard mode. Returns `None` when already in Power mode
+/// or when `hidden_count == 0`.
+pub fn show_power_tools_chip<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    hidden_count: usize,
+    is_power: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if is_power || hidden_count == 0 {
+        return None;
+    }
+    let k = &theme.kit;
+    let label = tr_fmt(
+        lang,
+        "ui_mode.show_power_tools_chip",
+        &[("count", &hidden_count.to_string())],
+    );
+    Some(
+        Button::new(label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
+            })
+            .build(k)
+            .key(key.to_string()),
+    )
+}
+
+/// Renders a compact, wrap-safe contextual jump strip that links from a secondary view directly
+/// to a capability's single canonical home without duplicating the full panel mount.
+pub fn canonical_jump_chip_bar<S: 'static>(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    hint: impl Into<String>,
+    cta_label: impl Into<String>,
+    cta_key: &str,
+    action: GuiAction,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let title_str = title.into();
+    let hint_str = hint.into();
+    let cta_str = cta_label.into();
+    row()
+        .key(key.to_string())
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.md)
+        .continuous_corners()
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(160.0)
+                .gap(2.0)
+                .child(
+                    text(title_str)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(hint_str)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        )
+        .child(
+            Button::new(cta_str)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, action.clone());
+                })
+                .build(k)
+                .key(cta_key.to_string()),
+        )
 }
 
 /// Renders a compact secondary `Outline` pill showing known OS Trash size and opening the

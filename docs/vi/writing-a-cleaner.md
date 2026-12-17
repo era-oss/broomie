@@ -59,6 +59,8 @@ Tuyệt đối không làm thay đổi hệ thống tệp bên trong `scan()`. M
   - **Không bao giờ** chuyển đổi các mục `RegKey#` thành công cụ dọn registry.
   - Từ chối các mẫu glob quá rộng hoặc không neo vào thư mục con ứng dụng (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`, `%UserProfile%\Desktop\*`), đường dẫn mạng UNC (`\\server\share\*`), và mục tiêu `CurDir`.
   - Yêu cầu tính cụ thể của thư mục con ứng dụng/cache trước khi xuất quy tắc vào `paths.data_dir`.
+  - Hỗ trợ tự động lọc ứng dụng đã cài theo phong cách `winapp2ool` (`Winapp2ImportOptions { trim_installed: true }`) để chỉ giữ lại các mục có đường dẫn `DetectFile#` hoặc `FileKey#` tồn tại trên máy mà vẫn giữ nguyên bất biến không tạo mục `RegKey#`.
+- **Gói Blueprint Homebrew Cask `zap` (`homebrew_zap.rs` / `DatasetPackKind::HomebrewCaskZap`)**: Biên dịch các mục `zap` `trash:` / `rmdir:` từ Homebrew Cask JSON qua `SafetyGuard` (từ chối `$HOME`, `~`, glob quá rộng và thư mục cá nhân/khóa bí mật) thành gói `[[app]]` tùy chọn dưới `paths.data_dir`.
 
 ## Tài liệu Liên quan
 

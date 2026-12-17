@@ -419,10 +419,8 @@ impl AgentsSubView {
 
     #[must_use]
     pub const fn is_power_only(self) -> bool {
-        matches!(
-            self,
-            Self::McpSecurity | Self::FlightRecorder | Self::Proposals | Self::JunkRadar
-        )
+        // McpSecurity & Proposals are flagship surfaces promoted into Standard mode (v1.7 IA).
+        matches!(self, Self::FlightRecorder | Self::JunkRadar)
     }
 
     #[must_use]
@@ -1462,7 +1460,9 @@ mod tests {
             MonitorPreset::NetworkDebug.default_subview(),
             MonitorSubView::Network
         );
-        assert!(!AgentsSubView::Proposals.visible_in(UiMode::Standard));
+        assert!(AgentsSubView::Proposals.visible_in(UiMode::Standard));
+        assert!(AgentsSubView::McpSecurity.visible_in(UiMode::Standard));
+        assert!(!AgentsSubView::FlightRecorder.visible_in(UiMode::Standard));
         assert!(AgentsSubView::LiveTree.visible_in(UiMode::Standard));
         assert!(!SpaceLensViewMode::MillerColumns.visible_in(UiMode::Standard));
         assert!(!RadarSubView::CausalForensics.visible_in(UiMode::Standard));

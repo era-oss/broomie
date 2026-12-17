@@ -5198,6 +5198,7 @@ fn font_scale_115_narrow_explainer_cards_across_views() {
             source: "heuristic".to_string(),
             used_network: false,
             ai_note: None,
+            trust: Default::default(),
         };
 
         for lang in [Language::En, Language::Vi] {
@@ -5253,6 +5254,96 @@ fn font_scale_115_narrow_explainer_cards_across_views() {
                     lang,
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_agents_mcp_setup_card() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{
+            Language, McpClientKind, McpClientTargetStatus, McpConfigFormat, McpInstallAction,
+            McpInstallOutcome, McpInstallReport, McpInstallTargetReport,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::AgentsSubView;
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+        let sample_targets = vec![
+            McpClientTargetStatus {
+                client: McpClientKind::Claude,
+                target_id: "claude_code".to_string(),
+                display_name: "Claude Code".to_string(),
+                config_path: PathBuf::from("/Users/developer/.claude.json"),
+                format: McpConfigFormat::Json,
+                client_detected: true,
+                config_exists: true,
+                broomie_configured: true,
+                configured_profile: Some("security".to_string()),
+            },
+            McpClientTargetStatus {
+                client: McpClientKind::Cursor,
+                target_id: "cursor".to_string(),
+                display_name: "Cursor".to_string(),
+                config_path: PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                format: McpConfigFormat::Json,
+                client_detected: true,
+                config_exists: true,
+                broomie_configured: false,
+                configured_profile: None,
+            },
+            McpClientTargetStatus {
+                client: McpClientKind::Codex,
+                target_id: "codex".to_string(),
+                display_name: "OpenAI Codex".to_string(),
+                config_path: PathBuf::from("/Users/developer/.codex/config.toml"),
+                format: McpConfigFormat::Toml,
+                client_detected: false,
+                config_exists: false,
+                broomie_configured: false,
+                configured_profile: None,
+            },
+        ];
+        let sample_report = McpInstallReport {
+            dry_run: true,
+            uninstall: false,
+            profile: "security".to_string(),
+            command: "/usr/local/bin/broomie".to_string(),
+            args: vec![
+                "mcp".to_string(),
+                "--profile".to_string(),
+                "security".to_string(),
+            ],
+            backup_dir: PathBuf::from("/tmp/broomie-backups"),
+            targets: vec![McpInstallTargetReport {
+                client: McpClientKind::Cursor,
+                target_id: "cursor".to_string(),
+                display_name: "Cursor".to_string(),
+                config_path: PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                action: McpInstallAction::Install,
+                outcome: McpInstallOutcome::WouldInstall,
+                profile: "security".to_string(),
+                backup_path: None,
+                used_cow_backup: false,
+                preview_snippet: None,
+            }],
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "agents");
+            st.ui_mode = GuiUiMode::Power;
+            st.agents_subview = AgentsSubView::McpSecurity;
+            st.mcp_client_targets = sample_targets.clone();
+            st.mcp_client_targets_loaded = true;
+            st.last_mcp_install_report = Some(Box::new(sample_report.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-agents-mcp-setup-{lang:?}"),
+                st,
+                lang,
+            );
         }
     });
 }

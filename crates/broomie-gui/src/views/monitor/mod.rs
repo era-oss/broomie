@@ -45,12 +45,13 @@ use crate::widgets::GuiHost;
 static SERVICES_PORT_CATALOG: OnceLock<Option<ServicePortCatalog>> = OnceLock::new();
 
 mod automation;
+mod fleet;
 mod hardware;
 mod network;
 mod overview;
 mod processes;
 
-pub(crate) use hardware::{render_disk_forecast_section, render_storage_pools_section};
+pub(crate) use hardware::render_disk_forecast_section;
 
 pub(super) fn cached_services_catalog() -> Option<&'static ServicePortCatalog> {
     SERVICES_PORT_CATALOG
@@ -137,11 +138,35 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = MonitorSubView::ALL
+        .iter()
+        .filter(|sv| !sv.visible_in(state.ui_mode))
+        .count();
+    let trailing_bar = if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "monitor-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    ) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .child(power_chip)
+            .child(trailing_chrome)
+    } else {
+        trailing_chrome
+    };
+
     let tab_bar = hub_tabs_bar_with_badges(
         theme,
         "monitor-subview-tabs",
         &sub_tabs,
-        Some(trailing_chrome),
+        Some(trailing_bar),
         reduced_motion,
         dispatch,
     );

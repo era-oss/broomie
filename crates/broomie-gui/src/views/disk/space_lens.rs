@@ -134,6 +134,21 @@ fn render_space_lens_top_strip<S: GuiHost>(
         .child(root_pill)
         .child(view_switcher);
 
+    let hidden_modes = SpaceLensViewMode::ALL
+        .iter()
+        .filter(|m| !m.visible_in(state.ui_mode.into()))
+        .count();
+    if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "disk-space-lens-show-power-chip",
+        hidden_modes,
+        is_power,
+        dispatch,
+    ) {
+        top_bar = top_bar.child(power_chip);
+    }
+
     if is_power {
         let basis_labels = [
             tr(lang, "space_lens.basis_allocated"),

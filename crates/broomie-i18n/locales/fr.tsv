@@ -5594,6 +5594,17 @@ tray.popover.smart_care_btn	Smart Care 1 clic
 tray.popover.floating_toggle	Mini-widget flottant
 tray.popover.screen_clean_btn	Nettoyage écran 15 s
 tray.popover.open_main_btn	Ouvrir la fenêtre principale
+tray.popover.ai_burn_title	Conso IA 5 h
+tray.popover.ai_agents_active	{count} actifs
+tray.popover.ai_burn_metrics	{usd} / {quota} · {tokens} tok
+tray.popover.ai_quota_warn80	Quota 80 %
+tray.popover.ai_quota_crit95	Critique 95 %
+tray.popover.ai_inspect_btn	Agents
+tray.popover.sentinel_trashed	{app} mis à la corbeille · {count} résidus ({size})
+tray.popover.sentinel_inspect_btn	Inspecter et nettoyer
+tray.popover.dismiss_btn	Ignorer
+tray.popover.safe_updates_ready	{count} mises à jour sûres prêtes
+tray.popover.safe_updates_btn	Ouvrir les mises à jour
 tray.floating.title	Mini télémétrie Broomie
 tray.floating.click_hint	Cliquer pour ouvrir la fenêtre en direct
 tray.floating.strip_fmt	CPU {cpu}% · RAM {ram}% · ↓{rx} ↑{tx}
@@ -6949,3 +6960,143 @@ opt.win_storage_sense.title	Assistant Stockage Windows et dossiers Temp
 opt.win_storage_sense.explain	Recommande d'activer l'Assistant Stockage Windows lorsque les dossiers Temp dépassent 1 Gio afin de purger automatiquement les anciens fichiers temporaires.
 opt.win_defender_cache.title	Historique d'analyse et journaux Defender
 opt.win_defender_cache.explain	Conseils pour purger l'historique d'analyse et les journaux de support Defender volumineux tout en laissant intacts la protection en temps réel et la quarantaine.
+# M2 ux-ia
+ui_mode.show_power_tools_chip	Outils Expert (+{count})
+monitor.auto_tab.fleet_remote	Homelab & Flotte
+gui.deeplink.open_space_lens	Ouvrir dans Space Lens
+gui.deeplink.filter_in_cleaner	Inspecter dans Nettoyeur
+gui.deeplink.open_in_agents	Ouvrir dans l'arbre Agents
+gui.jump.privacy_hint	Géré de manière centralisée dans Nettoyage → Confidentialité & Hygiène.
+gui.jump.open_privacy_cleaner	Ouvrir Confidentialité
+gui.jump.probalance_hint	Géré de manière centralisée dans Moniteur → Automatisation & Démarrage.
+gui.jump.open_probalance_monitor	Ouvrir ProBalance
+gui.jump.audit_chain_hint	La vérification de chaîne BLAKE3 se trouve dans Radar → Journal d'audit.
+gui.jump.open_audit_radar	Ouvrir la chaîne d'audit
+gui.jump.smart_hint	La télémétrie SMART, les benchmarks TRIM, l'export RMA et les pools sont dans Moniteur → Matériel.
+gui.jump.open_smart_monitor	Ouvrir Stockage & SMART
+gui.jump.fleet_hint	La flotte Homelab, l'analyse SSH et les mises à jour distantes sont dans Moniteur → Automatisation.
+gui.jump.open_fleet_monitor	Ouvrir Homelab & Flotte
+gui_m.audit.chain_title	Chaîne d'audit BLAKE3
+gui.palette.cat_recipes	Recettes guidées
+gui.recipe.section_title	Recettes guidées
+gui.recipe.section_subtitle	Flux orientés tâches ouvrant directement les bons outils avec analyse en direct.
+gui.recipe.launch_cta	Lancer le flux →
+gui.recipe.reclaim_dev_title	Libérer l'espace Dev / Docker / IA
+gui.recipe.reclaim_dev_desc	Nettoyer en toute sécurité caches de build, couches Docker et modèles IA.
+gui.recipe.harden_mcp_title	Sécuriser les agents de code & MCP
+gui.recipe.harden_mcp_desc	Auditer les secrets MCP, flux toxiques et alertes pare-feu en direct.
+gui.recipe.diagnose_growth_title	Diagnostiquer la croissance disque
+gui.recipe.diagnose_growth_desc	Repérer les écritures rapides et l'ETA avant d'ouvrir Space Lens.
+gui.recipe.evacuate_drive_title	Évacuation disque avant panne
+gui.recipe.evacuate_drive_desc	Vérifier SMART et ouvrir l'assistant d'imagerie et d'évacuation en lecture seule.
+gui.recipe.audit_fleet_title	Auditer la flotte Homelab
+gui.recipe.audit_fleet_desc	Vérifier la santé des nœuds, SMART/ZFS et les propositions signées.
+gui.onboarding.persona_heading	Choisissez votre profil
+gui.onboarding.persona_subtitle	Les profils adaptent la profondeur et l'ordre des recettes — modifiables à tout moment.
+gui.onboarding.persona_dev_title	Développeur
+gui.onboarding.persona_dev_desc	Caches dev, Docker, hygiène Git et mode Standard épuré.
+gui.onboarding.persona_ai_title	Ops IA
+gui.onboarding.persona_ai_desc	Agents de code, sécurité MCP, propositions signées et modèles locaux.
+gui.onboarding.persona_homelab_title	Homelab
+gui.onboarding.persona_homelab_desc	Mode Expert avec flotte, SMART/ZFS et SSH distant.
+gui.onboarding.persona_full_title	Complet (Expert)
+gui.onboarding.persona_full_desc	Déverrouille tous les outils forensiques, réseau, récupération et automatisation.
+gui_m.fleet.import_ssh_btn	Importer config SSH
+gui_m.fleet.import_tailscale_btn	Importer Tailscale
+gui_m.fleet.import_done	{imported} hôtes importés ({total} au total)
+gui_m.policy_code.title	Politique en code
+gui_m.policy_code.subtitle	Valide `.broomie-policy.toml` ou compare les écarts avec la configuration active.
+gui_m.policy_code.path_label	Chemin du fichier de politique
+gui_m.policy_code.path_placeholder	.broomie-policy.toml
+gui_m.policy_code.validate_btn	Valider la politique
+gui_m.policy_code.diff_btn	Comparer à l'actif
+gui_m.policy_code.status_valid	Politique valide
+gui_m.policy_code.status_invalid	Politique invalide
+gui_m.policy_code.valid_ok	Politique valide : {path}
+gui_m.policy_code.valid_err	Erreurs de validation de politique : {count}
+gui_m.policy_code.diff_done	Écart politique : {count} champs modifiés
+gui_m.envelope.sign_title	Signer une enveloppe de politique
+gui_m.envelope.sign_subtitle	Crée une enveloppe autonome signée localement (Sûr uniquement, plafond quotidien, expiration).
+gui_m.envelope.sign_id_label	ID d'enveloppe
+gui_m.envelope.sign_id_placeholder	daily-safe-caches
+gui_m.envelope.sign_cats_label	Catégories autorisées
+gui_m.envelope.sign_cats_placeholder	system_cache,dev_global
+gui_m.envelope.sign_max_mb_label	Max Mio/jour
+gui_m.envelope.sign_days_label	Jours de validité
+gui_m.envelope.sign_require_snap	Exiger un instantané CoW
+gui_m.envelope.sign_btn	Signer
+gui_m.envelope.signed_status	Enveloppe `{id}` signée
+gui_m.rules_pack.title	Sync. pack de règles communautaires
+gui_m.rules_pack.subtitle	Vérifie la signature Ed25519 et le SHA-256 avant d'installer un pack communautaire.
+gui_m.rules_pack.source_label	Fichier ou URL du pack
+gui_m.rules_pack.source_placeholder	/chemin/pack.tar.gz ou https://...
+gui_m.rules_pack.pubkey_label	Clé publique Ed25519 (optionnel)
+gui_m.rules_pack.pubkey_placeholder	Clé hexadécimale 64 car.
+gui_m.rules_pack.dry_run_btn	Vérifier (Simulation)
+gui_m.rules_pack.sync_btn	Vérifier et installer
+gui_m.rules_pack.sync_done	Pack `{name}` synchronisé ({count} règles)
+# M2 cli-tui
+cli.agents.firewall_header	Pare-feu d'exécution MCP (serveurs MCP inspectés : {inspected}, alertes : {alerts}, télémétrie : {mode})
+cli.agents.firewall_no_alerts	Aucune violation comportementale MCP détectée.
+cli.agents.firewall_alert_row	[{severity}] {server} (pid {pid}, pid fautif {offending}, harnais {harness}) {violation} : {target}
+cli.agents.firewall_alert_detail	{detail} | conseil : {hint} | source : {source}
+cli.agents.firewall_kind_credential_read	Lecture d'identifiants sensibles
+cli.agents.firewall_kind_public_socket	Socket sortant public inattendu
+cli.agents.firewall_kind_shell_spawn	Lancement de shell inattendu
+tui.first_run.title	Bienvenue dans Broomie
+tui.first_run.hint	Tab/1-9 changer de section · ↑↓ déplacer · Space sélectionner · s analyser · Ctrl+P palette · ? aide · q quitter
+tui.first_run.dismiss	[Esc/d] Fermer
+
+# M2 mcp-ergo
+mcp_setup.title	Configuration MCP en 1 clic
+mcp_setup.subtitle	Configure les agents de code IA pour le serveur MCP strictement en lecture seule de Broomie avec sauvegarde CoW automatique.
+mcp_setup.profile_label	Profil d'outils
+mcp_setup.profile_core	Essentiel (12)
+mcp_setup.profile_dev	Développement (15)
+mcp_setup.profile_security	Sécurité (14)
+mcp_setup.profile_recovery	Récupération (12)
+mcp_setup.profile_full	Complet (66)
+mcp_setup.status_configured	Configuré
+mcp_setup.status_detected	Détecté
+mcp_setup.status_not_detected	Non détecté
+mcp_setup.install_btn	Installer
+mcp_setup.update_btn	Mettre à jour
+mcp_setup.uninstall_btn	Désinstaller
+mcp_setup.dry_run_btn	Aperçu (Simulation)
+mcp_setup.install_all_btn	Tout installer (détectés)
+mcp_setup.cow_backup_note	Chaque modification crée d'abord une sauvegarde Copy-on-Write horodatée.
+mcp_setup.active_profile_badge	Profil : {profile}
+mcp_setup.cli_header	{mode_tag}Configuration client MCP (--profile {profile}, commande : {command})
+mcp_setup.cli_backup_dir	Répertoire de sauvegarde : {path}
+mcp_setup.cli_target_line	  [{outcome}] {client} ({path})
+mcp_setup.cli_backup_note	    sauvegarde : {path} ({kind})
+mcp_setup.cli_cow_kind	reflink CoW
+mcp_setup.cli_copy_kind	copie horodatée
+mcp_setup.cli_outcome_would_install	serait installé
+mcp_setup.cli_outcome_installed	installé
+mcp_setup.cli_outcome_updated	mis à jour
+mcp_setup.cli_outcome_up_to_date	à jour
+mcp_setup.cli_outcome_would_uninstall	serait désinstallé
+mcp_setup.cli_outcome_uninstalled	désinstallé
+mcp_setup.cli_outcome_not_configured	non configuré
+mcp_setup.cli_outcome_skipped	ignoré (non détecté)
+explainer.trust.why_safe	Pourquoi sûr
+explainer.trust.why_not_safe	Prudence
+explainer.trust.rebuild_cost	Coût de reconstruction
+explainer.trust.never_touches	Jamais touché
+explainer.trust.provenance	Provenance
+explainer.provenance.os_standard	Standard OS
+explainer.provenance.vendor_docs	Docs éditeur
+explainer.provenance.broomie_rule	Règle Broomie
+explainer.provenance.app_blueprint	Plan d'app
+explainer.provenance.community_dataset	Jeu communautaire
+explainer.provenance.local_override	Surcharge locale
+explainer.provenance.heuristic	Heuristique hors ligne
+explainer.provenance.ai_assisted	Assisté par IA
+explainer.badge.safe_yes	Sûr à nettoyer / désactiver
+explainer.badge.safe_no	Conserver actif / vérifier
+datasets.pack_homebrew_zap	Plans d'apps Homebrew Cask zap
+datasets.catalog_title	Catalogue signé curé (Opt-In 1 clic)
+datasets.catalog_desc	Les téléchargements ne s'exécutent qu'au clic explicite et sont vérifiés par Minisign + SHA-256.
+datasets.sync_btn	Synchroniser le pack signé
+datasets.sig_required_badge	Minisign + SHA-256

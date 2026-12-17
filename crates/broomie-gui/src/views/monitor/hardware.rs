@@ -15,7 +15,10 @@ use crate::components::inspector::{
     InteractiveRow, MetricTile, MetricTileSize, apply_card_surface, callout_banner, empty_state,
     kv_row, labeled_progress_bar, neutral_badge, section_card, status_pill,
 };
-use crate::state::{FilePickTarget, GuiSection, HardwareSubTab, RecoverySubTab};
+use crate::state::{
+    FilePickTarget, GuiNavContext, GuiSection, GuiSubViewTarget, HardwareSubTab, RecoverySubTab,
+    RmaExportFormat,
+};
 
 pub(super) fn render_hardware_subview<S: GuiHost>(
     host: &S,
@@ -1205,6 +1208,60 @@ fn render_storage_smart_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(10.0);
 
+    let mut rma_fmt_row = row()
+        .key("disk-rma-format-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(tr(lang, "rma.export_btn"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for fmt_opt in RmaExportFormat::ALL {
+        let active = state.rma_export_format == fmt_opt;
+        rma_fmt_row = rma_fmt_row.child(
+            Button::new(fmt_opt.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetRmaExportFormat(fmt_opt));
+                })
+                .build(k)
+                .key(format!("disk-rma-fmt-{}", fmt_opt.extension())),
+        );
+    }
+    body = body.child(rma_fmt_row);
+    if let Some((out_path, dev_cnt)) = state.last_rma_bundle.as_deref() {
+        let rma = tr_fmt(
+            lang,
+            "rma.export_done",
+            &[("path", &out_path.display().to_string())],
+        );
+        body = body.child(
+            status_pill(
+                theme,
+                broomie_i18n::tr_plural_fmt(
+                    lang,
+                    "gui_p.disk.drives_parens",
+                    *dev_cnt,
+                    &[("rma", &rma)],
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("disk-rma-exported-pill"),
+        );
+    }
+
     if drives.is_empty() {
         body = body.child(empty_state(
             theme,
@@ -1375,9 +1432,15 @@ fn render_storage_smart_tab<S: GuiHost>(
                                 dispatch(
                                     s,
                                     tx,
-                                    GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging),
+                                    GuiAction::navigate_with_context(
+                                        GuiSection::Recovery,
+                                        GuiNavContext::default()
+                                            .with_subview(GuiSubViewTarget::Recovery(
+                                                RecoverySubTab::Imaging,
+                                            ))
+                                            .with_evacuation(),
+                                    ),
                                 );
-                                dispatch(s, tx, GuiAction::Navigate(GuiSection::Recovery));
                             })
                             .build(k)
                             .key(format!("monitor-smart-image-first-{idx}")),
@@ -1387,13 +1450,21 @@ fn render_storage_smart_tab<S: GuiHost>(
             }
 
             if let Some(story) = drv.story {
+                let lifetime_label = story
+                    .estimated_lifetime_left_days
+                    .map(|days| {
+                        broomie_i18n::tr_plural_fmt(
+                            lang,
+                            "gui_p.disk.lifetime_days",
+                            usize::try_from(days).unwrap_or(usize::MAX),
+                            &[],
+                        )
+                    })
+                    .unwrap_or_else(|| story.estimated_lifetime_label.clone());
                 card_col = card_col.child(kv_row(
                     theme,
                     tr(lang, "smart_story.title"),
-                    format!(
-                        "{} ({})",
-                        story.summary_story, story.estimated_lifetime_label
-                    ),
+                    format!("{} ({lifetime_label})", story.summary_story),
                     false,
                 ));
                 for attr in story.attributes.iter().take(4) {
@@ -1601,10 +1672,27 @@ fn append_ssd_benchmark_rows(
         false,
     ));
     if let Some(mb_s) = bench.sequential_read_mb_per_sec {
+        let write_str = bench
+            .sequential_write_mb_per_sec
+            .map(|w| {
+                tr_fmt(
+                    lang,
+                    "gui_m.disk.bench_write",
+                    &[("rate", &format_decimal(lang, w, 1))],
+                )
+            })
+            .unwrap_or_default();
         card_col = card_col.child(kv_row(
             theme,
             tr(lang, "smart_story.read_speed"),
-            format!("{mb_s:.1} MB/s"),
+            tr_fmt(
+                lang,
+                "gui_m.disk.bench_read",
+                &[
+                    ("rate", &format_decimal(lang, mb_s, 1)),
+                    ("write", &write_str),
+                ],
+            ),
             true,
         ));
     }
@@ -1829,15 +1917,73 @@ pub(crate) fn render_disk_forecast_section<S: GuiHost>(
                                 .child(neutral_badge(theme, &c.category)),
                         )
                         .child(
-                            text(format!(
-                                "{} · {rate_lbl}",
-                                format_bytes_localized(lang, c.current_bytes)
-                            ))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_muted)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .shrink()
+                                .child(
+                                    text(format!(
+                                        "{} · {rate_lbl}",
+                                        format_bytes_localized(lang, c.current_bytes)
+                                    ))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                                )
+                                .child({
+                                    let dir_p = std::path::PathBuf::from(&c.dir_path);
+                                    Button::new(tr(lang, "gui.deeplink.open_space_lens"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Mini)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::navigate_with_context(
+                                                    GuiSection::Disk,
+                                                    GuiNavContext::default()
+                                                        .with_path(dir_p.clone()),
+                                                ),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key(format!("forecast-culprit-lens-{vidx}-{cidx}"))
+                                })
+                                .child({
+                                    let dir_p = std::path::PathBuf::from(&c.dir_path);
+                                    let cat_lower = c.category.to_ascii_lowercase();
+                                    let target_sec = if cat_lower.contains("dev")
+                                        || cat_lower.contains("docker")
+                                        || cat_lower.contains("ai")
+                                        || cat_lower.contains("cargo")
+                                        || cat_lower.contains("npm")
+                                    {
+                                        GuiSection::DevCaches
+                                    } else {
+                                        GuiSection::Cleaner
+                                    };
+                                    Button::new(tr(lang, "gui.deeplink.filter_in_cleaner"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Mini)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::navigate_with_context(
+                                                    target_sec,
+                                                    GuiNavContext::default()
+                                                        .with_path(dir_p.clone()),
+                                                ),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key(format!("forecast-culprit-clean-{vidx}-{cidx}"))
+                                }),
                         ),
                 );
             }

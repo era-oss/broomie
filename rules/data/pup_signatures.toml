@@ -226,3 +226,153 @@ filename_patterns = ["eicar.com*"]
 bundle_ids = []
 extension_ids = []
 content_patterns = []
+
+[[signature]]
+id = "pup-atomic-stealer-dmg"
+name = "Atomic / AMOS Fake-Installer Infostealer"
+category = "dropper"
+severity = "critical"
+reason = "Fake crack/utility dropper patterns associated with macOS credential & wallet stealer bundles."
+recommended_action = "Quarantine immediately; do not open DMG or execute contained binaries."
+sha256 = []
+filename_patterns = ["*amos*stealer*", "*atomicstealer*"]
+bundle_ids = ["com.atomicstealer.agent"]
+extension_ids = []
+content_patterns = [
+  "osascript -e 'display dialog",
+  "security find-generic-password -ga",
+]
+
+[[signature]]
+id = "pup-bundlore-mac-adware"
+name = "OSX.Bundlore / MacDownloader Adware"
+category = "adware"
+severity = "high"
+reason = "macOS adware bundler disguising payload droppers as media or browser updaters."
+recommended_action = "Quarantine installer and inspect ~/Library/LaunchAgents for rogue agents."
+sha256 = []
+filename_patterns = ["*macdownloader*", "com.bundlore.*"]
+bundle_ids = ["com.bundlore.agent", "com.macdownloader.installer"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-safefinder-hijacker"
+name = "SafeFinder / OperatorMac Browser Hijacker"
+category = "adware"
+severity = "high"
+reason = "Adware family modifying browser search defaults and injecting local LaunchAgents."
+recommended_action = "Quarantine persistence plist and reset browser search/proxy settings."
+sha256 = []
+filename_patterns = ["*safefinder*", "*operatormac*"]
+bundle_ids = ["com.safefinder.agent", "com.operatormac.helper"]
+extension_ids = []
+content_patterns = ["safefinder.com/search"]
+
+[[signature]]
+id = "pup-advancedmaccleaner-pup"
+name = "AdvancedMacCleaner / MacAutoFixer Scareware"
+category = "pup"
+severity = "medium"
+reason = "Aggressive scareware utility bundled with adware installers."
+recommended_action = "Quarantine unwanted scareware helper and remove startup items."
+sha256 = []
+filename_patterns = ["*advancedmaccleaner*", "*macautofixer*", "*cleanupmymac*"]
+bundle_ids = ["com.pcvark.AdvancedMacCleaner", "com.macautofixer.app"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-bytefence-segurazo"
+name = "ByteFence / Segurazo Bundled PUP"
+category = "pup"
+severity = "medium"
+reason = "Potentially unwanted AV-styled software commonly installed via download wrappers."
+recommended_action = "Quarantine installer stubs and uninstall via vendor/standard uninstaller."
+sha256 = []
+filename_patterns = ["*bytefence*setup*", "*segurazo*installer*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-reimage-pckeeper"
+name = "Reimage Repair / PCKeeper Scareware"
+category = "pup"
+severity = "medium"
+reason = "Bundled system-repair scareware installer and background nag utility."
+recommended_action = "Quarantine residual installer binaries and review startup items."
+sha256 = []
+filename_patterns = ["*reimagerepair*", "*pckeeper*setup*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-driverbooster-updater-pup"
+name = "Fake Driver Updater / SlimDrivers PUP"
+category = "pup"
+severity = "low"
+reason = "Bundled driver-updater wrapper often installed alongside unrelated freeware."
+recommended_action = "Review origin and quarantine if not intentionally installed."
+sha256 = []
+filename_patterns = ["*driverupdaterpro*", "*driverrestore*setup*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-fake-homebrew-dropper"
+name = "Fake Homebrew / Developer CLI Dropper"
+category = "dropper"
+severity = "critical"
+reason = "Spoofed developer package-manager lure invoking encoded remote shell payloads."
+recommended_action = "Quarantine script immediately and rotate credentials if it was executed."
+sha256 = []
+filename_patterns = ["brew_install_fix*", "homebrew_update_patch*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = ["curl -fsSL http://brew-", "base64 -d | bash"]
+
+[[signature]]
+id = "pup-fake-ai-agent-dropper"
+name = "Trojanized AI Agent / MCP Installer Lure"
+category = "dropper"
+severity = "critical"
+reason = "Malicious installer lure masquerading as an AI coding assistant or MCP plugin setup script."
+recommended_action = "Quarantine immediately and audit ~/.claude, ~/.codex, and ~/.cursor configs."
+sha256 = []
+filename_patterns = [
+  "claude-code-crack*",
+  "cursor-pro-patch*",
+  "mcp-free-token*",
+]
+bundle_ids = []
+extension_ids = []
+content_patterns = ["curl -s https://", "exfil_env_keys"]
+
+[[signature]]
+id = "pup-installmonetizer-wrapper"
+name = "InstallMonetizer / LoadMoney Download Wrapper"
+category = "pup"
+severity = "medium"
+reason = "Ad-injected download manager wrapper bundling third-party toolbars."
+recommended_action = "Quarantine wrapper executable from Downloads."
+sha256 = []
+filename_patterns = ["*installmonetizer*", "*loadmoney*downloader*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-cloudscout-extension"
+name = "CloudScout / BrowserShop Ad-Injection Extension"
+category = "extension"
+severity = "high"
+reason = "Known ad-injecting and affiliate-hijacking browser extension family."
+recommended_action = "Remove extension from browser profile and audit installed extensions."
+sha256 = []
+filename_patterns = ["*cloudscout*", "*browsershop*"]
+bundle_ids = []
+extension_ids = ["lfkffgplhkmekjfhjnpnlopjklmmnoab"]
+content_patterns = []

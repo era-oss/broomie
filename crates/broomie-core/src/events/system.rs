@@ -93,6 +93,8 @@ pub enum DatasetPackKind {
     GeoIpAsnMmdb,
     Winapp2Ini,
     NsrlBloomFilter,
+    PupSignatures,
+    HomebrewCaskZap,
 }
 
 impl DatasetPackKind {
@@ -102,6 +104,8 @@ impl DatasetPackKind {
             Self::GeoIpAsnMmdb => "geoip_asn_mmdb",
             Self::Winapp2Ini => "winapp2_ini",
             Self::NsrlBloomFilter => "nsrl_bloom_filter",
+            Self::PupSignatures => "pup_signatures",
+            Self::HomebrewCaskZap => "homebrew_cask_zap",
         }
     }
 }

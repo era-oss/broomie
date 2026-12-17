@@ -472,4 +472,10 @@ crate::i18n_table! {
     "tui.trash.footer_pill" => { en: "[{key}] Trash {size}", vi: "[{key}] Rác {size}" },
     "tui.modal.empty_trash_ack_required" => { en: "[Space] Acknowledge permanent deletion first", vi: "[Space] Xác nhận xóa vĩnh viễn trước" },
     "tui.modal.empty_trash_dry_run_confirm" => { en: "[Enter/y] Preview Empty Trash (Dry Run)", vi: "[Enter/y] Xem trước dọn Thùng rác (Chạy thử)" },
+    "tui.first_run.title" => { en: "Welcome to Broomie", vi: "Chào mừng đến với Broomie" },
+    "tui.first_run.hint" => {
+        en: "Tab/1-9 switch sections · ↑↓ move · Space select · s scan · Ctrl+P command palette · ? help · q quit",
+        vi: "Tab/1-9 chuyển mục · ↑↓ di chuyển · Space chọn · s quét · Ctrl+P bảng lệnh · ? trợ giúp · q thoát"
+    },
+    "tui.first_run.dismiss" => { en: "[Esc/d] Dismiss", vi: "[Esc/d] Đóng" },
 }

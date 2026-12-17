@@ -640,13 +640,16 @@ pub fn run_gui_headless_preview() -> ! {
     std::process::exit(0);
 }
 
-/// Returns `true` only on genuine first desktop run when no saved config file exists on disk
-/// and onboarding has not previously been completed or skipped.
+/// Returns `true` when the GUI onboarding wizard has not yet been completed or skipped.
+///
+/// Crucially, this does NOT skip onboarding simply because `config.toml` already exists on disk
+/// (for instance when a user ran the CLI or TUI first): it checks `gui_onboarding_completed` (and
+/// honors legacy `onboarding_completed` so pre-v1.7 GUI users are not re-prompted).
 pub(crate) fn should_auto_open_onboarding(
-    config_exists_on_disk: bool,
+    _config_exists_on_disk: bool,
     config: &broomie_core::BroomieConfig,
 ) -> bool {
-    !config_exists_on_disk && !config.onboarding_completed
+    !config.gui_onboarding_completed && !config.onboarding_completed
 }
 
 /// Returns `true` when window close should hide to the system tray rather than quit.
@@ -962,6 +965,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 state
                     .tray_overlays
                     .ensure_prewarmed(&state.app_handle, &state.gui);
+                state.start_daemon_pubsub_subscription();
                 let boot_paths = state.backend.paths();
                 apply_post_update_boot_outcome(&mut state.gui, &boot_paths);
                 let (slot, cmds) = build_dashboard_startup_hydration_commands();

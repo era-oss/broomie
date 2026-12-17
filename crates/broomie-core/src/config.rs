@@ -286,6 +286,48 @@ impl UiMode {
     }
 }
 
+/// First-run persona preset chosen in the GUI onboarding wizard.
+///
+/// Presets only tune presentation defaults (UI depth, landing section, recipe ordering); they never
+/// enable destructive behavior or change safety guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingPersona {
+    /// Developer workstation: dev caches, Docker, toolchains and Git hygiene first.
+    Developer,
+    /// AI operations: coding agents, MCP security and model storage first.
+    AiOps,
+    /// Homelab operator: fleet, SMART health, remote hosts and automation first.
+    Homelab,
+    /// Every tool visible (Power mode) with the full dashboard.
+    Full,
+}
+
+impl OnboardingPersona {
+    /// All persona presets in display order.
+    pub const ALL: [Self; 4] = [Self::Developer, Self::AiOps, Self::Homelab, Self::Full];
+
+    /// Stable snake_case slug used in keys and config.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Developer => "developer",
+            Self::AiOps => "ai_ops",
+            Self::Homelab => "homelab",
+            Self::Full => "full",
+        }
+    }
+
+    /// UI depth applied when the persona is chosen.
+    #[must_use]
+    pub const fn ui_mode(self) -> UiMode {
+        match self {
+            Self::Developer | Self::AiOps => UiMode::Standard,
+            Self::Homelab | Self::Full => UiMode::Power,
+        }
+    }
+}
+
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -349,9 +391,18 @@ pub struct BroomieConfig {
     /// Context-aware scheduled Smart Care policy (disabled by default).
     #[serde(default)]
     pub smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy,
-    /// Whether the user has completed or skipped the GUI first-run onboarding wizard.
+    /// Legacy onboarding flag (pre-v1.7). Still honored so existing GUI users are not re-prompted.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Whether the user explicitly completed or skipped the GUI onboarding wizard.
+    ///
+    /// Tracked separately from the mere existence of `config.toml` so a config created first by the
+    /// CLI or TUI never silently suppresses the GUI welcome flow.
+    #[serde(default)]
+    pub gui_onboarding_completed: bool,
+    /// Persona preset chosen during GUI onboarding (`None` until chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_persona: Option<OnboardingPersona>,
     /// Preferred authentication flow for elevated operations (`Auto`, `InAppPassword`, `NativePrompt`).
     #[serde(default)]
     pub elevation_preference: ElevationPreference,
@@ -684,6 +735,8 @@ impl std::fmt::Debug for BroomieConfig {
             .field("vault_config", &self.vault_config)
             .field("smart_care_schedule", &self.smart_care_schedule)
             .field("onboarding_completed", &self.onboarding_completed)
+            .field("gui_onboarding_completed", &self.gui_onboarding_completed)
+            .field("onboarding_persona", &self.onboarding_persona)
             .field("elevation_preference", &self.elevation_preference)
             .field("auto_check_updates", &self.auto_check_updates)
             .field("skipped_update_version", &self.skipped_update_version)
@@ -764,6 +817,8 @@ impl Default for BroomieConfig {
             vault_config: broomie_recovery::VaultConfig::default(),
             smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
             onboarding_completed: false,
+            gui_onboarding_completed: false,
+            onboarding_persona: None,
             elevation_preference: ElevationPreference::default(),
             auto_check_updates: true,
             skipped_update_version: None,

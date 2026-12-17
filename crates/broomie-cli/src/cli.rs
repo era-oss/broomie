@@ -1110,6 +1110,8 @@ pub enum AgentsSubcommand {
     Flight(AgentsFlightArgs),
     /// Evaluate coding-agent storage quotas and protected worktrees/active sessions (read-only)
     Quotas,
+    /// Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read-only)
+    Firewall,
 }
 
 #[derive(Debug, Args)]
@@ -3533,8 +3535,69 @@ pub enum McpTransportArg {
     StreamableHttp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpProfileArg {
+    /// Health, cleanup, and disk essentials (12 tools)
+    Core,
+    /// Developer caches, worktrees, coding agents, sockets/ports, and AI models (15 tools)
+    Dev,
+    /// Persistence, secrets, MCP security, firewall, audit, quarantine, and PUP (14 tools)
+    Security,
+    /// Trash, snapshots, vault, partitions, SMART, backups, and storage pools (12 tools)
+    Recovery,
+    /// All 66 strictly read-only MCP tools (default)
+    #[default]
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpClientArg {
+    /// Configure all detected installed AI coding-agent clients (default)
+    #[default]
+    All,
+    /// Claude Code (~/.claude.json) and Claude Desktop
+    Claude,
+    /// Cursor (~/.cursor/mcp.json)
+    Cursor,
+    /// OpenAI Codex (~/.codex/config.toml)
+    Codex,
+    /// Windsurf (~/.codeium/windsurf/mcp_config.json)
+    Windsurf,
+    /// Zed (~/.config/zed/settings.json)
+    Zed,
+    /// Antigravity (~/.gemini/antigravity/mcp_config.json)
+    Antigravity,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpSubcommand {
+    /// Configure installed AI coding-agent clients to launch Broomie's read-only MCP server (with CoW backup)
+    Install(McpInstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpInstallArgs {
+    /// Target AI coding-agent client (`claude`, `cursor`, `codex`, `windsurf`, `zed`, `antigravity`, or `all`)
+    #[arg(long, value_enum, default_value_t = McpClientArg::All)]
+    pub client: McpClientArg,
+    /// Curated MCP toolset profile written into client configs (`core`, `dev`, `security`, `recovery`, or `full`)
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+    pub profile: McpProfileArg,
+    /// Preview config changes without modifying any files or creating backups
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove Broomie's MCP server entry from client configs (creating CoW backups first)
+    #[arg(long)]
+    pub uninstall: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct McpServeArgs {
+    #[command(subcommand)]
+    pub command: Option<McpSubcommand>,
+    /// Curated read-only MCP toolset profile (`core`, `dev`, `security`, `recovery`, or `full`)
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+    pub profile: McpProfileArg,
     /// MCP server transport (`stdio` or opt-in `streamable-http`)
     #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
     pub transport: McpTransportArg,

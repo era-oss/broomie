@@ -170,7 +170,6 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_run_batch_silent_uninstall",
         "broomie_import_winapp2_ini",
         "broomie_install_dataset_pack",
-        "broomie_explain_entity",
         "",
     ] {
         let req = json!({
@@ -621,7 +620,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(60)
+        Some(66)
     );
 
     for (idx, expected_id) in (2..24).zip(3_i64..=24) {

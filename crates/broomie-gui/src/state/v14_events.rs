@@ -1248,6 +1248,7 @@ impl GuiState {
                 self.recovery.scanning = false;
                 self.recovery.imaging = false;
                 self.recovery.exporting = false;
+                self.mcp_setup_busy = false;
                 let detail = Some(format!(
                     "section={:?}\nbackend={:?}",
                     self.section, self.runtime_info.mode
@@ -1427,6 +1428,69 @@ impl GuiState {
                     None,
                 );
                 self.busy = false;
+            }
+            CoreEvent::McpClientTargetsReady(targets) => {
+                self.mcp_client_targets = targets;
+                self.mcp_client_targets_loaded = true;
+                self.mcp_setup_busy = false;
+            }
+            CoreEvent::McpClientConfigsInstalled(report) => {
+                let lang = self.active_lang();
+                self.mcp_setup_busy = false;
+                if !report.dry_run {
+                    for target_report in &report.targets {
+                        if let Some(existing) = self
+                            .mcp_client_targets
+                            .iter_mut()
+                            .find(|t| t.target_id == target_report.target_id)
+                        {
+                            match target_report.outcome {
+                                broomie_core::McpInstallOutcome::Installed
+                                | broomie_core::McpInstallOutcome::Updated
+                                | broomie_core::McpInstallOutcome::AlreadyUpToDate => {
+                                    existing.broomie_configured = true;
+                                    existing.config_exists = true;
+                                    existing.configured_profile =
+                                        Some(target_report.profile.clone());
+                                }
+                                broomie_core::McpInstallOutcome::Uninstalled
+                                | broomie_core::McpInstallOutcome::NotConfigured => {
+                                    existing.broomie_configured = false;
+                                    existing.configured_profile = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mode_tag = if report.dry_run {
+                    "[dry-run] "
+                } else if report.uninstall {
+                    "[uninstall] "
+                } else {
+                    ""
+                };
+                let msg = tr_fmt(
+                    lang,
+                    "mcp_setup.cli_header",
+                    &[
+                        ("mode_tag", mode_tag),
+                        ("profile", &report.profile),
+                        ("command", &report.command),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.dry_run {
+                        GuiToastLevel::Info
+                    } else {
+                        GuiToastLevel::Success
+                    },
+                    tr(lang, "mcp_setup.title"),
+                    msg,
+                    None,
+                );
+                self.last_mcp_install_report = Some(report);
             }
             CoreEvent::McpSecretMigrated(result) => {
                 let lang = self.active_lang();

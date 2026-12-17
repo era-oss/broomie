@@ -9,16 +9,20 @@
 //! ([`PrivacyRollbackRecord`]), install trace snapshots ([`InstallTraceRecord`]),
 //! CoW recovery vault entries ([`VaultEntryRecord`]), AI coding agent usage offset
 //! records ([`AgentUsageOffsetRecord`]), MCP server baselines ([`McpBaselineRecord`]),
-//! agent flight recorder sessions ([`AgentFlightSessionRecord`]), signed
-//! cleanup proposals ([`SignedCleanupProposalRecord`]), network flow rollups
+//! agent flight recorder sessions ([`AgentFlightSessionRecord`]), agent telemetry
+//! ingest sessions and spans ([`AgentIngestSessionRecord`], [`AgentIngestSpanRecord`]),
+//! signed cleanup proposals ([`SignedCleanupProposalRecord`]), network flow rollups
 //! ([`NetworkFlowRollupRecord`]), trigger rules ([`TriggerRuleRecord`]),
-//! reversible app sleep states ([`AppSleepStateRecord`]), and encrypted
+//! reversible app sleep states and persisted OS service units
+//! ([`AppSleepStateRecord`], [`AppSleepUnitRecord`]), and encrypted
 //! quarantine vault metadata ([`QuarantineEntryRecord`]) in `telemetry.db`.
 
 pub mod agent_flights;
+pub mod agent_ingest;
 pub mod agent_usage;
 pub mod analytics;
 pub mod app_sleep;
+pub mod app_sleep_units;
 pub mod audit;
 pub mod cleanup_proposals;
 mod connection;
@@ -45,10 +49,15 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rusqlite::TransactionBehavior;
 
-pub use agent_flights::AgentFlightSessionRecord;
+pub use agent_flights::{
+    AgentFlightSessionRecord, MAX_FLIGHT_CHECKPOINT_JSON_BYTES, MAX_FLIGHT_TIMELINE_JSON_BYTES,
+    cap_json_array_keep_newest,
+};
+pub use agent_ingest::{AgentIngestSessionRecord, AgentIngestSpanRecord};
 pub use agent_usage::AgentUsageOffsetRecord;
 pub use analytics::{CleanerReclaimedBucket, DailyReclaimedBucket, SpaceReclaimedAnalytics};
 pub use app_sleep::AppSleepStateRecord;
+pub use app_sleep_units::AppSleepUnitRecord;
 pub use audit::{
     AUDIT_CHAIN_GENESIS_HASH, AuditChainVerificationReport, AuditLedgerEntry, AuditLogFilter,
     AuditRecord, compute_audit_entry_hash,
@@ -801,6 +810,61 @@ impl StorageDb {
         })
     }
 
+    /// Inserts or updates an [`AgentIngestSessionRecord`] keyed by `session_id`.
+    pub fn upsert_agent_ingest_session(
+        &self,
+        rec: &AgentIngestSessionRecord,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| agent_ingest::upsert_agent_ingest_session(conn, rec))
+    }
+
+    /// Fetches a single [`AgentIngestSessionRecord`] by `session_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `agent_ingest_sessions` is absent in a legacy read-only DB.
+    pub fn get_agent_ingest_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentIngestSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::get_agent_ingest_session(conn, session_id))
+    }
+
+    /// Lists up to `limit` [`AgentIngestSessionRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_ingest_sessions` is absent in a legacy read-only DB.
+    pub fn list_agent_ingest_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AgentIngestSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::list_agent_ingest_sessions(conn, limit))
+    }
+
+    /// Deletes an [`AgentIngestSessionRecord`] by `session_id` (cascading to `agent_ingest_spans`).
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_agent_ingest_session(&self, session_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| agent_ingest::delete_agent_ingest_session(conn, session_id))
+    }
+
+    /// Inserts a batch of [`AgentIngestSpanRecord`] rows inside an `IMMEDIATE` transaction,
+    /// returning their assigned row IDs.
+    pub fn insert_agent_ingest_spans(
+        &self,
+        spans: &[AgentIngestSpanRecord],
+    ) -> Result<Vec<i64>, StorageError> {
+        self.with_writer_mut(|conn| agent_ingest::insert_agent_ingest_spans(conn, spans))
+    }
+
+    /// Lists up to `limit` [`AgentIngestSpanRecord`] rows for `session_id` ordered chronologically.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_ingest_spans` is absent in a legacy read-only DB.
+    pub fn list_agent_ingest_spans(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentIngestSpanRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::list_agent_ingest_spans(conn, session_id, limit))
+    }
+
     /// Inserts or updates a [`SignedCleanupProposalRecord`] keyed by `proposal_hash`.
     pub fn upsert_signed_cleanup_proposal(
         &self,
@@ -935,6 +999,54 @@ impl StorageDb {
         app_id: &str,
     ) -> Result<Option<AppSleepStateRecord>, StorageError> {
         self.with_reader(|conn| app_sleep::get_app_sleep_state(conn, app_id))
+    }
+
+    /// Inserts or updates an [`AppSleepUnitRecord`] keyed by `unit_id`.
+    pub fn upsert_app_sleep_unit(&self, rec: &AppSleepUnitRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| app_sleep_units::upsert_app_sleep_unit(conn, rec))
+    }
+
+    /// Fetches a single [`AppSleepUnitRecord`] by `unit_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `app_sleep_units` is absent in a legacy read-only DB.
+    pub fn get_app_sleep_unit(
+        &self,
+        unit_id: &str,
+    ) -> Result<Option<AppSleepUnitRecord>, StorageError> {
+        self.with_reader(|conn| app_sleep_units::get_app_sleep_unit(conn, unit_id))
+    }
+
+    /// Lists [`AppSleepUnitRecord`] entries, optionally filtered by `app_id` and/or unrestored only.
+    ///
+    /// Returns `Ok(Vec::new())` if `app_sleep_units` is absent in a legacy read-only DB.
+    pub fn list_app_sleep_units(
+        &self,
+        app_id: Option<&str>,
+        only_unrestored: bool,
+    ) -> Result<Vec<AppSleepUnitRecord>, StorageError> {
+        self.with_reader(|conn| {
+            app_sleep_units::list_app_sleep_units(conn, app_id, only_unrestored)
+        })
+    }
+
+    /// Marks an [`AppSleepUnitRecord`] as restored at `restored_at_ms`.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` otherwise.
+    pub fn mark_app_sleep_unit_restored(
+        &self,
+        unit_id: &str,
+        restored_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            app_sleep_units::mark_app_sleep_unit_restored(conn, unit_id, restored_at_ms)
+        })
+    }
+
+    /// Deletes an [`AppSleepUnitRecord`] by `unit_id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_app_sleep_unit(&self, unit_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| app_sleep_units::delete_app_sleep_unit(conn, unit_id))
     }
 
     /// Inserts or updates a [`QuarantineEntryRecord`] keyed by `id`.

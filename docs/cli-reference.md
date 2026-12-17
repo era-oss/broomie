@@ -27,7 +27,7 @@ broomie [--standalone] [--json] [-q|--quiet] [-v...] [--no-color] [COMMAND]
 | `--emit-script <PATH>` | *(Subcommand convention)* Write an auditable `.sh` or `.ps1` script without executing deletions (`clean`, `dupes`). |
 | `--snapshot` / `--no-snapshot` | *(Subcommand convention)* Override `PreMutationGuard` smart-default snapshot policy (`ForceSnapshot` or `NoSnapshot`) on `clean`, `uninstall`, `dupes`, and `optimize apply`. |
 | `--detach` | *(Subcommand convention)* Offload long-running scans/imaging (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) to the background daemon and return a `job-N` ID immediately. |
-| `-h`, `--help` | Print command help. |
+| `-h`, `--help` | Print command help (top-level subcommands are organized under 7 groups: **Clean & Storage**, **Apps & Tune**, **Safety & Recovery**, **Monitor & AI Agents**, **Homelab & Fleet**, **Policy & Automation**, and **System & Config**). |
 | `-V`, `--version` | Print `broomie` version (`broomie 1.1.0`). |
 
 ### Semantic Exit Codes & JSON Error Envelope
@@ -216,6 +216,7 @@ Network Time Machine rollups, anomaly detection, bounded Synthetic Flow-Summary 
 - `broomie agents usage [--statusline] [--harness <ID>]` — Incremental `ccusage` token, cache-hit, 5h rolling burn-rate & USD telemetry.
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Inspect or rewind CoW `flight_vault` checkpoints.
 - `broomie agents quotas` — Read-only evaluation of coding-agent storage quotas, idle worktree candidates, and active-PID/dirty-Git protections.
+- `broomie agents firewall` — Read-only sample of the MCP Runtime Behavioral Firewall (sensitive credential reads, unexpected public outbound sockets, and unexpected shell spawns; supports `--json`).
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -318,7 +319,8 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 
 ## MCP, Secret Wrapper, Helper, Daemon & Shell Tooling
 
-- `broomie mcp [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Run the 60-tool strictly read-only MCP server over stdio (default) or opt-in authenticated Streamable HTTP (`2025-06-18`) + SSE.
+- `broomie mcp [--profile core|dev|security|recovery|full] [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Run the 66-tool strictly read-only MCP server over stdio (default) or opt-in authenticated Streamable HTTP (`2025-06-18`) + SSE.
+- `broomie mcp install [--client all|claude|cursor|codex|windsurf|zed|antigravity] [--profile core|dev|security|recovery|full] [--dry-run] [--uninstall]` — Configure or uninstall Broomie's read-only MCP server in detected AI coding-agent client configs with automatic CoW backup.
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child `Command::env`.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*

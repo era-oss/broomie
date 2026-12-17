@@ -237,6 +237,7 @@ impl CoreCommand {
             Self::ScanAgents
             | Self::ScanAgentStorage
             | Self::AuditMcpSecurity { .. }
+            | Self::DetectMcpClientTargets
             | Self::SampleMcpFirewall
             | Self::ListAgentFlightSessions { .. }
             | Self::ListAppSleepStates
@@ -393,6 +394,13 @@ impl CoreCommand {
                     CommandPolicy::read_only(CommandDomain::Agents)
                 } else {
                     CommandPolicy::credentialed(CommandDomain::Agents)
+                }
+            }
+            Self::InstallMcpClientConfigs { request } => {
+                if request.dry_run {
+                    CommandPolicy::read_only(CommandDomain::Agents)
+                } else {
+                    CommandPolicy::mutating(CommandDomain::Agents)
                 }
             }
             Self::ReapAgents { dry_run, .. } => {
@@ -1075,6 +1083,14 @@ impl CoreCommand {
             Self::MigrateMcpSecretToKeychain { .. } => (
                 "broomie_analyzer::mcp_security",
                 "Agents / Security -> MigrateMcpSecretToKeychain",
+            ),
+            Self::DetectMcpClientTargets => (
+                "broomie_core::mcp_install",
+                "Agents / MCP Setup -> DetectMcpClientTargets",
+            ),
+            Self::InstallMcpClientConfigs { .. } => (
+                "broomie_core::mcp_install",
+                "Agents / MCP Setup -> InstallMcpClientConfigs",
             ),
             Self::SampleMcpFirewall => (
                 "broomie_monitor::agents::mcp_firewall",

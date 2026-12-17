@@ -296,6 +296,9 @@ impl AppState {
             }
             Action::DismissToasts => {
                 self.dismiss_toasts();
+                if self.show_first_run_hint {
+                    self.dismiss_first_run_hint();
+                }
             }
             Action::CancelSelectedDaemonJob => {
                 if self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Jobs {

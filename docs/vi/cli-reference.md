@@ -26,7 +26,7 @@ broomie [--standalone] [--json] [-q|--quiet] [-v...] [--no-color] [LỆNH]
 | `--paths-from <FILE\|->` | *(Lệnh nhận danh sách đường dẫn)* Đọc danh sách tệp/thư mục mục tiêu từ `FILE` hoặc `-` (stdin); kết hợp với `-0`/`--null` cho đường dẫn phân tách bằng byte NUL (`\0`). |
 | `--emit-script <PATH>` | *(Quy ước lệnh con)* Ghi kịch bản `.sh` hoặc `.ps1` có thể kiểm toán mà không thực hiện xóa (`clean`, `dupes`). |
 | `--detach` | *(Quy ước lệnh con)* Đẩy tác vụ quét/tạo ảnh đĩa chạy lâu (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) sang daemon nền và trả về ngay ID `job-N`. |
-| `-h`, `--help` | In hướng dẫn sử dụng của lệnh. |
+| `-h`, `--help` | In hướng dẫn sử dụng của lệnh (các lệnh con cấp cao nhất được phân thành 7 nhóm: **Clean & Storage**, **Apps & Tune**, **Safety & Recovery**, **Monitor & AI Agents**, **Homelab & Fleet**, **Policy & Automation**, và **System & Config**). |
 | `-V`, `--version` | In phiên bản `broomie` (`broomie 1.1.0`). |
 
 ### Mã Thoát Ngữ nghĩa & Phong bì Lỗi JSON
@@ -193,6 +193,8 @@ Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/k
 - `broomie agents reap [PID] [--dry-run] [--force] [--tree] [--allow-non-agent] [-y]`
 - `broomie agents usage [--statusline] [--harness <ID>]` — Telemetry tăng dần `ccusage` về token, tỷ lệ trúng cache, tốc độ tiêu thụ 5 giờ và chi phí USD.
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Kiểm tra hoặc tua lại điểm khôi phục CoW trong `flight_vault`.
+- `broomie agents quotas` — Đánh giá chỉ đọc hạn mức lưu trữ coding agent, ứng viên worktree nhàn rỗi và bảo vệ PID hoạt động/Git bẩn.
+- `broomie agents firewall` — Lấy mẫu chỉ đọc tường lửa hành vi thời gian chạy MCP (đọc thông tin xác thực nhạy cảm, socket ra ngoài công khai bất thường và khởi chạy shell bất thường; hỗ trợ `--json`).
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -292,7 +294,8 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 
 ## MCP, Trình bọc Bí mật, Helper, Daemon & Công cụ Shell
 
-- `broomie mcp` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 60 công cụ qua stdio JSON-RPC 2.0.
+- `broomie mcp [--profile core|dev|security|recovery|full] [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 66 công cụ qua stdio JSON-RPC 2.0 hoặc Streamable HTTP.
+- `broomie mcp install [--client all|claude|cursor|codex|windsurf|zed|antigravity] [--profile core|dev|security|recovery|full] [--dry-run] [--uninstall]` — Cấu hình hoặc gỡ máy chủ MCP chỉ đọc của Broomie trong các AI coding agent đã phát hiện kèm sao lưu CoW.
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua `Command::env` của tiến trình con.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Quản lý dịch vụ tùy chọn tối giản quyền `broomie-helper`.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(lưu ý: `daemon attach --json` truyền dòng NDJSON tức thì từng sự kiện một)*

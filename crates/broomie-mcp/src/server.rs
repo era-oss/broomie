@@ -18,7 +18,7 @@ use crate::protocol::{
 };
 use crate::resources::{list_resource_templates, list_resources, read_resource};
 use crate::tools::{
-    McpExecutionOptions, McpProgressSink, cached_tools,
+    McpExecutionOptions, McpProfile, McpProgressSink, cached_tools_for_profile,
     call_tool_rpc_cancellable_with_options_and_progress,
 };
 
@@ -284,9 +284,17 @@ pub(crate) enum ParsedRequest {
 /// Logs never go to stdout; only valid JSON-RPC 2.0 responses and `notifications/progress`
 /// notifications are written to stdout and flushed.
 pub async fn run_stdio_server(backend: Arc<dyn CoreBackend>) -> Result<(), McpError> {
+    run_stdio_server_with_options(backend, McpServerOptions::from_env()).await
+}
+
+/// Runs the safe, read-only MCP server over process stdin/stdout with explicit server options.
+pub async fn run_stdio_server_with_options(
+    backend: Arc<dyn CoreBackend>,
+    options: McpServerOptions,
+) -> Result<(), McpError> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    run_reader_writer_with_options(stdin, stdout, backend, McpServerOptions::from_env()).await
+    run_reader_writer_with_options(stdin, stdout, backend, options).await
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 loop over arbitrary async `reader` and `writer` streams.
@@ -460,7 +468,7 @@ where
                                 continue;
                             }
                             tracing::debug!(bytes = line.len(), "received MCP JSON-RPC line");
-                            match parse_and_route(&line) {
+                            match parse_and_route_with_profile(&line, options.execution.profile) {
                                 ParsedRequest::ImmediateResponse(resp_line) => {
                                     if !enqueue_bounded(resp_line, &mut pending_responses, &resp_tx_opt) {
                                         break;
@@ -680,7 +688,15 @@ async fn handle_json_rpc_line_inner(
     backend: &Arc<dyn CoreBackend>,
     options: Option<&McpExecutionOptions>,
 ) -> Option<String> {
-    match parse_and_route(line) {
+    let owned_opts;
+    let exec_opts = match options {
+        Some(opts) => opts,
+        None => {
+            owned_opts = McpExecutionOptions::from_env();
+            &owned_opts
+        }
+    };
+    match parse_and_route_with_profile(line, exec_opts.profile) {
         ParsedRequest::ImmediateResponse(resp) => Some(resp),
         ParsedRequest::CancelNotification(_) | ParsedRequest::NoopNotification => None,
         ParsedRequest::ToolCall {
@@ -689,14 +705,6 @@ async fn handle_json_rpc_line_inner(
             arguments,
             ..
         } => {
-            let owned_opts;
-            let exec_opts = match options {
-                Some(opts) => opts,
-                None => {
-                    owned_opts = McpExecutionOptions::from_env();
-                    &owned_opts
-                }
-            };
             let outcome = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
                 &name,
                 arguments,
@@ -709,14 +717,6 @@ async fn handle_json_rpc_line_inner(
             tool_outcome_to_json_line(id, outcome)
         }
         ParsedRequest::ResourceRead { id, uri, .. } => {
-            let owned_opts;
-            let exec_opts = match options {
-                Some(opts) => opts,
-                None => {
-                    owned_opts = McpExecutionOptions::from_env();
-                    &owned_opts
-                }
-            };
             let outcome = Box::pin(read_resource(
                 &uri,
                 backend,
@@ -815,15 +815,15 @@ pub(crate) fn parse_error_parsed_request(err: &serde_json::Error) -> ParsedReque
     ))
 }
 
-pub(crate) fn parse_and_route(line: &str) -> ParsedRequest {
+pub(crate) fn parse_and_route_with_profile(line: &str, profile: McpProfile) -> ParsedRequest {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(err) => return parse_error_parsed_request(&err),
     };
-    route_parsed_value(parsed)
+    route_parsed_value_with_profile(parsed, profile)
 }
 
-pub(crate) fn route_parsed_value(parsed: Value) -> ParsedRequest {
+pub(crate) fn route_parsed_value_with_profile(parsed: Value, profile: McpProfile) -> ParsedRequest {
     let Some(obj) = parsed.as_object() else {
         return response_or_noop(JsonRpcResponse::error(
             Value::Null,
@@ -935,17 +935,7 @@ pub(crate) fn route_parsed_value(parsed: Value) -> ParsedRequest {
         }
         "ping" => response_or_noop(JsonRpcResponse::success(id, json!({}))),
         "tools/list" => {
-            static TOOLS_RESULT_JSON: OnceLock<String> = OnceLock::new();
-            let cached_result = TOOLS_RESULT_JSON.get_or_init(|| {
-                #[derive(Serialize)]
-                struct ToolsResult<'a> {
-                    tools: &'a [crate::protocol::ToolDefinition],
-                }
-                serde_json::to_string(&ToolsResult {
-                    tools: cached_tools(),
-                })
-                .unwrap_or_else(|_| "{\"tools\":[]}".to_string())
-            });
+            let cached_result = cached_tools_list_result_json(profile);
             let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
             let mut line = String::with_capacity(32 + id_json.len() + cached_result.len());
             line.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
@@ -1130,6 +1120,32 @@ pub(crate) fn route_parsed_value(parsed: Value) -> ParsedRequest {
             None,
         )),
     }
+}
+
+fn cached_tools_list_result_json(profile: McpProfile) -> &'static str {
+    static FULL_JSON: OnceLock<String> = OnceLock::new();
+    static CORE_JSON: OnceLock<String> = OnceLock::new();
+    static DEV_JSON: OnceLock<String> = OnceLock::new();
+    static SECURITY_JSON: OnceLock<String> = OnceLock::new();
+    static RECOVERY_JSON: OnceLock<String> = OnceLock::new();
+
+    let lock = match profile {
+        McpProfile::Full => &FULL_JSON,
+        McpProfile::Core => &CORE_JSON,
+        McpProfile::Dev => &DEV_JSON,
+        McpProfile::Security => &SECURITY_JSON,
+        McpProfile::Recovery => &RECOVERY_JSON,
+    };
+    lock.get_or_init(|| {
+        #[derive(Serialize)]
+        struct ToolsResult<'a> {
+            tools: &'a [crate::protocol::ToolDefinition],
+        }
+        serde_json::to_string(&ToolsResult {
+            tools: cached_tools_for_profile(profile),
+        })
+        .unwrap_or_else(|_| "{\"tools\":[]}".to_string())
+    })
 }
 
 fn response_or_noop(resp: JsonRpcResponse) -> ParsedRequest {

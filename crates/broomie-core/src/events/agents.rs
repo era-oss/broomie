@@ -29,6 +29,7 @@ use crate::diagnostics::DiagnosticEntry;
 use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 #[allow(unused_imports)]
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
+use crate::mcp_install::{McpClientTargetStatus, McpInstallReport, McpInstallRequest};
 #[allow(unused_imports)]
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 #[allow(unused_imports)]
@@ -164,6 +165,10 @@ pub enum AgentsCommand {
         env_var: String,
         dry_run: bool,
     },
+    DetectMcpClientTargets,
+    InstallMcpClientConfigs {
+        request: McpInstallRequest,
+    },
     SampleMcpFirewall,
     ListAgentFlightSessions {
         limit: usize,
@@ -239,6 +244,10 @@ impl From<AgentsCommand> for CoreCommand {
                 env_var,
                 dry_run,
             },
+            AgentsCommand::DetectMcpClientTargets => Self::DetectMcpClientTargets,
+            AgentsCommand::InstallMcpClientConfigs { request } => {
+                Self::InstallMcpClientConfigs { request }
+            }
             AgentsCommand::SampleMcpFirewall => Self::SampleMcpFirewall,
             AgentsCommand::ListAgentFlightSessions { limit } => {
                 Self::ListAgentFlightSessions { limit }
@@ -323,6 +332,10 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 env_var,
                 dry_run,
             }),
+            CoreCommand::DetectMcpClientTargets => Ok(Self::DetectMcpClientTargets),
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                Ok(Self::InstallMcpClientConfigs { request })
+            }
             CoreCommand::SampleMcpFirewall => Ok(Self::SampleMcpFirewall),
             CoreCommand::ListAgentFlightSessions { limit } => {
                 Ok(Self::ListAgentFlightSessions { limit })
@@ -387,6 +400,8 @@ pub enum AgentsEvent {
     McpSecurityAuditReady(Box<McpSecurityReport>),
     McpBaselineUpdated { server_id: String, pinned: bool },
     McpSecretMigrated(Box<McpSecretMigrationResult>),
+    McpClientTargetsReady(Vec<McpClientTargetStatus>),
+    McpClientConfigsInstalled(Box<McpInstallReport>),
     McpFirewallReady(Box<McpFirewallReport>),
     AgentFlightSessionsReady(Vec<AgentFlightSessionSummary>),
     AgentFlightSessionUpdated(Box<AgentFlightSessionSummary>),
@@ -412,6 +427,8 @@ impl From<AgentsEvent> for CoreEvent {
                 Self::McpBaselineUpdated { server_id, pinned }
             }
             AgentsEvent::McpSecretMigrated(v0) => Self::McpSecretMigrated(v0),
+            AgentsEvent::McpClientTargetsReady(v0) => Self::McpClientTargetsReady(v0),
+            AgentsEvent::McpClientConfigsInstalled(v0) => Self::McpClientConfigsInstalled(v0),
             AgentsEvent::McpFirewallReady(v0) => Self::McpFirewallReady(v0),
             AgentsEvent::AgentFlightSessionsReady(v0) => Self::AgentFlightSessionsReady(v0),
             AgentsEvent::AgentFlightSessionUpdated(v0) => Self::AgentFlightSessionUpdated(v0),
@@ -443,6 +460,8 @@ impl TryFrom<CoreEvent> for AgentsEvent {
                 Ok(Self::McpBaselineUpdated { server_id, pinned })
             }
             CoreEvent::McpSecretMigrated(v0) => Ok(Self::McpSecretMigrated(v0)),
+            CoreEvent::McpClientTargetsReady(v0) => Ok(Self::McpClientTargetsReady(v0)),
+            CoreEvent::McpClientConfigsInstalled(v0) => Ok(Self::McpClientConfigsInstalled(v0)),
             CoreEvent::McpFirewallReady(v0) => Ok(Self::McpFirewallReady(v0)),
             CoreEvent::AgentFlightSessionsReady(v0) => Ok(Self::AgentFlightSessionsReady(v0)),
             CoreEvent::AgentFlightSessionUpdated(v0) => Ok(Self::AgentFlightSessionUpdated(v0)),

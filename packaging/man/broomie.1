@@ -1166,6 +1166,9 @@ Skip interactive confirmation prompt
 .TP
 \fBbroomie agents quotas\fR
 Evaluate coding\-agent storage quotas and protected worktrees/active sessions (read\-only)
+.TP
+\fBbroomie agents firewall\fR
+Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read\-only)
 .RE
 .TP
 \fBbroomie report\fR
@@ -2554,6 +2557,9 @@ Skip interactive confirmation prompt
 Run the read\-only MCP server over stdio or opt\-in authenticated Streamable HTTP (JSON\-RPC 2.0)
 .RS
 .TP
+\fB\-\-profile\fR \fIPROFILE\fR
+Curated read\-only MCP toolset profile (`core`, `dev`, `security`, `recovery`, or `full`)
+.TP
 \fB\-\-transport\fR \fITRANSPORT\fR
 MCP server transport (`stdio` or opt\-in `streamable\-http`)
 .TP
@@ -2565,6 +2571,25 @@ Environment variable holding the required Bearer token for `\-\-transport stream
 .TP
 \fB\-\-allowed\-origin\fR \fIORIGIN\fR
 Explicit allowed HTTP Origin header value(s) for DNS\-rebinding protection (repeatable)
+.RE
+.RS
+.TP
+\fBbroomie mcp install\fR
+Configure installed AI coding\-agent clients to launch Broomie's read\-only MCP server (with CoW backup)
+.RS
+.TP
+\fB\-\-client\fR \fICLIENT\fR
+Target AI coding\-agent client (`claude`, `cursor`, `codex`, `windsurf`, `zed`, `antigravity`, or `all`)
+.TP
+\fB\-\-profile\fR \fIPROFILE\fR
+Curated MCP toolset profile written into client configs (`core`, `dev`, `security`, `recovery`, or `full`)
+.TP
+\fB\-\-dry\-run\fR
+Preview config changes without modifying any files or creating backups
+.TP
+\fB\-\-uninstall\fR
+Remove Broomie's MCP server entry from client configs (creating CoW backups first)
+.RE
 .RE
 .TP
 \fBbroomie secret\-run\fR

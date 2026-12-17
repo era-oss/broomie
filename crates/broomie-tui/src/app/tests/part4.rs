@@ -1092,3 +1092,101 @@ fn five_group_ux_about_update_and_settings_shortcuts_work() {
     ));
     assert!(state.show_help);
 }
+
+#[test]
+fn tui_first_run_hint_banner_lifecycle_and_seven_languages() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use crate::map_key_event;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let cfg = BroomieConfig::default();
+    let profile = MockCoreBackend::new().profile();
+
+    // 1. Fresh home without config.toml or tui_prefs.json shows the first-run hint banner.
+    let mut state = AppState::new(profile.clone(), cfg.clone(), paths.clone(), None);
+    assert!(state.show_first_run_hint);
+
+    // 2. Renders cleanly in all 7 supported languages with localized keys.
+    for lang in Language::ALL {
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).expect("test terminal");
+        state.language = lang;
+        terminal
+            .draw(|frame| super::runtime::render_app(frame, &mut state))
+            .expect("render first-run banner");
+        assert!(state.first_run_banner_area.height > 0);
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                rendered.push_str(sym);
+                let step =
+                    u16::try_from(unicode_width::UnicodeWidthStr::width(sym).max(1)).unwrap_or(1);
+                x += step;
+            }
+            rendered.push('\n');
+        }
+        let expected_title = crate::i18n::tr(lang, "tui.first_run.title");
+        let expected_dismiss = crate::i18n::tr(lang, "tui.first_run.dismiss");
+        assert!(
+            rendered.contains(expected_title) && rendered.contains(expected_dismiss),
+            "first-run banner missing localized text for {lang:?}:\n{rendered}"
+        );
+    }
+
+    // 3. Dismissible via `d` (DismissToasts) or `Esc` (Cancel) and persists across relaunches.
+    let dismiss_key = map_key_event(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &state,
+    );
+    state.apply_action(dismiss_key);
+    assert!(!state.show_first_run_hint);
+    assert!(state.first_run_hint_dismissed);
+
+    // Toggling reduced_motion must preserve `first_run_hint_dismissed`.
+    state.set_reduced_motion(true);
+    let prefs = crate::export::load_tui_prefs(&paths.config_dir);
+    assert!(prefs.reduced_motion);
+    assert!(prefs.first_run_hint_dismissed);
+
+    let relaunched = AppState::new(profile.clone(), cfg.clone(), paths.clone(), None);
+    assert!(
+        !relaunched.show_first_run_hint,
+        "dismissed first-run banner must not reappear on subsequent launches"
+    );
+
+    // 4. Esc and mouse click also dismiss when shown.
+    let tmp_esc = tempfile::tempdir().expect("tempdir esc");
+    let esc_paths = StandardPaths::for_home(tmp_esc.path().to_path_buf());
+    let mut esc_state = AppState::new(profile.clone(), cfg.clone(), esc_paths, None);
+    assert!(esc_state.show_first_run_hint);
+    let esc_action = map_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &esc_state);
+    esc_state.apply_action(esc_action);
+    assert!(!esc_state.show_first_run_hint);
+
+    let tmp_click = tempfile::tempdir().expect("tempdir click");
+    let click_paths = StandardPaths::for_home(tmp_click.path().to_path_buf());
+    let mut click_state = AppState::new(profile.clone(), cfg.clone(), click_paths, None);
+    let mut click_terminal = Terminal::new(TestBackend::new(140, 32)).expect("test terminal");
+    click_terminal
+        .draw(|frame| super::runtime::render_app(frame, &mut click_state))
+        .expect("render click banner");
+    let click_rect = click_state.first_run_banner_area;
+    assert!(click_rect.width > 0 && click_rect.height > 0);
+    click_state.apply_action(Action::MouseClick(click_rect.x, click_rect.y));
+    assert!(!click_state.show_first_run_hint);
+
+    // 5. Existing config.toml suppresses the first-run hint banner even without tui_prefs.json.
+    let tmp_cfg = tempfile::tempdir().expect("tempdir existing config");
+    let cfg_paths = StandardPaths::for_home(tmp_cfg.path().to_path_buf());
+    let cfg_file = cfg_paths.broomie_config_path();
+    std::fs::create_dir_all(cfg_file.parent().expect("config parent")).expect("mkdir config");
+    std::fs::write(&cfg_file, "# existing config\n").expect("write config.toml");
+    let existing_state = AppState::new(profile, cfg, cfg_paths, None);
+    assert!(!existing_state.show_first_run_hint);
+}

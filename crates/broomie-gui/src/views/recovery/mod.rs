@@ -160,17 +160,19 @@ pub fn render<S: GuiHost>(
         );
     }
 
-    if !state.ui_mode.is_power() {
-        trailing = trailing.child(
-            Button::new(tr(lang, "recovery.unlock_power_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
-                })
-                .build(k)
-                .key("recovery-unlock-power-btn"),
-        );
+    let hidden_power = RecoverySubTab::ALL
+        .iter()
+        .filter(|tab| !tab.visible_in(state.ui_mode))
+        .count();
+    if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "recovery-unlock-power-btn",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    ) {
+        trailing = trailing.child(power_chip);
     }
 
     let top_bar = rune::el()

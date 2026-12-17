@@ -5093,6 +5093,36 @@ crate::i18n_table! {
         vi: "Các vi phạm hạn mức ({count}):"
     },
 
+    // ── M2 MCP Runtime Firewall (`broomie agents firewall`) ──
+    "cli.agents.firewall_header" => {
+        en: "MCP Runtime Firewall (inspected MCP servers: {inspected}, alerts: {alerts}, telemetry: {mode})",
+        vi: "Tường lửa hành vi MCP (máy chủ MCP đã kiểm: {inspected}, cảnh báo: {alerts}, nguồn đo: {mode})"
+    },
+    "cli.agents.firewall_no_alerts" => {
+        en: "No MCP behavioral violations detected.",
+        vi: "Không phát hiện vi phạm hành vi MCP nào."
+    },
+    "cli.agents.firewall_alert_row" => {
+        en: "[{severity}] {server} (pid {pid}, offending pid {offending}, harness {harness}) {violation}: {target}",
+        vi: "[{severity}] {server} (pid {pid}, pid vi phạm {offending}, nền tảng {harness}) {violation}: {target}"
+    },
+    "cli.agents.firewall_alert_detail" => {
+        en: "{detail} | hint: {hint} | source: {source}",
+        vi: "{detail} | gợi ý: {hint} | nguồn: {source}"
+    },
+    "cli.agents.firewall_kind_credential_read" => {
+        en: "Sensitive credential read",
+        vi: "Đọc thông tin xác thực nhạy cảm"
+    },
+    "cli.agents.firewall_kind_public_socket" => {
+        en: "Unexpected public outbound socket",
+        vi: "Kết nối ra ngoài công khai bất thường"
+    },
+    "cli.agents.firewall_kind_shell_spawn" => {
+        en: "Unexpected shell spawn",
+        vi: "Khởi chạy shell bất thường"
+    },
+
     // ── M3 Pre-Mutation Snapshot Rollback ──
     "cli.recover.snapshot_ref_not_found" => {
         en: "snapshot ref file '{ref}' not found",

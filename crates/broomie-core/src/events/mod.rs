@@ -57,12 +57,13 @@ use crate::autostart::{AutoStartMode, AutoStartStatus};
 use crate::ci_clean::{CiCleanReport, CiCleanRequest};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
+use crate::daemon::protocol::{BackgroundJobInfo, DaemonPushEvent, DaemonStatusInfo, DaemonTopic};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
 use crate::llm::{LlmModelDescriptor, LlmProbeResult};
+use crate::mcp_install::{McpClientTargetStatus, McpInstallReport, McpInstallRequest};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
 use crate::policy_code::{PolicyDiffReport, PolicyValidationReport};
@@ -645,6 +646,10 @@ pub enum CoreCommand {
         server_name: String,
         env_var: String,
         dry_run: bool,
+    },
+    DetectMcpClientTargets,
+    InstallMcpClientConfigs {
+        request: McpInstallRequest,
     },
     SampleMcpFirewall,
     ListAgentFlightSessions {
@@ -1302,6 +1307,8 @@ pub enum CoreEvent {
         pinned: bool,
     },
     McpSecretMigrated(Box<McpSecretMigrationResult>),
+    McpClientTargetsReady(Vec<McpClientTargetStatus>),
+    McpClientConfigsInstalled(Box<McpInstallReport>),
     McpFirewallReady(Box<McpFirewallReport>),
     AgentFlightSessionsReady(Vec<AgentFlightSessionSummary>),
     AgentFlightSessionUpdated(Box<AgentFlightSessionSummary>),
@@ -1502,6 +1509,24 @@ pub trait DaemonControl: Send + Sync {
     /// helper process (rather than an external CLI/service daemon).
     fn is_gui_managed_child(&self) -> bool {
         false
+    }
+
+    /// Subscribes to daemon Pub/Sub push events for `topics` (empty = all topics).
+    async fn subscribe_events(
+        &self,
+        _topics: Vec<DaemonTopic>,
+    ) -> Result<tokio::sync::broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        Err(BroomieError::Other(
+            "daemon push event subscription is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Unsubscribes from daemon Pub/Sub push events for `topics` (empty = all topics).
+    async fn unsubscribe_events(
+        &self,
+        _topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        Ok(Vec::new())
     }
 }
 

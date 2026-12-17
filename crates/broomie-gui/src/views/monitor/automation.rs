@@ -91,6 +91,16 @@ pub(super) fn render_automation_subview<S: GuiHost>(
                 ))
                 .child(render_otlp_exporter_section(state, theme, lang, dispatch));
         }
+        AutomationSubTab::FleetRemote => {
+            root = root
+                .child(super::fleet::render_fleet_overview_card(
+                    state, theme, dispatch,
+                ))
+                .child(super::fleet::render_remote_ssh_card(state, theme, dispatch))
+                .child(super::fleet::render_remote_upgrade_card(
+                    state, theme, dispatch,
+                ));
+        }
     }
 
     root

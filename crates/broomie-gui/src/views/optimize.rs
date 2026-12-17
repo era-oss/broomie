@@ -199,10 +199,24 @@ pub fn render<S: GuiHost>(
 
     let body = match state.optimize_subview {
         OptimizeSubView::Rules => {
-            let mut rules_col = col().w_full().gap(12.0);
-            if state.ui_mode.is_power() {
-                rules_col = rules_col.child(render_probalance_card(state, theme, lang, dispatch));
-            }
+            let mut rules_col = col().w_full().min_w(0.0).gap(12.0);
+            rules_col = rules_col.child(crate::components::inspector::canonical_jump_chip_bar(
+                theme,
+                "opt-probalance-jump-card",
+                tr(lang, "probalance.title"),
+                tr(lang, "gui.jump.probalance_hint"),
+                tr(lang, "gui.jump.open_probalance_monitor"),
+                "opt-probalance-jump-btn",
+                GuiAction::navigate_with_context(
+                    crate::state::GuiSection::Monitor,
+                    crate::state::GuiNavContext::default().with_subview(
+                        crate::state::GuiSubViewTarget::MonitorAutomation(
+                            crate::state::AutomationSubTab::TriggersProBalance,
+                        ),
+                    ),
+                ),
+                dispatch,
+            ));
             rules_col.child(render_rules(state, theme, layer, dispatch))
         }
         OptimizeSubView::Hygiene => render_hygiene(state, theme, dispatch),
@@ -2062,8 +2076,22 @@ fn render_utilities<S: GuiHost>(
         ));
     }
 
-    out = out.child(crate::views::cleaner::render_privacy_hygiene_section(
-        state, theme, dispatch,
+    out = out.child(crate::components::inspector::canonical_jump_chip_bar(
+        theme,
+        "opt-privacy-hygiene-jump-card",
+        tr(lang, "gui.cleaner.sub_privacy_hygiene"),
+        tr(lang, "gui.jump.privacy_hint"),
+        tr(lang, "gui.jump.open_privacy_cleaner"),
+        "opt-privacy-hygiene-jump-btn",
+        GuiAction::navigate_with_context(
+            crate::state::GuiSection::Cleaner,
+            crate::state::GuiNavContext::default().with_subview(
+                crate::state::GuiSubViewTarget::Cleaner(
+                    crate::state::CleanerSubView::PrivacyHygiene,
+                ),
+            ),
+        ),
+        dispatch,
     ));
 
     out

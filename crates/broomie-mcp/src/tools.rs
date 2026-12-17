@@ -8,21 +8,24 @@ use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff, DiskTreeNode,
     DiskTreeScanExtras, DuplicateReport, FleetStatusReport, HiddenSpaceInsight, HygieneScanReport,
     InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport,
-    MediaDuplicateReport, PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport,
-    UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
+    MediaDuplicateReport, PackageOwnershipReport, PersistenceAuditReport, PupFinding,
+    PupScanReport, SecretHygieneReport, StartupEntry, UpgradePlan, UpgradePolicy,
+    VolumeSpaceBreakdown, reconcile_volume_space,
 };
 use broomie_core::cleaners::{
     CleanItem, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
     GitHygieneReport, NixGcRootPinReport, ScanFilter,
 };
+use broomie_core::events::NetworkContextSnapshot;
 use broomie_core::monitor::{
     AgentNode, AgentQuotaReport, AgentState, AgentUsageReport, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
-    DuplicateMcpAlert, HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
-    NetworkTimelineReport, PoolHealthReport, ProcessBandwidthSnapshot, ProcessSocketSummary,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy,
-    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SystemHealthScore, UsageTokenTotals,
-    compute_health_score_with_hardware,
+    DuplicateMcpAlert, HardwareHealthSnapshot, JunkReport, ListeningPortEntry, McpFirewallReport,
+    NetworkAnomalyAlert, NetworkTimelineReport, PoolHealthReport, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, ResourceSnapshot, SentinelStatus, SleepBlockerEntry,
+    SmartCareContextEvaluation, SmartCareSchedulePolicy, SmartPredictiveReport, SmartStoryReport,
+    SmartTrendDelta, SocketConnectionRow, SocketInspectionSnapshot, SystemHealthScore,
+    UsageTokenTotals, compute_health_score_with_hardware,
 };
 use broomie_core::platform::{FileLockReport, PlatformProfile};
 use broomie_core::recovery::{
@@ -34,9 +37,10 @@ use broomie_core::storage::{
 };
 use broomie_core::{
     AgentFlightSessionSummary, AiModelsVramReport, AutoStartStatus, BroomieError, CleanupPlan,
-    CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationReport,
-    PROPOSAL_DEFAULT_TTL_SECS, PolicyEnvelopeListReport, PolicyValidationReport, ScanProfile,
-    ScanSummary, SignedCleanupProposal, SmartCareReport, build_signed_cleanup_proposal,
+    CoreBackend, CoreCommand, CoreEvent, DeletionMode, ExplainerKind, OptimizationReport,
+    PROPOSAL_DEFAULT_TTL_SECS, PlainEnglishExplanation, PolicyEnvelopeListReport,
+    PolicyValidationReport, ProcessDetailSnapshot, ScanProfile, ScanSummary, SignedCleanupProposal,
+    SmartCareReport, build_signed_cleanup_proposal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -63,6 +67,84 @@ pub const ENV_MCP_TOOL_TIMEOUT_SECS: &str = "BROOMIE_MCP_TOOL_TIMEOUT_SECS";
 pub const ENV_MCP_ALLOW_SENSITIVE_PATHS: &str = "BROOMIE_MCP_ALLOW_SENSITIVE_PATHS";
 /// Environment variable specifying OS-delimited allowed directory roots for read-only MCP path validation.
 pub const ENV_MCP_ALLOWED_ROOTS: &str = "BROOMIE_MCP_ALLOWED_ROOTS";
+/// Environment variable selecting the curated MCP toolset profile (`core|dev|security|recovery|full`).
+pub const ENV_MCP_PROFILE: &str = "BROOMIE_MCP_PROFILE";
+
+/// Curated read-only MCP toolset profiles (`--profile core|dev|security|recovery|full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProfile {
+    /// Health, cleanup, and disk essentials (12 tools).
+    Core,
+    /// Developer caches, worktrees, coding agents, sockets/ports, and AI models (15 tools).
+    Dev,
+    /// Persistence, secrets, MCP supply-chain security, firewall, audit, quarantine, and PUP (14 tools).
+    Security,
+    /// Trash, snapshots, vault, partitions, SMART, backups, and storage pools (12 tools).
+    Recovery,
+    /// All 66 strictly read-only MCP tools (default for backward compatibility).
+    #[default]
+    Full,
+}
+
+impl McpProfile {
+    /// Parses a profile name case-insensitively (`core`, `dev`, `security`, `recovery`, `full`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Some(Self::Core),
+            "dev" => Some(Self::Dev),
+            "security" => Some(Self::Security),
+            "recovery" => Some(Self::Recovery),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase CLI/flag identifier for this profile.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Dev => "dev",
+            Self::Security => "security",
+            Self::Recovery => "recovery",
+            Self::Full => "full",
+        }
+    }
+
+    /// All 5 supported MCP profiles in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::Core,
+        Self::Dev,
+        Self::Security,
+        Self::Recovery,
+        Self::Full,
+    ];
+
+    /// Returns `true` when `tool_name` (or its legacy/canonical alias) is permitted under this profile.
+    #[must_use]
+    pub fn allows_tool(self, tool_name: &str) -> bool {
+        let canonical = normalize_tool_name(tool_name);
+        match self {
+            Self::Full => cached_tools().iter().any(|t| t.name == canonical),
+            Self::Core => CORE_PROFILE_TOOLS.contains(&canonical),
+            Self::Dev => DEV_PROFILE_TOOLS.contains(&canonical),
+            Self::Security => SECURITY_PROFILE_TOOLS.contains(&canonical),
+            Self::Recovery => RECOVERY_PROFILE_TOOLS.contains(&canonical),
+        }
+    }
+}
+
+impl std::str::FromStr for McpProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!("invalid MCP profile '{s}': expected core, dev, security, recovery, or full")
+        })
+    }
+}
 
 /// Configuration governing read-only path-jail validation across path-accepting MCP tools.
 #[derive(Debug, Clone, Default)]
@@ -106,6 +188,8 @@ pub struct McpExecutionOptions {
     pub tool_timeout: Option<Duration>,
     /// Read-only path-jail validation settings.
     pub path_jail: McpPathJailConfig,
+    /// Active curated MCP toolset profile (`full` by default).
+    pub profile: McpProfile,
 }
 
 impl Default for McpExecutionOptions {
@@ -113,12 +197,13 @@ impl Default for McpExecutionOptions {
         Self {
             tool_timeout: Some(Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS)),
             path_jail: McpPathJailConfig::default(),
+            profile: McpProfile::Full,
         }
     }
 }
 
 impl McpExecutionOptions {
-    /// Reads per-tool timeout and path-jail settings from process environment variables.
+    /// Reads per-tool timeout, path-jail, and profile settings from process environment variables.
     pub fn from_env() -> Self {
         let tool_timeout = match std::env::var(ENV_MCP_TOOL_TIMEOUT_SECS) {
             Ok(raw) => match raw.trim().parse::<u64>() {
@@ -128,9 +213,14 @@ impl McpExecutionOptions {
             },
             Err(_) => Some(Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS)),
         };
+        let profile = std::env::var(ENV_MCP_PROFILE)
+            .ok()
+            .and_then(|raw| McpProfile::parse(&raw))
+            .unwrap_or(McpProfile::Full);
         Self {
             tool_timeout,
             path_jail: McpPathJailConfig::from_env(),
+            profile,
         }
     }
 }
@@ -195,12 +285,107 @@ pub const TOOL_FLEET_STATUS: &str = "broomie_fleet_status";
 pub const TOOL_POLICY_VALIDATE: &str = "broomie_policy_validate";
 pub const TOOL_NIX_GCROOTS: &str = "broomie_nix_gcroots";
 pub const TOOL_LIST_POLICY_ENVELOPES: &str = "broomie_list_policy_envelopes";
+pub const TOOL_LIST_STARTUP: &str = "broomie_list_startup";
+pub const TOOL_SAMPLE_SOCKETS: &str = "broomie_sample_sockets";
+pub const TOOL_SAMPLE_SLEEP_BLOCKERS: &str = "broomie_sample_sleep_blockers";
+pub const TOOL_INSPECT_PROCESS: &str = "broomie_inspect_process";
+pub const TOOL_EXPLAIN_ENTITY: &str = "broomie_explain_entity";
+pub const TOOL_SCAN_PUP: &str = "broomie_scan_pup";
 
 // Optional `broomie_`-prefixed aliases accepted by `tools/call` for the 4 legacy unprefixed tools.
 pub const TOOL_ALIAS_FIND_LARGE_FILES: &str = "broomie_find_large_files";
 pub const TOOL_ALIAS_SCAN_OPTIMIZATIONS: &str = "broomie_scan_optimizations";
 pub const TOOL_ALIAS_SCAN_MEDIA_DUPLICATES: &str = "broomie_scan_media_duplicates";
 pub const TOOL_ALIAS_SCAN_BROKEN_FILES: &str = "broomie_scan_broken_files";
+
+/// Normalizes a legacy unprefixed name or `broomie_*` alias to the canonical `tools/list` name.
+#[must_use]
+pub fn normalize_tool_name(name: &str) -> &str {
+    match name {
+        TOOL_ALIAS_FIND_LARGE_FILES => TOOL_FIND_LARGE_FILES,
+        TOOL_ALIAS_SCAN_OPTIMIZATIONS => TOOL_SCAN_OPTIMIZATIONS,
+        TOOL_ALIAS_SCAN_MEDIA_DUPLICATES => TOOL_SCAN_MEDIA_DUPLICATES,
+        TOOL_ALIAS_SCAN_BROKEN_FILES => TOOL_SCAN_BROKEN_FILES,
+        other => other,
+    }
+}
+
+/// Returns the canonical `broomie_*` identifier for any tool (including the 4 legacy unprefixed names).
+#[must_use]
+pub fn canonical_broomie_tool_name(name: &str) -> &str {
+    match name {
+        TOOL_FIND_LARGE_FILES => TOOL_ALIAS_FIND_LARGE_FILES,
+        TOOL_SCAN_OPTIMIZATIONS => TOOL_ALIAS_SCAN_OPTIMIZATIONS,
+        TOOL_SCAN_MEDIA_DUPLICATES => TOOL_ALIAS_SCAN_MEDIA_DUPLICATES,
+        TOOL_SCAN_BROKEN_FILES => TOOL_ALIAS_SCAN_BROKEN_FILES,
+        other => other,
+    }
+}
+
+const CORE_PROFILE_TOOLS: &[&str] = &[
+    TOOL_SYSTEM_HEALTH,
+    TOOL_SCAN_JUNK,
+    TOOL_JUNK_REPORT,
+    TOOL_SMART_CARE,
+    TOOL_PLAN_CLEANUP,
+    TOOL_PROPOSE_CLEANUP_PLAN,
+    TOOL_SCAN_DISK_TREE,
+    TOOL_FIND_LARGE_FILES,
+    TOOL_SCAN_OPTIMIZATIONS,
+    TOOL_EXPLAIN_ENTITY,
+    TOOL_INSPECT_PROCESS,
+    TOOL_SAMPLE_SLEEP_BLOCKERS,
+];
+
+const DEV_PROFILE_TOOLS: &[&str] = &[
+    TOOL_LIST_AGENTS,
+    TOOL_SCAN_AGENT_STORAGE,
+    TOOL_AGENT_USAGE_SUMMARY,
+    TOOL_AGENT_FLIGHT_SESSIONS,
+    TOOL_AGENT_QUOTAS,
+    TOOL_LIST_GIT_WORKTREES,
+    TOOL_DEV_INFRA_SUMMARY,
+    TOOL_LIST_AI_MODELS,
+    TOOL_GGUF_VRAM_ADVISOR,
+    TOOL_PACKAGE_DISK_OWNERSHIP,
+    TOOL_NIX_GCROOTS,
+    TOOL_SAMPLE_SOCKETS,
+    TOOL_SAMPLE_PROCESS_BANDWIDTH,
+    TOOL_FILE_LOCKS,
+    TOOL_PLAN_UNIVERSAL_UPGRADE,
+];
+
+const SECURITY_PROFILE_TOOLS: &[&str] = &[
+    TOOL_AUDIT_PERSISTENCE,
+    TOOL_AUDIT_SECRET_HYGIENE,
+    TOOL_AUDIT_PERMISSIONS,
+    TOOL_MCP_SECURITY_AUDIT,
+    TOOL_MCP_FIREWALL,
+    TOOL_QUARANTINE_LIST,
+    TOOL_LIST_AUDIT_LOGS,
+    TOOL_VERIFY_AUDIT_CHAIN,
+    TOOL_CAUSAL_FORENSICS,
+    TOOL_NETWORK_TIMELINE_SUMMARY,
+    TOOL_POLICY_VALIDATE,
+    TOOL_LIST_POLICY_ENVELOPES,
+    TOOL_SCAN_PUP,
+    TOOL_LIST_STARTUP,
+];
+
+const RECOVERY_PROFILE_TOOLS: &[&str] = &[
+    TOOL_LIST_TRASH,
+    TOOL_LIST_SNAPSHOTS,
+    TOOL_DIFF_DISK_SNAPSHOTS,
+    TOOL_LIST_VAULT_ENTRIES,
+    TOOL_SEARCH_LOST_PARTITIONS,
+    TOOL_SMART_STORY,
+    TOOL_BACKUP_HEALTH,
+    TOOL_POOL_HEALTH,
+    TOOL_FORECAST_DISK,
+    TOOL_VOLUME_SPACE_BREAKDOWN,
+    TOOL_SCAN_BROKEN_FILES,
+    TOOL_LIST_INSTALL_TRACES,
+];
 
 const DEFAULT_DISK_TREE_MAX_DEPTH: usize = 4;
 const MAX_DISK_TREE_DEPTH: i64 = 64;
@@ -321,15 +506,60 @@ fn paginated_output_schema(
     object_output_schema(Value::Object(extra_props), &required)
 }
 
-/// Returns the cached slice of 60 strictly read-only canonical MCP tool descriptors.
+/// Returns the cached slice of 66 strictly read-only canonical MCP tool descriptors.
 pub(crate) fn cached_tools() -> &'static [ToolDefinition] {
     static TOOLS_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     TOOLS_CACHE.get_or_init(build_tools)
 }
 
-/// Returns the 60 strictly read-only canonical MCP tool descriptors for `tools/list`.
+/// Returns the cached slice of strictly read-only MCP tool descriptors for `profile`.
+pub(crate) fn cached_tools_for_profile(profile: McpProfile) -> &'static [ToolDefinition] {
+    static CORE_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    static DEV_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    static SECURITY_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    static RECOVERY_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+
+    match profile {
+        McpProfile::Full => cached_tools(),
+        McpProfile::Core => CORE_CACHE.get_or_init(|| {
+            cached_tools()
+                .iter()
+                .filter(|t| McpProfile::Core.allows_tool(&t.name))
+                .cloned()
+                .collect()
+        }),
+        McpProfile::Dev => DEV_CACHE.get_or_init(|| {
+            cached_tools()
+                .iter()
+                .filter(|t| McpProfile::Dev.allows_tool(&t.name))
+                .cloned()
+                .collect()
+        }),
+        McpProfile::Security => SECURITY_CACHE.get_or_init(|| {
+            cached_tools()
+                .iter()
+                .filter(|t| McpProfile::Security.allows_tool(&t.name))
+                .cloned()
+                .collect()
+        }),
+        McpProfile::Recovery => RECOVERY_CACHE.get_or_init(|| {
+            cached_tools()
+                .iter()
+                .filter(|t| McpProfile::Recovery.allows_tool(&t.name))
+                .cloned()
+                .collect()
+        }),
+    }
+}
+
+/// Returns all 66 strictly read-only canonical MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     cached_tools().to_vec()
+}
+
+/// Returns the strictly read-only MCP tool descriptors exposed by `profile`.
+pub fn list_tools_for_profile(profile: McpProfile) -> Vec<ToolDefinition> {
+    cached_tools_for_profile(profile).to_vec()
 }
 
 fn build_tools() -> Vec<ToolDefinition> {
@@ -1843,6 +2073,198 @@ fn build_tools() -> Vec<ToolDefinition> {
                 ],
             ),
         ),
+        ro_tool(
+            TOOL_LIST_STARTUP,
+            "Strictly read-only inventory of OS login startup items and user background services (XDG autostart, systemd --user units, macOS LaunchAgents, Windows Run keys/Startup folder). Never enables, disables, or modifies startup entries.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "enabled_count": { "type": "integer", "minimum": 0 },
+                    "disabled_count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "entries",
+                &["enabled_count", "disabled_count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SAMPLE_SOCKETS,
+            "Strictly read-only live snapshot of active TCP/UDP sockets, deduplicated listening dev ports, and optional local network interface/WiFi/neighbor context. Performs zero outbound network probes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_network_context": {
+                        "type": "boolean",
+                        "description": "When true (default), include local network interface, WiFi, and ARP neighbor context alongside socket and listening port tables."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": format!("Maximum number of socket connections to return, accepted range 1..={MAX_PAGINATION_LIMIT} (default: {DEFAULT_PAGINATION_LIMIT}).")
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of socket connection rows to skip for pagination (default: 0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "listening_ports": { "type": "array" },
+                    "network_context": { "type": ["object", "null"] }
+                }))
+                .unwrap_or_default(),
+                "connections",
+                &["listening_ports"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SAMPLE_SLEEP_BLOCKERS,
+            "Strictly read-only inspection of active OS sleep/idle power assertions blocking system sleep (macOS pmset assertions, Linux systemd-inhibit, Windows powercfg requests).",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(Map::new(), "blockers", &[]),
+        ),
+        ro_tool(
+            TOOL_INSPECT_PROCESS,
+            "Strictly read-only deep single-PID process inspection reporting command line, executable path, working directory, CPU/RAM/disk I/O, open FD count, listening ports, and enriched remote endpoints. Never terminates or signals processes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pid": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4294967295_u64,
+                        "description": "Target process ID (positive 32-bit integer) to inspect."
+                    }
+                },
+                "required": ["pid"],
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "pid": { "type": "integer", "minimum": 1 },
+                    "ppid": { "type": ["integer", "null"] },
+                    "name": { "type": "string" },
+                    "cmdline": { "type": "array", "items": { "type": "string" } },
+                    "exe_path": { "type": ["string", "null"] },
+                    "cwd": { "type": ["string", "null"] },
+                    "user": { "type": ["string", "null"] },
+                    "uptime_secs": { "type": "integer", "minimum": 0 },
+                    "cpu_percent": { "type": "number" },
+                    "mem_bytes": { "type": "integer", "minimum": 0 },
+                    "listening_ports": { "type": "array", "items": { "type": "integer" } },
+                    "remote_endpoints": { "type": "array", "items": { "type": "string" } },
+                    "is_protected_system_pid": { "type": "boolean" }
+                }),
+                &[
+                    "pid",
+                    "name",
+                    "cmdline",
+                    "uptime_secs",
+                    "cpu_percent",
+                    "mem_bytes",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_EXPLAIN_ENTITY,
+            "Strictly read-only offline lookup in Broomie's embedded `explainer.toml` dictionary (and optional local override) explaining a process, persistence item, or cleaner in plain English with zero network or LLM calls.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["process", "persistence", "cleaner"],
+                        "description": "Entity domain to look up: 'process', 'persistence', or 'cleaner'."
+                    },
+                    "identifier": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Process name/path, persistence unit/label, or cleaner rule identifier."
+                    },
+                    "detail": {
+                        "type": "string",
+                        "maxLength": 1024,
+                        "description": "Optional context snippet for the offline explanation formatter."
+                    }
+                },
+                "required": ["kind", "identifier"],
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "kind": { "type": "string" },
+                    "identifier": { "type": "string" },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "category": { "type": "string" },
+                    "safe_to_disable_or_clean": { "type": "boolean" },
+                    "safety_notes": { "type": "string" },
+                    "source": { "type": "string" },
+                    "used_network": { "type": "boolean" }
+                }),
+                &[
+                    "kind",
+                    "identifier",
+                    "title",
+                    "summary",
+                    "category",
+                    "safe_to_disable_or_clean",
+                    "safety_notes",
+                    "source",
+                    "used_network",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_PUP,
+            "Strictly read-only offline scan of local PUP/adware hotspot directories (Downloads, Temp, persistence locations, browser extensions, and optional path-jailed custom roots) using embedded `pup_signatures.toml`. Never quarantines or deletes files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "custom_roots": {
+                        "type": "array",
+                        "maxItems": MAX_ROOT_LIST_ITEMS,
+                        "items": { "type": "string" },
+                        "description": format!("Optional path-jailed custom root directories to scan in addition to standard hotspots (max {MAX_ROOT_LIST_ITEMS}).")
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": format!("Maximum number of PUP findings to return, accepted range 1..={MAX_PAGINATION_LIMIT} (default: {DEFAULT_PAGINATION_LIMIT}).")
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of PUP findings to skip for pagination (default: 0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "scanned_hotspots": { "type": "array", "items": { "type": "string" } },
+                    "scanned_files": { "type": "integer", "minimum": 0 },
+                    "scanned_extensions": { "type": "integer", "minimum": 0 },
+                    "rules_loaded": { "type": "integer", "minimum": 0 },
+                    "cancelled": { "type": "boolean" }
+                }))
+                .unwrap_or_default(),
+                "findings",
+                &[
+                    "scanned_hotspots",
+                    "scanned_files",
+                    "scanned_extensions",
+                    "rules_loaded",
+                    "cancelled",
+                ],
+            ),
+        ),
     ]
 }
 
@@ -1946,6 +2368,30 @@ pub async fn call_tool_rpc_cancellable_with_options_and_progress(
             "mcp_tool_invocation"
         );
         return Ok(CallToolResult::err_message("Request cancelled"));
+    }
+
+    if !options.profile.allows_tool(name) {
+        let is_known = McpProfile::Full.allows_tool(name);
+        let msg = if is_known {
+            format!(
+                "Tool '{name}' is outside the active MCP profile '{}'. Restart with `--profile full` or a matching profile to access it.",
+                options.profile.as_str()
+            )
+        } else {
+            format!("Unknown or disallowed tool '{name}'. Only read-only tools are exposed.")
+        };
+        tracing::info!(
+            target: "broomie_mcp::audit",
+            tool = %name,
+            profile = options.profile.as_str(),
+            read_only_backend = backend.is_read_only(),
+            status = if is_known { "profile_blocked" } else { "disallowed" },
+            error_kind = "ToolBlocked",
+            is_error = true,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "mcp_tool_invocation"
+        );
+        return Ok(CallToolResult::err_message(msg));
     }
 
     let exec_cancel = cancel.child_token();
@@ -2146,6 +2592,14 @@ async fn dispatch_tool(
             TOOL_LIST_POLICY_ENVELOPES => {
                 Box::pin(handle_list_policy_envelopes(arguments, backend, cancel))
             }
+            TOOL_LIST_STARTUP => Box::pin(handle_list_startup(arguments, backend, cancel)),
+            TOOL_SAMPLE_SOCKETS => Box::pin(handle_sample_sockets(arguments, backend, cancel)),
+            TOOL_SAMPLE_SLEEP_BLOCKERS => {
+                Box::pin(handle_sample_sleep_blockers(arguments, backend, cancel))
+            }
+            TOOL_INSPECT_PROCESS => Box::pin(handle_inspect_process(arguments, backend, cancel)),
+            TOOL_EXPLAIN_ENTITY => Box::pin(handle_explain_entity(arguments, backend, cancel)),
+            TOOL_SCAN_PUP => Box::pin(handle_scan_pup(arguments, backend, cancel, path_jail)),
             other => Box::pin(std::future::ready(Ok(CallToolResult::err_message(
                 format!("Unknown or disallowed tool '{other}'. Only read-only tools are exposed."),
             )))),
@@ -6206,6 +6660,348 @@ async fn handle_list_policy_envelopes(
     .await
 }
 
+#[derive(Debug, Serialize)]
+struct ListStartupOutput {
+    entries: Vec<StartupEntry>,
+    enabled_count: usize,
+    disabled_count: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_list_startup(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_LIST_STARTUP)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_LIST_STARTUP)?;
+    let events = run_command(backend, CoreCommand::ListStartup, cancel).await?;
+    let all_entries = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::StartupListReady(entries) => Some(entries),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("StartupListReady"))?;
+    let enabled_count = all_entries.iter().filter(|e| e.enabled).count();
+    let disabled_count = all_entries.len().saturating_sub(enabled_count);
+    let (entries, total, has_more) = paginate_vec(all_entries, offset, limit);
+    let out = ListStartupOutput {
+        entries,
+        enabled_count,
+        disabled_count,
+        total,
+        has_more,
+        offset,
+        limit,
+    };
+    Ok(CallToolResult::ok_json(&out)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SampleSocketsArgs {
+    #[serde(default)]
+    include_network_context: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SampleSocketsOutput {
+    connections: Vec<SocketConnectionRow>,
+    listening_ports: Vec<ListeningPortEntry>,
+    network_context: Option<NetworkContextSnapshot>,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_sample_sockets(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SampleSocketsArgs = parse_args(arguments, TOOL_SAMPLE_SOCKETS)?;
+    let include_ctx = args.include_network_context.unwrap_or(true);
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SAMPLE_SOCKETS)?;
+
+    let sock_events =
+        run_command(backend, CoreCommand::SampleSocketInspection, cancel.clone()).await?;
+    let snapshot: SocketInspectionSnapshot = sock_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SocketInspectionReady(snap) => Some(*snap),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SocketInspectionReady"))?;
+
+    let network_context = if include_ctx {
+        let ctx_events = run_command(backend, CoreCommand::SampleNetworkContext, cancel).await?;
+        let ctx = ctx_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::NetworkContextReady(ctx) => Some(*ctx),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("NetworkContextReady"))?;
+        Some(ctx)
+    } else {
+        None
+    };
+
+    let (connections, total, has_more) = paginate_vec(snapshot.connections, offset, limit);
+    let out = SampleSocketsOutput {
+        connections,
+        listening_ports: snapshot.listening_ports,
+        network_context,
+        total,
+        has_more,
+        offset,
+        limit,
+    };
+    Ok(CallToolResult::ok_json(&out)?)
+}
+
+#[derive(Debug, Serialize)]
+struct SampleSleepBlockersOutput {
+    blockers: Vec<SleepBlockerEntry>,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_sample_sleep_blockers(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_SAMPLE_SLEEP_BLOCKERS)?;
+    let (limit, offset) =
+        parse_pagination_args(args.limit, args.offset, TOOL_SAMPLE_SLEEP_BLOCKERS)?;
+    let events = run_command(backend, CoreCommand::SampleSleepBlockers, cancel).await?;
+    let all_blockers = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SleepBlockersReady(blockers) => Some(blockers),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SleepBlockersReady"))?;
+    let (blockers, total, has_more) = paginate_vec(all_blockers, offset, limit);
+    let out = SampleSleepBlockersOutput {
+        blockers,
+        total,
+        has_more,
+        offset,
+        limit,
+    };
+    Ok(CallToolResult::ok_json(&out)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectProcessArgs {
+    pid: i64,
+}
+
+async fn handle_inspect_process(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: InspectProcessArgs = parse_args(arguments, TOOL_INSPECT_PROCESS)?;
+    if args.pid < 1 || args.pid > i64::from(u32::MAX) {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_INSPECT_PROCESS}: 'pid' must be between 1 and {} (got {})",
+            u32::MAX,
+            args.pid
+        )));
+    }
+    let pid = args.pid as u32;
+    let events = run_command(backend, CoreCommand::InspectProcessDetail { pid }, cancel).await?;
+    let detail: ProcessDetailSnapshot = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ProcessDetailReady(detail) => Some(*detail),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("ProcessDetailReady"))?;
+    Ok(CallToolResult::ok_json(&detail)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExplainEntityArgs {
+    kind: String,
+    identifier: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+async fn handle_explain_entity(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ExplainEntityArgs = parse_args(arguments, TOOL_EXPLAIN_ENTITY)?;
+    let kind = match args.kind.trim().to_ascii_lowercase().as_str() {
+        "process" => ExplainerKind::Process,
+        "persistence" => ExplainerKind::Persistence,
+        "cleaner" => ExplainerKind::Cleaner,
+        other => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_EXPLAIN_ENTITY}: 'kind' must be 'process', 'persistence', or 'cleaner' (got '{other}')"
+            )));
+        }
+    };
+    let identifier = args.identifier.trim().to_string();
+    if identifier.is_empty() || identifier.len() > 512 {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_EXPLAIN_ENTITY}: 'identifier' must be 1..=512 characters"
+        )));
+    }
+    let detail = match args.detail {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.len() > 1024 {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_EXPLAIN_ENTITY}: 'detail' must be <= 1024 characters"
+                )));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::ExplainEntity {
+            kind,
+            identifier,
+            detail,
+            use_ai_fallback: false,
+        },
+        cancel,
+    )
+    .await?;
+    let explanation: PlainEnglishExplanation = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::EntityExplained(expl) => Some(*expl),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("EntityExplained"))?;
+    if explanation.used_network {
+        return Err(McpError::Core(BroomieError::Other(
+            "MCP offline explainer violated zero-network invariant".to_string(),
+        )));
+    }
+    Ok(CallToolResult::ok_json(&explanation)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanPupArgs {
+    #[serde(default)]
+    custom_roots: Option<Vec<String>>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanPupOutput {
+    scanned_hotspots: Vec<PathBuf>,
+    scanned_files: u64,
+    scanned_extensions: usize,
+    rules_loaded: usize,
+    cancelled: bool,
+    findings: Vec<PupFinding>,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_scan_pup(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+) -> Result<CallToolResult, McpError> {
+    let args: ScanPupArgs = parse_args(arguments, TOOL_SCAN_PUP)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_PUP)?;
+    let home = backend.paths().home;
+    let custom_roots = match args.custom_roots {
+        Some(raw_roots) => {
+            if raw_roots.len() > MAX_ROOT_LIST_ITEMS {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_SCAN_PUP}: 'custom_roots' exceeds maximum of {MAX_ROOT_LIST_ITEMS} items"
+                )));
+            }
+            let mut validated = Vec::with_capacity(raw_roots.len());
+            for raw in raw_roots {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(McpError::InvalidParams(format!(
+                        "Invalid arguments for {TOOL_SCAN_PUP}: 'custom_roots' must not contain empty strings"
+                    )));
+                }
+                validated.push(validate_read_only_path_with_config(
+                    Path::new(trimmed),
+                    true,
+                    &home,
+                    "custom_roots[]",
+                    TOOL_SCAN_PUP,
+                    path_jail,
+                )?);
+            }
+            validated
+        }
+        None => Vec::new(),
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::ScanPupThreats { custom_roots },
+        cancel,
+    )
+    .await?;
+    let report: PupScanReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PupScanReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("PupScanReady"))?;
+    let (findings, total, has_more) = paginate_vec(report.findings, offset, limit);
+    let out = ScanPupOutput {
+        scanned_hotspots: report.scanned_hotspots,
+        scanned_files: report.scanned_files,
+        scanned_extensions: report.scanned_extensions,
+        rules_loaded: report.rules_loaded,
+        cancelled: report.cancelled,
+        findings,
+        total,
+        has_more,
+        offset,
+        limit,
+    };
+    Ok(CallToolResult::ok_json(&out)?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -6290,5 +7086,56 @@ mod tests {
 
         let alerts = compute_health_alerts(&unhealthy);
         assert_eq!(alerts.len(), 6);
+    }
+
+    #[test]
+    fn mcp_profiles_are_non_overlapping_and_normalize_legacy_aliases() {
+        use std::collections::BTreeSet;
+
+        let all_full: BTreeSet<&str> = cached_tools().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(all_full.len(), 66);
+
+        let profiles = [
+            (McpProfile::Core, 12usize),
+            (McpProfile::Dev, 15usize),
+            (McpProfile::Security, 14usize),
+            (McpProfile::Recovery, 12usize),
+        ];
+
+        let mut seen = BTreeSet::new();
+        for (profile, expected_len) in profiles {
+            let tools = list_tools_for_profile(profile);
+            assert_eq!(
+                tools.len(),
+                expected_len,
+                "unexpected tool count for profile {:?}",
+                profile
+            );
+            for tool in tools {
+                assert!(
+                    all_full.contains(tool.name.as_str()),
+                    "profile {:?} references unknown tool {}",
+                    profile,
+                    tool.name
+                );
+                assert!(
+                    seen.insert(tool.name.clone()),
+                    "tool {} appeared in multiple curated profiles",
+                    tool.name
+                );
+            }
+        }
+
+        // Legacy unprefixed names and canonical `broomie_*` aliases must resolve identically.
+        assert!(McpProfile::Core.allows_tool(TOOL_FIND_LARGE_FILES));
+        assert!(McpProfile::Core.allows_tool(TOOL_ALIAS_FIND_LARGE_FILES));
+        assert!(McpProfile::Core.allows_tool(TOOL_SCAN_OPTIMIZATIONS));
+        assert!(McpProfile::Core.allows_tool(TOOL_ALIAS_SCAN_OPTIMIZATIONS));
+        assert!(McpProfile::Recovery.allows_tool(TOOL_SCAN_BROKEN_FILES));
+        assert!(McpProfile::Recovery.allows_tool(TOOL_ALIAS_SCAN_BROKEN_FILES));
+        assert!(McpProfile::Full.allows_tool(TOOL_SCAN_MEDIA_DUPLICATES));
+        assert!(McpProfile::Full.allows_tool(TOOL_ALIAS_SCAN_MEDIA_DUPLICATES));
+        assert!(!McpProfile::Dev.allows_tool(TOOL_FIND_LARGE_FILES));
+        assert!(!McpProfile::Dev.allows_tool(TOOL_ALIAS_FIND_LARGE_FILES));
     }
 }

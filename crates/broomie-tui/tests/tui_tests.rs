@@ -11849,6 +11849,7 @@ async fn space_lens_volume_switcher_age_mime_hooks_btrfs_ncdu2_and_recovery_virt
                 detect_registry: Vec::new(),
             }],
             skipped_regkeys_count: 0,
+            trimmed_not_installed_count: 0,
             warnings: Vec::new(),
             rejected_entries: Vec::new(),
         },

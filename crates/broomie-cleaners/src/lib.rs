@@ -140,8 +140,9 @@ pub use traits::{
     ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter,
 };
 pub use winapp2::{
-    Winapp2ImportReport, index_winapp2_rules, transpile_winapp2_ini,
-    validate_winapp2_target_pattern, verify_and_install_winapp2_pack,
+    Winapp2ImportOptions, Winapp2ImportReport, index_winapp2_rules, transpile_winapp2_ini,
+    transpile_winapp2_ini_with_options, validate_winapp2_target_pattern,
+    verify_and_install_winapp2_pack, verify_and_install_winapp2_pack_with_options,
 };
 pub use wipe_free::{
     DEFAULT_WIPE_RESERVE_FREE_BYTES, WipeFreeSpaceOptions, WipeFreeSpaceReport,

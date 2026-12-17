@@ -4,8 +4,9 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use broomie_core::{
-    BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, DiagnosticLogStore,
-    Language, RealCoreBackend, ScanProfile, global_diagnostics, write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, DaemonEvent, DaemonTopic, DiagnosticLevel,
+    DiagnosticLogStore, Language, RealCoreBackend, ScanProfile, global_diagnostics,
+    write_clean_report_ledger,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
@@ -13,6 +14,7 @@ use rune::{
     TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WakeKey,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::dispatch::dispatch_live;
 use super::tasks::{
@@ -91,11 +93,13 @@ pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instan
         let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
         tx.wake_after_key(WAKE_LIVE_POLL, remaining);
         tx.cancel_wake(WAKE_TRAY_POLL);
-    } else if let Some((interval, _)) = overlay_poll_plan(&s.gui) {
+    } else if let Some((interval, _)) =
+        overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active)
+    {
         let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
         tx.wake_after_key(WAKE_LIVE_POLL, remaining);
         tx.cancel_wake(WAKE_TRAY_POLL);
-    } else if !s.window_visible && s.tray.is_some() {
+    } else if !s.window_visible && s.tray.is_some() && !s.tray_overlays.daemon_pubsub_active {
         let remaining = remaining_poll_delay(s.last_tray_poll, TRAY_POLL_INTERVAL, now);
         tx.wake_after_key(WAKE_TRAY_POLL, remaining);
         tx.cancel_wake(WAKE_LIVE_POLL);
@@ -160,7 +164,20 @@ pub(crate) fn should_fetch_tray_analytics(gui: &GuiState, now: Instant) -> bool 
             .is_none_or(|prev| now.saturating_duration_since(prev) >= TRAY_ANALYTICS_INTERVAL)
 }
 
+#[cfg(test)]
 pub(crate) fn overlay_poll_plan(gui: &GuiState) -> Option<(Duration, CoreCommand)> {
+    overlay_poll_plan_with_pubsub(gui, false)
+}
+
+/// Returns the background overlay polling plan, suppressing redundant polling when the
+/// daemon Pub/Sub stream is actively pushing telemetry (`daemon_pubsub_active == true`).
+pub(crate) fn overlay_poll_plan_with_pubsub(
+    gui: &GuiState,
+    daemon_pubsub_active: bool,
+) -> Option<(Duration, CoreCommand)> {
+    if daemon_pubsub_active {
+        return None;
+    }
     if gui.tray_popover_open {
         Some((LIVE_POLL_INTERVAL, CoreCommand::SampleResources))
     } else if gui.config.tray_floating_widget_enabled && gui.monitor_live {
@@ -379,11 +396,69 @@ impl GuiHost for RuneAppState {
 
 impl RuneAppState {
     pub(super) fn cleanup_for_quit(&mut self) {
+        self.stop_daemon_pubsub_subscription();
         self.gui.clear_session_elevation_password();
         self.gui.widgets.clear_password();
         self.tray_overlays.close_all(&mut self.gui);
         self.tray = None;
         self.last_tray_fingerprint = None;
+    }
+
+    pub(super) fn stop_daemon_pubsub_subscription(&mut self) {
+        if let Some(cancel) = self.tray_overlays.daemon_pubsub_cancel.take() {
+            cancel.cancel();
+        }
+        self.tray_overlays.daemon_pubsub_active = false;
+    }
+
+    /// Subscribes the Ambient Tray Popover & Floating Mini-Widget to the Daemon Pub/Sub push
+    /// stream when running in Daemon mode, falling back seamlessly to standalone polling if the
+    /// backend is standalone or the stream closes.
+    pub(super) fn start_daemon_pubsub_subscription(&mut self) {
+        self.stop_daemon_pubsub_subscription();
+        let Some(ctrl) = self.backend.daemon_control() else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        self.tray_overlays.daemon_pubsub_cancel = Some(cancel.clone());
+        let app_handle = self.app_handle.clone();
+        self.rt_handle.spawn(async move {
+            let mut rx = match ctrl.subscribe_events(DaemonTopic::ALL.to_vec()).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        "daemon Pub/Sub subscribe unavailable; keeping standalone tray polling"
+                    );
+                    return;
+                }
+            };
+            app_handle.update(|s: &mut RuneAppState, tx: &mut Tx| {
+                s.tray_overlays.daemon_pubsub_active = true;
+                sync_live_or_tray_wakes(s, tx, Instant::now());
+            });
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    recv = rx.recv() => recv,
+                };
+                match next {
+                    Ok(push) => {
+                        let ev = push.event;
+                        app_handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                            apply_daemon_push_to_app(s, tx, ev);
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            app_handle.update(|s: &mut RuneAppState, tx: &mut Tx| {
+                s.tray_overlays.daemon_pubsub_active = false;
+                sync_live_or_tray_wakes(s, tx, Instant::now());
+            });
+        });
     }
 
     pub(super) fn restore_window_on_reopen(
@@ -551,11 +626,13 @@ impl RuneAppState {
             toast_msg,
             toast_level,
         ) {
+            self.stop_daemon_pubsub_subscription();
             if keep_busy_for_force_update {
                 self.gui.busy = true;
             }
             self.sync_tray_menu();
             schedule_toast_prune(&self.gui, tx);
+            sync_live_or_tray_wakes(self, tx, Instant::now());
         }
     }
 
@@ -1340,7 +1417,9 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             }
             s.sync_task_state();
         }
-    } else if let Some((poll_interval, poll_cmd)) = overlay_poll_plan(&s.gui) {
+    } else if let Some((poll_interval, poll_cmd)) =
+        overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active)
+    {
         if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
             let _ = s.tasks.try_spawn_commands(
@@ -1353,6 +1432,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         }
     } else if !s.window_visible
         && s.tray.is_some()
+        && !s.tray_overlays.daemon_pubsub_active
         && now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL
     {
         s.last_tray_poll = now;
@@ -1455,6 +1535,23 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     }
 
     changed
+}
+
+fn apply_daemon_push_to_app(s: &mut RuneAppState, tx: &mut Tx, event: DaemonEvent) {
+    let is_toast_event = matches!(
+        event,
+        DaemonEvent::TriggerAlert { .. } | DaemonEvent::SmartHealthTransition { .. }
+    );
+    if !s.gui.apply_daemon_push_event(event) {
+        return;
+    }
+    if is_toast_event {
+        schedule_toast_prune(&s.gui, tx);
+    }
+    if s.tray_overlays.should_sync_in_poll(&s.gui) {
+        s.tray_overlays.sync_from_gui(&s.gui);
+    }
+    s.sync_tray_menu();
 }
 
 pub(super) fn handle_pick_folder(s: &mut RuneAppState, tx: &mut Tx, target: FolderPickTarget) {
@@ -2098,5 +2195,34 @@ mod tests {
             &store,
             tasks.last_diag_id(),
         ));
+    }
+
+    #[test]
+    fn daemon_pubsub_suppresses_redundant_overlay_polling_and_falls_back_in_standalone() {
+        use super::{DaemonEvent, overlay_poll_plan_with_pubsub};
+        use broomie_core::{BroomieConfig, platform::PlatformProfile};
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.tray_popover_open = true;
+        gui.config.tray_floating_widget_enabled = true;
+        gui.monitor_live = true;
+
+        // Standalone mode (daemon_pubsub_active == false) polls as expected.
+        assert!(overlay_poll_plan_with_pubsub(&gui, false).is_some());
+        // Daemon Pub/Sub mode (daemon_pubsub_active == true) suppresses redundant background polling.
+        assert!(overlay_poll_plan_with_pubsub(&gui, true).is_none());
+
+        // Pushing a ResourceTick hydrates resources & sparkline history directly.
+        assert!(gui.apply_daemon_push_event(DaemonEvent::ResourceTick {
+            cpu_percent: 33.5,
+            mem_used_bytes: 4_000_000_000,
+            mem_total_bytes: 16_000_000_000,
+            net_rx_bps: 2048.0,
+            net_tx_bps: 512.0,
+        }));
+        let res = gui.resources.as_ref().expect("pushed resources");
+        assert!((res.cpu_total_percent - 33.5).abs() < 0.01);
+        assert_eq!(gui.cpu_history.back().copied(), Some(33.5));
+        assert_eq!(gui.net_rx_history.back().copied(), Some(2048.0));
     }
 }

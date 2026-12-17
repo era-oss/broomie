@@ -18,6 +18,7 @@ pub mod junk_radar;
 pub mod logs;
 pub mod monitor;
 pub mod optimize;
+pub(crate) mod policy_rules;
 pub mod recovery;
 pub mod settings;
 pub(crate) mod settings_llm;

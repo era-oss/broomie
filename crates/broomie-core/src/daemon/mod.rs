@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod protocol;
+pub mod pubsub;
 pub mod server;
 pub mod transport;
 
@@ -18,9 +19,15 @@ pub use client::{
     resolve_daemon_spawn_exe_with, shutdown_gui_managed_daemon_on_quit,
 };
 pub use protocol::{
-    BackgroundJobInfo, BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
-    DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES, SafeNdjsonEnvelope, ServerFrame,
-    daemon_protocol_schema, extract_safe_ndjson_envelope,
+    AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BackgroundJobInfo, BackgroundJobState,
+    BurnThreshold, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonEvent, DaemonPushEvent,
+    DaemonStatusInfo, DaemonTopic, DaemonTopicSet, MAX_DAEMON_FRAME_BYTES,
+    MAX_PENDING_UPDATE_SAMPLE_NAMES, SafeNdjsonEnvelope, ServerFrame, daemon_protocol_schema,
+    extract_safe_ndjson_envelope,
+};
+pub use pubsub::{
+    DAEMON_EVENT_BUS_CAPACITY, DaemonEventBus, DaemonEventEnvelope, is_safe_update,
+    pending_safe_updates_event, resource_tick_event, smart_grade_label,
 };
 pub use server::{DaemonServer, DaemonServerConfig};
 pub use transport::{

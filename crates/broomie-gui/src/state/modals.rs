@@ -1046,6 +1046,7 @@ pub enum CommandPaletteV13DeepLink {
     NetworkTimeMachine,
     TriggerRules,
     QuarantineVault,
+    HomelabFleet,
 }
 
 /// Command executed from the `⌘K` / `Ctrl+P` Command Palette.
@@ -1055,6 +1056,7 @@ pub enum CommandPaletteAction {
     NavigateSubView(CommandPaletteDeepLink),
     NavigateV12SubView(CommandPaletteV12DeepLink),
     NavigateV13SubView(CommandPaletteV13DeepLink),
+    RunGuidedRecipe(super::GuiGuidedRecipe),
     ToggleUiMode,
     SwitchTheme(broomie_core::ThemeKind),
     CycleTheme,

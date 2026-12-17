@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::audit::AUDIT_CHAIN_GENESIS_HASH;
 use crate::error::StorageError;
 use crate::schema::{
-    BASELINE_INDEXES, BASELINE_SCHEMA_V13, BASELINE_TABLES, BASELINE_TRIGGERS,
+    BASELINE_INDEXES, BASELINE_SCHEMA_V14, BASELINE_TABLES, BASELINE_TRIGGERS,
     BASELINE_VIRTUAL_TABLES, LATEST_SCHEMA_VERSION, LEGACY_DEPRECATED_INDEXES,
 };
 
@@ -33,10 +33,11 @@ pub(crate) fn read_max_migration_version(conn: &Connection) -> Result<Option<i64
 
 /// Detects whether a database on disk was written by a schema version newer than supported.
 ///
-/// With monotonic versioning (`LATEST_SCHEMA_VERSION = 13`), pre-squash releases (`v0.1.0`..`v0.8.0`,
+/// With monotonic versioning (`LATEST_SCHEMA_VERSION = 14`), pre-squash releases (`v0.1.0`..`v0.8.0`,
 /// `1..=7`), `v0.9.0` (`1`), mixed `v0.9.0`/`v0.8.0` databases, `v0.9.x` (`8`), `v0.11.0` (`9`),
-/// `v0.12.0` (`10`), `v1.0.0` (`11`), and `v1.1.0` (`12`) all upgrade cleanly, while any genuinely
-/// newer schema (`> LATEST_SCHEMA_VERSION`, i.e., `>= 14`) fails closed without mutating the DB.
+/// `v0.12.0` (`10`), `v1.0.0` (`11`), `v1.1.0` (`12`), and `v1.2.0`..`v1.7.x` (`13`) all upgrade cleanly,
+/// while any genuinely newer schema (`> LATEST_SCHEMA_VERSION`, i.e., `>= 15`) fails closed
+/// without mutating the DB.
 pub(crate) fn detect_newer_schema_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
     let user_ver = read_user_version(conn)?;
     let mig_max = read_max_migration_version(conn)?;
@@ -191,7 +192,7 @@ fn reconcile_missing_columns(conn: &Connection) -> Result<(), StorageError> {
     for table in BASELINE_TABLES {
         let existing = table_columns(conn, table.name)?;
         if existing.is_empty() {
-            // Table does not exist yet; BASELINE_SCHEMA_V13 creates it with all columns.
+            // Table does not exist yet; BASELINE_SCHEMA_V14 creates it with all columns.
             continue;
         }
         for col in table.columns {
@@ -308,7 +309,7 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError
             tx.execute(&format!("DROP INDEX IF EXISTS {idx}"), [])?;
         }
     }
-    tx.execute_batch(BASELINE_SCHEMA_V13)?;
+    tx.execute_batch(BASELINE_SCHEMA_V14)?;
     tx.execute(
         "INSERT OR IGNORE INTO audit_chain_state (
             id, anchor_after_id, anchor_hash, pruned_hashed_rows, head_id, head_hash

@@ -1,6 +1,54 @@
+use broomie_core::Language;
 use broomie_core::monitor::{AgentNode, AgentRole, AgentState};
+use broomie_i18n::tr;
 
 use super::{GuiState, format_agent_role};
+
+/// Selectable MCP toolset profile for the 1-Click MCP Client Setup Card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpSetupProfileChoice {
+    Core,
+    Dev,
+    Security,
+    Recovery,
+    #[default]
+    Full,
+}
+
+impl McpSetupProfileChoice {
+    /// Canonical lowercase profile slug (`core|dev|security|recovery|full`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Dev => "dev",
+            Self::Security => "security",
+            Self::Recovery => "recovery",
+            Self::Full => "full",
+        }
+    }
+
+    /// All 5 profile choices in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Core,
+        Self::Dev,
+        Self::Security,
+        Self::Recovery,
+        Self::Full,
+    ];
+
+    /// Localized pill label for this profile.
+    #[must_use]
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Core => tr(lang, "mcp_setup.profile_core"),
+            Self::Dev => tr(lang, "mcp_setup.profile_dev"),
+            Self::Security => tr(lang, "mcp_setup.profile_security"),
+            Self::Recovery => tr(lang, "mcp_setup.profile_recovery"),
+            Self::Full => tr(lang, "mcp_setup.profile_full"),
+        }
+    }
+}
 
 /// Sub-tabs within the Coding Agents workspace (AI Command Center 2.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,10 +82,8 @@ impl AgentsSubView {
 
     #[must_use]
     pub const fn is_power_only(self) -> bool {
-        matches!(
-            self,
-            Self::McpSecurity | Self::FlightRecorder | Self::Proposals
-        )
+        // McpSecurity & Proposals are flagship surfaces promoted into Standard mode (v1.7 IA).
+        matches!(self, Self::FlightRecorder)
     }
 
     #[must_use]

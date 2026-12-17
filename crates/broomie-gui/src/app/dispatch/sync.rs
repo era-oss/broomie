@@ -4,8 +4,9 @@ use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 use crate::app::tasks::{TaskSlot, on_slot_cancelled};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
-    CleanerCategoryFilter, CleanerSubView, DiskSubView, GuiAction, GuiConfirmAction, GuiListKind,
-    GuiOptimizeAction, GuiSection, GuiState, GuiToastLevel, HardwareSubTab, MonitorChartKind,
+    AutomationSubTab, CleanerCategoryFilter, CleanerSubView, DiskSubView, GuiAction,
+    GuiConfirmAction, GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiOptimizeAction, GuiSection,
+    GuiState, GuiSubViewTarget, GuiToastLevel, HardwareSubTab, MonitorChartKind,
     MonitorInspectorSection, MonitorPreset, MonitorSubView, NetworkSubTab, OptimizeSubView,
     ProcessQuickFilter, ProcessSort, ProcessViewMode, RecoveryInspectorTarget, RecoverySubTab,
     SortDirection, build_run_hygiene_confirm_modal,
@@ -13,35 +14,247 @@ use crate::state::{
 
 use super::*;
 
+pub(in crate::app) fn apply_navigation_with_context(
+    gui: &mut GuiState,
+    section: GuiSection,
+    context: Option<&GuiNavContext>,
+) {
+    let lang = gui.active_lang();
+    if let Some(ctx) = context {
+        if let Some(subview) = ctx.subview {
+            match subview {
+                GuiSubViewTarget::Cleaner(sv) => {
+                    gui.cleaner_subview = sv;
+                }
+                GuiSubViewTarget::DevCaches(sv) => {
+                    if sv.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, sv.i18n_key()));
+                    }
+                    gui.dev_caches_subview = sv;
+                }
+                GuiSubViewTarget::Disk(sv) => {
+                    gui.disk_subview = sv;
+                }
+                GuiSubViewTarget::Apps(sv) => {
+                    if sv.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, sv.i18n_key()));
+                    }
+                    gui.apps_subview = sv;
+                }
+                GuiSubViewTarget::Optimize(sv) => {
+                    gui.optimize_subview = sv;
+                }
+                GuiSubViewTarget::Recovery(tab) => {
+                    if tab.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, tab.i18n_key()));
+                    }
+                    gui.recovery.sub_tab = tab;
+                }
+                GuiSubViewTarget::Monitor(sv) => {
+                    if sv.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, sv.i18n_key()));
+                    }
+                    gui.monitor_subview = sv;
+                }
+                GuiSubViewTarget::MonitorHardware(tab) => {
+                    gui.monitor_subview = MonitorSubView::Hardware;
+                    gui.hardware_subtab = tab;
+                }
+                GuiSubViewTarget::MonitorNetwork(tab) => {
+                    if tab.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, tab.i18n_key()));
+                    }
+                    gui.monitor_subview = MonitorSubView::Network;
+                    gui.network_subtab = tab;
+                }
+                GuiSubViewTarget::MonitorAutomation(tab) => {
+                    auto_promote_to_power_for_target(
+                        gui,
+                        tr(lang, MonitorSubView::Automation.i18n_key()),
+                    );
+                    gui.monitor_subview = MonitorSubView::Automation;
+                    gui.automation_subtab = tab;
+                }
+                GuiSubViewTarget::Agents(sv) => {
+                    if sv.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, sv.i18n_key()));
+                    }
+                    gui.agents_subview = sv;
+                }
+                GuiSubViewTarget::Radar(sv) => {
+                    if sv.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, sv.i18n_key()));
+                    }
+                    gui.radar_subview = sv;
+                }
+                GuiSubViewTarget::Settings(tab) => {
+                    if tab.is_power_only() {
+                        auto_promote_to_power_for_target(gui, tr(lang, tab.i18n_key()));
+                    }
+                    gui.settings_tab = tab;
+                }
+            }
+        }
+        if ctx.open_evacuation && section == GuiSection::Recovery {
+            auto_promote_to_power_for_target(gui, tr(lang, RecoverySubTab::Imaging.i18n_key()));
+            gui.recovery.sub_tab = RecoverySubTab::Imaging;
+            gui.recovery.evacuation_wizard_open = true;
+        }
+    }
+
+    record_breadcrumb(BreadcrumbKind::Nav, format!("{section:?}"));
+    gui.ephemeral.clear_treemap();
+    gui.section = section;
+    gui.keyboard_list_cursor = None;
+    gui.active_filter_menu = None;
+    gui.dev_settings_popover_open = false;
+    gui.close_log_detail_modal();
+    if section == GuiSection::Logs {
+        gui.mark_logs_read();
+    }
+    if section == GuiSection::Update {
+        gui.update_available_modal = None;
+        gui.update_modal_pending = false;
+    }
+    if matches!(section, GuiSection::Optimize | GuiSection::DevCaches) {
+        gui.refresh_dev_sweep_steps();
+    }
+    if !section.supports_inspector() {
+        gui.widgets.inspector_pane.set_open(false);
+    }
+
+    if let Some(ctx) = context {
+        if let Some(path) = &ctx.path {
+            match section {
+                GuiSection::Disk => {
+                    gui.disk_subview = DiskSubView::SpaceLens;
+                    gui.disk_root = path.clone();
+                    gui.disk_breadcrumb.clear();
+                    gui.disk_drill_scanning_path = None;
+                    gui.disk_drill_scanned_paths.clear();
+                    gui.disk_rescan_needed = true;
+                    gui.mark_section_dirty(GuiSection::Disk);
+                    gui.treemap_hovered_path = None;
+                    gui.treemap_cache.invalidate();
+                }
+                GuiSection::Cleaner | GuiSection::DevCaches if ctx.filter.is_none() => {
+                    let derived = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| path.display().to_string());
+                    gui.search_query = derived.clone();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        gui.widgets.search_edit = rune::TextEdit::new(&derived);
+                    }
+                    gui.list_pages.clear();
+                    gui.rebuild_cleaner_cache();
+                }
+                _ => {}
+            }
+        }
+        if let Some(filter) = &ctx.filter {
+            gui.search_query = filter.clone();
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.widgets.search_edit = rune::TextEdit::new(filter);
+            }
+            gui.list_pages.clear();
+            gui.rebuild_filtered_agent_cache();
+            gui.rebuild_cleaner_cache();
+            gui.rebuild_apps_cache();
+            gui.rebuild_large_files_cache();
+            gui.rebuild_process_cache();
+            gui.rebuild_audit_cache();
+            let q_clone = gui.search_query.clone();
+            gui.recovery.rebuild_trash_cache(&q_clone);
+        }
+        if let Some(pid) = ctx.pid {
+            match section {
+                GuiSection::Agents => {
+                    gui.agents_subview = AgentsSubView::LiveTree;
+                    gui.selected_agent_pid = Some(pid);
+                    if section.supports_inspector() {
+                        gui.widgets.inspector_pane.set_open(true);
+                    }
+                }
+                GuiSection::Monitor => {
+                    gui.monitor_subview = MonitorSubView::Processes;
+                    gui.selected_process_pid = Some(pid);
+                    if section.supports_inspector() {
+                        gui.widgets.inspector_pane.set_open(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    gui.status_message = tr_fmt(
+        lang,
+        "gui_m.dispatch.loading_section",
+        &[("section", section.localized_label(lang))],
+    );
+}
+
+pub(in crate::app) fn apply_guided_recipe_sync(
+    gui: &mut GuiState,
+    recipe: GuiGuidedRecipe,
+) -> GuiSection {
+    let lang = gui.active_lang();
+    let (section, ctx) = match recipe {
+        GuiGuidedRecipe::ReclaimDevDockerAiSpace => (
+            GuiSection::DevCaches,
+            GuiNavContext::default()
+                .with_subview(GuiSubViewTarget::DevCaches(DevCachesSubView::DevCaches)),
+        ),
+        GuiGuidedRecipe::HardenCodingAgentsMcp => (
+            GuiSection::Agents,
+            GuiNavContext::default()
+                .with_subview(GuiSubViewTarget::Agents(AgentsSubView::McpSecurity)),
+        ),
+        GuiGuidedRecipe::DiagnoseRapidDiskGrowth => (
+            GuiSection::JunkRadar,
+            GuiNavContext::default()
+                .with_subview(GuiSubViewTarget::Radar(RadarSubView::WritersGrowth)),
+        ),
+        GuiGuidedRecipe::PreFailureDriveEvacuation => (
+            GuiSection::Recovery,
+            GuiNavContext::default()
+                .with_subview(GuiSubViewTarget::Recovery(RecoverySubTab::Imaging))
+                .with_evacuation(),
+        ),
+        GuiGuidedRecipe::AuditHomelabFleet => (
+            GuiSection::Monitor,
+            GuiNavContext::default().with_subview(GuiSubViewTarget::MonitorAutomation(
+                AutomationSubTab::FleetRemote,
+            )),
+        ),
+    };
+    apply_navigation_with_context(gui, section, Some(&ctx));
+    let title = tr(lang, recipe.title_i18n_key()).to_string();
+    let desc = tr(lang, recipe.desc_i18n_key()).to_string();
+    gui.status_message = title.clone();
+    gui.push_toast(
+        GuiToastLevel::Info,
+        tr(lang, "gui.recipe.section_title"),
+        title,
+        Some(desc),
+    );
+    section
+}
+
 pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
         GuiAction::Navigate(section) => {
-            record_breadcrumb(BreadcrumbKind::Nav, format!("{section:?}"));
-            gui.ephemeral.clear_treemap();
-            gui.section = *section;
-            gui.keyboard_list_cursor = None;
-            gui.active_filter_menu = None;
-            gui.dev_settings_popover_open = false;
-            gui.close_log_detail_modal();
-            if *section == GuiSection::Logs {
-                gui.mark_logs_read();
-            }
-            if *section == GuiSection::Update {
-                gui.update_available_modal = None;
-                gui.update_modal_pending = false;
-            }
-            if matches!(section, GuiSection::Optimize | GuiSection::DevCaches) {
-                gui.refresh_dev_sweep_steps();
-            }
-            if !section.supports_inspector() {
-                gui.widgets.inspector_pane.set_open(false);
-            }
-            let lang = gui.active_lang();
-            gui.status_message = tr_fmt(
-                lang,
-                "gui_m.dispatch.loading_section",
-                &[("section", section.localized_label(lang))],
-            );
+            apply_navigation_with_context(gui, *section, None);
+        }
+        GuiAction::NavigateContext { section, context } => {
+            apply_navigation_with_context(gui, *section, Some(context));
+        }
+        GuiAction::RunGuidedRecipe(recipe) => {
+            let _ = apply_guided_recipe_sync(gui, *recipe);
         }
         GuiAction::OpenSettingsTab(tab) => {
             gui.ephemeral.clear_treemap();
@@ -1922,10 +2135,18 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::SetOnboardingDeletionMode(mode) => {
             gui.deletion_mode = *mode;
         }
+        GuiAction::SetOnboardingPersona(persona) => {
+            gui.config.onboarding_persona = Some(*persona);
+            gui.settings_draft.onboarding_persona = Some(*persona);
+            let target_mode = crate::state::GuiUiMode::from(persona.ui_mode());
+            let _ = apply_ui_mode_change(gui, target_mode);
+        }
         GuiAction::CompleteOnboarding | GuiAction::SkipOnboarding => {
             gui.onboarding_open = false;
             gui.config.onboarding_completed = true;
+            gui.config.gui_onboarding_completed = true;
             gui.settings_draft.onboarding_completed = true;
+            gui.settings_draft.gui_onboarding_completed = true;
         }
         GuiAction::SetDragDropHover(over) => {
             gui.drag_drop_hover = *over;

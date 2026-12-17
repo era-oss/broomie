@@ -59,6 +59,8 @@ Never mutate the filesystem inside `scan()`. All deletions are executed through 
   - **Never** converts `RegKey#` entries into registry cleaners.
   - Rejects broad or unanchored user-folder globs (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`, `%UserProfile%\Desktop\*`), UNC network paths (`\\server\share\*`), and `CurDir` targets.
   - Requires application/cache subfolder specificity before emitting rules into `paths.data_dir`.
+  - Supports `winapp2ool`-style installed-app auto-trimming (`Winapp2ImportOptions { trim_installed: true }`) to retain only sections whose `DetectFile#` or `FileKey#` paths exist on the host while preserving the zero-`RegKey#` invariant.
+- **Homebrew Cask `zap` Blueprint Pack (`homebrew_zap.rs` / `DatasetPackKind::HomebrewCaskZap`)**: Compiles Homebrew Cask JSON `zap` `trash:` / `rmdir:` stanzas through `SafetyGuard` (rejecting `$HOME`, `~`, broad globs, and personal/credential paths) into an opt-in downloadable `[[app]]` pack under `paths.data_dir`.
 
 ## Related Guides
 

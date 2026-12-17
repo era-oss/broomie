@@ -270,7 +270,7 @@ fn m3_track_ab_dashboard_audit_recovery_ai_vram_and_agents_quota_surfaces() {
     assert!(rt.find("audit-verify-chain-btn").is_some());
     assert!(rt.find("pre-mutation-rollback-btn-snap-77").is_some());
 
-    // Recovery -> Snapshots surfaces Backup Readiness, Audit Chain & SnapshotRef rollback.
+    // Recovery -> Snapshots surfaces Backup Readiness, SnapshotRef rollback & compact jump chip to canonical Audit Chain.
     rt.update(|s, tx| {
         GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Recovery));
         GuiHost::dispatch_action(
@@ -281,7 +281,7 @@ fn m3_track_ab_dashboard_audit_recovery_ai_vram_and_agents_quota_surfaces() {
     });
     rt.frame(0.0);
     assert!(rt.find("backup-readiness-card").is_some());
-    assert!(rt.find("audit-chain-status-bar").is_some());
+    assert!(rt.find("recovery-audit-chain-jump-btn").is_some());
     assert!(rt.find("pre-mutation-rollback-btn-snap-77").is_some());
 
     // DevCaches -> AiModels renders VRAM fit rows + redundant quant banner + CoW Reflink Dedupe CTA.

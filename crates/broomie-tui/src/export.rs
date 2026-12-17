@@ -32,6 +32,8 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct TuiPreferences {
     /// Suppresses animated spinner frames and high-frequency UI ticks when enabled.
     pub reduced_motion: bool,
+    /// Records whether the first-run welcome hint banner has been dismissed.
+    pub first_run_hint_dismissed: bool,
 }
 
 /// Parses a boolean override from `BROOMIE_REDUCED_MOTION` or `PREFERS_REDUCED_MOTION`.
@@ -87,6 +89,10 @@ pub fn load_tui_prefs(config_dir: &Path) -> TuiPreferences {
             .get("reduced_motion")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        first_run_hint_dismissed: val
+            .get("first_run_hint_dismissed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -125,6 +131,7 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn save_tui_prefs(config_dir: &Path, prefs: &TuiPreferences) -> std::io::Result<()> {
     let json = serde_json::json!({
         "reduced_motion": prefs.reduced_motion,
+        "first_run_hint_dismissed": prefs.first_run_hint_dismissed,
     });
     let bytes = serde_json::to_vec_pretty(&json)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

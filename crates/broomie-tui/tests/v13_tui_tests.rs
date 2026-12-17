@@ -654,6 +654,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
             source: "embedded".to_string(),
             used_network: false,
             ai_note: None,
+            trust: Default::default(),
         },
     )));
     state.last_emitted_script_path = Some(PathBuf::from("/tmp/broomie-cleanup.sh"));

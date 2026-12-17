@@ -318,6 +318,8 @@ impl GuiState {
                     self.settings_draft.pinned_packages = config.pinned_packages.clone();
                     self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
                     self.settings_draft.onboarding_completed = config.onboarding_completed;
+                    self.settings_draft.gui_onboarding_completed = config.gui_onboarding_completed;
+                    self.settings_draft.onboarding_persona = config.onboarding_persona;
                     self.settings_draft.skipped_update_version =
                         config.skipped_update_version.clone();
                     for builtin in &config.hygiene_profiles {

@@ -66,6 +66,9 @@ pub(in crate::app) fn apply_v12_sync_action(gui: &mut GuiState, action: &GuiActi
         GuiAction::ToggleMcpProbeLive => {
             gui.mcp_probe_live = !gui.mcp_probe_live;
         }
+        GuiAction::SetMcpSetupProfile(choice) => {
+            gui.mcp_setup_profile = *choice;
+        }
         GuiAction::SetSecretCelFilter(filter) => {
             gui.secret_cel_filter = filter
                 .as_ref()
@@ -226,6 +229,9 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::AuditMcpSecurity { .. } => {
             gui.status_message = tr(gui.active_lang(), "mcp_sec.title").to_string();
+        }
+        GuiAction::DetectMcpClientTargets | GuiAction::InstallMcpClientConfigs { .. } => {
+            gui.status_message = tr(gui.active_lang(), "mcp_setup.title").to_string();
         }
         GuiAction::MigrateMcpSecret {
             config_path,
@@ -396,6 +402,13 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::SetAgentsSubView(sv) => match sv {
+            AgentsSubView::McpSecurity if !s.gui.mcp_client_targets_loaded => {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::Agents,
+                    CoreCommand::DetectMcpClientTargets,
+                    false,
+                );
+            }
             AgentsSubView::FlightRecorder
                 if s.gui.flight_sessions.is_empty() || s.gui.mcp_firewall.is_none() =>
             {
@@ -443,6 +456,29 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             {
                 s.gui.busy = true;
             }
+        }
+        GuiAction::DetectMcpClientTargets => {
+            s.spawn_command(TaskSlot::Agents, CoreCommand::DetectMcpClientTargets);
+        }
+        GuiAction::InstallMcpClientConfigs {
+            selection,
+            profile,
+            dry_run,
+            uninstall,
+        } => {
+            s.gui.mcp_setup_busy = true;
+            s.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::InstallMcpClientConfigs {
+                    request: broomie_core::McpInstallRequest {
+                        selection,
+                        profile: profile.as_str().to_string(),
+                        dry_run,
+                        uninstall,
+                        command_override: None,
+                    },
+                },
+            );
         }
         GuiAction::PinMcpBaseline { server_id, approve } => {
             s.spawn_command(

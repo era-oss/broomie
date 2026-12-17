@@ -29,7 +29,7 @@ Broomie pairs a UI-agnostic 13-crate Rust Edition 2024 core (`broomie-core`) wit
 | **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Native GPU app · **5-Group Sidebar IA** (14 sections: `Overview` + 5 groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System` incl. dedicated `Apps & Uninstaller`, `Update`, `About` + pinned `Activity & Logs` footer, keeping `Clean` & `Recovery` strictly separate) · **Ambient Tray Popover** (`< 80 ms`) + Floating Mini-Widget + **15s Screen Clean** · 8 themes (`Adaptive`, `StudioLight`, `Catppuccin`, `TokyoNight`, `Gruvbox`, `Dracula`, `Nord`, `HighContrast`) · 7 languages (EN/VI/JA/zh-CN/DE/FR/ES) |
 | **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **5-Group / 13-Section + `Logs`/`Jobs` overlay** TUI aligned with Desktop GUI (`Overview` + 5 groups incl. `Apps & Uninstaller`, `Optimize`, isolated `Recovery`, `Monitor & AI`, `Settings`, `Update`, `About`) · Vim & mouse nav · Unicode Braille graphs (`'p'` / `Alt+0..9` presets) · `80×24` adaptive bar · Command Palette · 8 themes · 7 languages (EN/VI/JA/zh-CN/DE/FR/ES) |
 | **CLI** | `broomie <cmd>` | `clap` | Full scriptable CLI (`care`, `clean`, `dev`, `analyze`, `dupes`, `agents`, `recover`, `vault`, `network`, `quarantine`, `sleep`, `triggers`, `hygiene-deep`, `smart`, `upgrade`, `plan`, `secret-run`, `helper`, `completions`, `manpage`) · `--json` · `--dry-run` · `--emit-script` · `--detach` |
-| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **60 strictly read-only** inspection, health, analytics, AI-agent, security-audit, signed-proposal & recovery-discovery tools · zero `broomie-helper` dependency · zero disk writes |
+| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **66 strictly read-only** inspection, health, analytics, AI-agent, security-audit, signed-proposal & recovery-discovery tools · `--profile` (`core`/`dev`/`security`/`recovery`/`full`) & 1-click `broomie mcp install` · zero `broomie-helper` dependency · zero disk writes |
 | **Opt-In Helper** | `broomie-helper` | Unix socket / Named Pipe | 100% opt-in minimal-privilege service · `SO_PEERCRED`/`LOCAL_PEERCRED` & Windows SID SDDL peer auth · strictly **4 typed RPCs** + `Ping` · interim probe-only Linux eBPF verification + `/proc` `UserSpaceFallback` |
 
 ---
@@ -85,18 +85,18 @@ Strictly `O_RDONLY` across every recovery engine (`0` bytes written to source me
 - **Uninstaller 2.0, Triggers, App Sleep & `.bqv` Quarantine**: 300+ embedded app blueprints, 4-tier BCU remnant confidence, sequential batch uninstall, `--reset` & `--force`, Install Trace Snapshots, sustained-window Trigger Rules (`broomie triggers`), ProBalance-Lite restraint, Reversible App Sleep (`broomie sleep`), local offline PUP/adware scanner, and **ChaCha20-Poly1305 `.bqv` Quarantine Vault** (`broomie quarantine`).
 
 <details>
-<summary><strong>60 Strictly Read-Only MCP Tools (<code>broomie mcp</code>)</strong></summary>
+<summary><strong>66 Strictly Read-Only MCP Tools (<code>broomie mcp</code>)</strong></summary>
 
-`broomie mcp` runs over bounded stdio JSON-RPC 2.0, has **zero** dependency on `broomie-helper`, writes **zero** bytes to disk/`telemetry.db`/`proposal.key`, and sets `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, and `additionalProperties: false` across all **60 tools**:
+`broomie mcp` runs over bounded stdio JSON-RPC 2.0 (or opt-in Streamable HTTP), supports curated toolset profiles (`--profile core|dev|security|recovery|full`, default `full`) and 1-click client setup (`broomie mcp install` with CoW backup), has **zero** dependency on `broomie-helper`, writes **zero** bytes to disk/`telemetry.db`/`proposal.key`, and sets `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, and `additionalProperties: false` across all **66 tools**:
 
-| Category | Read-Only Tools (60 Total) |
+| Category | Read-Only Tools (66 Total) |
 | :--- | :--- |
-| **Health, Telemetry & Pools (11)** | `broomie_system_health`, `broomie_smart_care`, `broomie_smart_care_context`, `broomie_space_reclaimed_analytics`, `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, `broomie_profile_boot_time`, `broomie_smart_story`, `broomie_backup_health`, `broomie_forecast_disk`, `broomie_pool_health` |
-| **Cleaning, Plans & Rules (6)** | `broomie_scan_junk`, `broomie_junk_report`, `broomie_plan_cleanup`, `broomie_propose_cleanup_plan` *(non-destructive `trash`/`dry_run`, `persist: false`)*, `broomie_lint_cleanerml`, `scan_optimizations` |
+| **Health, Telemetry & Pools (12)** | `broomie_system_health`, `broomie_smart_care`, `broomie_smart_care_context`, `broomie_space_reclaimed_analytics`, `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, `broomie_profile_boot_time`, `broomie_smart_story`, `broomie_backup_health`, `broomie_forecast_disk`, `broomie_pool_health`, `broomie_sample_sleep_blockers` |
+| **Cleaning, Plans & Rules (7)** | `broomie_scan_junk`, `broomie_junk_report`, `broomie_plan_cleanup`, `broomie_propose_cleanup_plan` *(non-destructive `trash`/`dry_run`, `persist: false`)*, `broomie_lint_cleanerml`, `scan_optimizations`, `broomie_explain_entity` *(offline `explainer.toml` only)* |
 | **Disk, Cloud & Analysis (10)** | `find_large_files`, `scan_media_duplicates`, `scan_broken_files`, `broomie_scan_disk_tree`, `broomie_find_exact_duplicates`, `broomie_volume_space_breakdown`, `broomie_cloud_storage_summary`, `broomie_diff_disk_snapshots`, `broomie_package_disk_ownership`, `broomie_causal_forensics` |
-| **Coding Agents & Dev (10)** | `broomie_list_agents`, `broomie_agent_usage_summary`, `broomie_scan_agent_storage`, `broomie_agent_flight_sessions`, `broomie_agent_quotas`, `broomie_list_ai_models`, `broomie_gguf_vram_advisor`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary`, `broomie_nix_gcroots` |
-| **Apps, Network & Locks (7)** | `broomie_list_apps`, `broomie_list_browser_extensions`, `broomie_list_install_traces`, `broomie_plan_universal_upgrade`, `broomie_export_machine_bundle`, `broomie_file_locks`, `broomie_network_timeline_summary` |
-| **Security & Quarantine (9)** | `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`, `broomie_mcp_security_audit`, `broomie_mcp_firewall`, `broomie_helper_status`, `broomie_list_audit_logs`, `broomie_verify_audit_chain`, `broomie_quarantine_list` *(metadata only; never decrypts)* |
+| **Coding Agents & Dev (11)** | `broomie_list_agents`, `broomie_agent_usage_summary`, `broomie_scan_agent_storage`, `broomie_agent_flight_sessions`, `broomie_agent_quotas`, `broomie_list_ai_models`, `broomie_gguf_vram_advisor`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary`, `broomie_nix_gcroots`, `broomie_sample_sockets` |
+| **Apps, Network & Locks (9)** | `broomie_list_apps`, `broomie_list_browser_extensions`, `broomie_list_install_traces`, `broomie_plan_universal_upgrade`, `broomie_export_machine_bundle`, `broomie_file_locks`, `broomie_network_timeline_summary`, `broomie_list_startup`, `broomie_inspect_process` |
+| **Security & Quarantine (10)** | `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`, `broomie_mcp_security_audit`, `broomie_mcp_firewall`, `broomie_helper_status`, `broomie_list_audit_logs`, `broomie_verify_audit_chain`, `broomie_quarantine_list` *(metadata only; never decrypts)*, `broomie_scan_pup` |
 | **Recovery Discovery (4)** | `broomie_list_trash`, `broomie_list_snapshots`, `broomie_list_vault_entries`, `broomie_search_lost_partitions` |
 | **Homelab & Policy (3)** | `broomie_fleet_status`, `broomie_policy_validate`, `broomie_list_policy_envelopes` |
 
@@ -212,7 +212,8 @@ broomie agents usage                                # Incremental ccusage token 
 broomie agents flight list                          # List Agent Flight Recorder checkpoints
 broomie audit mcp                                   # MCP Supply-Chain Security 2.0 audit
 broomie secret-run --service openai --key API_KEY -- your-mcp-server
-broomie mcp                                         # Start 60-tool read-only MCP stdio server
+broomie mcp                                         # Start 66-tool read-only MCP stdio server (--profile core|dev|security|recovery|full)
+broomie mcp install --dry-run                       # Preview 1-click MCP client setup with CoW backup
 broomie plan verify broomie://plan/<hash>           # Verify signed MCP cleanup proposal
 
 # Network, Homelab, Quarantine & Smart Diagnostics
@@ -241,8 +242,8 @@ broomie recover image /dev/sdb --ddrescue --allocated-only --out /mnt/backup/dis
 Broomie treats filesystem mutation, process signaling, secrets, and data recovery conservatively by default:
 
 - **Trash-by-Default, `--emit-script` & 5s Irreversible Countdown**: `Trash` is always the default (`DryRun` simulates; `Permanent`/`Shred` require explicit confirmation plus a 5-second GUI countdown and auto-reset back to `Trash`).
-- **`SafetyGuard` & `openat(O_NOFOLLOW | O_CLOEXEC)`**: Unconditionally blocks system roots, `$HOME`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git`, `.env*`, active swapfiles, mount boundaries (`st_dev`), and symlink escapes; writes dual audit logs (`telemetry.db` `SCHEMA_V13` + `operations.log` via `StandardPaths`).
-- **60 Read-Only MCP Tools & Signed Proposals (`broomie://plan/<hash>`)**: `broomie mcp` writes `0` bytes to disk, never spawns `broomie-helper`, and rejects destructive modes (`permanent`/`shred`). Plans require human approval via `broomie plan apply` or the UI.
+- **`SafetyGuard` & `openat(O_NOFOLLOW | O_CLOEXEC)`**: Unconditionally blocks system roots, `$HOME`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git`, `.env*`, active swapfiles, mount boundaries (`st_dev`), and symlink escapes; writes dual audit logs (`telemetry.db` `SCHEMA_V14` + `operations.log` via `StandardPaths`).
+- **66 Read-Only MCP Tools & Signed Proposals (`broomie://plan/<hash>`)**: `broomie mcp` writes `0` bytes to disk, never spawns `broomie-helper`, and rejects destructive modes (`permanent`/`shred`). Plans require human approval via `broomie plan apply` or the UI.
 - **Opt-In Minimal-Privilege `broomie-helper` & `broomie secret-run`**: Broomie runs unprivileged by default. `broomie-helper` exposes strictly 4 typed RPCs over peer-authenticated sockets/Named Pipes; `broomie secret-run` injects OS Keychain secrets solely into child `Command::env` using `Zeroizing<String>`.
 - **Zero-Write `O_RDONLY` Recovery & `.bqv` AEAD Quarantine**: Every Stage A/B/C recovery engine writes `0` bytes to source media, enforces the Different-Volume Destination Guard (`SameDrive` blocked), keeps unlocked encryption keys strictly in RAM (`ZeroizeOnDrop`), and encrypts quarantined files with ChaCha20-Poly1305 AEAD.
 
@@ -257,7 +258,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 | Crate | Layer | Responsibility |
 | :--- | :--- | :--- |
 | [`broomie-platform`](crates/broomie-platform) | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, CoW clones, OS `KeychainBackend`, File Locksmith, `ProcessInspector`/`Signaler`, pure-Rust `Sha256` |
-| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V13` (`audit_logs`, `media_hashes`, `recovery_sessions`, `disk_snapshots`, `agent_usage_offsets`, `mcp_baselines`, `agent_flight_sessions`, `signed_cleanup_proposals`, `network_flow_rollups`, `trigger_rules`, `app_sleep_state`, `quarantine_entries`) |
+| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V14` (`audit_logs`, `media_hashes`, `recovery_sessions`, `disk_snapshots`, `agent_usage_offsets`, `mcp_baselines`, `agent_flight_sessions`, `agent_ingest_sessions`, `agent_ingest_spans`, `signed_cleanup_proposals`, `network_flow_rollups`, `trigger_rules`, `app_sleep_state`, `app_sleep_units`, `quarantine_entries`) |
 | [`broomie-helper`](crates/broomie-helper) | Layer 0.5 | 100% opt-in minimal-privilege service (peer auth, 4 typed RPCs + `Ping`, interim probe-only Linux eBPF + `/proc` `UserSpaceFallback`) |
 | [`broomie-cleaners`](crates/broomie-cleaners) | Layer 1 | Hybrid TOML/Rust cleaners, CleanerML & strict `Winapp2.ini` linter, Git worktree hygiene, bounded `WipeFreeSpace` |
 | [`broomie-monitor`](crates/broomie-monitor) | Layer 1 | Live telemetry, native Linux `NETLINK_SOCK_DIAG` (TCP+UDP), 40+ Coding Agents, `ccusage`, MCP Firewall, Flight Recorder, Network Time Machine, `.mmdb` GeoIP/ASN, Anomaly Alerts, Synthetic Flow-Summary `.pcap`, Prometheus `/metrics`, ECMP (`SingleHopTcpFallback`), DriveDx SMART/RMA PDF, Bluetooth batteries, Energy Impact |
@@ -265,7 +266,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 | [`broomie-recovery`](crates/broomie-recovery) | Layer 1 | Pro Data Recovery Stages A/B/C (`O_RDONLY`), 7-FS undelete, in-RAM LUKS2/BitLocker/FileVault unlock, ACR stitcher, Virtual RAID/SHR, `ddrescue -m`/thermal pause, `untrunc`, MACB, NSRL, CoW Vault, `.bqv` AEAD Quarantine |
 | [`broomie-core`](crates/broomie-core) | Layer 2 | UI-agnostic `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, `--emit-script`, `SignedCleanupProposal`, App Sleep, remote upgrade, Emergency Evacuation, daemon & shared build fingerprint |
 | [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared 7-language (`EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`) localization with 100% key parity |
-| [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Strictly read-only stdio JSON-RPC 2.0 server (**60 tools**, zero `broomie-helper` dependency) |
+| [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Strictly read-only stdio JSON-RPC 2.0 server (**66 tools**, `--profile` filtering, zero `broomie-helper` dependency) |
 | [`broomie-tui`](crates/broomie-tui) | Layer 3 | **5-Group / 13-Section + overlay** `ratatui` TUI with Unicode Braille graphs, command palette & 8 themes |
 | [`broomie-gui`](crates/broomie-gui) | Layer 3 | Native GPU **5-Group Sidebar** desktop UI (`anomalyco/rune` + `rune-kit`) + Ambient Tray Popover & 15s Screen Clean |
 | [`broomie-cli`](crates/broomie-cli) | Layer 3 | `broomie` binary (default TUI + full CLI subcommands + `mcp` + `secret-run` + `completions` + `manpage`) |

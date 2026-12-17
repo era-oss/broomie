@@ -1459,6 +1459,8 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AuditSecretHygieneAdvanced { .. }
         | CoreCommand::PinMcpBaseline { .. }
         | CoreCommand::MigrateMcpSecretToKeychain { .. }
+        | CoreCommand::DetectMcpClientTargets
+        | CoreCommand::InstallMcpClientConfigs { .. }
         | CoreCommand::SampleMcpFirewall
         | CoreCommand::ListAgentFlightSessions { .. }
         | CoreCommand::CaptureAgentFlightCheckpoint { .. }
@@ -5698,6 +5700,25 @@ impl MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::DetectMcpClientTargets => {
+                let targets =
+                    crate::mcp_install::detect_mcp_client_targets(&self.paths, &self.profile.os);
+                RealCoreBackend::emit(&events, CoreEvent::McpClientTargetsReady(targets)).await;
+                Ok(())
+            }
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                let report = crate::mcp_install::install_mcp_client_configs(
+                    &self.paths,
+                    &self.profile.os,
+                    &request,
+                )?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::McpClientConfigsInstalled(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
             CoreCommand::SampleMcpFirewall => {
                 let report = McpFirewallReport {
                     captured_at: Utc::now(),
@@ -6614,6 +6635,24 @@ impl MockCoreBackend {
                     DatasetStatusEntry {
                         kind: DatasetPackKind::NsrlBloomFilter,
                         name: "NSRL Bloom Filter (nsrl_bloom.bin)".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::HomebrewCaskZap,
+                        name: "Homebrew Cask zap App Blueprints".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::PupSignatures,
+                        name: "Offline PUP / Adware Signatures Pack".to_string(),
                         installed: false,
                         path: None,
                         size_bytes: None,

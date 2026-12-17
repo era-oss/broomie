@@ -1763,6 +1763,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListAgentFlightSessions { limit: 30 },
                 CoreCommand::EvaluateAgentQuotas,
             ];
+            if !gui.mcp_client_targets_loaded {
+                cmds.push(CoreCommand::DetectMcpClientTargets);
+            }
             if gui.agent_storage.is_none() {
                 cmds.push(CoreCommand::ScanAgentStorage);
             }

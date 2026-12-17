@@ -13,11 +13,11 @@ use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::TriggerRuleRecord;
 use broomie_core::{
     AutoStartMode, DatasetPackKind, DeletionMode, ElevationPreference, ExplainerKind, Language,
-    LlmNetworkPolicy, LlmProtocol, OptimizationCategory, OptimizationSeverity, PreMutationMode,
-    ScanProfile, ThemeKind, UpdateChannel,
+    LlmNetworkPolicy, LlmProtocol, McpClientSelection, OnboardingPersona, OptimizationCategory,
+    OptimizationSeverity, PreMutationMode, ScanProfile, ThemeKind, UpdateChannel,
 };
 
-use super::agents::AgentsSubView;
+use super::agents::{AgentsSubView, McpSetupProfileChoice};
 
 use super::cleaner::{
     AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption,
@@ -42,8 +42,8 @@ use super::tools::{
     AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
 };
 use super::{
-    GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
-    SettingsTab, SocketStateFilter, TaskSlot,
+    GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiSection, GuiUiMode, MonitorChartKind,
+    MonitorSubView, RmaExportFormat, SettingsTab, SocketStateFilter, TaskSlot,
 };
 use broomie_core::monitor::MonitorExportFormat;
 
@@ -52,6 +52,11 @@ use broomie_core::monitor::MonitorExportFormat;
 pub enum GuiAction {
     // Navigation & Shell
     Navigate(GuiSection),
+    NavigateContext {
+        section: GuiSection,
+        context: Box<GuiNavContext>,
+    },
+    RunGuidedRecipe(GuiGuidedRecipe),
     OpenSettingsTab(SettingsTab),
     SetUiMode(GuiUiMode),
     ToggleUiMode,
@@ -788,6 +793,14 @@ pub enum GuiAction {
         probe_live_schemas: bool,
     },
     ToggleMcpProbeLive,
+    DetectMcpClientTargets,
+    SetMcpSetupProfile(McpSetupProfileChoice),
+    InstallMcpClientConfigs {
+        selection: McpClientSelection,
+        profile: McpSetupProfileChoice,
+        dry_run: bool,
+        uninstall: bool,
+    },
     PinMcpBaseline {
         server_id: String,
         approve: bool,
@@ -983,6 +996,7 @@ pub enum GuiAction {
     SetDatasetUrlDraft(String),
     SetDatasetSha256Draft(String),
     InstallSelectedDatasetPack,
+    SyncCatalogDatasetPack(DatasetPackKind),
 
     // v0.14.0 Recovery Stage A: ddrescue domain mapfile, fill-mode, bad-sector impact & thermal pause
     ToggleDdrescueDomainMapfile,
@@ -1154,6 +1168,36 @@ pub enum GuiAction {
     SetDevPortsFilter(String),
     JumpToProcessPortFilter(u16),
     ExportBootProfileCsv,
+
+    // M2 UX/IA: Onboarding Persona & GUI Parity (Policy-as-Code, Fleet Import, Community Rule Pack)
+    SetOnboardingPersona(OnboardingPersona),
+    SetPolicyCodePath(String),
+    ValidatePolicyCode,
+    DiffPolicyCode,
+    SetPolicyEnvelopeIdDraft(String),
+    SetPolicyEnvelopeCategoriesDraft(String),
+    SetPolicyEnvelopeMaxMbDraft(String),
+    SetPolicyEnvelopeDaysDraft(String),
+    TogglePolicyEnvelopeRequireSnapshot,
+    SignPolicyEnvelopeDraft,
+    ImportFleetTargetsSsh,
+    ImportFleetTargetsTailscale,
+    SetCommunityRulePackSource(String),
+    SetCommunityRulePackPubkey(String),
+    SyncCommunityRulePack {
+        dry_run: bool,
+    },
+}
+
+impl GuiAction {
+    /// Convenience constructor for contextual cross-module deep-link navigation.
+    #[must_use]
+    pub fn navigate_with_context(section: GuiSection, context: GuiNavContext) -> Self {
+        Self::NavigateContext {
+            section,
+            context: Box::new(context),
+        }
+    }
 }
 
 /// View surface supported by SVG & PNG snapshot export.

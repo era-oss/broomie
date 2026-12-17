@@ -5849,20 +5849,30 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
     use super::tray_poll::RuneAppState;
     use crate::state::GuiAction;
 
-    // 1. First-run gating invariants: default GuiState/preview stays closed, genuine missing config opens.
+    // 1. First-run gating invariants: GUI onboarding opens even when CLI/TUI already created config.toml,
+    // and only stays closed once `gui_onboarding_completed` (or legacy `onboarding_completed`) is set.
     assert!(super::should_auto_open_onboarding(
         false,
         &BroomieConfig::default()
     ));
-    assert!(!super::should_auto_open_onboarding(
+    assert!(super::should_auto_open_onboarding(
         true,
         &BroomieConfig::default()
     ));
     let completed_cfg = BroomieConfig {
-        onboarding_completed: true,
+        gui_onboarding_completed: true,
         ..BroomieConfig::default()
     };
     assert!(!super::should_auto_open_onboarding(false, &completed_cfg));
+    assert!(!super::should_auto_open_onboarding(true, &completed_cfg));
+    let legacy_completed_cfg = BroomieConfig {
+        onboarding_completed: true,
+        ..BroomieConfig::default()
+    };
+    assert!(!super::should_auto_open_onboarding(
+        true,
+        &legacy_completed_cfg
+    ));
 
     // 2. Onboarding 3 steps & live SaveConfig persistence on Skip/Complete.
     let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -12914,9 +12924,18 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
     assert!(rt.find("trigger-draft-cooldown").is_some());
     assert!(rt.find("trigger-draft-target").is_some());
 
-    // GUI-19 (2) ProBalance-Lite controls + live run + read_only guard
-    rt.update(|s, tx| {
+    // GUI-19 (2) ProBalance-Lite jump chip in Optimize -> Rules, and canonical controls in Monitor -> Automation
+    rt.update(|s, _tx| {
         s.gui.section = GuiSection::Optimize;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("opt-probalance-jump-btn").is_some());
+
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::Monitor;
+        s.gui.monitor_subview = MonitorSubView::Automation;
+        s.gui.automation_subtab = crate::state::AutomationSubTab::TriggersProBalance;
+        s.gui.triggers_modal_open = false;
         s.gui.backend_read_only = true;
         dispatch_live(s, tx, GuiAction::RunProBalancePass { dry_run: false });
     });
@@ -15827,6 +15846,7 @@ async fn gui_explainer_keeps_offline_default_and_wires_explicit_ask_ai_to_llm() 
                 source: "heuristic".to_string(),
                 used_network: false,
                 ai_note: None,
+                trust: Default::default(),
             },
         )));
     rt.frame(0.0);

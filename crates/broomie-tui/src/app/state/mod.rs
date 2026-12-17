@@ -766,6 +766,9 @@ pub struct AppState {
     pub ai_models_vram: Option<Box<AiModelsVramReport>>,
     pub last_ai_dedupe_report: Option<AiModelReflinkDedupeReport>,
     pub agent_quotas: Option<Box<AgentQuotaReport>>,
+    pub show_first_run_hint: bool,
+    pub(crate) first_run_hint_dismissed: bool,
+    pub first_run_banner_area: Rect,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
 
@@ -1092,6 +1095,8 @@ impl AppState {
             SystemPermissionsSnapshot::baseline_for_profile(&profile, None, config.lang);
         let logs_cleared_after = load_logs_cleared_after(&paths);
         let tui_prefs = crate::export::load_tui_prefs(&paths.config_dir);
+        let has_prior_config = paths.broomie_config_path().exists();
+        let show_first_run_hint = !has_prior_config && !tui_prefs.first_run_hint_dismissed;
         Self {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
             theme_kind: config.theme,
@@ -1512,6 +1517,9 @@ impl AppState {
             ai_models_vram: None,
             last_ai_dedupe_report: None,
             agent_quotas: None,
+            show_first_run_hint,
+            first_run_hint_dismissed: tui_prefs.first_run_hint_dismissed,
+            first_run_banner_area: Rect::default(),
             toasts: Vec::new(),
             toast_areas: Vec::new(),
             active_tasks: Vec::new(),
@@ -1827,15 +1835,31 @@ impl AppState {
         self.reduced_motion || crate::export::env_reduced_motion().unwrap_or(false)
     }
 
-    /// Sets TUI reduced motion and persists it atomically into `paths.config_dir/tui_prefs.json`.
-    pub fn set_reduced_motion(&mut self, enabled: bool) {
-        self.reduced_motion = enabled;
+    fn persist_tui_prefs(&self) {
         let prefs = crate::export::TuiPreferences {
-            reduced_motion: enabled,
+            reduced_motion: self.reduced_motion,
+            first_run_hint_dismissed: self.first_run_hint_dismissed,
         };
         if let Err(err) = crate::export::save_tui_prefs(&self.paths.config_dir, &prefs) {
             tracing::debug!(%err, dir = %self.paths.config_dir.display(), "failed to persist TUI preferences");
         }
+    }
+
+    /// Dismisses the lightweight first-run hint banner and persists the dismissal.
+    pub fn dismiss_first_run_hint(&mut self) {
+        if !self.show_first_run_hint && self.first_run_hint_dismissed {
+            return;
+        }
+        self.show_first_run_hint = false;
+        self.first_run_hint_dismissed = true;
+        self.first_run_banner_area = Rect::default();
+        self.persist_tui_prefs();
+    }
+
+    /// Sets TUI reduced motion and persists it atomically into `paths.config_dir/tui_prefs.json`.
+    pub fn set_reduced_motion(&mut self, enabled: bool) {
+        self.reduced_motion = enabled;
+        self.persist_tui_prefs();
     }
 
     /// Toggles TUI reduced motion and persists the updated value.

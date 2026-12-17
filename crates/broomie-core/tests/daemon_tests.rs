@@ -290,14 +290,16 @@ fn protocol_roundtrip_and_schema_validation() {
         schema["$defs"]["ClientFrame"]["oneOf"]
             .as_array()
             .map(Vec::len),
-        Some(9)
+        Some(11)
     );
     assert_eq!(
         schema["$defs"]["ServerFrame"]["oneOf"]
             .as_array()
             .map(Vec::len),
-        Some(11)
+        Some(13)
     );
+    assert!(schema["$defs"]["DaemonTopic"]["enum"].is_array());
+    assert!(schema["$defs"]["DaemonEvent"]["properties"]["topic"].is_object());
     assert!(schema["$defs"]["DaemonStatusInfo"]["properties"]["pid"].is_object());
     assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["job_id"].is_object());
     assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["dedup_key"].is_object());

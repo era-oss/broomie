@@ -2108,6 +2108,21 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 },
             );
         }
+        GuiAction::SyncCatalogDatasetPack(kind) => {
+            if let Some(entry) = broomie_core::find_curated_dataset_entry(kind) {
+                s.gui.dataset_selected_kind = kind;
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::InstallDatasetPack {
+                        kind,
+                        local_path: None,
+                        url: Some(entry.default_url),
+                        expected_sha256: entry.default_sha256,
+                    },
+                );
+            }
+        }
         GuiAction::SetDevCachesSubView(_)
         | GuiAction::OpenDevInfraFromDocker
         | GuiAction::SetCleanerSubView(_)

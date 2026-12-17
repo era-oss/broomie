@@ -207,12 +207,14 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
         }
     });
 
+    let is_agent_pid = state.flattened_agents().iter().any(|a| a.pid == pid);
     let mut primary_actions = row()
         .key("monitor-inspector-actions")
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .child(
             Button::new(tr(
                 lang,
@@ -259,7 +261,31 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 })
                 .build(k)
                 .key("monitor-inspector-quit-btn"),
-        )
+        );
+    if is_agent_pid {
+        primary_actions = primary_actions.child(
+            Button::new(tr(lang, "gui.deeplink.open_in_agents"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::navigate_with_context(
+                            crate::state::GuiSection::Agents,
+                            crate::state::GuiNavContext::default()
+                                .with_pid(pid)
+                                .with_subview(crate::state::GuiSubViewTarget::Agents(
+                                    crate::state::AgentsSubView::LiveTree,
+                                )),
+                        ),
+                    );
+                })
+                .build(k)
+                .key("monitor-inspector-open-agent-btn"),
+        );
+    }
+    primary_actions = primary_actions
         .child(
             Button::new(tr(lang, "monitor.force_kill_btn"))
                 .variant(ButtonVariant::Danger)

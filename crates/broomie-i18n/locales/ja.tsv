@@ -2069,6 +2069,17 @@ tray.popover.smart_care_btn	1クリック スマートケア
 tray.popover.floating_toggle	フローティング ミニウィジェット
 tray.popover.screen_clean_btn	15秒スクリーンクリーン
 tray.popover.open_main_btn	メインウィンドウを開く
+tray.popover.ai_burn_title	AI 5時間消費
+tray.popover.ai_agents_active	{count} 稼働中
+tray.popover.ai_burn_metrics	{usd} / {quota} · {tokens} tok
+tray.popover.ai_quota_warn80	80% 上限
+tray.popover.ai_quota_crit95	95% 逼迫
+tray.popover.ai_inspect_btn	エージェント
+tray.popover.sentinel_trashed	{app} をゴミ箱へ移動 · 残存 {count} 件 ({size})
+tray.popover.sentinel_inspect_btn	確認して削除
+tray.popover.dismiss_btn	閉じる
+tray.popover.safe_updates_ready	{count} 件の安全な更新が利用可能
+tray.popover.safe_updates_btn	更新を開く
 tray.floating.title	Broomie ミニテレメトリ
 tray.floating.click_hint	クリックしてライブポップオーバーを開く
 tray.floating.strip_fmt	CPU {cpu}% · RAM {ram}% · ↓{rx} ↑{tx}
@@ -6948,3 +6959,143 @@ opt.win_storage_sense.title	Windows ストレージセンサーと一時ファ�
 opt.win_storage_sense.explain	一時フォルダーが 1 GiB を超えた場合に Windows ストレージセンサーを有効化し、古い一時ファイルを自動整理することを推奨します。
 opt.win_defender_cache.title	Defender スキャン履歴とサポートログ
 opt.win_defender_cache.explain	リアルタイム保護や検疫項目に影響を与えずに、肥大化した Defender のスキャン履歴と診断ログを整理するための案内です。
+# M2 ux-ia
+ui_mode.show_power_tools_chip	パワーを表示 (+{count})
+monitor.auto_tab.fleet_remote	ホームラボ・フリート
+gui.deeplink.open_space_lens	Space Lens で開く
+gui.deeplink.filter_in_cleaner	クリーナーで確認
+gui.deeplink.open_in_agents	エージェントツリーで開く
+gui.jump.privacy_hint	クリーナー → プライバシーと衛生で一元管理されます。
+gui.jump.open_privacy_cleaner	プライバシーを開く
+gui.jump.probalance_hint	モニター → 自動化・起動で一元管理されます。
+gui.jump.open_probalance_monitor	モニターで ProBalance を開く
+gui.jump.audit_chain_hint	BLAKE3 監査チェーン検証はジャンクレーダー → 監査ログで管理されます。
+gui.jump.open_audit_radar	監査チェーンを開く
+gui.jump.smart_hint	SMART 診断・TRIM 計測・RMA エクスポート・ストレージプールはモニター → ハードウェアに集約されています。
+gui.jump.open_smart_monitor	ストレージと SMART を開く
+gui.jump.fleet_hint	ホームラボフリート・SSH 解析・一括リモート更新はモニター → 自動化に集約されています。
+gui.jump.open_fleet_monitor	ホームラボを開く
+gui_m.audit.chain_title	BLAKE3 監査チェーン
+gui.palette.cat_recipes	ガイド付きレシピ
+gui.recipe.section_title	ガイド付きレシピ
+gui.recipe.section_subtitle	目的別のワークフローで最適なツールへ直接移動しスキャンします。
+gui.recipe.launch_cta	ワークフローを開始 →
+gui.recipe.reclaim_dev_title	開発・Docker・AI 容量を解放
+gui.recipe.reclaim_dev_desc	古いビルドキャッシュ、Docker レイヤー、ローカルモデルを安全に整理。
+gui.recipe.harden_mcp_title	コーディングエージェントと MCP を強化
+gui.recipe.harden_mcp_desc	MCP の秘密情報、危険なツール連携、ファイアウォール警告を監査。
+gui.recipe.diagnose_growth_title	急速なディスク増加を診断
+gui.recipe.diagnose_growth_desc	書き込み原因と枯渇予測を特定し、Space Lens へ直接ジャンプ。
+gui.recipe.evacuate_drive_title	故障前ドライブ退避
+gui.recipe.evacuate_drive_desc	SMART 状態を確認し、読み取り専用の退避・イメージ作成ウィザードを起動。
+gui.recipe.audit_fleet_title	ホームラボフリート監査
+gui.recipe.audit_fleet_desc	リモートノードの健全性、SMART/ZFS、署名済みクリーンアップ提案を確認。
+gui.onboarding.persona_heading	ワークスペースの焦点を選択
+gui.onboarding.persona_subtitle	プリセットは初期表示とレシピ順を調整します（いつでも変更可能）。
+gui.onboarding.persona_dev_title	開発者
+gui.onboarding.persona_dev_desc	開発キャッシュ、Docker、Git 衛生向けの標準ワークスペース。
+gui.onboarding.persona_ai_title	AI オペレーション
+gui.onboarding.persona_ai_desc	コーディングエージェント、MCP セキュリティ、ローカルモデル重視。
+gui.onboarding.persona_homelab_title	ホームラボ
+gui.onboarding.persona_homelab_desc	フリート管理・SMART/ZFS・リモート SSH を備えたパワーモード。
+gui.onboarding.persona_full_title	フルパワー
+gui.onboarding.persona_full_desc	フォレンジック・ネットワーク・復元・自動化の全ツールを表示。
+gui_m.fleet.import_ssh_btn	SSH 設定をインポート
+gui_m.fleet.import_tailscale_btn	Tailscale をインポート
+gui_m.fleet.import_done	フリートホストを {imported} 件インポート（合計 {total}）
+gui_m.policy_code.title	Policy-as-Code
+gui_m.policy_code.subtitle	`.broomie-policy.toml` の検証と現行設定との差分確認を行います。
+gui_m.policy_code.path_label	ポリシーファイルパス
+gui_m.policy_code.path_placeholder	.broomie-policy.toml
+gui_m.policy_code.validate_btn	ポリシーを検証
+gui_m.policy_code.diff_btn	現行設定と差分比較
+gui_m.policy_code.status_valid	有効なポリシー
+gui_m.policy_code.status_invalid	無効なポリシー
+gui_m.policy_code.valid_ok	ポリシーは有効です: {path}
+gui_m.policy_code.valid_err	ポリシー検証で {count} 件のエラー
+gui_m.policy_code.diff_done	ポリシー差分: {count} 項目変更
+gui_m.envelope.sign_title	ポリシーエンベロープに署名
+gui_m.envelope.sign_subtitle	ローカル署名付きの自律クリーンアップ許可範囲を作成します（安全項目のみ・日次上限・期限付き）。
+gui_m.envelope.sign_id_label	エンベロープ ID
+gui_m.envelope.sign_id_placeholder	daily-safe-caches
+gui_m.envelope.sign_cats_label	許可カテゴリ
+gui_m.envelope.sign_cats_placeholder	system_cache,dev_global
+gui_m.envelope.sign_max_mb_label	上限 MiB/日
+gui_m.envelope.sign_days_label	有効日数
+gui_m.envelope.sign_require_snap	CoW スナップショット必須
+gui_m.envelope.sign_btn	署名して発行
+gui_m.envelope.signed_status	ポリシーエンベロープ `{id}` に署名しました
+gui_m.rules_pack.title	コミュニティルールパック同期
+gui_m.rules_pack.subtitle	Ed25519 署名と SHA-256 を検証してからオプトインルールパックを導入します。
+gui_m.rules_pack.source_label	パックファイル / URL
+gui_m.rules_pack.source_placeholder	/path/to/pack.tar.gz または https://...
+gui_m.rules_pack.pubkey_label	固定 Ed25519 公開鍵（任意）
+gui_m.rules_pack.pubkey_placeholder	64文字の16進公開鍵
+gui_m.rules_pack.dry_run_btn	検証（ドライラン）
+gui_m.rules_pack.sync_btn	検証してインストール
+gui_m.rules_pack.sync_done	ルールパック `{name}` を同期（{count} 件）
+# M2 cli-tui
+cli.agents.firewall_header	MCP ランタイムファイアウォール (検査済み MCP サーバー: {inspected}、アラート: {alerts}、テレメトリ: {mode})
+cli.agents.firewall_no_alerts	MCP の動作違反は検出されませんでした。
+cli.agents.firewall_alert_row	[{severity}] {server} (pid {pid}、違反 pid {offending}、ハーネス {harness}) {violation}: {target}
+cli.agents.firewall_alert_detail	{detail} | ヒント: {hint} | ソース: {source}
+cli.agents.firewall_kind_credential_read	機密認証情報の読み取り
+cli.agents.firewall_kind_public_socket	予期しないパブリック送信ソケット
+cli.agents.firewall_kind_shell_spawn	予期しないシェル起動
+tui.first_run.title	Broomie へようこそ
+tui.first_run.hint	Tab/1-9 セクション切替 · ↑↓ 移動 · Space 選択 · s スキャン · Ctrl+P コマンドパレット · ? ヘルプ · q 終了
+tui.first_run.dismiss	[Esc/d] 閉じる
+
+# M2 mcp-ergo
+mcp_setup.title	ワンクリック MCP クライアント設定
+mcp_setup.subtitle	自動 CoW バックアップ付きで、AI コーディングエージェントを Broomie の厳格な読み取り専用 MCP サーバーに接続します。
+mcp_setup.profile_label	ツールセットプロファイル
+mcp_setup.profile_core	Core (12)
+mcp_setup.profile_dev	Dev (15)
+mcp_setup.profile_security	Security (14)
+mcp_setup.profile_recovery	Recovery (12)
+mcp_setup.profile_full	Full (66)
+mcp_setup.status_configured	設定済み
+mcp_setup.status_detected	検出済み
+mcp_setup.status_not_detected	未検出
+mcp_setup.install_btn	インストール
+mcp_setup.update_btn	更新
+mcp_setup.uninstall_btn	アンインストール
+mcp_setup.dry_run_btn	プレビュー (Dry Run)
+mcp_setup.install_all_btn	検出済みをすべて設定
+mcp_setup.cow_backup_note	すべての設定変更の前にタイムスタンプ付き Copy-on-Write バックアップを作成します。
+mcp_setup.active_profile_badge	プロファイル: {profile}
+mcp_setup.cli_header	{mode_tag}MCP クライアント設定 (--profile {profile}, コマンド: {command})
+mcp_setup.cli_backup_dir	バックアップ先: {path}
+mcp_setup.cli_target_line	  [{outcome}] {client} ({path})
+mcp_setup.cli_backup_note	    バックアップ: {path} ({kind})
+mcp_setup.cli_cow_kind	CoW reflink
+mcp_setup.cli_copy_kind	タイムスタンプ付きコピー
+mcp_setup.cli_outcome_would_install	インストール予定
+mcp_setup.cli_outcome_installed	インストール済み
+mcp_setup.cli_outcome_updated	更新済み
+mcp_setup.cli_outcome_up_to_date	最新
+mcp_setup.cli_outcome_would_uninstall	削除予定
+mcp_setup.cli_outcome_uninstalled	削除済み
+mcp_setup.cli_outcome_not_configured	未設定
+mcp_setup.cli_outcome_skipped	スキップ (未検出)
+explainer.trust.why_safe	安全な理由
+explainer.trust.why_not_safe	注意事項
+explainer.trust.rebuild_cost	再構築コスト
+explainer.trust.never_touches	保護対象
+explainer.trust.provenance	出典
+explainer.provenance.os_standard	OS 標準
+explainer.provenance.vendor_docs	ベンダー公式
+explainer.provenance.broomie_rule	Broomie ルール
+explainer.provenance.app_blueprint	アプリ設計図
+explainer.provenance.community_dataset	コミュニティデータ
+explainer.provenance.local_override	ローカル上書き
+explainer.provenance.heuristic	オフライン推定
+explainer.provenance.ai_assisted	AI 補助
+explainer.badge.safe_yes	削除・停止しても安全
+explainer.badge.safe_no	維持または事前確認を推奨
+datasets.pack_homebrew_zap	Homebrew Cask zap アプリブループリント
+datasets.catalog_title	署名済み厳選カタログ（1 クリック導入）
+datasets.catalog_desc	カタログの取得は明示的なクリック時のみ実行され、Minisign + SHA-256 で厳格に検証されます。
+datasets.sync_btn	署名済みパックを同期
+datasets.sig_required_badge	Minisign + SHA-256

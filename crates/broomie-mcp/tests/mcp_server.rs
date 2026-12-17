@@ -17,21 +17,23 @@ use broomie_mcp::{
     McpPathJailConfig, TOOL_AGENT_FLIGHT_SESSIONS, TOOL_AGENT_QUOTAS, TOOL_AGENT_USAGE_SUMMARY,
     TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH,
     TOOL_CAUSAL_FORENSICS, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPLAIN_ENTITY, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS,
     TOOL_FIND_EXACT_DUPLICATES, TOOL_FIND_LARGE_FILES, TOOL_FLEET_STATUS, TOOL_FORECAST_DISK,
-    TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML,
-    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS,
-    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
-    TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
-    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
-    TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
-    TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
-    TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
-    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS,
-    TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN, TOOL_VOLUME_SPACE_BREAKDOWN,
-    call_tool_rpc_cancellable_with_options, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_INSPECT_PROCESS, TOOL_JUNK_REPORT,
+    TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS,
+    TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_INSTALL_TRACES, TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_STARTUP,
+    TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT,
+    TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS, TOOL_PACKAGE_DISK_OWNERSHIP,
+    TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH,
+    TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_QUARANTINE_LIST,
+    TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SAMPLE_SLEEP_BLOCKERS,
+    TOOL_SAMPLE_SOCKETS, TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE,
+    TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SCAN_PUP,
+    TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SMART_STORY,
+    TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN,
+    TOOL_VOLUME_SPACE_BREAKDOWN, call_tool_rpc_cancellable_with_options, error_codes,
+    handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -163,7 +165,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), 66);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -232,6 +234,12 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
             TOOL_POLICY_VALIDATE,
             TOOL_NIX_GCROOTS,
             TOOL_LIST_POLICY_ENVELOPES,
+            TOOL_LIST_STARTUP,
+            TOOL_SAMPLE_SOCKETS,
+            TOOL_SAMPLE_SLEEP_BLOCKERS,
+            TOOL_INSPECT_PROCESS,
+            TOOL_EXPLAIN_ENTITY,
+            TOOL_SCAN_PUP,
         ])
     );
 
@@ -261,16 +269,16 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
                 && !lower.contains("carve")
                 && !lower.contains("undo")
                 && !lower.contains("raw")
-                && !lower.contains("block")
+                && (!lower.contains("block") || *name == TOOL_SAMPLE_SLEEP_BLOCKERS)
                 && !lower.contains("scrub")
                 && !lower.contains("fix")
                 && !lower.contains("virustotal")
                 && !lower.contains("sanitize")
-                && !lower.contains("sleep")
+                && (!lower.contains("sleep") || *name == TOOL_SAMPLE_SLEEP_BLOCKERS)
                 && !lower.contains("wipe")
                 && !lower.contains("purge")
                 && !lower.contains("import")
-                && !lower.contains("explain"),
+                && (!lower.contains("explain") || *name == TOOL_EXPLAIN_ENTITY),
             "read-only tools/list must never expose destructive/restore/raw-device tool `{name}`"
         );
     }
@@ -1125,7 +1133,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(60));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(66));
 }
 
 fn collect_tree_snapshot(
@@ -5040,6 +5048,7 @@ async fn m0_mcp_path_jail_blocks_sensitive_roots_traversal_and_symlinks_and_allo
             allow_sensitive_paths: true,
             allowed_roots: Vec::new(),
         },
+        ..Default::default()
     };
     let args_map = json!({ "target_paths": ["/etc/hosts"] })
         .as_object()
@@ -5065,6 +5074,7 @@ async fn m0_mcp_path_jail_blocks_sensitive_roots_traversal_and_symlinks_and_allo
             allow_sensitive_paths: false,
             allowed_roots: vec![safe_root.clone()],
         },
+        ..Default::default()
     };
     let outside_args = json!({ "path": "/tmp/outside-sandbox" })
         .as_object()
@@ -5153,6 +5163,7 @@ async fn m0_mcp_per_tool_timeout_cancels_slow_backend_and_returns_timeout_error(
     let timeout_opts = McpExecutionOptions {
         tool_timeout: Some(Duration::from_millis(30)),
         path_jail: McpPathJailConfig::default(),
+        ..Default::default()
     };
     let timeout_err = call_tool_rpc_cancellable_with_options(
         TOOL_SYSTEM_HEALTH,
@@ -5171,6 +5182,7 @@ async fn m0_mcp_per_tool_timeout_cancels_slow_backend_and_returns_timeout_error(
     let ok_opts = McpExecutionOptions {
         tool_timeout: Some(Duration::from_secs(5)),
         path_jail: McpPathJailConfig::default(),
+        ..Default::default()
     };
     let ok_res = call_tool_rpc_cancellable_with_options(
         TOOL_LIST_SNAPSHOTS,

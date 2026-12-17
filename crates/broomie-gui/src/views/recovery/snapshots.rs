@@ -327,8 +327,20 @@ pub(super) fn render_snapshots<S: GuiHost>(
         .child(super::backup_audit::render_backup_readiness_card(
             state, theme, dispatch,
         ))
-        .child(super::backup_audit::render_audit_chain_bar(
-            state, theme, dispatch,
+        .child(crate::components::inspector::canonical_jump_chip_bar(
+            theme,
+            "recovery-audit-chain-jump-card",
+            tr(lang, "gui_m.audit.chain_title"),
+            tr(lang, "gui.jump.audit_chain_hint"),
+            tr(lang, "gui.jump.open_audit_radar"),
+            "recovery-audit-chain-jump-btn",
+            GuiAction::navigate_with_context(
+                crate::state::GuiSection::JunkRadar,
+                crate::state::GuiNavContext::default().with_subview(
+                    crate::state::GuiSubViewTarget::Radar(crate::state::RadarSubView::Audit),
+                ),
+            ),
+            dispatch,
         ))
         .child(readonly_banner)
         .child(

@@ -14,7 +14,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 - **MCP Spec `2025-06-18` Protocol Negotiation & Capabilities**:
   - `initialize` advertises `protocolVersion: "2025-06-18"` (echoing `"2024-11-05"` for backward-compatible clients) and `serverInfo: { "name": "broomie", "version": "1.1.0" }`.
   - Advertises `capabilities: { "tools": {}, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } }`.
-- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **60 canonical tools** declares:
+- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **66 canonical tools** declares:
   - `readOnlyHint: true`
   - `destructiveHint: false`
   - `idempotentHint: true`
@@ -30,6 +30,29 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
   - **Per-Tool Execution Timeout**: `60s` default wall-clock timeout per tool/resource execution (`DEFAULT_MCP_TOOL_TIMEOUT_SECS = 60`, overridable via `BROOMIE_MCP_TOOL_TIMEOUT_SECS`; `0` disables timeouts).
 - **Fail-Closed Validation**: Unknown fields, unknown tool names, malformed resource/template URIs, non-string prompt arguments, or disallowed parameters (`deletion_mode: "permanent"` or `"shred"`, `verify_live`, `probe_live_schemas: true`, etc.) return JSON-RPC `-32602` (`InvalidParams`), `-32002` (`ResourceNotFound`), or explicit error results without mutating state.
 
+### Curated Toolset Profiles (`--profile`) & 1-Click Setup (`broomie mcp install`)
+
+To keep AI agent context windows lean and task-scoped, `broomie mcp` supports `--profile <core|dev|security|recovery|full>` across both stdio and Streamable HTTP transports (defaulting to `full` for 100% backward compatibility):
+
+| Profile | Tools | Focus |
+| :--- |---:| :--- |
+| `core` | 12 | Health, junk/smart care, cleanup planning, disk tree, large files, optimizations, offline entity explanation, single-PID inspection, sleep blockers |
+| `dev` | 15 | Coding agents, token/storage/quotas, Git worktrees, dev infra, AI models/VRAM, Nix GC roots, active sockets/dev ports, file locks, universal upgrade preview |
+| `security` | 14 | Persistence, secret hygiene, privacy permissions, MCP security & firewall, quarantine metadata, audit chain, causal forensics, network timeline, policy validation, PUP scan, startup entries |
+| `recovery` | 12 | OS Trash, CoW snapshots & diffs, Recovery Vault, lost partitions, SMART story, backup health, ZFS/Btrfs pools, disk forecast, volume space breakdown, broken files, install traces |
+| `full` | 66 | All strictly read-only MCP tools (default) |
+
+Configure supported AI coding agents in one command with automatic `SafetyGuard` validation and Copy-on-Write timestamped backups:
+
+```bash
+broomie mcp install --dry-run                             # Preview changes across detected clients
+broomie mcp install --client cursor --profile dev         # Install dev profile for Cursor
+broomie mcp install --client all --profile core           # Install core profile for all detected clients
+broomie mcp install --client cursor --uninstall           # Cleanly remove Broomie entry (with CoW backup)
+```
+
+Supported `--client` targets: `claude` (`~/.claude.json` & Claude Desktop), `cursor` (`~/.cursor/mcp.json`), `codex` (`~/.codex/config.toml`), `windsurf` (`~/.codeium/windsurf/mcp_config.json`), `zed` (`~/.config/zed/settings.json`), `antigravity` (`~/.gemini/antigravity/mcp_config.json`), and `all`.
+
 ### Client Configuration Example (`.mcp.json` / Claude / Cursor / Zed)
 
 ```json
@@ -37,13 +60,13 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
   "mcpServers": {
     "broomie": {
       "command": "broomie",
-      "args": ["mcp"]
+      "args": ["mcp", "--profile", "full"]
     }
   }
 }
 ```
 
-### Complete Catalog of All 60 Read-Only MCP Tools
+### Complete Catalog of All 66 Read-Only MCP Tools
 
 All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed tools (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) keep their canonical names in `tools/list` and also accept `broomie_`-prefixed aliases (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) in `tools/call`:
 
@@ -109,6 +132,12 @@ All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed t
 | 58 | `broomie_policy_validate` | Homelab & Policy | Secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) validator (`path` required, `repo_root` optional). |
 | 59 | `broomie_nix_gcroots` | Coding Agents | Read-only Nix `/nix/var/nix/gcroots/auto` GC-root pin attribution (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & store sizes. |
 | 60 | `broomie_list_policy_envelopes` | Homelab & Policy | Read-only inspector listing locally signed Two-Tier policy envelopes, Ed25519 verification/expiry/revocation status, allowed categories, and daily reclaimed budget usage. |
+| 61 | `broomie_list_startup` | Apps, Net & Locks | Read-only inventory of OS login startup items and user background services (`limit`/`offset`, `total`/`has_more`). |
+| 62 | `broomie_sample_sockets` | Coding Agents | Live active TCP/UDP sockets, listening dev ports, and optional local network interface/WiFi/neighbor context (`include_network_context`, `limit`/`offset`). |
+| 63 | `broomie_sample_sleep_blockers` | Health & Telemetry | Active OS sleep/idle power assertions blocking system sleep (`limit`/`offset`, `total`/`has_more`). |
+| 64 | `broomie_inspect_process` | Apps, Net & Locks | Deep single-PID process inspection (`pid` required: cmdline, exe, cwd, CPU/RAM/disk I/O, listening ports, enriched remotes). |
+| 65 | `broomie_explain_entity` | Cleaning & Rules | Strictly offline `explainer.toml` plain-English dictionary lookup (`kind`: `process\|persistence\|cleaner`, `identifier` required; zero network/LLM calls). |
+| 66 | `broomie_scan_pup` | Security & Quarantine | Offline local PUP/adware hotspot & browser extension scan (`custom_roots` optional, `limit`/`offset`, `total`/`has_more`). |
 
 ### Read-Only MCP Resources & Resource Templates
 

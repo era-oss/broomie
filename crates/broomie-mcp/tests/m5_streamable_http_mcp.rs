@@ -316,7 +316,7 @@ async fn streamable_http_enforces_auth_origin_host_body_cap_and_full_mcp_lifecyc
     .await;
     assert_eq!(notif_resp.status_line, "HTTP/1.1 202 Accepted");
 
-    // 7. tools/list -> 60 canonical tools including broomie_list_policy_envelopes.
+    // 7. tools/list -> 66 canonical tools including broomie_list_policy_envelopes.
     let list_body = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -340,7 +340,7 @@ async fn streamable_http_enforces_auth_origin_host_body_cap_and_full_mcp_lifecyc
     let tools = list_json["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), 66);
     assert!(tools.iter().any(
         |t| t["name"] == TOOL_LIST_POLICY_ENVELOPES && t["annotations"]["readOnlyHint"] == true
     ));

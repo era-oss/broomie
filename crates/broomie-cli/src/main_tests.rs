@@ -14110,3 +14110,61 @@ async fn wave2_dev_and_clean_profile_dev_default_permanent_with_trash_opt_in() {
     let clean_quick = run_json(&["broomie", "clean", "--profile", "quick", "-y", "--json"]).await;
     assert_eq!(clean_quick["mode"], "Trash");
 }
+
+#[tokio::test]
+async fn agents_firewall_dispatches_sample_mcp_firewall_json_and_human() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let capture_backend = Arc::new(M1cCaptureBackend::new(
+        tmp.path(),
+        M1cBackendOverrides::default(),
+    ));
+    let backend: Arc<dyn CoreBackend> = capture_backend.clone();
+
+    let cli_json =
+        Cli::try_parse_from(["broomie", "--json", "agents", "firewall"]).expect("parse firewall");
+    let mut json_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_json,
+        backend.clone(),
+        &ConfirmPolicy::AlwaysYes,
+        &mut json_out,
+    )
+    .await
+    .expect("execute agents firewall --json");
+
+    let dispatched = capture_backend.take_commands();
+    assert!(
+        dispatched
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::SampleMcpFirewall)),
+        "expected CoreCommand::SampleMcpFirewall, got: {dispatched:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("valid firewall json");
+    assert_eq!(parsed["inspected_mcp_count"], 2);
+    assert_eq!(parsed["telemetry_mode"], "mock_os_proc_socket_fallback");
+    assert_eq!(parsed["alerts"][0]["server_name"], "fetch");
+    assert_eq!(parsed["alerts"][0]["severity"], "critical");
+    assert_eq!(
+        parsed["alerts"][0]["violation_kind"],
+        "sensitive_credential_read"
+    );
+
+    let cli_human =
+        Cli::try_parse_from(["broomie", "agents", "firewall"]).expect("parse firewall human");
+    let mut human_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_human,
+        backend,
+        &ConfirmPolicy::AlwaysYes,
+        &mut human_out,
+    )
+    .await
+    .expect("execute agents firewall human");
+    let text = String::from_utf8(human_out).expect("utf8");
+    assert!(
+        text.contains("MCP Runtime Firewall"),
+        "header missing: {text}"
+    );
+    assert!(text.contains("fetch"), "server name missing: {text}");
+    assert!(text.contains("proc_fd"), "source missing: {text}");
+}

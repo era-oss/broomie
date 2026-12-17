@@ -30,7 +30,7 @@ use crate::resources::read_resource;
 use crate::server::{
     McpServerOptions, ParsedRequest, RequestIdKey, TokenBucketRateLimiter,
     parse_error_parsed_request, rate_limit_error_line, resource_outcome_to_json_line,
-    route_parsed_value, tool_outcome_to_json_line,
+    route_parsed_value_with_profile, tool_outcome_to_json_line,
 };
 use crate::tools::{McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress};
 
@@ -1282,7 +1282,7 @@ async fn handle_post_mcp(
     );
 
     let parsed_request = match parsed_result {
-        Ok(val) => route_parsed_value(val),
+        Ok(val) => route_parsed_value_with_profile(val, config.server_options.execution.profile),
         Err(err) => parse_error_parsed_request(&err),
     };
 

@@ -96,6 +96,285 @@ pub struct DaemonStatusInfo {
     pub warm_telemetry_ready: bool,
 }
 
+/// Push topic a client can subscribe to over the daemon Pub/Sub stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonTopic {
+    /// Sentinel saw an application moved to the Trash and found leftovers.
+    SentinelAppTrashed,
+    /// AI coding agent 5-hour rolling token/USD burn and quota status.
+    AgentBurnUpdate,
+    /// A declarative trigger rule fired.
+    TriggerAlert,
+    /// A S.M.A.R.T. drive health grade changed.
+    SmartHealthTransition,
+    /// Safe (non-major) package updates are pending.
+    PendingSafeUpdates,
+    /// Compact live resource sample.
+    ResourceTick,
+}
+
+impl DaemonTopic {
+    /// Every topic, in stable wire order.
+    pub const ALL: [Self; 6] = [
+        Self::SentinelAppTrashed,
+        Self::AgentBurnUpdate,
+        Self::TriggerAlert,
+        Self::SmartHealthTransition,
+        Self::PendingSafeUpdates,
+        Self::ResourceTick,
+    ];
+
+    /// Stable zero-based index used for per-topic subscriber counters.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::SentinelAppTrashed => 0,
+            Self::AgentBurnUpdate => 1,
+            Self::TriggerAlert => 2,
+            Self::SmartHealthTransition => 3,
+            Self::PendingSafeUpdates => 4,
+            Self::ResourceTick => 5,
+        }
+    }
+
+    /// Single-bit mask for this topic inside a [`DaemonTopicSet`].
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1u8 << self.index()
+    }
+
+    /// Wire name of this topic (`snake_case`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SentinelAppTrashed => "sentinel_app_trashed",
+            Self::AgentBurnUpdate => "agent_burn_update",
+            Self::TriggerAlert => "trigger_alert",
+            Self::SmartHealthTransition => "smart_health_transition",
+            Self::PendingSafeUpdates => "pending_safe_updates",
+            Self::ResourceTick => "resource_tick",
+        }
+    }
+}
+
+/// Compact bitmask of subscribed [`DaemonTopic`]s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DaemonTopicSet(u8);
+
+impl DaemonTopicSet {
+    /// Empty topic set.
+    pub const EMPTY: Self = Self(0);
+
+    /// Builds a set from a topic list. An empty list means every topic.
+    #[must_use]
+    pub fn from_topics_or_all(topics: &[DaemonTopic]) -> Self {
+        if topics.is_empty() {
+            return Self::all();
+        }
+        Self::from_topics(topics)
+    }
+
+    /// Builds a set from a topic list (an empty list stays empty).
+    #[must_use]
+    pub fn from_topics(topics: &[DaemonTopic]) -> Self {
+        Self(topics.iter().fold(0u8, |acc, t| acc | t.bit()))
+    }
+
+    /// Set containing every topic.
+    #[must_use]
+    pub fn all() -> Self {
+        Self::from_topics(&DaemonTopic::ALL)
+    }
+
+    #[must_use]
+    pub const fn contains(self, topic: DaemonTopic) -> bool {
+        self.0 & topic.bit() != 0
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Topics in this set, in stable wire order.
+    #[must_use]
+    pub fn topics(self) -> Vec<DaemonTopic> {
+        DaemonTopic::ALL
+            .into_iter()
+            .filter(|t| self.contains(*t))
+            .collect()
+    }
+}
+
+/// Default soft 5-hour USD quota used when no harness quota is configured.
+pub const AGENT_BURN_DEFAULT_5H_QUOTA_USD: f64 = 20.0;
+
+/// Quota threshold badge for the AI 5h burn strip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BurnThreshold {
+    /// Below 80% of the 5h quota.
+    #[default]
+    Normal,
+    /// At or above 80% of the 5h quota.
+    Warn80,
+    /// At or above 95% of the 5h quota.
+    Critical95,
+}
+
+impl BurnThreshold {
+    /// Classifies a quota usage percentage (`0..=100+`).
+    #[must_use]
+    pub fn from_used_pct(pct: f64) -> Self {
+        if !pct.is_finite() {
+            return Self::Normal;
+        }
+        if pct >= 95.0 {
+            Self::Critical95
+        } else if pct >= 80.0 {
+            Self::Warn80
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+/// AI coding agent 5-hour rolling burn snapshot pushed as [`DaemonEvent::AgentBurnUpdate`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentBurnSnapshot {
+    /// Number of live coding agent root processes.
+    pub active_agents: u32,
+    /// Rolling window length in hours (`5`).
+    pub window_hours: u32,
+    /// Tokens consumed inside the rolling window.
+    pub window_tokens: u64,
+    /// Estimated USD spend inside the rolling window.
+    pub window_usd: f64,
+    /// Observed USD burn rate per hour.
+    pub burn_rate_usd_per_hour: f64,
+    /// Soft 5h USD quota the gauge is measured against.
+    pub quota_usd: f64,
+    /// Quota usage percentage (`window_usd / quota_usd * 100`, clamped to `0..=999`).
+    pub quota_used_pct: f64,
+    /// Threshold badge derived from [`Self::quota_used_pct`].
+    pub threshold: BurnThreshold,
+}
+
+impl AgentBurnSnapshot {
+    /// Builds a snapshot from raw window figures, deriving the quota percentage and badge.
+    #[must_use]
+    pub fn from_window(
+        active_agents: u32,
+        window_hours: u32,
+        window_tokens: u64,
+        window_usd: f64,
+        burn_rate_usd_per_hour: f64,
+        quota_usd: f64,
+    ) -> Self {
+        let window_usd = if window_usd.is_finite() {
+            window_usd.max(0.0)
+        } else {
+            0.0
+        };
+        let quota_usd = if quota_usd.is_finite() && quota_usd > 0.0 {
+            quota_usd
+        } else {
+            AGENT_BURN_DEFAULT_5H_QUOTA_USD
+        };
+        let quota_used_pct = ((window_usd / quota_usd) * 100.0).clamp(0.0, 999.0);
+        Self {
+            active_agents,
+            window_hours: if window_hours == 0 { 5 } else { window_hours },
+            window_tokens,
+            window_usd,
+            burn_rate_usd_per_hour: if burn_rate_usd_per_hour.is_finite() {
+                burn_rate_usd_per_hour.max(0.0)
+            } else {
+                0.0
+            },
+            quota_usd,
+            quota_used_pct,
+            threshold: BurnThreshold::from_used_pct(quota_used_pct),
+        }
+    }
+}
+
+/// Maximum package names carried in a [`DaemonEvent::PendingSafeUpdates`] sample.
+pub const MAX_PENDING_UPDATE_SAMPLE_NAMES: usize = 5;
+
+/// Typed daemon push event delivered inside [`ServerFrame::PushEvent`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "topic", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    SentinelAppTrashed {
+        app_name: String,
+        trigger_path: String,
+        remnant_count: u64,
+        remnant_bytes: u64,
+        captured_at_ms: i64,
+    },
+    AgentBurnUpdate {
+        burn: AgentBurnSnapshot,
+    },
+    TriggerAlert {
+        rule_id: String,
+        title: String,
+        detail: String,
+        triggered_at_ms: i64,
+    },
+    SmartHealthTransition {
+        device: String,
+        model: Option<String>,
+        previous_grade: String,
+        new_grade: String,
+    },
+    PendingSafeUpdates {
+        count: u32,
+        sample_names: Vec<String>,
+    },
+    ResourceTick {
+        cpu_percent: f32,
+        mem_used_bytes: u64,
+        mem_total_bytes: u64,
+        net_rx_bps: f64,
+        net_tx_bps: f64,
+    },
+}
+
+impl DaemonEvent {
+    /// Topic this event is published under.
+    #[must_use]
+    pub const fn topic(&self) -> DaemonTopic {
+        match self {
+            Self::SentinelAppTrashed { .. } => DaemonTopic::SentinelAppTrashed,
+            Self::AgentBurnUpdate { .. } => DaemonTopic::AgentBurnUpdate,
+            Self::TriggerAlert { .. } => DaemonTopic::TriggerAlert,
+            Self::SmartHealthTransition { .. } => DaemonTopic::SmartHealthTransition,
+            Self::PendingSafeUpdates { .. } => DaemonTopic::PendingSafeUpdates,
+            Self::ResourceTick { .. } => DaemonTopic::ResourceTick,
+        }
+    }
+}
+
+/// Received daemon push event carrying its sequence number and drop-oldest lag count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonPushEvent {
+    pub seq: u64,
+    pub dropped: u64,
+    pub event: DaemonEvent,
+}
+
 /// Client-to-daemon NDJSON frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -139,6 +418,18 @@ pub enum ClientFrame {
         graceful: bool,
         force: bool,
     },
+    /// Adds `topics` (empty = every topic) to this connection's push subscription.
+    SubscribeEvents {
+        req_id: u64,
+        #[serde(default)]
+        topics: Vec<DaemonTopic>,
+    },
+    /// Removes `topics` (empty = every topic) from this connection's push subscription.
+    UnsubscribeEvents {
+        req_id: u64,
+        #[serde(default)]
+        topics: Vec<DaemonTopic>,
+    },
 }
 
 impl ClientFrame {
@@ -154,7 +445,9 @@ impl ClientFrame {
             | Self::AttachJob { req_id, .. }
             | Self::CancelJob { req_id, .. }
             | Self::DaemonStatus { req_id }
-            | Self::DaemonShutdown { req_id, .. } => Some(*req_id),
+            | Self::DaemonShutdown { req_id, .. }
+            | Self::SubscribeEvents { req_id, .. }
+            | Self::UnsubscribeEvents { req_id, .. } => Some(*req_id),
         }
     }
 }
@@ -225,6 +518,20 @@ pub enum ServerFrame {
         req_id: Option<u64>,
         message: String,
     },
+    /// Acknowledges `SubscribeEvents` / `UnsubscribeEvents` with the connection's active topics.
+    SubscriptionAck {
+        req_id: u64,
+        topics: Vec<DaemonTopic>,
+    },
+    /// Unsolicited push event for a subscribed topic.
+    ///
+    /// `seq` increases monotonically per daemon; `dropped` counts events skipped for this
+    /// connection since the previous push because it fell behind (drop-oldest backpressure).
+    PushEvent {
+        seq: u64,
+        dropped: u64,
+        event: Box<DaemonEvent>,
+    },
 }
 
 impl ServerFrame {
@@ -232,7 +539,7 @@ impl ServerFrame {
     #[must_use]
     pub const fn req_id(&self) -> Option<u64> {
         match self {
-            Self::Welcome { .. } => None,
+            Self::Welcome { .. } | Self::PushEvent { .. } => None,
             Self::Error { req_id, .. } => *req_id,
             Self::Event { req_id, .. }
             | Self::CommandDone { req_id, .. }
@@ -242,7 +549,8 @@ impl ServerFrame {
             | Self::JobDone { req_id, .. }
             | Self::JobCancelled { req_id, .. }
             | Self::Status { req_id, .. }
-            | Self::ShutdownAck { req_id, .. } => Some(*req_id),
+            | Self::ShutdownAck { req_id, .. }
+            | Self::SubscriptionAck { req_id, .. } => Some(*req_id),
         }
     }
 }
@@ -522,6 +830,18 @@ pub fn daemon_protocol_schema() -> serde_json::Value {
             },
             "BackgroundJobInfo": background_job_info_schema(),
             "DaemonStatusInfo": daemon_status_info_schema(),
+            "DaemonTopic": {
+                "type": "string",
+                "enum": DaemonTopic::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>()
+            },
+            "DaemonEvent": {
+                "type": "object",
+                "required": ["topic"],
+                "properties": {
+                    "topic": { "$ref": "#/$defs/DaemonTopic" }
+                },
+                "description": "Typed push payload tagged by topic"
+            },
             "ClientFrame": client_frame_schema(),
             "ServerFrame": server_frame_schema()
         }
@@ -682,6 +1002,24 @@ fn client_frame_schema() -> serde_json::Value {
                     "graceful": { "type": "boolean" },
                     "force": { "type": "boolean" }
                 }
+            },
+            {
+                "type": "object",
+                "required": ["type", "req_id"],
+                "properties": {
+                    "type": { "const": "subscribe_events" },
+                    "req_id": { "type": "integer", "minimum": 0 },
+                    "topics": { "type": "array", "items": { "$ref": "#/$defs/DaemonTopic" } }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["type", "req_id"],
+                "properties": {
+                    "type": { "const": "unsubscribe_events" },
+                    "req_id": { "type": "integer", "minimum": 0 },
+                    "topics": { "type": "array", "items": { "$ref": "#/$defs/DaemonTopic" } }
+                }
             }
         ]
     })
@@ -814,6 +1152,25 @@ fn server_frame_schema() -> serde_json::Value {
                     "type": { "const": "error" },
                     "req_id": { "type": ["integer", "null"] },
                     "message": { "type": "string" }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["type", "req_id", "topics"],
+                "properties": {
+                    "type": { "const": "subscription_ack" },
+                    "req_id": { "type": "integer" },
+                    "topics": { "type": "array", "items": { "$ref": "#/$defs/DaemonTopic" } }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["type", "seq", "dropped", "event"],
+                "properties": {
+                    "type": { "const": "push_event" },
+                    "seq": { "type": "integer", "minimum": 0 },
+                    "dropped": { "type": "integer", "minimum": 0 },
+                    "event": { "$ref": "#/$defs/DaemonEvent" }
                 }
             }
         ]

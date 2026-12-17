@@ -392,6 +392,9 @@ impl TaskKind {
             CoreCommand::AuditSecretHygieneAdvanced { .. } => Self::AuditSecretHygiene,
             CoreCommand::PinMcpBaseline { .. } => Self::PinMcpBaseline,
             CoreCommand::MigrateMcpSecretToKeychain { .. } => Self::MigrateMcpSecret,
+            CoreCommand::DetectMcpClientTargets | CoreCommand::InstallMcpClientConfigs { .. } => {
+                Self::AuditMcpSecurity
+            }
             CoreCommand::SampleMcpFirewall => Self::SampleMcpFirewall,
             CoreCommand::ListAgentFlightSessions { .. } => Self::ListAgentFlightSessions,
             CoreCommand::CaptureAgentFlightCheckpoint { .. } => Self::CaptureAgentFlightCheckpoint,

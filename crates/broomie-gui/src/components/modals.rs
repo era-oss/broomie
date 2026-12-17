@@ -2895,6 +2895,7 @@ fn mount_elevation_modal<S: GuiHost>(
 
 pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> {
     let nav_cat = tr(lang, "gui.palette.cat_navigation").to_string();
+    let recipe_cat = tr(lang, "gui.palette.cat_recipes").to_string();
     let act_cat = tr(lang, "gui.palette.cat_actions").to_string();
     let app_cat = tr(lang, "gui.palette.cat_appearance").to_string();
     let theme_cat = tr(lang, "gui.palette.cat_themes").to_string();
@@ -3088,12 +3089,32 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         CommandPaletteEntry {
             id: "nav:sub-quarantine".to_string(),
             label: tr(lang, "quarantine.title").to_string(),
-            category: nav_cat,
+            category: nav_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::NavigateV13SubView(
                 CommandPaletteV13DeepLink::QuarantineVault,
             ),
         },
+        CommandPaletteEntry {
+            id: "nav:sub-homelab-fleet".to_string(),
+            label: tr(lang, "gui_m.fleet.title").to_string(),
+            category: nav_cat,
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV13SubView(
+                CommandPaletteV13DeepLink::HomelabFleet,
+            ),
+        },
+    ]);
+    for recipe in crate::state::GuiGuidedRecipe::ALL {
+        entries.push(CommandPaletteEntry {
+            id: format!("recipe:{}", recipe.slug()),
+            label: tr(lang, recipe.title_i18n_key()).to_string(),
+            category: recipe_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::RunGuidedRecipe(recipe),
+        });
+    }
+    entries.extend([
         CommandPaletteEntry {
             id: "act:refresh".to_string(),
             label: tr(lang, "jobs.refresh").to_string(),
@@ -3883,20 +3904,112 @@ fn mount_onboarding_modal<S: GuiHost>(
         0 => {
             let is_trash = state.deletion_mode != DeletionMode::DryRun;
             let is_dry = state.deletion_mode == DeletionMode::DryRun;
+            let active_persona = state.config.onboarding_persona;
+            let mut persona_row = row()
+                .key("onboarding-persona-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink();
+            for persona in broomie_core::OnboardingPersona::ALL {
+                let selected = active_persona == Some(persona);
+                let (title_k, desc_k) = match persona {
+                    broomie_core::OnboardingPersona::Developer => (
+                        "gui.onboarding.persona_dev_title",
+                        "gui.onboarding.persona_dev_desc",
+                    ),
+                    broomie_core::OnboardingPersona::AiOps => (
+                        "gui.onboarding.persona_ai_title",
+                        "gui.onboarding.persona_ai_desc",
+                    ),
+                    broomie_core::OnboardingPersona::Homelab => (
+                        "gui.onboarding.persona_homelab_title",
+                        "gui.onboarding.persona_homelab_desc",
+                    ),
+                    broomie_core::OnboardingPersona::Full => (
+                        "gui.onboarding.persona_full_title",
+                        "gui.onboarding.persona_full_desc",
+                    ),
+                };
+                persona_row = persona_row.child(
+                    col()
+                        .key(format!("onboarding-persona-{}", persona.slug()))
+                        .role("button")
+                        .label(tr(lang, title_k))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(120.0)
+                        .padding(10.0)
+                        .gap(4.0)
+                        .radius(k.radius.md)
+                        .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected {
+                                k.c.bg_accent
+                            } else {
+                                k.c.border_muted
+                            },
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetOnboardingPersona(persona));
+                        })
+                        .child(
+                            text(tr(lang, title_k))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(tr(lang, desc_k))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
             col()
                 .key("onboarding-step-0")
                 .w_full()
+                .min_w(0.0)
                 .gap(10.0)
+                .child(
+                    text(tr(lang, "gui.onboarding.persona_heading"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(tr(lang, "gui.onboarding.persona_subtitle"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(persona_row)
                 .child(
                     text(tr(lang, "gui.onboarding.step1_title"))
                         .font(theme.ty_section)
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 )
                 .child(
                     text(tr(lang, "gui.onboarding.step1_desc"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
-                        .wrap(),
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 )
                 .child(
                     row()
@@ -3931,7 +4044,10 @@ fn mount_onboarding_modal<S: GuiHost>(
                                 .child(
                                     text(tr(lang, "gui.onboarding.mode_trash_title"))
                                         .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
+                                        .color(k.c.text_base)
+                                        .wrap()
+                                        .w_full()
+                                        .min_w(0.0),
                                 )
                                 .child(
                                     text(tr(lang, "gui.onboarding.mode_trash_desc"))
@@ -3969,7 +4085,10 @@ fn mount_onboarding_modal<S: GuiHost>(
                                 .child(
                                     text(tr(lang, "gui.onboarding.mode_dry_title"))
                                         .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
+                                        .color(k.c.text_base)
+                                        .wrap()
+                                        .w_full()
+                                        .min_w(0.0),
                                 )
                                 .child(
                                     text(tr(lang, "gui.onboarding.mode_dry_desc"))

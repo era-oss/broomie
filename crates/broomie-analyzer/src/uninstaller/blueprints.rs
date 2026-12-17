@@ -14,6 +14,8 @@ use super::{
 
 const EMBEDDED_APP_BLUEPRINTS_TOML: &str =
     include_str!("../../../../rules/data/app_blueprints.toml");
+/// File name of the opt-in Homebrew Cask `zap` blueprint pack under `<data_dir>/data/`.
+pub const HOMEBREW_CASK_ZAP_PACK_FILENAME: &str = "homebrew_cask_zap_blueprints.toml";
 const MAX_BLUEPRINT_OVERRIDE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Curated application blueprint describing known bundle IDs, package names, and per-OS
@@ -67,6 +69,15 @@ impl AppBlueprintCatalog {
     ///
     /// Override entries with matching `id` replace the embedded entry; new `id`s are appended.
     pub fn embedded_plus_override(override_path: Option<&Path>) -> Result<Self, AnalyzerError> {
+        Self::embedded_plus_layers(None, override_path)
+    }
+
+    /// Loads embedded blueprints, then an optional opt-in pack (e.g. Homebrew Cask `zap`
+    /// blueprints), then an optional user override TOML file (highest precedence).
+    pub fn embedded_plus_layers(
+        pack_path: Option<&Path>,
+        override_path: Option<&Path>,
+    ) -> Result<Self, AnalyzerError> {
         let embedded: BlueprintFileDoc = toml::from_str(EMBEDDED_APP_BLUEPRINTS_TOML)
             .map_err(|e| AnalyzerError::ParseError(format!("embedded app_blueprints.toml: {e}")))?;
 
@@ -77,25 +88,49 @@ impl AppBlueprintCatalog {
             }
         }
 
-        if let Some(path) = override_path
-            && let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && !is_cloud_placeholder_metadata(&meta)
-            && meta.len() <= MAX_BLUEPRINT_OVERRIDE_BYTES
-        {
-            let content = std::fs::read_to_string(path)?;
-            let user_doc: BlueprintFileDoc = toml::from_str(&content).map_err(|e| {
-                AnalyzerError::ParseError(format!(
-                    "override app_blueprints.toml ({}): {e}",
-                    path.display()
-                ))
-            })?;
-            for entry in user_doc.apps {
+        let merge_layer = |by_id: &mut BTreeMap<String, AppBlueprintEntry>,
+                           path: &Path,
+                           label: &str,
+                           strict: bool|
+         -> Result<(), AnalyzerError> {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return Ok(());
+            };
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || is_cloud_placeholder_metadata(&meta)
+                || meta.len() > MAX_BLUEPRINT_OVERRIDE_BYTES
+            {
+                return Ok(());
+            }
+            let content = match std::fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => return Ok(()),
+            };
+            let doc: BlueprintFileDoc = match toml::from_str(&content) {
+                Ok(d) => d,
+                Err(e) if strict => {
+                    return Err(AnalyzerError::ParseError(format!(
+                        "{label} ({}): {e}",
+                        path.display()
+                    )));
+                }
+                Err(_) => return Ok(()),
+            };
+            for entry in doc.apps {
                 if !entry.id.trim().is_empty() {
                     by_id.insert(entry.id.clone(), entry);
                 }
             }
+            Ok(())
+        };
+
+        if let Some(path) = pack_path {
+            merge_layer(&mut by_id, path, "homebrew_cask_zap_blueprints.toml", false)?;
+        }
+        if let Some(path) = override_path {
+            merge_layer(&mut by_id, path, "override app_blueprints.toml", true)?;
         }
 
         Ok(Self {
@@ -103,10 +138,16 @@ impl AppBlueprintCatalog {
         })
     }
 
-    /// Loads the embedded catalog merged with `paths.config_dir.join("data/app_blueprints.toml")`.
+    /// Loads the embedded catalog merged with the opt-in Homebrew Cask `zap` blueprint pack
+    /// (`<data_dir>/data/homebrew_cask_zap_blueprints.toml`) and
+    /// `<config_dir>/data/app_blueprints.toml`.
     pub fn for_paths(paths: &StandardPaths) -> Result<Self, AnalyzerError> {
+        let pack_path = paths
+            .data_dir
+            .join("data")
+            .join(HOMEBREW_CASK_ZAP_PACK_FILENAME);
         let override_path = paths.config_dir.join("data").join("app_blueprints.toml");
-        Self::embedded_plus_override(Some(&override_path))
+        Self::embedded_plus_layers(Some(&pack_path), Some(&override_path))
     }
 
     /// Total number of blueprint entries in the catalog.

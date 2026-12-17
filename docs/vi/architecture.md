@@ -9,7 +9,7 @@
 ```mermaid
 flowchart BT
     PLAT["broomie-platform (Layer 0: Paths, Elevation, Process, CoW, Keychain, Sha256)"]
-    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V13)"]
+    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V14)"]
     HLP["broomie-helper (Layer 0.5: Dịch vụ tối giản quyền tùy chọn, Kiểm tra eBPF + Dự phòng /proc)"]
     CLN["broomie-cleaners (Layer 1: Bộ dọn dẹp lai, Winapp2.ini Linter, Worktrees, Wipe Free)"]
     MON["broomie-monitor (Layer 1: Telemetry, DriveDx SMART/RMA PDF, Prometheus, ECMP, Năng lượng, BT)"]
@@ -17,7 +17,7 @@ flowchart BT
     REC["broomie-recovery (Layer 1: Khôi phục Giai đoạn A/B/C, Mở khóa RAM, ACR, Virtual RAID, .bqv)"]
     CORE["broomie-core (Layer 2: SafetyGuard, App Sleep, Explainer, --emit-script, Daemon)"]
     I18N["broomie-i18n (Layer 2.5: 7 ngôn ngữ: EN/VI/JA/zh-CN/DE/FR/ES)"]
-    MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 60 Công cụ, Không phụ thuộc Helper)"]
+    MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 66 Công cụ, Không phụ thuộc Helper)"]
     TUI["broomie-tui (Layer 3: TUI 13-Mục + Lớp phủ)"]
     GUI["broomie-gui (Layer 3: bin broomie-gui, Sidebar 5 Nhóm IA, Tray Popover + Screen Clean)"]
     CLI["broomie-cli (Layer 3: bin broomie)"]
@@ -44,10 +44,10 @@ flowchart BT
   - Bộ kiểm tra khóa tệp không gian người dùng File Locksmith (`locks.rs`), Hunter Mode (`window_pick.rs`), phân loại nhóm ứng dụng theo Cgroup/Bundle, tín hiệu tạm dừng có hoàn tác (`SigStop`/`SigCont`), hạ mức ưu tiên không cần quyền root (`lower_process_priority_unprivileged`), và hàm băm FIPS 180-4 (`Sha256`, `sha256_bytes`, `sha256_file_hex`).
   - Các trait `ProcessInspector` và `ProcessSignaler` (cùng `MockProcessBackend`).
 
-- **`broomie-storage` (`SCHEMA_V13`)**:
-  - Đóng gói SQLite (`rusqlite` bundled) với di trú phiên bản đơn điệu **`LATEST_SCHEMA_VERSION = 13`** (`SCHEMA_V13`, `PRAGMA user_version = 13`, `PRAGMA foreign_keys = ON`).
-  - Hỗ trợ WAL writer + nhóm kết nối đọc đồng thời (`ReaderPool`), và `open_read_only` (`query_only = ON`) có cơ chế tương thích lùi với cơ sở dữ liệu V5–V10 khi mở chỉ đọc.
-  - Quản lý các bảng: nhật ký dọn dẹp (`audit_logs`), ảnh chụp tăng trưởng thư mục, telemetry ghi đĩa theo tiến trình, bộ đệm băm cảm nhận `media_hashes` (gồm `is_lossless` & `idx_media_hashes_updated_at`), lịch sử sự kiện Sentinel, phiên khôi phục `recovery_sessions` (lưu `last_scanned_offset` để tiếp tục quét) & `recovery_candidates` (`ON DELETE CASCADE`, chỉ mục FTS5 `recovery_candidates_fts`, tự động dọn phiên đã hoàn tất sau 30 ngày trong khi giữ nguyên phiên `Running`/`Paused`), `disk_snapshots` (nén zlib `flate2`), `smart_samples`, `privacy_rollback_entries`, `install_traces`, `vault_entries`, `agent_usage_offsets` (đọc tăng dần JSONL của `ccusage`), `mcp_baselines` (ghim schema/entrypoint BLAKE3, không bao giờ tự hết hạn), `agent_flight_sessions`, `signed_cleanup_proposals`, `network_flow_rollups` (tổng hợp 30 ngày cho Network Time Machine), `trigger_rules`, `app_sleep_state`, và `quarantine_entries` (không bao giờ tự xóa khi đang hoạt động).
+- **`broomie-storage` (`SCHEMA_V14`)**:
+  - Đóng gói SQLite (`rusqlite` bundled) với di trú phiên bản đơn điệu **`LATEST_SCHEMA_VERSION = 14`** (`SCHEMA_V14`, `PRAGMA user_version = 14`, `PRAGMA foreign_keys = ON`).
+  - Hỗ trợ WAL writer + nhóm kết nối đọc đồng thời (`ReaderPool`), và `open_read_only` (`query_only = ON`) có cơ chế tương thích lùi với cơ sở dữ liệu V5–V13 khi mở chỉ đọc.
+  - Quản lý các bảng: nhật ký dọn dẹp (`audit_logs`), ảnh chụp tăng trưởng thư mục, telemetry ghi đĩa theo tiến trình, bộ đệm băm cảm nhận `media_hashes` (gồm `is_lossless` & `idx_media_hashes_updated_at`), lịch sử sự kiện Sentinel, phiên khôi phục `recovery_sessions` (lưu `last_scanned_offset` để tiếp tục quét) & `recovery_candidates` (`ON DELETE CASCADE`, chỉ mục FTS5 `recovery_candidates_fts`, tự động dọn phiên đã hoàn tất sau 30 ngày trong khi giữ nguyên phiên `Running`/`Paused`), `disk_snapshots` (nén zlib `flate2`), `smart_samples`, `privacy_rollback_entries`, `install_traces`, `vault_entries`, `agent_usage_offsets` (đọc tăng dần JSONL của `ccusage`), `mcp_baselines` (ghim schema/entrypoint BLAKE3, không bao giờ tự hết hạn), `agent_flight_sessions` (giới hạn 256 KiB & nén zlib), `agent_ingest_sessions` / `agent_ingest_spans` (`ON DELETE CASCADE`, dọn theo `telemetry_days`), `signed_cleanup_proposals`, `network_flow_rollups` (nén phân tầng 60s 24h → 3600s 30d → 86400s 365d cho Network Time Machine), `trigger_rules`, `app_sleep_state` / `app_sleep_units` (lưu trạng thái dịch vụ OS qua khởi động lại), và `quarantine_entries` (không bao giờ tự xóa khi đang hoạt động).
 
 ### Tầng 0.5 (`broomie-helper`) — Dịch vụ Tối giản Quyền Tùy chọn 100%
 
@@ -75,8 +75,8 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
 
 ### Chính sách Dữ liệu Lai (Hybrid Dataset Policy) & Không gọi Mạng khi Khởi động
 
-- Các tập dữ liệu nhúng dưới `rules/data/` (`services_ports.tsv`, `app_blueprints.toml`, `explainer.toml`, `pup_signatures.toml`, `carving_rules.toml`) luôn có tổng dung lượng **nhỏ hơn 2 MB** và không cần mạng; người dùng có thể ghi đè tại `paths.config_dir.join("data/")`.
-- Các gói dữ liệu lớn tùy chọn (`.mmdb` GeoIP/ASN, `Winapp2.ini`, và `nsrl_bloom.bin` kiểm tra magic `BNSRLB01`) chỉ được cài đặt khi người dùng chủ động bật (`Settings → Datasets` / `InstallDatasetPack`) qua HTTPS kèm xác minh SHA-256 bắt buộc.
+- Các tập dữ liệu nhúng dưới `rules/data/` (`services_ports.tsv`, `app_blueprints.toml`, `explainer.toml` với hơn 500 mục giải thích có trường tin cậy cấu trúc, `pup_signatures.toml`, `carving_rules.toml`) luôn có tổng dung lượng **nhỏ hơn 2 MB** và không cần mạng; người dùng có thể ghi đè tại `paths.config_dir.join("data/")`.
+- Các gói dữ liệu lớn hoặc mở rộng tùy chọn (`.mmdb` GeoIP/ASN, `Winapp2.ini`, `nsrl_bloom.bin` kiểm tra magic `BNSRLB01`, gói blueprint `Homebrew Cask zap` `homebrew_cask_zap_blueprints.toml`, và gói chữ ký PUP `pup_signatures_pack.toml`) chỉ được cài đặt khi người dùng chủ động bật từ danh mục đã ký tuyển chọn (`Settings → Datasets` / `InstallDatasetPack`) qua HTTPS kèm xác minh Minisign + SHA-256 bắt buộc.
 - `RealCoreBackend::new_with_paths`, `StorageDb::open`, và `CleanerRegistry::with_defaults` thực hiện **0 cuộc gọi mạng** lúc khởi động.
 
 ### Tầng 2 (`broomie-core`) & Tầng 2.5 (`broomie-i18n`)
@@ -86,7 +86,7 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
 
 ### Tầng 3 (Các Giao diện Người dùng Mỏng)
 
-- **`broomie-mcp`**: Đúng **60 công cụ chỉ đọc** qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
+- **`broomie-mcp`**: Đúng **66 công cụ chỉ đọc** (lọc theo `--profile core|dev|security|recovery|full`) qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
 - **`broomie-gui`** (`bin: broomie-gui`): Giao diện GPU bản địa (`anomalyco/rune` + `rune-kit`) tuân thủ nghiêm ngặt **Kiến trúc Sidebar 5 Nhóm IA**:
   - `GuiSection::ALL.len() == 14` (`Overview` đầu thanh bên + 5 nhóm: `Dọn dẹp & Lưu trữ` [`Cleaner`, `DevCaches`, `Disk`], `Ứng dụng & Tối ưu` [`AppsStartup` — *Ứng dụng & Gỡ bỏ*, `Optimize`], `An toàn & Khôi phục` [`Recovery`], `Giám sát & AI` [`Monitor`, `Agents`, `JunkRadar`], `Hệ thống & Ứng dụng` [`Settings`, `Update`, `About`] — cộng chân trang ghim `Nhật ký & Lỗi` [`Logs`], giữ `Dọn dẹp & Lưu trữ` tách biệt tuyệt đối khỏi `An toàn & Khôi phục`, bỏ hẳn tầng `hub-section-tabs` và giữ ổn định cả 13 mục thanh bên giữa `Tiêu chuẩn` / `Nâng cao`), bổ sung thẻ con **Docker & Container** (`DevCachesSubView::Docker`) hiển thị ở cả hai chế độ `Tiêu chuẩn` và `Nâng cao` với dò đa nền tảng (`Docker Desktop`, `OrbStack`, `Kiri`, `Colima`, `Rancher Desktop`, `Podman`, `Apple container`, `nerdctl / containerd`, `Finch`), 3 tầng rủi ro và phát hiện ảnh đĩa VM (`Kiri`, `Rancher Desktop`, `Podman Machine`, `Finch`, `Docker.raw`, `OrbStack`, `Colima/Lima`).
   - `RecoverySubTab::ALL.len() == 6` (`TrashUndo`, `Vault`, `Snapshots` ở Tiêu chuẩn; thêm `QuarantineVault`, `DeepScan`, `Imaging` ở Nâng cao).
@@ -105,6 +105,7 @@ CLI, TUI và Desktop GUI dùng chung một tiến trình nền (daemon) cho mỗ
 - Do `broomie` và `broomie-gui` dùng chung dấu vân tay biên dịch từ `broomie-core` (`daemon::build_id()`), Desktop GUI kết nối liền mạch vào daemon CLI/TUI đang chạy mà không gặp lỗi `DaemonBuildMismatch`.
 - Khi chưa có daemon tương thích, `broomie-gui` có thể khởi chạy daemon từ chính tệp thực thi mà không mở thêm cửa sổ hay cần CLI trong `PATH`. Nếu không khởi chạy được daemon, ứng dụng chuyển sang `Standalone`.
 - Mọi thao tác nâng quyền mang mật khẩu đều chạy cục bộ và bỏ qua daemon IPC; `broomie mcp` cũng luôn chạy cô lập chỉ đọc, không khởi tạo hay kết nối daemon.
+- **Luồng Đẩy Pub/Sub (`SubscribeEvents` / `UnsubscribeEvents` / `PushEvent`)**: Tương thích ngược với các máy khách `Execute`/`AttachJob` hiện có, đẩy các sự kiện định kiểu (`SentinelAppTrashed`, `AgentBurnUpdate`, `TriggerAlert`, `SmartHealthTransition`, `PendingSafeUpdates`, `ResourceTick`) qua hàng đợi vòng có giới hạn bỏ sự kiện cũ nhất để máy khách chậm không bao giờ làm nghẽn daemon. Ở chế độ Daemon, Tray Live Popover (`< 80 ms`) đăng ký trực tiếp luồng đẩy (loại bỏ truy vấn nền thừa, tự dự phòng về chế độ độc lập) và hiển thị các thẻ hành động Chi phí & Hạn mức AI 5g (`80%`/`95%`), Nhắc dọn tàn dư Sentinel khi xoá ứng dụng và Cập nhật an toàn đang chờ.
 
 ---
 
