@@ -2011,15 +2011,40 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             detail,
             use_ai_fallback,
         } => {
-            s.spawn_command(
-                TaskSlot::Startup,
-                CoreCommand::ExplainEntity {
-                    kind,
-                    identifier,
-                    detail,
-                    use_ai_fallback,
-                },
-            );
+            let ai_enabled = s.gui.config.explainer_ai_opt_in || s.gui.config.llm.enabled;
+            if !use_ai_fallback || ai_enabled {
+                s.spawn_command(
+                    TaskSlot::Startup,
+                    CoreCommand::ExplainEntity {
+                        kind,
+                        identifier,
+                        detail,
+                        use_ai_fallback,
+                    },
+                );
+            }
+        }
+        GuiAction::AskAiForLastExplanation => {
+            let target = s.gui.last_explainer_request.clone().or_else(|| {
+                s.gui
+                    .last_explanation
+                    .as_ref()
+                    .map(|exp| (exp.kind, exp.identifier.clone(), None))
+            });
+            let ai_enabled = s.gui.config.explainer_ai_opt_in || s.gui.config.llm.enabled;
+            if let Some((kind, identifier, detail)) = target
+                && ai_enabled
+            {
+                s.spawn_command(
+                    TaskSlot::Startup,
+                    CoreCommand::ExplainEntity {
+                        kind,
+                        identifier,
+                        detail,
+                        use_ai_fallback: true,
+                    },
+                );
+            }
         }
         GuiAction::ToggleExplainerAiOptIn => {
             let cfg = s.gui.config.clone();

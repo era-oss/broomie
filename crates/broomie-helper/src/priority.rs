@@ -180,6 +180,87 @@ pub fn map_windows_priority_class(cls: u32) -> Result<(i8, bool), (HelperRejectC
     }
 }
 
+/// macOS `setiopolicy_np` disk throttle policy (`IOPOL_THROTTLE`).
+pub const MACOS_IOPOL_THROTTLE: i32 = 3;
+/// macOS `setiopolicy_np` disk utility policy (`IOPOL_UTILITY`).
+pub const MACOS_IOPOL_UTILITY: i32 = 4;
+
+/// Maps [`SafeIoPriority`] to a strictly lower-only macOS `setiopolicy_np` policy.
+///
+/// Never maps to `IOPOL_IMPORTANT` (`1`), `IOPOL_STANDARD` (`5`), or `IOPOL_DEFAULT` (`0`).
+#[must_use]
+pub const fn map_macos_io_priority(io_class: SafeIoPriority) -> Option<i32> {
+    match io_class {
+        SafeIoPriority::Unchanged => None,
+        SafeIoPriority::BestEffortLow => Some(MACOS_IOPOL_UTILITY),
+        SafeIoPriority::Idle => Some(MACOS_IOPOL_THROTTLE),
+    }
+}
+
+/// Returns relative priority rank for a macOS `IOPOL_*` policy (higher rank = higher priority).
+#[must_use]
+pub const fn macos_iopol_rank(policy: i32) -> u8 {
+    match policy {
+        1 => 4,     // IOPOL_IMPORTANT
+        0 | 5 => 3, // IOPOL_DEFAULT / IOPOL_STANDARD
+        2 => 2,     // IOPOL_PASSIVE
+        4 => 1,     // IOPOL_UTILITY
+        3 => 0,     // IOPOL_THROTTLE
+        _ => 3,
+    }
+}
+
+/// Verifies that applying `requested_policy` over `current_policy` on macOS is strictly
+/// lower-or-equal (never boosting e.g. `IOPOL_THROTTLE` up to `IOPOL_UTILITY`).
+#[must_use]
+pub const fn macos_iopol_allows_lowering(current_policy: i32, requested_policy: i32) -> bool {
+    let is_safe_target =
+        requested_policy == MACOS_IOPOL_UTILITY || requested_policy == MACOS_IOPOL_THROTTLE;
+    is_safe_target && macos_iopol_rank(requested_policy) <= macos_iopol_rank(current_policy)
+}
+
+/// Strictly lower-only Windows background I/O & EcoQoS throttling plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsIoThrottlePlan {
+    /// Enable EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) via `SetProcessInformation`.
+    pub enable_eco_qos: bool,
+    /// Apply `PROCESS_MODE_BACKGROUND_BEGIN` via `SetPriorityClass` (only valid on current PID).
+    pub use_background_mode_for_self: bool,
+    /// Ensure process priority class is at least `IDLE_PRIORITY_CLASS` (strictly lower-only).
+    pub downgrade_to_idle_class: bool,
+    /// Expected resulting [`SafeIoPriority`] when throttling succeeds.
+    pub applied_class: SafeIoPriority,
+}
+
+/// Computes the strictly lower-only Windows I/O throttling plan for `(io_class, cpu_nice, is_self_pid)`.
+#[must_use]
+pub const fn plan_windows_io_priority(
+    io_class: SafeIoPriority,
+    cpu_nice: i8,
+    is_self_pid: bool,
+) -> WindowsIoThrottlePlan {
+    match io_class {
+        SafeIoPriority::Unchanged => WindowsIoThrottlePlan {
+            enable_eco_qos: false,
+            use_background_mode_for_self: false,
+            downgrade_to_idle_class: false,
+            applied_class: SafeIoPriority::Unchanged,
+        },
+        SafeIoPriority::BestEffortLow => WindowsIoThrottlePlan {
+            enable_eco_qos: true,
+            use_background_mode_for_self: false,
+            downgrade_to_idle_class: false,
+            applied_class: SafeIoPriority::BestEffortLow,
+        },
+        SafeIoPriority::Idle => WindowsIoThrottlePlan {
+            enable_eco_qos: true,
+            use_background_mode_for_self: is_self_pid,
+            downgrade_to_idle_class: cpu_nice < 10,
+            applied_class: SafeIoPriority::Idle,
+        },
+    }
+}
+
 /// Executes a strictly guarded `AdjustPrioritySafe` request against a live OS process.
 pub fn adjust_priority_safe(
     pid: u32,
@@ -493,12 +574,12 @@ fn apply_priority_os(
         return Err((code, format!("setpriority failed for PID {pid}: {err}")));
     }
 
-    let applied_io = apply_linux_ioprio(pid, io_class);
+    let applied_io = apply_unix_ioprio(pid, io_class);
     Ok((cpu_nice, applied_io))
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
+fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
     const IOPRIO_CLASS_BE: i32 = 2;
     const IOPRIO_CLASS_IDLE: i32 = 3;
@@ -525,8 +606,62 @@ fn apply_linux_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn apply_linux_ioprio(_pid: u32, _io_class: SafeIoPriority) -> SafeIoPriority {
+#[cfg(target_os = "macos")]
+fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
+    const IOPOL_TYPE_DISK: libc::c_int = 0;
+    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+    const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+
+    unsafe extern "C" {
+        fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    let Some(target_policy) = map_macos_io_priority(io_class) else {
+        return SafeIoPriority::Unchanged;
+    };
+
+    if pid == std::process::id() {
+        // SAFETY: Queries current process disk I/O policy (`IOPOL_TYPE_DISK`, `IOPOL_SCOPE_PROCESS`).
+        let current = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
+        if current >= 0 && !macos_iopol_allows_lowering(current, target_policy) {
+            return SafeIoPriority::Unchanged;
+        }
+        // SAFETY: Applies strictly lower-only `IOPOL_UTILITY` / `IOPOL_THROTTLE` to current process.
+        let rc = unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, target_policy) };
+        return if rc == 0 {
+            io_class
+        } else {
+            SafeIoPriority::Unchanged
+        };
+    }
+
+    // For a target PID other than self, `setiopolicy_np` only accepts current process/thread scope.
+    // XNU's `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` applies strictly lower-only
+    // background throttling (including `IOPOL_THROTTLE` disk I/O) to the target process.
+    set_errno(0);
+    // SAFETY: Queries whether `pid` is already in Darwin background state.
+    let current_bg = unsafe { libc::getpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t) };
+    let err = std::io::Error::last_os_error();
+    if !(current_bg == -1 && err.raw_os_error().unwrap_or(0) != 0) && current_bg >= PRIO_DARWIN_BG {
+        return io_class;
+    }
+    // SAFETY: Lower-only `PRIO_DARWIN_BG` transition for validated non-protected `pid`.
+    let rc = unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t, PRIO_DARWIN_BG) };
+    if rc == 0 {
+        io_class
+    } else {
+        SafeIoPriority::Unchanged
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn apply_unix_ioprio(_pid: u32, _io_class: SafeIoPriority) -> SafeIoPriority {
     SafeIoPriority::Unchanged
 }
 
@@ -536,11 +671,26 @@ fn apply_priority_os(
     cpu_nice: i8,
     io_class: SafeIoPriority,
 ) -> Result<(i8, SafeIoPriority), (HelperRejectCode, String)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-        PROCESS_SET_INFORMATION, SetPriorityClass,
+        PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_SET_INFORMATION, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
     };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened via `OpenProcess`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     let target_class = if cpu_nice >= 10 {
         IDLE_PRIORITY_CLASS
     } else if cpu_nice > 0 {
@@ -559,12 +709,10 @@ fn apply_priority_os(
             ),
         ));
     }
+    let _guard = HandleGuard(handle);
+
     // SAFETY: `handle` is a valid process handle and `target_class` is non-realtime.
     let ok = unsafe { SetPriorityClass(handle, target_class) };
-    // SAFETY: Close the opened process handle.
-    unsafe {
-        CloseHandle(handle);
-    }
     if ok == 0 {
         return Err((
             HelperRejectCode::InternalError,
@@ -574,8 +722,52 @@ fn apply_priority_os(
             ),
         ));
     }
-    let _ = io_class;
-    Ok((cpu_nice, SafeIoPriority::Unchanged))
+
+    let plan = plan_windows_io_priority(io_class, cpu_nice, pid == std::process::id());
+    if plan.applied_class == SafeIoPriority::Unchanged {
+        return Ok((cpu_nice, SafeIoPriority::Unchanged));
+    }
+
+    let mut applied_any = false;
+    if plan.enable_eco_qos {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            // Strictly lower-only: enables EcoQoS throttling (`StateMask == ControlMask`).
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        // SAFETY: `handle` has `PROCESS_SET_INFORMATION` and `state` matches `ProcessPowerThrottling`.
+        let qos_ok = unsafe {
+            SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                u32::try_from(std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0),
+            )
+        };
+        if qos_ok != 0 {
+            applied_any = true;
+        }
+    }
+    if plan.use_background_mode_for_self {
+        // SAFETY: `PROCESS_MODE_BACKGROUND_BEGIN` is valid on the current process handle.
+        if unsafe { SetPriorityClass(handle, PROCESS_MODE_BACKGROUND_BEGIN) } != 0 {
+            applied_any = true;
+        }
+    }
+    if plan.downgrade_to_idle_class {
+        // SAFETY: Lower-only transition to `IDLE_PRIORITY_CLASS`.
+        if unsafe { SetPriorityClass(handle, IDLE_PRIORITY_CLASS) } != 0 {
+            applied_any = true;
+        }
+    }
+
+    let applied_io = if applied_any {
+        plan.applied_class
+    } else {
+        SafeIoPriority::Unchanged
+    };
+    Ok((cpu_nice, applied_io))
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
@@ -613,5 +805,63 @@ mod tests {
             validate_windows_sid_match("", "S-1-5-21-100-1002"),
             Err((HelperRejectCode::CrossUidDenied, _))
         ));
+    }
+
+    #[test]
+    fn macos_and_windows_io_priority_plans_preserve_lower_only_guarantees() {
+        // macOS mapping and lower-only policy ordering
+        assert_eq!(map_macos_io_priority(SafeIoPriority::Unchanged), None);
+        assert_eq!(
+            map_macos_io_priority(SafeIoPriority::BestEffortLow),
+            Some(MACOS_IOPOL_UTILITY)
+        );
+        assert_eq!(
+            map_macos_io_priority(SafeIoPriority::Idle),
+            Some(MACOS_IOPOL_THROTTLE)
+        );
+
+        assert!(macos_iopol_allows_lowering(0, MACOS_IOPOL_UTILITY)); // DEFAULT -> UTILITY
+        assert!(macos_iopol_allows_lowering(1, MACOS_IOPOL_THROTTLE)); // IMPORTANT -> THROTTLE
+        assert!(macos_iopol_allows_lowering(
+            MACOS_IOPOL_UTILITY,
+            MACOS_IOPOL_THROTTLE
+        )); // UTILITY -> THROTTLE
+        assert!(
+            !macos_iopol_allows_lowering(MACOS_IOPOL_THROTTLE, MACOS_IOPOL_UTILITY),
+            "must NEVER boost IOPOL_THROTTLE up to IOPOL_UTILITY"
+        );
+        assert!(
+            !macos_iopol_allows_lowering(0, 1),
+            "must NEVER allow IOPOL_IMPORTANT"
+        );
+        assert!(
+            !macos_iopol_allows_lowering(0, 5),
+            "must NEVER allow IOPOL_STANDARD"
+        );
+
+        // Windows EcoQoS + background mode plans
+        let unchanged = plan_windows_io_priority(SafeIoPriority::Unchanged, 5, false);
+        assert!(!unchanged.enable_eco_qos);
+        assert!(!unchanged.use_background_mode_for_self);
+        assert!(!unchanged.downgrade_to_idle_class);
+        assert_eq!(unchanged.applied_class, SafeIoPriority::Unchanged);
+
+        let be_low = plan_windows_io_priority(SafeIoPriority::BestEffortLow, 5, false);
+        assert!(be_low.enable_eco_qos);
+        assert!(!be_low.use_background_mode_for_self);
+        assert!(!be_low.downgrade_to_idle_class);
+        assert_eq!(be_low.applied_class, SafeIoPriority::BestEffortLow);
+
+        let idle_remote = plan_windows_io_priority(SafeIoPriority::Idle, 5, false);
+        assert!(idle_remote.enable_eco_qos);
+        assert!(!idle_remote.use_background_mode_for_self);
+        assert!(idle_remote.downgrade_to_idle_class);
+        assert_eq!(idle_remote.applied_class, SafeIoPriority::Idle);
+
+        let idle_self = plan_windows_io_priority(SafeIoPriority::Idle, 15, true);
+        assert!(idle_self.enable_eco_qos);
+        assert!(idle_self.use_background_mode_for_self);
+        assert!(!idle_self.downgrade_to_idle_class);
+        assert_eq!(idle_self.applied_class, SafeIoPriority::Idle);
     }
 }

@@ -105,7 +105,7 @@ tui_p.applied_signed_proposal	Propuesta firmada aplicada: {count} elemento, recu
 tui_p.locks_holders	{count} bloqueante	{count} bloqueantes
 tui_p.locks_target_paths	ruta objetivo	rutas objetivo
 tui_p.probalance_status_active	Activo · {count} restricción	Activo · {count} restricciones
-tui_p.pcap_exported_status	Exportado {count} paquete ({bytes}) a {path}	Exportados {count} paquetes ({bytes}) a {path}
+tui_p.pcap_exported_status	Exportado {count} registro sintético de resumen de flujos ({bytes}) a {path}	Exportados {count} registros sintéticos de resumen de flujos ({bytes}) a {path}
 tui_p.pcap_inspected_status	Analizado {count} paquete de {path}	Analizados {count} paquetes de {path}
 tui_p.ddrescue_fill_mode_done	Rellenado {count} rango de sectores defectuosos en la imagen de destino	Rellenados {count} rangos de sectores defectuosos en la imagen de destino
 tui_p.forensics_keyword_hits	{count} acierto en {bytes} buscados	{count} aciertos en {bytes} buscados
@@ -340,7 +340,7 @@ gui_p.apps.packages_selected	{count} paquete seleccionado	{count} paquetes selec
 gui_p.apps.ext_flags_a11y	{name} ({browser} {profile}) — {count} indicador	{name} ({browser} {profile}) — {count} indicadores
 gui_p.monitor.sockets	{count} sock.	{count} socks.
 gui_p.monitor.procs_count	{count} proc.	{count} procs.
-gui_p.monitor.pcap_exported	Exportado {count} paquete ({bytes}) a {path}	Exportados {count} paquetes ({bytes}) a {path}
+gui_p.monitor.pcap_exported	Exportado {count} registro sintético de resumen de flujos ({bytes}) a {path}	Exportados {count} registros sintéticos de resumen de flujos ({bytes}) a {path}
 gui_p.monitor.ecmp_paths	{count} ruta distinta detectada	{count} rutas distintas detectadas
 gui_p.monitor.tool_flows	{tool} • {count} flujo	{tool} • {count} flujos
 gui_p.disk.drives_parens	{rma} ({count} unidad)	{rma} ({count} unidades)

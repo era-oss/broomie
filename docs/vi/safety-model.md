@@ -1,4 +1,4 @@
-# Mô hình An toàn Broomie (`v1.1.0 GA`)
+# Mô hình An toàn Broomie (`v1.6.1`)
 
 Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**) trước mọi thao tác xóa tệp, sửa đổi SQLite, ngắt tiến trình, giải mã ổ đĩa hay thao tác từ xa.
 
@@ -24,7 +24,7 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
    - Gọi `symlink_metadata()` trước khi chạm vào mục tiêu; kiểm tra toàn bộ cây con trước khi thực hiện batch Trash/Permanent/Shred qua nhóm luồng có giới hạn: trên Unix dùng `openat(..., O_NOFOLLOW | O_CLOEXEC)` + `fstat` (`dev`/`ino`) không vượt ranh giới `st_dev`; trên Windows kiểm tra `FILE_ATTRIBUTE_REPARSE_POINT`/khối lượng gốc và xóa bằng `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT | DELETE)` + `FileDispositionInfoEx`. Trong phiên GUI/TUI ở chế độ `Permanent`, thư mục đã xác thực có thể được đổi tên nguyên tử sang `<state_dir>/.broomie-staging-<pid>/` cùng hệ thống tệp để dọn nền song song (CLI/CI/khác FS `EXDEV`/thiếu dung lượng tự động rơi về xóa song song đồng bộ, và thư mục mồ côi chỉ được quét dọn qua `SafetyGuard` khi khởi động ở chế độ ghi).
 4. **Bảo vệ Tiến trình Đang chạy, SQLite WAL, `whitelist` & Dịch vụ Hệ thống**:
    - Kiểm tra tiến trình 3 trạng thái (`ProcessInspector`, đóng khi kết quả không chắc chắn `ProcessProbeInconclusive`), kiểm tra tệp `-wal`/`-shm` trong cửa sổ 5 giây (`SqliteWalActive`), nạp danh sách loại trừ từ `paths.config_dir.join("whitelist")` qua `StandardPaths`, và bảo vệ `WorkingDirectory` của dịch vụ đang hoạt động cùng thư mục đồng bộ đám mây.
-5. **Nhật ký Kiểm toán SQLite (`SCHEMA_V11`) & `operations.log` Nối thêm**:
+5. **Nhật ký Kiểm toán SQLite (`SCHEMA_V13`) & `operations.log` Nối thêm**:
    - Mọi thao tác dọn dẹp (cũng như lệnh `CoreCommand::EmptyTrash` thực thi thật dưới mã `recovery.empty_trash`) đều được ghi vào `telemetry.db` (`audit_logs`) và nối thêm vào `paths.state_dir.join("operations.log")`. Các luồng chỉ đọc dùng `StorageDb::open_read_only` (`query_only = ON`).
 6. **Bộ kiểm lỗi `Winapp2.ini` Nghiêm ngặt & Cấm Dọn Registry**:
    - `transpile_winapp2_ini` hỗ trợ kiểm tra SHA-256, **tuyệt đối không chuyển đổi** `RegKey#` thành trình dọn registry, từ chối mọi mẫu rộng trỏ vào thư mục người dùng (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`), từ chối đường dẫn UNC (`\\server\share\*`) và `CurDir`, và ép mọi quy tắc đi qua `lint_rule_definition`.
@@ -53,7 +53,7 @@ lại hoặc thử lại mà không chọn mục đó. Không tắt chức năng
 - Không bao giờ gửi tín hiệu tới PID `0`, PID `1`, chính tiến trình `broomie`, shell cha, trình giả lập terminal, nhân hệ điều hành, dịch vụ âm thanh (`pipewire`, `wireplumber`, `pulseaudio`, `coreaudiod`) hoặc trình quản lý cửa sổ/compositor (`systemd`, `launchd`, `WindowServer`, `dwm.exe`, `csrss.exe`, `sway`, `Hyprland`, `kwin_wayland`, `gnome-shell`, `dbus-daemon`).
 - Với tiến trình `TrueZombie` (`Z`), gửi `SIGCHLD` cho tiến trình cha trước khi hỏi người dùng về việc xử lý cha/PGID.
 - **ProBalance-Lite (`probalance.rs`)**: Tắt mặc định, kẹp `target_nice` trong `5..=19`, **không bao giờ tăng mức ưu tiên** (`target_nice < current_nice` bị từ chối).
-- **App Sleep (`sleep_mode.rs`)**: Lưu trạng thái `app_sleep_state` vào `SCHEMA_V11` và kiểm tra danh sách PID được bảo vệ trước khi gửi `SIGSTOP`/`SIGCONT` (`NtSuspendProcess`/`NtResumeProcess`).
+- **App Sleep (`sleep_mode.rs`)**: Lưu trạng thái `app_sleep_state` vào `SCHEMA_V13` và kiểm tra danh sách PID được bảo vệ trước khi gửi `SIGSTOP`/`SIGCONT` (`NtSuspendProcess`/`NtResumeProcess`).
 - **Thao tác Tiến trình Trực tiếp & Xuất Ảnh chụp Giám sát (`QuitProcess`, `ExportMonitorSnapshot`)**: Các nút `Thoát (SIGTERM)` / `Buộc dừng (SIGKILL)` trên GUI và TUI dùng chung rào chắn `is_protected_system_pid` (chặn PID `0`/`1`, tiến trình `broomie`, shell/terminal, luồng nhân, âm thanh và trình quản lý cửa sổ), vô hiệu hóa thao tác khi `read_only == true` và luôn yêu cầu hộp thoại xác nhận tường minh. Xuất ảnh chụp giám sát (`JSON`/`Markdown`) chuẩn hóa đường dẫn đích và không ghi lên dữ liệu hệ thống.
 
 ---
@@ -71,7 +71,7 @@ lại hoặc thử lại mà không chọn mục đó. Không tắt chức năng
    - `write_atomic_noclobber` ghi ra tệp tạm `0o600`, `sync_all()`, và đổi tên không ghi đè (`stem (1).ext`).
 4. **Mở khóa Mã hóa Hoàn toàn trong RAM (`BitLocker`, `LUKS2`, `FileVault`)**:
    - Bọc mật khẩu/khóa khôi phục trong `SecretRecoveryKey(Zeroizing<String>)` (`ZeroizeOnDrop`, `Debug` in ra `"[REDACTED]"`, `#[serde(skip)]`, 0 byte khóa hay bản rõ ghi ra đĩa).
-   - Giới hạn tham số KDF/AF chống tấn công từ chối dịch vụ (`argon2_memory_kib <= 1_048_576`, `argon2_parallel <= 16`, `argon2_iterations <= 64`, `pbkdf2_iterations <= 10_000_000`, `af_stripes <= 16_384`), từ chối chuẩn BitLocker cũ AES-CBC + Elephant Diffuser, và xóa sạch vùng nhớ khóa khi đóng phiên hoặc drop backend.
+   - Giới hạn tham số KDF/AF chống tấn công từ chối dịch vụ (`argon2_memory_kib <= 1_048_576`, `argon2_parallel <= 16`, `argon2_iterations <= 64`, `pbkdf2_iterations <= 10_000_000`, `af_stripes <= 16_384`), hỗ trợ giải mã chỉ trong RAM cho cả BitLocker AES-XTS và BitLocker AES-CBC-128/256 + **Elephant Diffuser** (`AesCbcBitlockerElephant`) cùng LUKS1/LUKS2, APFS FileVault và Apple CoreStorage, và xóa sạch vùng nhớ khóa khi đóng phiên hoặc drop backend.
 5. **Di tản Khẩn cấp & Kiểm soát SSD TRIM**:
    - Khi ổ đĩa chuyển sang `Warning`/`Failing` (`SmartFailureTransitionAlert`), ưu tiên di tản khóa SSH/GPG và kho Git bẩn trước tài liệu. `probe_ssd_trim_and_benchmark` từ chối ghi tệp benchmark lên ổ `Warning`/`Failing`.
 

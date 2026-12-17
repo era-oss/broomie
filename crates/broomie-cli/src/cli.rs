@@ -1427,7 +1427,7 @@ pub struct StatusArgs {
     /// Include live per-process and per-host network bandwidth telemetry
     #[arg(long, conflicts_with = "prometheus")]
     pub bandwidth: bool,
-    /// Opt-in packet-capable probe when sampling bandwidth (falls back safely if unavailable)
+    /// Include an explicit diagnostic note confirming zero-driver kernel socket counters are active (no raw wire packet capture)
     #[arg(long, conflicts_with = "prometheus")]
     pub packet_probe: bool,
     /// Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
@@ -1456,7 +1456,7 @@ pub struct TelemetryArgs {
 pub enum TelemetrySubcommand {
     /// Sample live per-process and per-host network bandwidth
     Bandwidth {
-        /// Opt-in packet-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
+        /// Include an explicit diagnostic note confirming zero-driver kernel socket counters are active (no raw wire packet capture)
         #[arg(long)]
         packet_probe: bool,
     },
@@ -2818,13 +2818,13 @@ pub enum NetworkSubcommand {
     },
     /// Sample first-seen outbound binary, Wi-Fi Evil-Twin, and new LAN device anomaly alerts
     Anomalies,
-    /// Export a bounded libpcap (.pcap) snapshot of active flows without raw sockets
+    /// Export a bounded Synthetic Flow-Summary libpcap (.pcap) snapshot of active flows (flow telemetry metadata, not raw wire capture)
     #[command(name = "pcap-export")]
     PcapExport {
         /// Destination .pcap file path
         #[arg(value_name = "OUT_PATH")]
         out_path: PathBuf,
-        /// Maximum number of packet records to write
+        /// Maximum number of synthetic flow-summary records to write
         #[arg(long, default_value_t = 1000, value_name = "N")]
         max_packets: usize,
     },
@@ -2838,7 +2838,7 @@ pub enum NetworkSubcommand {
         #[arg(long, default_value_t = 100, value_name = "N")]
         limit: usize,
     },
-    /// Run an ECMP multi-flow traceroute to detect divergent network paths
+    /// Run an ECMP multi-flow traceroute (or honest SingleHopTcpFallback RTT probe if traceroute tools are absent)
     Ecmp {
         /// Target hostname or IPv4/IPv6 address
         #[arg(value_name = "TARGET")]

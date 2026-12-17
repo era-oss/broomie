@@ -3,16 +3,22 @@
 //! Strictly validates probe targets against option/flag injection (`-`), whitespace,
 //! control characters, and shell metacharacters. Supports pure parsing of
 //! `paris-traceroute`, `traceroute`, `tracert`, and `mtr` outputs plus an injectable
-//! [`EcmpProbeRunner`] trait and unprivileged multi-flow UDP/TCP fallback.
+//! [`EcmpProbeRunner`] trait and an honest single-hop TCP RTT fallback
+//! (`SingleHopTcpFallback`) when external traceroute tools are absent.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cmd::run_command_bounded;
 use crate::error::MonitorError;
+
+/// Canonical `tool_used` identifier reported when external traceroute tools
+/// (`paris-traceroute`/`traceroute`/`mtr`/`tracert`) are absent and Broomie runs
+/// direct single-hop TCP RTT reachability probes instead of multi-hop tracing.
+pub const ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL: &str = "SingleHopTcpFallback";
 
 const ECMP_CMD_MAX_BYTES: u64 = 1024 * 1024;
 const SHELL_METACHARS: &[char] = &[
@@ -179,6 +185,15 @@ pub struct EcmpTracerouteReport {
     /// Diagnostic notes about tool availability or fallback probes.
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+impl EcmpTracerouteReport {
+    /// Returns `true` when this report came from the honest single-hop TCP RTT fallback
+    /// (`SingleHopTcpFallback`) rather than a multi-hop traceroute tool.
+    #[must_use]
+    pub fn is_single_hop_fallback(&self) -> bool {
+        self.tool_used == ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL
+    }
 }
 
 fn parse_ip_token(tok: &str) -> Option<String> {
@@ -694,7 +709,8 @@ pub trait EcmpProbeRunner: Send + Sync {
 }
 
 /// Production [`EcmpProbeRunner`] attempting `paris-traceroute`, multi-port `traceroute`,
-/// `mtr`, Windows `tracert`, and unprivileged UDP/TCP multi-flow probing.
+/// `mtr`, Windows `tracert`, and falling back honestly to single-hop TCP RTT
+/// (`SingleHopTcpFallback`) when no external traceroute binary is installed.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEcmpProbeRunner;
 
@@ -832,10 +848,15 @@ impl SystemEcmpProbeRunner {
         ))
     }
 
-    /// Unprivileged multi-flow UDP/TCP TTL probe fallback when external traceroute tools are absent.
-    fn probe_native_udp_tcp_flows(
+    /// Honest single-hop TCP RTT reachability fallback when external traceroute tools are absent.
+    ///
+    /// Does not send unread UDP TTL probes or fabricate intermediate router hops; measures direct
+    /// TCP endpoint reachability and RTT across flow ports and labels `tool_used` as
+    /// [`ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL`] (`"SingleHopTcpFallback"`).
+    pub fn probe_single_hop_tcp_fallback(
         config: &EcmpProbeConfig,
     ) -> Result<EcmpTracerouteReport, MonitorError> {
+        config.validate()?;
         let timeout = Duration::from_millis(config.timeout_ms.min(2000));
         let resolved: Vec<SocketAddr> = (config.target.as_str(), 80u16)
             .to_socket_addrs()
@@ -854,26 +875,13 @@ impl SystemEcmpProbeRunner {
             )));
         };
 
-        let mut samples = Vec::new();
-        let ports = [443u16, 80, 33434, 33451, 33468, 33485, 8080, 53];
+        let mut samples = Vec::with_capacity(usize::from(config.flows));
+        let ports = [443u16, 80, 8080, 8443, 53, 22, 33434, 33451];
         for flow_idx in 0..config.flows {
             let port = ports[usize::from(flow_idx) % ports.len()];
             let dest = SocketAddr::new(base_addr.ip(), port);
 
-            // Send bounded unprivileged UDP TTL probes along 1..=min(max_hops, 4) for flow excitation.
-            if let Ok(udp) = UdpSocket::bind(if dest.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            }) {
-                drop(udp.set_write_timeout(Some(timeout)));
-                for ttl in 1..=config.max_hops.min(4) {
-                    drop(udp.set_ttl(u32::from(ttl)));
-                    drop(udp.send_to(b"BRM", dest));
-                }
-            }
-
-            // Measure TCP endpoint reachability & RTT for the target across flow ports.
+            // Measure direct single-hop TCP endpoint reachability & RTT only.
             let started = Instant::now();
             let tcp_res = TcpStream::connect_timeout(&dest, timeout);
             let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -894,10 +902,10 @@ impl SystemEcmpProbeRunner {
 
         Ok(aggregate_ecmp_report(
             &config.target,
-            "native_udp_tcp",
+            ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL,
             &samples,
             vec![
-                "External paris-traceroute/traceroute/mtr unavailable; executed unprivileged multi-flow UDP/TCP probe (intermediate router hops require traceroute/paris-traceroute/mtr).".to_string(),
+                "External paris-traceroute/traceroute/mtr unavailable; ran SingleHopTcpFallback (direct endpoint TCP RTT only — intermediate router hops and ECMP path divergence were not traced).".to_string(),
             ],
         ))
     }
@@ -921,7 +929,7 @@ impl EcmpProbeRunner for SystemEcmpProbeRunner {
             return Ok(report);
         }
 
-        Self::probe_native_udp_tcp_flows(config)
+        Self::probe_single_hop_tcp_fallback(config)
     }
 }
 
@@ -970,5 +978,31 @@ traceroute to 8.8.8.8 (8.8.8.8), 30 hops max, 60 byte packets
             .collect();
         assert!(ttl2_ips.contains(&"10.0.0.1".to_string()));
         assert!(ttl2_ips.contains(&"10.0.0.2".to_string()));
+    }
+
+    #[test]
+    fn single_hop_tcp_fallback_reports_honest_tool_and_note_without_fake_intermediate_hops() {
+        let cfg = EcmpProbeConfig {
+            target: "127.0.0.1".to_string(),
+            max_hops: 8,
+            flows: 2,
+            timeout_ms: 250,
+        };
+        let report =
+            SystemEcmpProbeRunner::probe_single_hop_tcp_fallback(&cfg).expect("loopback fallback");
+        assert_eq!(report.tool_used, ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL);
+        assert!(report.is_single_hop_fallback());
+        assert!(!report.ecmp_detected);
+        assert_eq!(report.flows_probed, 2);
+        assert_eq!(report.hops.len(), 1);
+        assert_eq!(report.hops[0].hop_ttl, 1);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("SingleHopTcpFallback") && n.contains("not traced")),
+            "fallback note must clearly state intermediate hops were not traced: {:?}",
+            report.notes
+        );
     }
 }

@@ -1,4 +1,12 @@
-# Flatpak manifest for Broomie v1.0.0 (GPL-3.0-only)
+# Flatpak manifest for Broomie (GPL-3.0-only)
+#
+# Flatpak sandbox limits:
+# - `--filesystem=home` limits scans and cleanup to the user's home directory (user caches,
+#   developer artifacts, disk trees, and duplicates under $HOME).
+# - System-wide directories (/var/cache, /var/log, host package stores), raw block-device Pro
+#   Recovery (/dev/sd*, /dev/nvme*), and the opt-in privileged `broomie-helper` daemon/systemd unit
+#   are intentionally unavailable inside the Flatpak sandbox. Install the native .deb, .rpm, AUR,
+#   or .AppImage package for full host-level cleanup, helper IPC, and raw-device recovery.
 id: dev.broomie.app
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'

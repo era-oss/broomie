@@ -1,4 +1,4 @@
-# Pro Data Recovery & Homelab Guide (`v1.1.0`)
+# Pro Data Recovery & Homelab Guide (`v1.6.1`)
 
 Broomie pairs an `O_RDONLY` 4-tier / 3-stage Pro Data Recovery Suite (`broomie-recovery`) with read-only homelab diagnostics and non-shell remote automation.
 
@@ -73,7 +73,7 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   ```
 - **Pure-Rust In-RAM Volume Unlock (`LUKS2`, `BitLocker`, `FileVault`)**:
   - Credentials are read strictly from stdin (`--passphrase-stdin` or `--recovery-key-stdin`), wrapped in `SecretRecoveryKey(Zeroizing<String>)` (`Debug == "[REDACTED]"`), and never written to CLI args, logs, `config.toml`, or `telemetry.db`.
-  - Enforces DoS caps on KDF/AF headers (`argon2_memory_kib <= 1 GiB`, `argon2_parallel <= 16`, `argon2_iterations <= 64`, `pbkdf2_iterations <= 10_000_000`, `af_stripes <= 16_384`) and rejects legacy BitLocker AES-CBC + Elephant Diffuser fail-closed.
+  - Enforces DoS caps on KDF/AF headers (`argon2_memory_kib <= 1 GiB`, `argon2_parallel <= 16`, `argon2_iterations <= 64`, `pbkdf2_iterations <= 10_000_000`, `af_stripes <= 16_384`) and supports pure-Rust in-RAM BitLocker AES-XTS and legacy AES-CBC-128/256 + **Elephant Diffuser** (`AesCbcBitlockerElephant`) decryption alongside LUKS1/LUKS2, APFS FileVault, and Apple CoreStorage.
   ```bash
   printf '%s\n' "$PASSPHRASE" | broomie recover unlock /dev/sdb1 --kind luks2 --passphrase-stdin --scan
   ```
@@ -121,17 +121,18 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   broomie status --prometheus :9100
   ```
   Binds strictly on user opt-in; `:9100` / `9100` normalizes to `127.0.0.1:9100` (never `0.0.0.0` unless explicitly specified), serving read-only `GET /metrics` OpenMetrics telemetry (CPU, RAM, disk, SMART health/temps, NPU, agent USD/tokens, `SystemHealthScore`) and returning `405` on non-`GET` methods. In both GUI (`Automation & Boot -> Exporters` / `Triggers`) and TUI (`Monitor -> Automation` `[O]` / `[W]`), configured OpenTelemetry (`[[otlp]]`) endpoints and secret-redacted `[[alert_sinks]]` (ntfy, Gotify, Slack, Discord, Telegram, webhook) support on-demand test pushes without exposing embedded tokens or credentials.
-- **ECMP Multi-Flow Traceroute, Live Wi-Fi, Network Interfaces, Listening Ports & Socket Inspector**:
+- **ECMP Multi-Flow Traceroute, Native Linux `NETLINK_SOCK_DIAG`, Synthetic Flow-Summary PCAP, Live Wi-Fi, Network Interfaces, Listening Ports & Socket Inspector**:
   ```bash
   broomie network ecmp 1.1.1.1 --flows 8 --max-hops 20
   ```
-  Detects divergent Equal-Cost Multi-Path hops across distinct 5-tuple flows using `paris-traceroute`/`traceroute`/`tracert`/`mtr` or unprivileged UDP/TCP fallback. GUI & TUI `Monitor -> Network` and Process Inspector also enrich active sockets with the embedded 6,000+ service/port catalog and opt-in `.mmdb` Country/ASN badges, plus on-demand live Wi-Fi SSID/RSSI/channel, LAN neighbor discovery, live interface IPv4/IPv6/gateway/DNS summary cards, a Dev Listening Ports Explorer (`Copy URL`, `:port` filter jump, and confirmation-guarded `Safe Stop`), and an Active Socket Connection Inspector (`All | Listen | Established`) probed only when `Monitor -> Network` is active (`[L]`/`[s]`/`[y]`/`[x]` in TUI).
-- **Network Time Machine, `.mmdb` GeoIP & Anomaly Alerts**:
+  Detects divergent Equal-Cost Multi-Path hops across distinct 5-tuple flows using `paris-traceroute`/`traceroute`/`tracert`/`mtr`, or falls back honestly to `SingleHopTcpFallback` (direct endpoint TCP RTT only — never fabricating intermediate hops) when external traceroute tools are absent. On Linux, live socket & bandwidth telemetry queries the kernel directly via native `NETLINK_SOCK_DIAG` (`AF_NETLINK`, `NETLINK_INET_DIAG`) across IPv4/IPv6 TCP and UDP (capturing QUIC/HTTP3/DNS with zero per-poll `ss` spawns, plus clean `ss -tinp` fallback in restricted sandboxes). GUI & TUI `Monitor -> Network` and Process Inspector also enrich active sockets with the embedded 6,000+ service/port catalog and opt-in `.mmdb` Country/ASN badges, plus on-demand live Wi-Fi SSID/RSSI/channel, LAN neighbor discovery, live interface IPv4/IPv6/gateway/DNS summary cards, a Dev Listening Ports Explorer (`Copy URL`, `:port` filter jump, and confirmation-guarded `Safe Stop`), and an Active Socket Connection Inspector (`All | Listen | Established`) probed only when `Monitor -> Network` is active (`[L]`/`[s]`/`[y]`/`[x]` in TUI).
+- **Network Time Machine, `.mmdb` GeoIP, Anomaly Alerts & Synthetic Flow-Summary PCAP**:
   ```bash
   broomie network timeline --since 7d --country US
   broomie network anomalies
   broomie network pcap-export ./flows.pcap --max-packets 500
   ```
+  Note: `broomie network pcap-export` exports a bounded **Synthetic Flow-Summary `.pcap`** containing flow telemetry metadata synthesized from observed socket counters (not a raw on-wire packet capture).
 - **System Spec Strip, VM Paging, Sleep Blockers, Battery Telemetry, Process Pinning, Automation Timeline & Boot Diff**:
   Reported automatically across `broomie status --json`, `broomie-gui`, and `broomie` TUI (`Monitor -> Overview`, `Processes`, `Hardware & Sensors`, and `Automation & Boot`): cached CPU/core topology, OS/kernel & uptime strip, live VM page-in/swap-in telemetry, pinned `★` process sorting & filtering (`*`/`M`), on-demand OS sleep blockers (`pmset`/`systemd-inhibit`/`powercfg`) with clickable PID inspection, battery power draw/ETA/adapter wattage/temperature, Top Energy Culprits (`PowerScore`), safe read-only sequential SSD bench (`[B]`), unified Automation & Alert Timeline linked to `Junk Radar -> Causal Forensics`, and 5-run `boot_history.json` baseline deltas (`+ms/-ms`) with `SafetyGuard`-validated CSV export (`[X]`).
 

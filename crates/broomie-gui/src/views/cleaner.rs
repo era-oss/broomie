@@ -35,7 +35,7 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, StickyActionDock, active_pids_badge, apply_card_surface,
     callout_banner, copyable_command_box_localized, deletion_mode_pills_compact_keyed,
-    empty_trash_header_pill, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    empty_trash_header_pill, explainer_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
     render_trash_pending_callout, risk_badge, section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
@@ -874,15 +874,13 @@ pub fn render<S: GuiHost>(
         }
     }
     if let Some(exp) = &state.last_explanation {
-        root_col = root_col.child(callout_banner(
+        root_col = root_col.child(explainer_banner(
+            state,
             theme,
+            lang,
             "cleaner-explainer-banner",
-            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
-            format!("{} ({})", exp.summary, exp.safety_notes),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-            Vec::new(),
+            exp,
+            dispatch,
         ));
     }
 

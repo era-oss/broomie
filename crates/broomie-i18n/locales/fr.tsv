@@ -140,6 +140,9 @@ explainer.offline_badge	Base de règles hors ligne (zéro réseau)
 explainer.ai_opt_in_badge	Repli IA opt-in (Ollama / BYOK)
 explainer.ai_opt_in_notice	Les explications hors ligne utilisent par défaut le dictionnaire de règles intégré. Les appels API Ollama ou BYOK ne s'exécutent qu'avec votre consentement explicite.
 explainer.explain_btn	Expliquer l'élément
+explainer.ask_ai_btn	Demander à l'IA
+explainer.configure_ai_btn	Configurer l'IA
+explainer.ai_not_configured_hint	Activez l'IA externe / LLM (BYOK ou Ollama) dans Paramètres -> Démon et démarrage avant d'utiliser Demander à l'IA.
 explainer.loading	Recherche de l'explication...
 explainer.unavailable	Aucune entrée d'explication détaillée trouvée pour cet élément.
 agents.inspector.harness	Harnais
@@ -848,7 +851,6 @@ cli.quarantine.col_path	CHEMIN
 cli.quarantine.finding_detail	  Motif : {reason} | Action : {action}
 cli.telemetry.missing_trim_report	le backend n'a pas émis de rapport SSD TRIM/benchmark
 cli.telemetry.mode_kernel	Mode noyau sans pilote
-cli.telemetry.mode_cap_net_raw	Capture de paquets Linux (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	Indisponible
 cli.telemetry.bandwidth_title	Bande passante des processus en direct ({ts} | mode : {mode})
 cli.telemetry.throughput_line	Débit total : RX {rx}/s | TX {tx}/s
@@ -903,7 +905,7 @@ cli.telemetry.boot_gantt_heading	\n== Diagramme Gantt des phases de démarrage =
 cli.telemetry.slowest_services_heading	\n== Services les plus lents ({count}) ==
 cli.telemetry.boot_critical_tag	 [critique]
 cli.telemetry.critical_chain_heading	\n== Chaîne critique ==
-cli.network.pcap_exported	PCAP exporté : {path} (paquets : {packets}, octets : {bytes})
+cli.network.pcap_exported	PCAP de synthèse de flux synthétique exporté : {path} (entrées : {packets}, octets : {bytes})
 cli.network.ecmp_header	Traceroute multi-chemins ECMP : {target} (outil : {tool}, flux : {flows}, chemins distincts : {paths}, ECMP détecté : {detected})
 cli.network.divergent_hops	Sauts divergents (TTL) : {hops}
 cli.network.no_hops	(aucune réponse de saut enregistrée)
@@ -3293,7 +3295,7 @@ gui_m.dialog.filter_mp4_mov	Vidéo MP4 / MOV
 gui_m.dialog.filter_cleanerml	XML CleanerML
 gui_m.dialog.filter_winapp2	INI Winapp2
 gui_m.dialog.filter_dataset	Pack de données
-gui_m.dialog.filter_pcap	Capture PCAP
+gui_m.dialog.filter_pcap	Capture PCAP / Synthèse de flux
 gui_m.dialog.filter_ddrescue_map	Fichier carte ddrescue
 gui_m.dialog.filter_carver_rules	Règles de découpage TOML
 gui_m.dialog.filter_rma_bundle	Pack de diagnostic RMA
@@ -4847,7 +4849,7 @@ smart.image_first_cta	Créer d'abord une image disque
 smart.override_failing	Continuer malgré tout (forçage risqué)
 telemetry.bandwidth.title	Bande passante réseau par processus et hôte
 telemetry.bandwidth.zero_driver	Mode noyau sans pilote
-telemetry.bandwidth.cap_net_raw	Sonde de paquets (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	Note de diagnostic des statistiques socket (sans pilote)
 telemetry.bandwidth.empty	Aucun trafic réseau actif par processus observé pour l'instant.
 telemetry.sensors.title	Capteurs matériels avancés et pression
 telemetry.sensors.apple_silicon	Capteurs sans privilèges Apple Silicon
@@ -4941,11 +4943,11 @@ anomalies.silent_mode_desc	Supprime les notifications d'anomalies non critiques 
 anomalies.suppressed_badge	Supprimée (Mode silencieux)
 anomalies.scan_btn	Vérifier les anomalies
 anomalies.empty	Aucune anomalie réseau détectée.
-pcap.title	Export borné et inspecteur PCAP
-pcap.export_btn	Exporter .pcap borné
+pcap.title	Export et inspecteur PCAP de synthèse de flux synthétique
+pcap.export_btn	Exporter .pcap synthèse de flux
 pcap.inspect_btn	Inspecter fichier .pcap
-pcap.max_bounds_note	Plafonné proprement à {max_packets} paquets / {max_mib} MiB au format standard libpcap.
-pcap.empty	Aucune trame PCAP chargée pour l'instant. Exportez ou choisissez un fichier .pcap à inspecter.
+pcap.max_bounds_note	Exporte des métadonnées synthétiques de synthèse de flux (pas une capture brute sur le fil), plafonnées à {max_packets} entrées / {max_mib} MiB au format libpcap standard.
+pcap.empty	Aucun enregistrement PCAP chargé. Exportez un .pcap de synthèse de flux synthétique ou choisissez un fichier .pcap à inspecter.
 pup.title	Analyseur local hors ligne d'adwares et PUP
 pup.scan_btn	Analyser les zones à haut risque
 pup.ondemand_note	Analyse strictement à la demande sur Téléchargements, extensions, persistance et dossiers temp (zéro hook noyau).
@@ -5566,14 +5568,14 @@ helper.uninstall_btn	Désinstaller le service assistant
 helper.refresh_btn	Actualiser l'état de l'assistant
 helper.dry_run_btn	Aperçu du plan d'installation (Simulation)
 helper.capabilities_title	Capacités RPC minimales et restreintes
-helper.cap_ebpf	StreamEbpfEvents (points de trace en lecture seule avec UserSpaceFallback)
+helper.cap_ebpf	StreamEbpfEvents (vérification de sonde uniquement + /proc UserSpaceFallback)
 helper.cap_locks	InspectSystemLocks (inspection en lecture seule des verrous FD/handles)
 helper.cap_priority	AdjustPrioritySafe (baisse nice uniquement, ne monte ni ne touche jamais aux PID protégés)
 helper.cap_sensors	ReadPrivilegedSensors (télémétrie SMART / NVMe / thermique)
 helper.peer_auth_label	Authentification des pairs
 helper.peer_auth_desc	Impose la correspondance UID Unix SO_PEERCRED ou la vérification SID SDDL des tubes nommés Windows.
 helper.zero_destructive_guarantee	Garantie protocole : zéro RPC de fichier destructeur et zéro exécution shell arbitraire.
-helper.ebpf_fallback_note	Mode eBPF : bascule gracieusement vers UserSpaceFallback en l'absence de BTF noyau ou CAP_BPF.
+helper.ebpf_fallback_note	Mode eBPF : vérification de sonde uniquement ; les événements en direct passent par /proc UserSpaceFallback (collecteur ringbuf CO-RE prévu).
 helper.install_confirm	Installer le service système opt-in à privilèges minimaux `broomie-helper` ?
 helper.uninstall_confirm	Désinstaller le service système `broomie-helper` ?
 tray.popover.title	Moniteur en direct Broomie
@@ -5804,7 +5806,7 @@ tui.tools.low_disk_alert_free	Alerte disque faible Libre %
 tui.tools.defer_schedule_on_battery	Différer planif. sur batterie
 tui.tools.defer_when_agents_active	Différer si agents actifs
 tui.tools.upgrade_release_cooldown	Temporisation sorties MàJ
-tui.tools.packet_bandwidth_probe	Sonde bande passante paquets
+tui.tools.packet_bandwidth_probe	Note de diagnostic des statistiques socket
 tui.tools.virustotal_v3_api_key	Clé API VirusTotal v3
 tui.tools.configured_masked	Configurée (masquée)
 tui.tools.not_set_enter_edit	Non définie ([Enter] modifier)
@@ -6818,6 +6820,7 @@ monitor.view_tree	Arbre des processus
 monitor.window_hint	Fenêtre
 key.hw_net	Mat/Réseau
 ecmp.status_divergent	Divergent
+ecmp.status_fallback	Repli TCP mono-saut
 ecmp.status_single	Chemin unique
 ecmp.target_placeholder	IP ou hôte cible (ex. 1.1.1.1)
 locks.col_handle	Descripteur / FD
@@ -6930,3 +6933,19 @@ agent_storage.custom_days_hint	Entrez l'âge minimal en jours (ex. 15, ou 0 pour
 agent_storage.custom_days_invalid	Entrez un nombre entier de jours valide (ex. 15, ou 0 pour Tout).
 agent_storage.none_cleanable_filtered	Aucune donnée Agent nettoyable ne correspond au filtre actif.
 agent_storage.filter_empty	Aucune donnée Agent ne correspond au filtre d'âge ou de recherche actif.
+opt.linux_pkg_cache.title	Nettoyage sûr du cache de paquets Linux
+opt.linux_pkg_cache.explain	Libère en toute sécurité les caches APT (.deb), DNF/libdnf5 (.rpm + métadonnées) et les runtimes/SDK Flatpak inutilisés. Les paquets installés restent intacts et les métadonnées sont rechargées automatiquement au besoin.
+opt.win_delivery_optimization.title	Cache d'optimisation de livraison Windows
+opt.win_delivery_optimization.explain	Utilise la commande intégrée Microsoft Delete-DeliveryOptimizationCache pour vider sûrement le cache P2P Windows Update ; Windows Update retélécharge les fichiers requis à la demande.
+opt.win_crash_dumps.title	Nettoyage des vidages mémoire Windows
+opt.win_crash_dumps.explain	Conseils pour récupérer l'espace occupé par les anciens fichiers MEMORY.DMP, Minidump et CrashDumps une fois le diagnostic terminé.
+opt.win_wer_queue.title	File de rapports d'erreurs Windows (WER)
+opt.win_wer_queue.explain	Conseils pour vider les archives de rapports d'erreurs Windows (WER) sans désactiver le diagnostic système.
+opt.win_shader_cache.title	Réinitialisation du cache shaders DirectX et GPU
+opt.win_shader_cache.explain	Nettoyage réversible des caches shaders DirectX et GPU trop volumineux ; les jeux et applications 3D recompilent automatiquement de nouveaux shaders au prochain lancement.
+opt.win_update_download.title	Cache de téléchargement Windows Update
+opt.win_update_download.explain	Conseils pour effacer les fichiers résiduels de SoftwareDistribution\Download via le Nettoyage de disque sans interrompre une mise à jour en cours.
+opt.win_storage_sense.title	Assistant Stockage Windows et dossiers Temp
+opt.win_storage_sense.explain	Recommande d'activer l'Assistant Stockage Windows lorsque les dossiers Temp dépassent 1 Gio afin de purger automatiquement les anciens fichiers temporaires.
+opt.win_defender_cache.title	Historique d'analyse et journaux Defender
+opt.win_defender_cache.explain	Conseils pour purger l'historique d'analyse et les journaux de support Defender volumineux tout en laissant intacts la protection en temps réel et la quarantaine.

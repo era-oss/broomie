@@ -160,7 +160,7 @@ Find exact BLAKE3 duplicates, perceptual media duplicates, broken files, bad ext
 ### `broomie status` & `broomie telemetry`
 - `broomie status [--json] [--watch [--interval <SECS>] [--count <N>]] [--bandwidth [--packet-probe]] [--sensors] [--boot] [--prometheus [ADDR]]`
   - `--prometheus [ADDR]`: Run a foreground read-only OpenMetrics `/metrics` HTTP server (`:9100` or `9100` normalizes strictly to `127.0.0.1:9100`). Accepts `--interval`, and conflicts with `--json`, `--watch`, `--count`, `--bandwidth`, `--packet-probe`, `--sensors`, and `--boot`.
-- `broomie telemetry bandwidth [--packet-probe]`
+- `broomie telemetry bandwidth [--packet-probe]` — Samples per-process & per-host socket counters (native Linux `NETLINK_SOCK_DIAG` for IPv4/IPv6 TCP + UDP with `ss -tinp` sandbox fallback, macOS `nettop` + `libproc`, Windows IP Helper EStats); `--packet-probe` adds a diagnostic note confirming zero-driver kernel socket counters are active (no raw wire packet capture).
 - `broomie telemetry sensors` — Apple Silicon rootless sensors, Linux PSI, GPU/VRAM, NPU.
 - `broomie telemetry boot` — OS boot-time Gantt phases and critical path.
 - `broomie forecast [--mount <PATH>] [--lookback-days <N>]` — Predictive disk-exhaustion ETA (Theil-Sen + EWMA), confidence, top growing Junk Radar culprits, and *"Buy +N Days"* reclaim impact.
@@ -178,12 +178,12 @@ Launch the TUI directly on `[8] Monitor`, or inspect open file handles/locks hea
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`
-Network Time Machine rollups, anomaly detection, bounded `.pcap` capture/inspection, and ECMP multi-flow traceroute.
+Network Time Machine rollups, anomaly detection, bounded Synthetic Flow-Summary `.pcap` export/inspection, and ECMP multi-flow traceroute.
 - `broomie network timeline [--since <DUR>] [--country <CC>] [--process <NAME>] [--bucket-secs <SECS>]`
 - `broomie network anomalies` — First-seen outbound binary, Wi-Fi Evil-Twin/security downgrade, and new LAN neighbor alerts.
-- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Export bounded `.pcap` snapshot without raw sockets.
+- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Export a bounded **Synthetic Flow-Summary `.pcap`** snapshot of active socket telemetry metadata (not raw wire packet capture).
 - `broomie network pcap-inspect <PATH> [--limit <N>]`
-- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Multi-flow ECMP path divergence probe.
+- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Multi-flow ECMP path divergence probe (`paris-traceroute`/`traceroute`/`mtr`/`tracert`), falling back honestly to `SingleHopTcpFallback` (direct endpoint TCP RTT only) when external traceroute tools are absent.
 
 ### `broomie sleep` & `broomie triggers`
 - `broomie sleep [--dry-run] [-y] list`

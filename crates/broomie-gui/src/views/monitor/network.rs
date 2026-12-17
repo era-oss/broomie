@@ -138,9 +138,6 @@ fn render_live_traffic_ports<S: GuiHost>(
         Some(BandwidthCaptureMode::KernelZeroDriver) => {
             (tr(lang, "telemetry.bandwidth.zero_driver"), k.c.success)
         }
-        Some(BandwidthCaptureMode::LinuxPacketCapNetRaw) => {
-            (tr(lang, "telemetry.bandwidth.cap_net_raw"), k.c.info)
-        }
         _ => (tr(lang, "gui_m.monitor.bw_unavailable"), k.c.warning),
     };
     let mode_badge = status_pill(
@@ -1538,21 +1535,24 @@ pub(super) fn render_pcap_section<S: GuiHost>(
         text(tr_fmt(
             lang,
             "pcap.max_bounds_note",
-            &[("pkts", "10,000"), ("mb", "16")],
+            &[("max_packets", "10,000"), ("max_mib", "16")],
         ))
         .font(k.ty.small)
         .color(k.c.text_muted)
-        .wrap(),
+        .wrap()
+        .w_full()
+        .min_w(0.0),
     );
 
     if let Some(boxed) = &state.last_pcap_export {
-        let (ref path, count, _bytes) = **boxed;
+        let (ref path, count, bytes) = **boxed;
+        let bytes_str = format_bytes_localized(lang, bytes);
         body = body.child(
             text(tr_plural_fmt(
                 lang,
                 "gui_p.monitor.pcap_exported",
                 count,
-                &[("path", &path.display().to_string())],
+                &[("bytes", &bytes_str), ("path", &path.display().to_string())],
             ))
             .font(theme.ty_mono_path)
             .color(k.c.success.fg)
@@ -1729,23 +1729,28 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
     let mut body = col().w_full().min_w(0.0).gap(10.0).child(controls);
 
     if let Some(rep) = &state.ecmp_report {
-        let sum_tone = if rep.ecmp_detected {
+        let sum_tone = if rep.ecmp_detected || rep.is_single_hop_fallback() {
             k.c.warning
         } else {
             k.c.success
+        };
+        let summary_prefix = if rep.is_single_hop_fallback() {
+            tr(lang, "ecmp.status_fallback").to_string()
+        } else {
+            tr_plural_fmt(
+                lang,
+                "gui_p.monitor.ecmp_paths",
+                rep.distinct_path_count,
+                &[],
+            )
+            .to_string()
         };
         body = body.child(callout_banner(
             theme,
             "monitor-ecmp-summary",
             &rep.target,
             format!(
-                "{} · {}",
-                tr_plural_fmt(
-                    lang,
-                    "gui_p.monitor.ecmp_paths",
-                    rep.distinct_path_count,
-                    &[]
-                ),
+                "{summary_prefix} · {}",
                 tr_plural_fmt(
                     lang,
                     "gui_p.monitor.tool_flows",
@@ -1759,6 +1764,17 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
             Vec::new(),
         ));
 
+        for note in &rep.notes {
+            body = body.child(
+                text(note)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
         for (hi, hop) in rep.hops.iter().enumerate() {
             let responders = if hop.responders.is_empty() {
                 "*".to_string()
@@ -1769,7 +1785,9 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
                 (Some(mn), Some(av)) => format!("{mn:.1}/{av:.1} ms"),
                 _ => "—".to_string(),
             };
-            let (pill_lbl, pill_tone) = if hop.is_divergent {
+            let (pill_lbl, pill_tone) = if rep.is_single_hop_fallback() {
+                (tr(lang, "ecmp.status_fallback"), k.c.warning)
+            } else if hop.is_divergent {
                 (tr(lang, "ecmp.status_divergent"), k.c.warning)
             } else {
                 (tr(lang, "ecmp.status_single"), k.c.success)

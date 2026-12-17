@@ -85,10 +85,11 @@ pub use context_guard::{
     evaluate_smart_care_context, evaluate_smart_care_context_pure, is_in_quiet_hours,
 };
 pub use ecmp::{
-    EcmpFlowPath, EcmpHopFlowSample, EcmpHopSummary, EcmpProbeConfig, EcmpProbeRunner,
-    EcmpTracerouteReport, SystemEcmpProbeRunner, aggregate_ecmp_report, parse_mtr_output,
-    parse_paris_traceroute_output, parse_traceroute_output, parse_tracert_output,
-    run_ecmp_traceroute, run_ecmp_traceroute_with_runner,
+    ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL, EcmpFlowPath, EcmpHopFlowSample, EcmpHopSummary,
+    EcmpProbeConfig, EcmpProbeRunner, EcmpTracerouteReport, SystemEcmpProbeRunner,
+    aggregate_ecmp_report, parse_mtr_output, parse_paris_traceroute_output,
+    parse_traceroute_output, parse_tracert_output, run_ecmp_traceroute,
+    run_ecmp_traceroute_with_runner,
 };
 pub use error::MonitorError;
 pub use export::{
@@ -132,16 +133,21 @@ pub use mmdb::{
 };
 pub use network::{
     BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, EnrichedRemoteEndpoint,
-    LinuxSockTrafficRow, ListeningPortEntry, ProcSocketEntry, ProcessBandwidthEntry,
-    ProcessBandwidthSnapshot, ProcessSocketSummary, RemoteHostTraffic, SocketConnectionRow,
-    SocketInspectionSnapshot, SocketProtocol, SocketState, build_listening_port_entries,
-    enrich_remote_endpoint, enrich_remote_host_traffic, enrich_socket_remote_endpoints,
-    is_loopback_bind, parse_linux_cap_eff_has_net_raw, parse_linux_ss_tcp_info,
+    LinuxSockTrafficRow, ListeningPortEntry, NETLINK_SOCK_DIAG_PROTO, NetlinkDiagChunkOutcome,
+    NetlinkInetDiagEntry, ProcSocketEntry, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, RemoteHostTraffic, SOCK_DIAG_BY_FAMILY, SocketConnectionRow,
+    SocketInspectionSnapshot, SocketProtocol, SocketState,
+    build_bandwidth_samples_from_netlink_entries, build_listening_port_entries,
+    build_netlink_inet_diag_request, build_socket_rows_from_netlink_entries,
+    build_socket_summaries_from_netlink_entries, enrich_remote_endpoint,
+    enrich_remote_host_traffic, enrich_socket_remote_endpoints, is_loopback_bind,
+    parse_linux_cap_eff_has_net_raw, parse_linux_ss_tcp_info, parse_linux_tcp_info_bytes,
     parse_lsof_network_output, parse_lsof_socket_rows, parse_macos_nettop_csv,
-    parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
-    parse_windows_netstat_ano, parse_windows_netstat_ano_rows, sample_process_bandwidth,
-    sample_process_network_connections, sample_process_network_connections_with_processes,
-    sample_process_network_for_pids, sample_single_process_endpoints, sample_socket_inspection,
+    parse_netlink_inet_diag_messages, parse_proc_net_table, parse_remote_endpoint_host_port,
+    parse_windows_net_tcp_json, parse_windows_netstat_ano, parse_windows_netstat_ano_rows,
+    sample_process_bandwidth, sample_process_network_connections,
+    sample_process_network_connections_with_processes, sample_process_network_for_pids,
+    sample_single_process_endpoints, sample_socket_inspection,
     sample_socket_inspection_with_processes,
 };
 pub use network_anomalies::{
@@ -149,9 +155,10 @@ pub use network_anomalies::{
     NetworkAnomalyKind, NetworkInterfaceSummary, WifiConnectionObservation,
     detect_silent_focus_mode, parse_bsd_win_arp, parse_ip_neigh, parse_linux_ip_addr_and_route,
     parse_linux_iw_link, parse_linux_proc_arp, parse_macos_airport, parse_macos_ifconfig,
-    parse_macos_route_default, parse_macos_scutil_dns, parse_nmcli_wifi, parse_resolv_conf_dns,
-    parse_windows_net_ip_config_json, parse_windows_netsh_wlan, sample_lan_neighbors,
-    sample_network_interfaces, sample_wifi_observations,
+    parse_macos_route_default, parse_macos_scutil_dns, parse_macos_system_profiler_wifi,
+    parse_nmcli_wifi, parse_resolv_conf_dns, parse_windows_net_ip_config_json,
+    parse_windows_netsh_wlan, sample_lan_neighbors, sample_network_interfaces,
+    sample_wifi_observations,
 };
 pub use network_intel::{
     NetworkAppRollupSummary, NetworkAsnRollupSummary, NetworkCountryRollupSummary,

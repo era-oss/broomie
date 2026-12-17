@@ -9,8 +9,11 @@ use crate::protocol::{
 /// Maximum bytes read from a single Linux sysfs sensor attribute file (4 KiB).
 pub const MAX_SENSOR_READ_BYTES: usize = 4096;
 
-/// Validates explicit sensor device paths, permitting ONLY regular sysfs sensor attribute files
-/// under `/sys/class/hwmon/`, `/sys/class/thermal/`, or `/sys/devices/.../hwmon/`.
+/// Validates explicit sensor device paths with OS-specific fail-closed allowlists:
+/// - Linux: ONLY regular sysfs sensor attribute files under `/sys/class/hwmon/`,
+///   `/sys/class/thermal/`, or `/sys/devices/.../hwmon/`.
+/// - macOS: ONLY `/AppleSMC`, `/AppleSMC/<4-char T/F/V/P key>`, `/IOHID`, or `/IOHID/<idx>`.
+/// - Windows: ONLY `\\.\PhysicalDrive<0..=15>` or `root\WMI:MSAcpi_ThermalZoneTemperature[:<inst>]`.
 pub fn validate_sensor_device_paths(
     device_paths: &[PathBuf],
 ) -> Result<Vec<PathBuf>, (HelperRejectCode, String)> {
@@ -26,65 +29,229 @@ pub fn validate_sensor_device_paths(
 
     let mut out = Vec::with_capacity(device_paths.len());
     for raw in device_paths {
-        let s = raw.to_string_lossy();
-        if s.is_empty() || s.contains('\0') {
-            return Err((
-                HelperRejectCode::InvalidPath,
-                "sensor device path must not be empty or contain NUL".to_string(),
-            ));
+        #[cfg(target_os = "linux")]
+        {
+            out.push(validate_linux_sensor_device_path(raw)?);
         }
-        if !raw.is_absolute() {
-            return Err((
-                HelperRejectCode::InvalidPath,
-                format!("sensor device path must be absolute: {}", raw.display()),
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            out.push(validate_macos_sensor_device_path(raw)?);
         }
-        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err((
-                HelperRejectCode::InvalidPath,
-                format!(
-                    "sensor device path must not contain '..': {}",
-                    raw.display()
-                ),
-            ));
+        #[cfg(target_os = "windows")]
+        {
+            out.push(validate_windows_sensor_device_path(raw)?);
         }
-        if !raw.starts_with("/sys/class/hwmon")
-            && !raw.starts_with("/sys/class/thermal")
-            && !raw.starts_with("/sys/devices")
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             return Err((
                 HelperRejectCode::InvalidPath,
                 format!(
-                    "sensor device path {} is outside allowed sysfs sensor roots",
+                    "explicit sensor device path {} is unsupported on this OS",
                     raw.display()
                 ),
             ));
         }
-        let canonical = std::fs::canonicalize(raw).map_err(|err| {
-            (
-                HelperRejectCode::InvalidPath,
-                format!("cannot canonicalize sensor device {}: {err}", raw.display()),
-            )
-        })?;
-        validate_canonical_sensor_subpath(&canonical)?;
-        let meta = std::fs::symlink_metadata(&canonical).map_err(|err| {
-            (
-                HelperRejectCode::InvalidPath,
-                format!("cannot stat sensor device {}: {err}", canonical.display()),
-            )
-        })?;
-        if !meta.file_type().is_file() {
-            return Err((
-                HelperRejectCode::InvalidPath,
-                format!(
-                    "sensor device path {} must be a regular sysfs attribute file",
-                    canonical.display()
-                ),
-            ));
-        }
-        out.push(canonical);
     }
     Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_sensor_device_path(raw: &Path) -> Result<PathBuf, (HelperRejectCode, String)> {
+    let s = raw.to_string_lossy();
+    if s.is_empty() || s.contains('\0') {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            "sensor device path must not be empty or contain NUL".to_string(),
+        ));
+    }
+    if !raw.is_absolute() {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            format!("sensor device path must be absolute: {}", raw.display()),
+        ));
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            format!(
+                "sensor device path must not contain '..': {}",
+                raw.display()
+            ),
+        ));
+    }
+    if !raw.starts_with("/sys/class/hwmon")
+        && !raw.starts_with("/sys/class/thermal")
+        && !raw.starts_with("/sys/devices")
+    {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            format!(
+                "sensor device path {} is outside allowed sysfs sensor roots",
+                raw.display()
+            ),
+        ));
+    }
+    let canonical = std::fs::canonicalize(raw).map_err(|err| {
+        (
+            HelperRejectCode::InvalidPath,
+            format!("cannot canonicalize sensor device {}: {err}", raw.display()),
+        )
+    })?;
+    validate_canonical_sensor_subpath(&canonical)?;
+    let meta = std::fs::symlink_metadata(&canonical).map_err(|err| {
+        (
+            HelperRejectCode::InvalidPath,
+            format!("cannot stat sensor device {}: {err}", canonical.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            format!(
+                "sensor device path {} must be a regular sysfs attribute file",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Validates a macOS sensor identifier path, allowing ONLY `/AppleSMC`, `/AppleSMC/<key>`
+/// (4-byte ASCII sensor key starting with `T`, `F`, `V`, or `P`), `/IOHID`, or `/IOHID/<idx>`.
+pub fn validate_macos_sensor_device_path(
+    raw: &Path,
+) -> Result<PathBuf, (HelperRejectCode, String)> {
+    let s = raw.to_string_lossy();
+    if s.is_empty() || s.contains('\0') || s.contains('\\') {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            "macOS sensor device path must not be empty or contain NUL/backslash".to_string(),
+        ));
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            format!(
+                "macOS sensor device path must not contain '..': {}",
+                raw.display()
+            ),
+        ));
+    }
+
+    let trimmed = s.as_ref();
+    if trimmed == "/AppleSMC" || trimmed == "/IOHID" {
+        return Ok(PathBuf::from(trimmed));
+    }
+    if let Some(key) = trimmed.strip_prefix("/AppleSMC/") {
+        let bytes = key.as_bytes();
+        if bytes.len() == 4
+            && matches!(bytes[0], b'T' | b'F' | b'V' | b'P')
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(idx) = trimmed.strip_prefix("/IOHID/")
+        && !idx.is_empty()
+        && idx.len() <= 4
+        && idx.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok(PathBuf::from(trimmed));
+    }
+
+    Err((
+        HelperRejectCode::InvalidPath,
+        format!(
+            "macOS sensor device path {} is outside allowed /AppleSMC and /IOHID roots",
+            raw.display()
+        ),
+    ))
+}
+
+/// Validates a Windows sensor identifier path, allowing ONLY `\\.\PhysicalDrive<0..=15>` or
+/// `root\WMI:MSAcpi_ThermalZoneTemperature` (with optional safe `:<instance>` suffix).
+pub fn validate_windows_sensor_device_path(
+    raw: &Path,
+) -> Result<PathBuf, (HelperRejectCode, String)> {
+    let s = raw.to_string_lossy();
+    if s.is_empty() || s.contains('\0') || s.contains("..") {
+        return Err((
+            HelperRejectCode::InvalidPath,
+            "Windows sensor device path must not be empty or contain NUL/'..'".to_string(),
+        ));
+    }
+    let trimmed = s.as_ref();
+
+    // 1. Allow `\\.\PhysicalDrive<0..=15>` (case-insensitive prefix).
+    if trimmed.len() > r"\\.\PhysicalDrive".len()
+        && trimmed[..r"\\.\PhysicalDrive".len()].eq_ignore_ascii_case(r"\\.\PhysicalDrive")
+    {
+        let idx_str = &trimmed[r"\\.\PhysicalDrive".len()..];
+        if !idx_str.is_empty()
+            && idx_str.len() <= 2
+            && idx_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(idx) = idx_str.parse::<u32>()
+            && idx < 16
+        {
+            return Ok(PathBuf::from(format!(r"\\.\PhysicalDrive{idx}")));
+        }
+    }
+
+    // 2. Allow `root\WMI:MSAcpi_ThermalZoneTemperature` or `...:<instance>`.
+    const WMI_PREFIX: &str = r"root\WMI:MSAcpi_ThermalZoneTemperature";
+    if trimmed.eq_ignore_ascii_case(WMI_PREFIX) {
+        return Ok(PathBuf::from(WMI_PREFIX));
+    }
+    if trimmed.len() > WMI_PREFIX.len() + 1
+        && trimmed[..WMI_PREFIX.len()].eq_ignore_ascii_case(WMI_PREFIX)
+        && trimmed.as_bytes()[WMI_PREFIX.len()] == b':'
+    {
+        let instance = &trimmed[WMI_PREFIX.len() + 1..];
+        if !instance.is_empty()
+            && instance.len() <= 128
+            && instance.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'-' | b'\\' | b'.' | b' ' | b'(' | b')')
+            })
+        {
+            return Ok(PathBuf::from(format!("{WMI_PREFIX}:{instance}")));
+        }
+    }
+
+    Err((
+        HelperRejectCode::InvalidPath,
+        format!(
+            "Windows sensor device path {} is outside allowed PhysicalDrive/WMI sensor roots",
+            raw.display()
+        ),
+    ))
+}
+
+/// Filters collected sensor readings to match explicitly requested validated paths
+/// (returning all readings when `validated_paths` is empty).
+pub fn filter_readings_by_validated_paths(
+    readings: Vec<PrivilegedSensorReading>,
+    validated_paths: &[PathBuf],
+) -> Vec<PrivilegedSensorReading> {
+    if validated_paths.is_empty() {
+        return readings;
+    }
+    let filters: Vec<String> = validated_paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    readings
+        .into_iter()
+        .filter(|r| {
+            let dev = r.device_path.to_string_lossy().to_ascii_lowercase();
+            filters.iter().any(|f| {
+                dev == *f
+                    || dev
+                        .strip_prefix(f.as_str())
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with(':'))
+            })
+        })
+        .collect()
 }
 
 /// Validates that a canonical sysfs path points to an allowed hwmon or thermal attribute file
@@ -205,14 +372,18 @@ pub fn read_privileged_sensors(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = validated;
-        Ok(macos_native::read_macos_sensors())
+        Ok(filter_readings_by_validated_paths(
+            macos_native::read_macos_sensors(),
+            &validated,
+        ))
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = validated;
-        Ok(windows_native::read_windows_sensors())
+        Ok(filter_readings_by_validated_paths(
+            windows_native::read_windows_sensors(),
+            &validated,
+        ))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -2363,5 +2534,107 @@ mod tests {
         assert_eq!(out[0].kind, SensorKind::NvmeTemperatureCelsius);
         assert_eq!(out[1].kind, SensorKind::NvmePowerCycles);
         assert_eq!(out[2].kind, SensorKind::NvmeMediaErrors);
+    }
+
+    #[test]
+    fn os_aware_macos_and_windows_sensor_path_validators_fail_closed() {
+        // macOS allowlist
+        for good in [
+            "/AppleSMC",
+            "/AppleSMC/TC0P",
+            "/AppleSMC/F0Ac",
+            "/AppleSMC/PSTR",
+            "/AppleSMC/VC0C",
+            "/IOHID",
+            "/IOHID/0",
+            "/IOHID/12",
+        ] {
+            assert!(
+                validate_macos_sensor_device_path(Path::new(good)).is_ok(),
+                "expected valid macOS sensor path: {good}"
+            );
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "/dev/zero",
+            "/sys/class/hwmon/hwmon0/temp1_input",
+            "/AppleSMC/../etc/passwd",
+            "/AppleSMC/ABCD",
+            "/AppleSMC/T0",
+            "/AppleSMC/TC0P/extra",
+            "/IOHID/abc",
+            "/IOHID/99999",
+            "AppleSMC/TC0P",
+        ] {
+            assert_eq!(
+                validate_macos_sensor_device_path(Path::new(bad))
+                    .expect_err(&format!("must reject macOS path: {bad}"))
+                    .0,
+                HelperRejectCode::InvalidPath
+            );
+        }
+
+        // Windows allowlist
+        for good in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\physicaldrive15",
+            r"root\WMI:MSAcpi_ThermalZoneTemperature",
+            r"root\WMI:MSAcpi_ThermalZoneTemperature:ACPI\ThermalZone\TZ00_0",
+        ] {
+            assert!(
+                validate_windows_sensor_device_path(Path::new(good)).is_ok(),
+                "expected valid Windows sensor path: {good}"
+            );
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            r"C:\Windows\System32\cmd.exe",
+            r"\\.\C:",
+            r"\\.\pipe\broomie",
+            r"\\.\GLOBALROOT\Device\Harddisk0",
+            r"\\.\PhysicalDrive16",
+            r"\\.\PhysicalDrive0\sub",
+            r"root\WMI:MSAcpi_ThermalZoneTemperature:..\evil",
+            r"root\WMI:MSAcpi_ThermalZoneTemperature:bad;cmd",
+            r"root\WMI:OtherClass",
+        ] {
+            assert_eq!(
+                validate_windows_sensor_device_path(Path::new(bad))
+                    .expect_err(&format!("must reject Windows path: {bad}"))
+                    .0,
+                HelperRejectCode::InvalidPath
+            );
+        }
+
+        // Filtering honors exact paths and category prefixes.
+        let readings = vec![
+            PrivilegedSensorReading {
+                device_path: PathBuf::from("/AppleSMC/F0Ac"),
+                label: "AppleSMC: F0Ac".into(),
+                kind: SensorKind::FanRpm,
+                value: 2100.0,
+                unit: "RPM".into(),
+            },
+            PrivilegedSensorReading {
+                device_path: PathBuf::from("/IOHID/0"),
+                label: "IOHID: PMU".into(),
+                kind: SensorKind::ThermalCelsius,
+                value: 44.0,
+                unit: "C".into(),
+            },
+        ];
+        assert_eq!(
+            filter_readings_by_validated_paths(readings.clone(), &[PathBuf::from("/AppleSMC")])
+                .len(),
+            1
+        );
+        assert_eq!(
+            filter_readings_by_validated_paths(readings.clone(), &[PathBuf::from("/IOHID/0")])
+                .len(),
+            1
+        );
+        assert_eq!(filter_readings_by_validated_paths(readings, &[]).len(), 2);
     }
 }

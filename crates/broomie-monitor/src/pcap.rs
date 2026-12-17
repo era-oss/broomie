@@ -1,8 +1,13 @@
-//! Pure-Rust bounded libpcap (`.pcap`) writer and reader (`v0.13.0`).
+//! Pure-Rust bounded **Synthetic Flow-Summary** libpcap (`.pcap`) writer and reader (`v0.13.0`).
 //!
 //! Writes and inspects standard libpcap (`0xa1b2c3d4`, version `2.4`, `LINKTYPE_RAW` `101`
 //! or `LINKTYPE_ETHERNET` `1`) files with strict `max_packets` and `max_bytes` bounds and
 //! zero raw socket privileges.
+//!
+//! **Important:** [`export_bandwidth_snapshot_to_pcap`] synthesizes flow-summary metadata
+//! records from observed kernel socket telemetry (`pid`, `process_name`, remote endpoint,
+//! `rx_bytes`, `tx_bytes`). It is a **Synthetic Flow-Summary PCAP**, **not** a raw on-wire
+//! packet capture (`AF_PACKET` / `libpcap` / Npcap).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
@@ -377,8 +382,12 @@ fn ipv6_l4_checksum(
     if is_udp && csum == 0 { 0xffff } else { csum }
 }
 
-/// Exports observed connections from a [`ProcessBandwidthSnapshot`] into a bounded `.pcap` file
-/// without needing raw packet capture privileges, then returns an inspection report.
+/// Exports observed flow telemetry from a [`ProcessBandwidthSnapshot`] into a bounded
+/// **Synthetic Flow-Summary PCAP** (`.pcap`) file without raw packet capture privileges,
+/// then returns an inspection report.
+///
+/// Each record is a synthetic IPv4/IPv6 header encapsulating flow telemetry metadata
+/// (`synthetic-flow-summary pid=... proc=... rx=... tx=...`), **not** captured wire packets.
 pub fn export_bandwidth_snapshot_to_pcap(
     snapshot: &ProcessBandwidthSnapshot,
     out_path: &Path,
@@ -437,7 +446,7 @@ pub fn export_bandwidth_snapshot_to_pcap(
             let dst_port = host.remote_port.unwrap_or(0);
             let src_port = ((proc_entry.pid % 16384) as u16).saturating_add(49152);
             let meta = format!(
-                "pid={} proc={} rx={} tx={}",
+                "synthetic-flow-summary pid={} proc={} rx={} tx={}",
                 proc_entry.pid, proc_entry.process_name, host.rx_bytes, host.tx_bytes
             );
             let pkt = build_synthetic_ip_packet(
@@ -1011,5 +1020,47 @@ mod tests {
         sum6 = sum6.saturating_add(u32::from(tcp6[6]));
         sum6 = sum_ones_complement_words(sum6, l4);
         assert_eq!(fold_ones_complement(sum6), 0);
+    }
+
+    #[test]
+    fn exported_pcap_embeds_synthetic_flow_summary_metadata_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let out = tmp.path().join("flow_summary.pcap");
+        let snap = ProcessBandwidthSnapshot {
+            captured_at: Utc::now(),
+            capture_mode: crate::network::BandwidthCaptureMode::KernelZeroDriver,
+            fallback_note: None,
+            total_rx_bytes_per_sec: 1024,
+            total_tx_bytes_per_sec: 512,
+            processes: vec![crate::network::ProcessBandwidthEntry {
+                pid: 4242,
+                process_name: "curl".to_string(),
+                rx_bytes_total: 2048,
+                tx_bytes_total: 1024,
+                rx_bytes_per_sec: 1024,
+                tx_bytes_per_sec: 512,
+                active_sockets: 1,
+                top_hosts: vec![crate::network::RemoteHostTraffic {
+                    remote_host: "1.1.1.1".to_string(),
+                    remote_port: Some(443),
+                    rx_bytes: 2048,
+                    tx_bytes: 1024,
+                    rx_bytes_per_sec: 1024,
+                    tx_bytes_per_sec: 512,
+                    connections: 1,
+                }],
+            }],
+            top_remote_hosts: Vec::new(),
+        };
+        let rep = export_bandwidth_snapshot_to_pcap(&snap, &out, &PcapCaptureConfig::default())?;
+        assert_eq!(rep.packet_count, 1);
+        let raw_bytes = std::fs::read(&out)?;
+        let marker = b"synthetic-flow-summary pid=4242 proc=curl rx=2048 tx=1024";
+        assert!(
+            raw_bytes.windows(marker.len()).any(|w| w == marker),
+            "exported synthetic flow-summary PCAP must embed honest metadata marker"
+        );
+        Ok(())
     }
 }

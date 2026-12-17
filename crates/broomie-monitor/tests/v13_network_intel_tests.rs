@@ -12,7 +12,8 @@ use broomie_monitor::{
     discover_local_mmdb_paths, enrich_remote_host_traffic, enrich_socket_remote_endpoints,
     export_bandwidth_snapshot_to_pcap, inspect_pcap_bytes, inspect_pcap_file, lookup_merged,
     parse_bsd_win_arp, parse_ip_neigh, parse_linux_iw_link, parse_linux_proc_arp,
-    parse_macos_airport, parse_nmcli_wifi, parse_windows_netsh_wlan,
+    parse_macos_airport, parse_macos_system_profiler_wifi, parse_nmcli_wifi,
+    parse_windows_netsh_wlan,
 };
 use broomie_platform::{ProcessInfo, ProcessStatus};
 use broomie_storage::{NetworkFlowRollupRecord, StorageDb};
@@ -587,6 +588,27 @@ fn network_anomalies_detect_first_seen_evil_twin_lan_and_silent_mode() {
     assert_eq!(
         downgrade_alerts[0].kind,
         NetworkAnomalyKind::WifiEvilTwinOrDowngrade
+    );
+    let mac_sp = parse_macos_system_profiler_wifi(
+        &serde_json::json!({
+            "SPAirPortDataType": [{
+                "spairport_airport_interfaces": [{
+                    "_name": "en0",
+                    "spairport_status_information": "spairport_status_connected",
+                    "spairport_current_network_information": {
+                        "_name": "Lab",
+                        "spairport_security_mode": "spairport_security_mode_none"
+                    }
+                }]
+            }]
+        })
+        .to_string(),
+    );
+    assert_eq!(mac_sp.len(), 1);
+    assert!(
+        !detector
+            .evaluate_wifi_observations(&mac_sp, false, now)
+            .is_empty()
     );
     assert!(parse_linux_iw_link("Connected to 00:11:22:33:44:55\n\tSSID: Lab\n").is_some());
 

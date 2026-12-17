@@ -324,9 +324,13 @@ impl CoreCommand {
                 elevated_ipc_rejected: false,
                 idempotent_retryable: !*run_scan,
             },
-            Self::CreateDiskImage { .. } | Self::CreateDdrescueImage { .. } => {
-                CommandPolicy::mutating(CommandDomain::Recovery)
-            }
+            Self::CreateDiskImage { .. } | Self::CreateDdrescueImage { .. } => CommandPolicy {
+                domain: CommandDomain::Recovery,
+                access_class: AccessClass::Mutating,
+                background_allowed: true,
+                elevated_ipc_rejected: false,
+                idempotent_retryable: false,
+            },
             Self::GetHelperStatus => CommandPolicy::credentialed_bg(CommandDomain::Agents),
             Self::InstallHelperService { dry_run: true }
             | Self::UninstallHelperService { dry_run: true } => {

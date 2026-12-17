@@ -76,27 +76,9 @@ impl McpDeclaredCapabilityProfile {
         {
             return true;
         }
-        let Some(norm_target) = normalize_path_components(raw_target, home_dir, true) else {
-            return false;
-        };
-        self.allowed_paths.iter().any(|allowed| {
-            let Some(norm_allowed) =
-                normalize_path_components(&allowed.to_string_lossy(), home_dir, true)
-            else {
-                return false;
-            };
-            if norm_allowed.is_empty() {
-                return false;
-            }
-            if norm_allowed.ends_with('/') {
-                norm_target.starts_with(&norm_allowed)
-            } else {
-                norm_target == norm_allowed
-                    || norm_target
-                        .strip_prefix(&norm_allowed)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }
-        })
+        self.allowed_paths
+            .iter()
+            .any(|allowed| path_starts_with_with_home(raw_target, allowed, home_dir))
     }
 
     fn permits_public_network(&self) -> bool {
@@ -634,20 +616,75 @@ pub fn is_sensitive_credential_path(raw_path: &str, home_dir: Option<&Path>) -> 
     false
 }
 
+fn strip_windows_verbatim_prefix(slash_path: &str) -> &str {
+    // Strip Windows extended-length/device prefixes after `\` -> `/` normalization:
+    // `//?/UNC/server/share` -> `//server/share`, `//?/C:/...` -> `C:/...`,
+    // `//./C:/...` -> `C:/...`, `/??/C:/...` -> `C:/...`.
+    for unc_prefix in ["//?/unc/", "//?/UNC/", "/??/unc/", "/??/UNC/"] {
+        if let Some(rest) = slash_path.strip_prefix(unc_prefix) {
+            return rest;
+        }
+    }
+    for prefix in ["//?/", "//./", "/??/"] {
+        if let Some(rest) = slash_path.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    slash_path
+}
+
 fn expand_home_prefix(raw: &str, home_dir: Option<&Path>) -> String {
     let replaced = raw.trim().replace('\\', "/");
+    let is_unc_verbatim = replaced.starts_with("//?/UNC/")
+        || replaced.starts_with("//?/unc/")
+        || replaced.starts_with("/??/UNC/")
+        || replaced.starts_with("/??/unc/");
+    let stripped = strip_windows_verbatim_prefix(&replaced);
+    let cleaned = if is_unc_verbatim {
+        format!("//{stripped}")
+    } else {
+        stripped.to_string()
+    };
     if let Some(home) = home_dir {
-        let home_norm = home.to_string_lossy().replace('\\', "/");
-        if let Some(rest) = replaced.strip_prefix("~/") {
+        let home_raw = home.to_string_lossy().replace('\\', "/");
+        let home_norm = strip_windows_verbatim_prefix(&home_raw);
+        if let Some(rest) = cleaned.strip_prefix("~/") {
             return format!("{}/{}", home_norm.trim_end_matches('/'), rest).to_ascii_lowercase();
         }
-        if replaced == "~" {
+        if cleaned == "~" {
             return home_norm.to_ascii_lowercase();
         }
-    } else if let Some(rest) = replaced.strip_prefix("~/") {
+    } else if let Some(rest) = cleaned.strip_prefix("~/") {
         return format!("/{rest}").to_ascii_lowercase();
     }
-    replaced.to_ascii_lowercase()
+    cleaned.to_ascii_lowercase()
+}
+
+/// Cross-platform component-aware prefix check supporting POSIX paths, Windows drive paths,
+/// verbatim `\\?\` / `\??\` prefixes, UNC paths, and case-insensitive matching.
+pub fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    path_starts_with_with_home(&path.to_string_lossy(), prefix, None)
+}
+
+fn path_starts_with_with_home(raw_target: &str, prefix: &Path, home_dir: Option<&Path>) -> bool {
+    let Some(norm_target) = normalize_path_components(raw_target, home_dir, true) else {
+        return false;
+    };
+    let Some(norm_allowed) = normalize_path_components(&prefix.to_string_lossy(), home_dir, true)
+    else {
+        return false;
+    };
+    if norm_allowed.is_empty() || norm_target.is_empty() {
+        return false;
+    }
+    if norm_allowed.ends_with('/') {
+        norm_target.starts_with(&norm_allowed)
+    } else {
+        norm_target == norm_allowed
+            || norm_target
+                .strip_prefix(&norm_allowed)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 fn normalize_path_components(
@@ -661,7 +698,9 @@ fn normalize_path_components(
     }
 
     let bytes = expanded.as_bytes();
-    let (prefix, rest) = if expanded.starts_with('/') {
+    let (prefix, rest) = if let Some(unc_rest) = expanded.strip_prefix("//") {
+        ("//", unc_rest.trim_start_matches('/'))
+    } else if expanded.starts_with('/') {
         ("/", expanded.trim_start_matches('/'))
     } else if bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
@@ -884,7 +923,451 @@ fn collect_os_fd_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
     parse_lsof_open_files_output(&raw)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Maximum open-file observations captured per target MCP PID on Windows.
+pub const MAX_WINDOWS_FD_OBSERVATIONS_PER_PID: usize = 512;
+
+/// Returns `true` when a Windows handle's `GrantedAccess` mask matches known synchronous
+/// named-pipe access patterns that can block `GetFileType` / `GetFinalPathNameByHandleW`.
+pub fn is_windows_pipe_hang_access_mask(granted_access: u32) -> bool {
+    matches!(
+        granted_access,
+        0x0012_019f | 0x001a_019f | 0x0012_0189 | 0x0012_0089 | 0x0010_0000
+    )
+}
+
+/// Resolves a Windows NT device path (`\Device\HarddiskVolume3\...`), verbatim path
+/// (`\\?\C:\...`, `\\?\UNC\server\share\...`, `\??\C:\...`), or regular DOS path (`C:\...`)
+/// into a clean filesystem path string, rejecting non-filesystem devices (pipes, sockets, console).
+pub fn resolve_windows_nt_device_path(
+    raw: &str,
+    volume_map: &[(String, String)],
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+
+    // 1. Handle verbatim UNC (`\\?\UNC\server\share\...` or `\??\UNC\...`) -> `\\server\share\...`.
+    for unc_prefix in [r"\\?\UNC\", r"\\?\unc\", r"\??\UNC\", r"\??\unc\"] {
+        if let Some(rest) = trimmed.strip_prefix(unc_prefix) {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(format!(r"\\{rest}"));
+        }
+    }
+
+    // 2. Strip verbatim / NT object drive prefix (`\\?\C:\...`, `\??\C:\...`, `\\.\C:\...`).
+    let candidate = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .unwrap_or(trimmed);
+
+    // 3. Direct DOS drive path (`C:\...` or `C:/...`).
+    let bytes = candidate.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(candidate.to_string());
+    }
+
+    // 4. Direct UNC share path (`\\server\share\...`), excluding `\\.\` / `\\?\` device namespaces.
+    if let Some(unc_body) = candidate.strip_prefix(r"\\") {
+        let first = unc_body.split(['\\', '/']).next().unwrap_or("");
+        if !first.is_empty() && first != "." && first != "?" && unc_body.contains(['\\', '/']) {
+            return Some(candidate.to_string());
+        }
+        return None;
+    }
+
+    // 5. Map NT device prefix (`\Device\HarddiskVolumeN\...`) via `QueryDosDeviceW` table.
+    let cand_lower = candidate.to_ascii_lowercase();
+    let mut best_match: Option<(&str, &str)> = None;
+    for (nt_prefix, drive_letter) in volume_map {
+        let nt_clean = nt_prefix.trim_end_matches(['\\', '/']);
+        if nt_clean.is_empty() {
+            continue;
+        }
+        let nt_lower = nt_clean.to_ascii_lowercase();
+        let matched = cand_lower == nt_lower
+            || cand_lower
+                .strip_prefix(&nt_lower)
+                .is_some_and(|r| r.starts_with('\\') || r.starts_with('/'));
+        if matched && best_match.is_none_or(|(prev_nt, _)| nt_clean.len() > prev_nt.len()) {
+            best_match = Some((nt_clean, drive_letter.as_str()));
+        }
+    }
+    if let Some((nt_prefix, drive_letter)) = best_match {
+        let rest = &candidate[nt_prefix.len()..];
+        let drive = drive_letter.trim_end_matches(['\\', '/']);
+        if rest.is_empty() {
+            return Some(format!(r"{drive}\"));
+        }
+        return Some(format!("{drive}{rest}"));
+    }
+
+    None
+}
+
+/// Normalizes, filters, deduplicates, and bounds Windows raw handle path strings into
+/// [`McpRuntimeObservation`] entries (cross-platform testable).
+pub fn normalize_windows_open_file_observations(
+    pid: u32,
+    raw_paths: &[String],
+    volume_map: &[(String, String)],
+    max_obs: usize,
+) -> Vec<McpRuntimeObservation> {
+    if max_obs == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        if out.len() >= max_obs {
+            break;
+        }
+        let Some(resolved) = resolve_windows_nt_device_path(raw, volume_map) else {
+            continue;
+        };
+        let dedup_key = resolved.replace('\\', "/").to_ascii_lowercase();
+        if seen.insert(dedup_key) {
+            out.push(McpRuntimeObservation {
+                pid,
+                kind: McpTelemetryEventKind::FileOpen,
+                target: resolved,
+                source: "win_handle".to_string(),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn collect_os_fd_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, HANDLE, HMODULE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+        QueryDosDeviceW,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
+    };
+
+    const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+    const MAX_HANDLE_BUF_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_TOTAL_HANDLES: usize = 2048;
+    const TOTAL_BUDGET: Duration = Duration::from_millis(1200);
+    const PER_HANDLE_TIMEOUT: Duration = Duration::from_millis(40);
+
+    #[repr(C)]
+    struct SystemHandleTableEntryInfoEx {
+        object: *mut c_void,
+        unique_process_id: usize,
+        handle_value: usize,
+        granted_access: u32,
+        creator_back_trace_index: u16,
+        object_type_index: u16,
+        handle_attributes: u32,
+        reserved: u32,
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned Win32 handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LibGuard(HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was loaded via `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + TOTAL_BUDGET;
+    let target_pids: HashSet<u32> = pids.iter().copied().collect();
+
+    // Resolve `NtQuerySystemInformation` from System32 `ntdll.dll`.
+    let ntdll_w: Vec<u16> = std::ffi::OsStr::new("ntdll.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: System32-only DLL lookup prevents DLL planting.
+    let ntdll = unsafe {
+        LoadLibraryExW(
+            ntdll_w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    let _ntdll_guard = LibGuard(ntdll);
+    if ntdll.is_null() {
+        return Vec::new();
+    }
+
+    type FnNtQuerySystemInformation =
+        unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+    // SAFETY: `NtQuerySystemInformation` is exported by `ntdll.dll` with stdcall ABI.
+    let Some(nt_query_sys_info) = (unsafe {
+        GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())
+            .map(|p| std::mem::transmute::<_, FnNtQuerySystemInformation>(p))
+    }) else {
+        return Vec::new();
+    };
+
+    // Open our own executable read-only so we can identify the boot-specific `File` ObjectTypeIndex
+    // directly from the handle table without invoking `NtQueryObject` on foreign handles.
+    let probe_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::File::open(p).ok());
+    let probe_handle_val = probe_file.as_ref().map(|f| f.as_raw_handle() as usize);
+    let self_pid = std::process::id() as usize;
+
+    let mut buf_size: usize = 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut ok_query = false;
+    for _ in 0..6 {
+        buf.resize(buf_size, 0);
+        let mut needed: u32 = 0;
+        // SAFETY: `buf` provides `buf_size` writable bytes for `SystemExtendedHandleInformation`.
+        let status = unsafe {
+            nt_query_sys_info(
+                SYSTEM_EXTENDED_HANDLE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            ok_query = true;
+            break;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let next_size = (needed as usize).max(buf_size.saturating_mul(2));
+            if next_size > MAX_HANDLE_BUF_BYTES {
+                break;
+            }
+            buf_size = next_size;
+        } else {
+            break;
+        }
+    }
+    if !ok_query || buf.len() < 2 * std::mem::size_of::<usize>() {
+        return Vec::new();
+    }
+
+    let entry_size = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
+    let header_size = 2 * std::mem::size_of::<usize>();
+    // SAFETY: `buf.len() >= header_size` and `usize` is read via unaligned pointer.
+    let num_handles = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<usize>()) };
+    let max_entries_in_buf = (buf.len() - header_size) / entry_size;
+    let entry_count = num_handles.min(max_entries_in_buf);
+
+    let mut file_type_index: Option<u16> = None;
+    let mut handles_by_pid: HashMap<u32, Vec<(usize, u16, u32)>> = HashMap::new();
+
+    for idx in 0..entry_count {
+        let offset = header_size + idx * entry_size;
+        // SAFETY: `offset + entry_size <= buf.len()` by `entry_count` bound above.
+        let entry = unsafe {
+            std::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(offset)
+                    .cast::<SystemHandleTableEntryInfoEx>(),
+            )
+        };
+        if file_type_index.is_none()
+            && entry.unique_process_id == self_pid
+            && probe_handle_val == Some(entry.handle_value)
+        {
+            file_type_index = Some(entry.object_type_index);
+        }
+        if let Ok(pid_u32) = u32::try_from(entry.unique_process_id)
+            && target_pids.contains(&pid_u32)
+            && !is_windows_pipe_hang_access_mask(entry.granted_access)
+        {
+            let list = handles_by_pid.entry(pid_u32).or_default();
+            if list.len() < MAX_WINDOWS_FD_OBSERVATIONS_PER_PID * 2 {
+                list.push((
+                    entry.handle_value,
+                    entry.object_type_index,
+                    entry.granted_access,
+                ));
+            }
+        }
+    }
+    drop(probe_file);
+
+    // Build DOS drive -> NT device prefix table once (`A:`..`Z:`).
+    let mut volume_map: Vec<(String, String)> = Vec::new();
+    let mut dos_buf = [0u16; 512];
+    for letter in b'A'..=b'Z' {
+        let drive_str = format!("{}:", letter as char);
+        let drive_w: [u16; 3] = [u16::from(letter), u16::from(b':'), 0];
+        // SAFETY: `drive_w` is NUL-terminated and `dos_buf` holds 512 UTF-16 code units.
+        let len = unsafe {
+            QueryDosDeviceW(drive_w.as_ptr(), dos_buf.as_mut_ptr(), dos_buf.len() as u32)
+        } as usize;
+        if len > 0 {
+            let end = dos_buf[..len.min(dos_buf.len())]
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(len.min(dos_buf.len()));
+            let nt_name = String::from_utf16_lossy(&dos_buf[..end]);
+            if !nt_name.is_empty() {
+                volume_map.push((nt_name, drive_str));
+            }
+        }
+    }
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that never needs closing.
+    let current_proc = unsafe { GetCurrentProcess() };
+    let mut out = Vec::new();
+    let mut inspected_total = 0usize;
+
+    // Query each duplicated disk handle on a bounded worker thread so a stalled driver/pipe
+    // handle can never deadlock `sample_mcp_firewall`.
+    let (req_tx, req_rx) = mpsc::channel::<usize>();
+    let (res_tx, res_rx) = mpsc::channel::<Option<String>>();
+    std::thread::spawn(move || {
+        let mut path_buf = vec![0u16; 1024];
+        while let Ok(raw_h) = req_rx.recv() {
+            let h = raw_h as HANDLE;
+            // SAFETY: `h` is an owned duplicated handle transferred to this worker thread.
+            let ftype = unsafe { GetFileType(h) };
+            let resolved = if ftype == FILE_TYPE_DISK {
+                // SAFETY: `h` is a valid disk file handle and `path_buf` has 1024 u16 slots.
+                let written = unsafe {
+                    GetFinalPathNameByHandleW(
+                        h,
+                        path_buf.as_mut_ptr(),
+                        path_buf.len() as u32,
+                        FILE_NAME_NORMALIZED,
+                    )
+                } as usize;
+                if written > 0 && written < path_buf.len() {
+                    Some(String::from_utf16_lossy(&path_buf[..written]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // SAFETY: Worker owns the duplicated handle and closes it immediately.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            if res_tx.send(resolved).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut worker_stalled = false;
+    for &pid in pids {
+        if worker_stalled || Instant::now() >= deadline || inspected_total >= MAX_TOTAL_HANDLES {
+            break;
+        }
+        let Some(entries) = handles_by_pid.get(&pid) else {
+            continue;
+        };
+        // SAFETY: `OpenProcess(PROCESS_DUP_HANDLE, ...)` opens target PID for read-only handle dup.
+        let proc_h = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+        if proc_h.is_null() {
+            continue;
+        }
+        let _proc_guard = HandleGuard(proc_h);
+
+        let mut raw_paths = Vec::new();
+        for &(handle_val, obj_type, _) in entries {
+            if Instant::now() >= deadline
+                || inspected_total >= MAX_TOTAL_HANDLES
+                || raw_paths.len() >= MAX_WINDOWS_FD_OBSERVATIONS_PER_PID
+            {
+                break;
+            }
+            if let Some(ft) = file_type_index
+                && obj_type != ft
+            {
+                continue;
+            }
+            let mut dup: HANDLE = std::ptr::null_mut();
+            // SAFETY: Duplicates `handle_val` from `proc_h` into `current_proc`.
+            let dup_ok = unsafe {
+                DuplicateHandle(
+                    proc_h,
+                    handle_val as HANDLE,
+                    current_proc,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if dup_ok == 0 || dup.is_null() || dup == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            inspected_total += 1;
+            if req_tx.send(dup as usize).is_err() {
+                // SAFETY: Worker exited; close duplicated handle here.
+                unsafe {
+                    let _ = CloseHandle(dup);
+                }
+                worker_stalled = true;
+                break;
+            }
+            match res_rx.recv_timeout(PER_HANDLE_TIMEOUT) {
+                Ok(Some(path_str)) => raw_paths.push(path_str),
+                Ok(None) => {}
+                Err(_) => {
+                    // Abandon stalled worker thread rather than blocking firewall scan.
+                    worker_stalled = true;
+                    break;
+                }
+            }
+        }
+        out.extend(normalize_windows_open_file_observations(
+            pid,
+            &raw_paths,
+            &volume_map,
+            MAX_WINDOWS_FD_OBSERVATIONS_PER_PID,
+        ));
+    }
+
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn collect_os_fd_observations(_pids: &[u32]) -> Vec<McpRuntimeObservation> {
     Vec::new()
 }
@@ -1121,5 +1604,97 @@ mod tests {
             "targeted Linux socket scan must include listening port {port} for PID {my_pid}"
         );
         let _ = (listener, port);
+    }
+
+    #[test]
+    fn windows_verbatim_and_nt_device_paths_normalize_and_classify_credentials() {
+        let vol_map = vec![
+            (r"\Device\HarddiskVolume3".to_string(), "C:".to_string()),
+            (r"\Device\HarddiskVolume10".to_string(), "D:".to_string()),
+        ];
+
+        assert_eq!(
+            resolve_windows_nt_device_path(
+                r"\Device\HarddiskVolume3\Users\Alice\.aws\credentials",
+                &vol_map
+            ),
+            Some(r"C:\Users\Alice\.aws\credentials".to_string())
+        );
+        assert_eq!(
+            resolve_windows_nt_device_path(r"\\?\C:\Users\Alice\.ssh\id_ed25519", &vol_map),
+            Some(r"C:\Users\Alice\.ssh\id_ed25519".to_string())
+        );
+        assert_eq!(
+            resolve_windows_nt_device_path(r"\\?\UNC\fileserver\team\.env", &vol_map),
+            Some(r"\\fileserver\team\.env".to_string())
+        );
+        assert_eq!(
+            resolve_windows_nt_device_path(r"\Device\NamedPipe\mcp-stdio", &vol_map),
+            None
+        );
+        assert_eq!(
+            resolve_windows_nt_device_path(r"\Device\Afd", &vol_map),
+            None
+        );
+
+        let raw = vec![
+            r"\\?\C:\Users\Alice\.aws\credentials".to_string(),
+            r"c:\users\alice\.aws\credentials".to_string(), // case-insensitive dup
+            r"\Device\HarddiskVolume3\Users\Alice\work\.env".to_string(),
+            r"\Device\NamedPipe\ignored".to_string(),
+            r"\Device\HarddiskVolume10\repo\.env.example".to_string(),
+        ];
+        let obs = normalize_windows_open_file_observations(4242, &raw, &vol_map, 16);
+        assert_eq!(obs.len(), 3);
+        assert!(
+            obs.iter()
+                .all(|o| o.pid == 4242 && o.source == "win_handle")
+        );
+
+        // Sensitive path classification and allowlist prefix matching via `path_starts_with`.
+        let home = PathBuf::from(r"C:\Users\Alice");
+        assert!(is_sensitive_credential_path(
+            r"\\?\C:\Users\Alice\.aws\credentials",
+            Some(&home)
+        ));
+        assert!(is_sensitive_credential_path(
+            r"C:\Users\Alice\.ssh\id_rsa",
+            Some(&home)
+        ));
+        assert!(!is_sensitive_credential_path(
+            r"D:\repo\.env.example",
+            Some(&home)
+        ));
+
+        assert!(path_starts_with(
+            Path::new(r"\\?\C:\Users\Alice\App\.env"),
+            Path::new(r"c:\users\alice\app")
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"\\?\C:\Users\Alice\App-Secrets\.env"),
+            Path::new(r"C:\Users\Alice\App")
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"\\?\C:\Users\Alice\App\..\..\.ssh\id_rsa"),
+            Path::new(r"C:\Users\Alice\App")
+        ));
+
+        let profile = McpDeclaredCapabilityProfile {
+            server_id: "fs".into(),
+            server_name: "filesystem".into(),
+            allowed_paths: vec![PathBuf::from(r"C:\Users\Alice\work")],
+            ..Default::default()
+        };
+        assert!(profile.permits_credential_path(r"\\?\c:\users\alice\work\.env", Some(&home)));
+        assert!(
+            !profile.permits_credential_path(r"\\?\C:\Users\Alice\.aws\credentials", Some(&home))
+        );
+        assert!(!profile.permits_credential_path(r"C:\Users\Alice\work-other\.env", Some(&home)));
+
+        // Per-PID cap and pipe access mask helper.
+        let capped = normalize_windows_open_file_observations(4242, &raw, &vol_map, 1);
+        assert_eq!(capped.len(), 1);
+        assert!(is_windows_pipe_hang_access_mask(0x0012_019f));
+        assert!(!is_windows_pipe_hang_access_mask(0x0012_0081));
     }
 }

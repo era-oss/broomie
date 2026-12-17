@@ -186,9 +186,15 @@ impl JobManager {
         cmd: CoreCommand,
         daemon_shutdown: CancellationToken,
     ) -> Result<BackgroundJobInfo, BroomieError> {
-        if !is_background_job_allowed(&cmd) {
+        if is_elevated_ipc_rejected(&cmd) || !is_background_job_allowed(&cmd) {
             return Err(BroomieError::Other(
                 "mutating or elevated commands cannot be submitted as detached background jobs"
+                    .to_string(),
+            ));
+        }
+        if command_has_in_ram_recovery_handle(&cmd) {
+            return Err(BroomieError::Other(
+                "credentialed or in-RAM unlocked recovery commands cannot cross daemon IPC as background jobs"
                     .to_string(),
             ));
         }
@@ -472,9 +478,66 @@ fn prune_finished_jobs_locked(guard: &mut JobManagerInner) {
     }
 }
 
-/// Returns `true` if `cmd` is a read-only/scan command safe to run as a detached background job.
+/// Returns `true` if `cmd` is allowed to run as a detached daemon background job.
 pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
     cmd.command_policy().background_allowed
+}
+
+fn is_in_ram_uri_path(path: &std::path::Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s.starts_with("unlocked://") || s.starts_with("raid://"))
+}
+
+/// Returns `true` when `cmd` references an in-RAM decrypted volume / RAID handle or session ID
+/// that must remain process-local and never cross daemon IPC.
+pub fn command_has_in_ram_recovery_handle(cmd: &CoreCommand) -> bool {
+    match cmd {
+        CoreCommand::UnlockEncryptedVolume { .. }
+        | CoreCommand::CloseUnlockedVolume { .. }
+        | CoreCommand::ScanVirtualRaid { .. } => true,
+        CoreCommand::CreateDiskImage { source_path, .. }
+        | CoreCommand::CreateDdrescueImage { source_path, .. }
+        | CoreCommand::ReadRecoverySourceHex { source_path, .. }
+        | CoreCommand::SearchLostPartitions { source_path } => is_in_ram_uri_path(source_path),
+        CoreCommand::StartRecoveryScan {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::InspectRecoverySource {
+            source_path,
+            unlocked_session_id,
+        }
+        | CoreCommand::ScanLostPartition {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::GenerateDdrescueDomainMapfile {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            unlocked_session_id,
+            ..
+        } => unlocked_session_id.is_some() || is_in_ram_uri_path(source_path),
+        CoreCommand::PreviewRecoveryCandidate {
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::ExportRecoveryCandidates {
+            unlocked_session_id,
+            ..
+        } => unlocked_session_id.is_some(),
+        _ => false,
+    }
 }
 
 fn is_cancelled_error(err: &BroomieError) -> bool {

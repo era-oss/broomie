@@ -1626,6 +1626,12 @@ impl DaemonSessionManager {
                 "daemon IPC connection closed".to_string(),
             ));
         }
+        if cmd.command_policy().elevated_ipc_rejected || is_in_ram_recovery_command(&cmd, self) {
+            return Err(BroomieError::Other(
+                "elevated or credentialed recovery commands cannot cross daemon IPC as background jobs"
+                    .to_string(),
+            ));
+        }
         let tok = CancellationToken::new();
         let conn = match self.ensure_connected(None, true, &tok).await? {
             ConnectionAction::Connected(c) => c,
@@ -2513,7 +2519,9 @@ fn is_in_ram_recovery_command(cmd: &CoreCommand, session: &DaemonSessionManager)
         CoreCommand::UnlockEncryptedVolume { .. }
         | CoreCommand::CloseUnlockedVolume { .. }
         | CoreCommand::ScanVirtualRaid { .. } => true,
-        CoreCommand::ReadRecoverySourceHex { source_path, .. }
+        CoreCommand::CreateDiskImage { source_path, .. }
+        | CoreCommand::CreateDdrescueImage { source_path, .. }
+        | CoreCommand::ReadRecoverySourceHex { source_path, .. }
         | CoreCommand::SearchLostPartitions { source_path } => {
             source_path.to_str().is_some_and(is_in_ram_source_uri)
         }

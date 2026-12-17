@@ -147,7 +147,7 @@ Tìm tệp trùng lặp BLAKE3 chính xác, trùng lặp media cảm nhận, t�
 ### `broomie status` & `broomie telemetry`
 - `broomie status [--json] [--watch [--interval <SECS>] [--count <N>]] [--bandwidth [--packet-probe]] [--sensors] [--boot] [--prometheus [ADDR]]`
   - `--prometheus [ADDR]`: Chạy máy chủ HTTP OpenMetrics `/metrics` chỉ đọc ở tiền cảnh (`:9100` hoặc `9100` được chuẩn hóa chặt thành `127.0.0.1:9100`). Chấp nhận `--interval`, và xung đột với `--json`, `--watch`, `--count`, `--bandwidth`, `--packet-probe`, `--sensors`, và `--boot`.
-- `broomie telemetry bandwidth [--packet-probe]`
+- `broomie telemetry bandwidth [--packet-probe]` — Lấy mẫu bộ đếm socket theo tiến trình và máy chủ (Linux dùng trực tiếp `NETLINK_SOCK_DIAG` cho IPv4/IPv6 TCP + UDP kèm dự phòng `ss -tinp`, macOS dùng `nettop` + `libproc`, Windows dùng IP Helper EStats); `--packet-probe` bổ sung ghi chú chẩn đoán xác nhận chế độ đếm socket nhân không cần driver (không bắt gói thô trên dây).
 - `broomie telemetry sensors` — Cảm biến không cần root trên Apple Silicon, Linux PSI, GPU/VRAM, NPU.
 - `broomie telemetry boot` — Biểu đồ pha thời gian khởi động OS và đường găng tới hạn.
 
@@ -156,12 +156,12 @@ Mở trực tiếp TUI tại tab `[8] Monitor`, hoặc kiểm tra các tay cầm
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`
-Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/kiểm tra `.pcap` có giới hạn và traceroute đa luồng ECMP.
+Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/kiểm tra `.pcap` tóm tắt luồng tổng hợp có giới hạn và traceroute đa luồng ECMP.
 - `broomie network timeline [--since <DUR>] [--country <CC>] [--process <NAME>] [--bucket-secs <SECS>]`
 - `broomie network anomalies` — Cảnh báo nhị phân xuất ngoại lần đầu, Wi-Fi Evil-Twin/hạ cấp bảo mật và thiết bị LAN mới.
-- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Xuất ảnh chụp `.pcap` giới hạn kích thước mà không dùng raw socket.
+- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Xuất tệp **`.pcap` tóm tắt luồng tổng hợp** có giới hạn từ siêu dữ liệu socket (không phải bắt gói thô trên dây).
 - `broomie network pcap-inspect <PATH> [--limit <N>]`
-- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Thăm dò phân kỳ đường đi đa luồng ECMP.
+- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Thăm dò phân kỳ đường đi đa luồng ECMP (`paris-traceroute`/`traceroute`/`mtr`/`tracert`), hoặc tự lùi trung thực về `SingleHopTcpFallback` (chỉ đo RTT TCP trực tiếp tới đích) khi thiếu công cụ traceroute ngoài.
 
 ### `broomie sleep` & `broomie triggers`
 - `broomie sleep [--dry-run] [-y] list`

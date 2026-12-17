@@ -1251,6 +1251,12 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
             candidate_id: 1,
             unlocked_session_id: None,
         },
+        CoreCommand::CreateDiskImage {
+            source_path: PathBuf::from("/dev/sdb1"),
+            dest_img_path: PathBuf::from("/mnt/usb/a.img"),
+            resume_map_path: None,
+            allow_unknown_destination: false,
+        },
     ];
     for cmd in &allowed {
         assert!(
@@ -1260,12 +1266,6 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
     }
 
     let disallowed = [
-        CoreCommand::CreateDiskImage {
-            source_path: PathBuf::from("/dev/sdb1"),
-            dest_img_path: PathBuf::from("/mnt/usb/a.img"),
-            resume_map_path: None,
-            allow_unknown_destination: false,
-        },
         CoreCommand::RestoreTrashItems {
             item_ids: Vec::new(),
             dest_dir: None,

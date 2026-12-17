@@ -1,4 +1,4 @@
-# Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành (`v1.1.0`)
+# Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành (`v1.6.1`)
 
 Broomie kiểm chứng ngân sách hiệu năng bằng trình chạy benchmark xác định `--release --offline --locked`, đồng thời xác thực hành vi đa nền tảng thông qua các bài kiểm thử phân tích định dạng thuần Rust chạy trực tiếp trên mọi hệ điều hành và ma trận CI bản địa 3 hệ điều hành trên GitHub Actions.
 
@@ -53,7 +53,7 @@ Broomie cô lập các bộ phân tích định dạng đặc thù OS vào các 
 | **Hiện vật Windows** | Trình chuyển đổi/kiểm lỗi `Winapp2.ini`, phân tích `.reg`/MSI/PowerShell, `tracert` & `netsh wlan`, Thùng rác Windows `$I`/`$R` v1+v2, trình dựng SDDL |
 | **Hiện vật macOS** | `tmutil`, `diskutil`, `ioreg`, `nettop`, `airport`, `launchd` plist, APFS firmlinks, `.DS_Store` (`Bud1`) |
 | **Hiện vật Linux** | `statx`, `/proc/stat`, `/proc/swaps`, `/proc/net/tcp`, `/proc/net/arp`, `ip neigh`, `iw link`, `nmcli`, `btrfs`/`snapper`, unit `systemd` |
-| **Mạng & Chuỗi cung ứng** | MaxMind `.mmdb` GeoIP/ASN, `services_ports.tsv` (hơn 6.000 dòng), đọc/ghi `.pcap` chuẩn `libpcap`, `paris-traceroute`/`mtr`, bộ lọc Bloom NSRL `BNSRLB01`, `.bqv` ChaCha20-Poly1305 AEAD, `ccusage` JSONL |
+| **Mạng & Chuỗi cung ứng** | Linux `NETLINK_SOCK_DIAG` bản địa (IPv4/IPv6 TCP + UDP), MaxMind `.mmdb` GeoIP/ASN, `services_ports.tsv` (hơn 6.000 dòng), đọc/ghi `.pcap` tóm tắt luồng tổng hợp chuẩn `libpcap`, `paris-traceroute`/`mtr` (`SingleHopTcpFallback`), bộ lọc Bloom NSRL `BNSRLB01`, `.bqv` ChaCha20-Poly1305 AEAD, `ccusage` JSONL |
 
 ### Ma trận CI 3 Hệ điều hành Bản địa Đầy đủ (`.github/workflows/ci.yml`)
 

@@ -80,6 +80,57 @@ if env -i "${credentials[@]}" MACOS_SIGNING_MODE=developer-id bash "$signing" 2>
   echo 'error: developer-id signing accepted only a local certificate' >&2
   exit 1
 fi
+if env -i "${credentials[@]}" MACOS_SIGNING_MODE=developer-id \
+  APPLE_CERTIFICATE_BASE64=dummy APPLE_CERTIFICATE_PASSWORD=dummy \
+  APPLE_SIGNING_IDENTITY="Developer ID Application: Test" \
+  bash "$signing" 2>"$tmp/log"; then
+  echo 'error: developer-id signing passed without Apple notarization credentials' >&2
+  exit 1
+fi
+env -i "${credentials[@]}" MACOS_SIGNING_MODE=developer-id \
+  APPLE_CERTIFICATE_BASE64=dummy APPLE_CERTIFICATE_PASSWORD=dummy \
+  APPLE_SIGNING_IDENTITY="Developer ID Application: Test" \
+  APPLE_API_KEY_BASE64=dummy APPLE_API_KEY_ID=KID123 APPLE_API_ISSUER_ID=ISS123 \
+  bash "$signing"
+env -i PATH="$PATH" BROOMIE_SIGNING_POLICY=required \
+  AZURE_TENANT_ID=t AZURE_CLIENT_ID=c AZURE_CLIENT_SECRET=s \
+  AZURE_SIGNING_ENDPOINT=https://eus.codesigning.azure.net/ \
+  AZURE_CODE_SIGNING_ACCOUNT_NAME=acct AZURE_CERT_PROFILE_NAME=prof \
+  GPG_PRIVATE_KEY=dummy MINISIGN_SECRET_KEY=dummy \
+  "BROOMIE_RELEASE_MINISIGN_PUBKEY=${dummy_minisig_pub}" \
+  MACOS_SELF_SIGNED_CERT_BASE64=dummy MACOS_SELF_SIGNED_CERT_PASSWORD=dummy \
+  MACOS_SELF_SIGNED_IDENTITY=dummy \
+  bash "$signing"
+if env -i "${credentials[@]}" WINDOWS_SIGNING_MODE=azure-trusted-signing bash "$signing" 2>"$tmp/log"; then
+  echo 'error: azure-trusted-signing mode passed with only PFX credentials' >&2
+  exit 1
+fi
+
+# Verify registry publishers and --require-real-checksums fail closed on missing tokens or 0000... hashes.
+if python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums >/dev/null 2>&1; then
+  echo 'error: --require-real-checksums passed on placeholder 0000... manifests' >&2
+  exit 1
+fi
+if env -i PATH="$PATH" REGISTRY_NAME=homebrew TOKEN_NAME=HOMEBREW_TAP_TOKEN \
+  TARGET_REPO=era-oss/homebrew-tap TAG=v1.6.1 \
+  bash scripts/release/publish_github_pr_registry.sh "macos/Formula/broomie.rb:Formula/broomie.rb" 2>"$tmp/log"; then
+  echo 'error: publish_github_pr_registry.sh passed without REGISTRY_TOKEN' >&2
+  exit 1
+fi
+if env -i PATH="$PATH" REGISTRY_NAME=homebrew TOKEN_NAME=HOMEBREW_TAP_TOKEN \
+  REGISTRY_TOKEN=dummy TARGET_REPO=era-oss/homebrew-tap TAG=v1.6.1 \
+  bash scripts/release/publish_github_pr_registry.sh "macos/Formula/broomie.rb:Formula/broomie.rb" 2>"$tmp/log"; then
+  echo 'error: publish_github_pr_registry.sh passed with placeholder 0000... checksum' >&2
+  exit 1
+fi
+if env -i PATH="$PATH" TAG=v1.6.1 bash scripts/release/publish_aur.sh 2>"$tmp/log"; then
+  echo 'error: publish_aur.sh passed without AUR_SSH_PRIVATE_KEY' >&2
+  exit 1
+fi
+if env -i PATH="$PATH" TAG=v1.6.1 AUR_SSH_PRIVATE_KEY=dummy bash scripts/release/publish_aur.sh 2>"$tmp/log"; then
+  echo 'error: publish_aur.sh passed with placeholder 0000... checksum' >&2
+  exit 1
+fi
 
 # Verify bump_version.sh updates Cargo.toml and re-reads the bumped version in post-bump check_all.
 bump_repo="$tmp/bump-repo"

@@ -1172,7 +1172,7 @@ smart.image_first_cta	先创建磁盘镜像
 smart.override_failing	仍然继续（不安全覆盖）
 telemetry.bandwidth.title	按进程与主机统计的网络带宽
 telemetry.bandwidth.zero_driver	零驱动内核模式
-telemetry.bandwidth.cap_net_raw	数据包探测 (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	套接字统计诊断说明（零驱动）
 telemetry.bandwidth.empty	尚未观测到活动的按进程网络流量。
 telemetry.sensors.title	深度硬件传感器与压力
 telemetry.sensors.apple_silicon	Apple Silicon 无根传感器
@@ -1266,11 +1266,11 @@ anomalies.silent_mode_desc	在会议、演示或屏幕共享期间抑制非关�
 anomalies.suppressed_badge	已抑制（静默模式）
 anomalies.scan_btn	检查异常
 anomalies.empty	未检测到网络异常。
-pcap.title	受限 PCAP 导出与检查器
-pcap.export_btn	导出受限 .pcap
+pcap.title	合成流量摘要 PCAP 导出与检查器
+pcap.export_btn	导出流量摘要 .pcap
 pcap.inspect_btn	检查 .pcap 文件
-pcap.max_bounds_note	以标准 libpcap 格式严格限制在 {max_packets} 个数据包 / {max_mib} MiB 以内。
-pcap.empty	尚未加载 PCAP 帧。请导出或选择 .pcap 文件进行检查。
+pcap.max_bounds_note	导出合成流量摘要元数据（非原始网卡抓包），以标准 libpcap 格式严格限制在 {max_packets} 条记录 / {max_mib} MiB 以内。
+pcap.empty	尚未加载 PCAP 记录。请导出合成流量摘要 .pcap 或选择要检查的 .pcap 文件。
 pup.title	本地离线广告软件与 PUP 扫描器
 pup.scan_btn	扫描高风险热点位置
 pup.ondemand_note	严格按需扫描下载目录、扩展程序、持久化启动项和临时文件夹（零内核钩子）。
@@ -1487,6 +1487,9 @@ explainer.offline_badge	离线规则库（零联网）
 explainer.ai_opt_in_badge	可选 AI 回退（Ollama / BYOK）
 explainer.ai_opt_in_notice	离线解释默认使用内置规则词典。仅在显式启用时才会调用 Ollama 或 BYOK API。
 explainer.explain_btn	解释此项
+explainer.ask_ai_btn	询问 AI
+explainer.configure_ai_btn	配置 AI
+explainer.ai_not_configured_hint	使用“询问 AI”前，请先在设置 -> 守护进程与启动中启用外部 AI / LLM（BYOK 或 Ollama）。
 explainer.loading	正在查询解释...
 explainer.unavailable	未找到此项的详细说明条目。
 agents.inspector.harness	工具链
@@ -2041,14 +2044,14 @@ helper.uninstall_btn	卸载辅助服务
 helper.refresh_btn	刷新辅助服务状态
 helper.dry_run_btn	预览安装计划（试运行）
 helper.capabilities_title	最小化窄范围 RPC 能力
-helper.cap_ebpf	StreamEbpfEvents（基于 UserSpaceFallback 的只读跟踪点）
+helper.cap_ebpf	StreamEbpfEvents（仅探针校验 + /proc UserSpaceFallback）
 helper.cap_locks	InspectSystemLocks（只读 FD/句柄锁检查）
 helper.cap_priority	AdjustPrioritySafe（仅降低优先级 nice，绝不提升或触及受保护 PID）
 helper.cap_sensors	ReadPrivilegedSensors（SMART / NVMe / 温度遥测）
 helper.peer_auth_label	对端身份验证
 helper.peer_auth_desc	强制执行 Unix SO_PEERCRED UID 匹配或 Windows 命名管道 SDDL SID 验证。
 helper.zero_destructive_guarantee	协议保证零破坏性文件 RPC 与零任意 Shell 执行。
-helper.ebpf_fallback_note	eBPF 模式：当内核缺少 BTF 或 CAP_BPF 时，优雅降级至 UserSpaceFallback。
+helper.ebpf_fallback_note	eBPF 模式：当前仅执行加载探针校验，实时事件通过 /proc UserSpaceFallback 输出（CO-RE ringbuf 采集器计划中）。
 helper.install_confirm	安装可选的最小权限 `broomie-helper` 系统服务？
 helper.uninstall_confirm	卸载 `broomie-helper` 系统服务？
 tray.popover.title	Broomie 实时监控
@@ -2279,7 +2282,7 @@ tui.tools.low_disk_alert_free	低磁盘告警可用空间 %
 tui.tools.defer_schedule_on_battery	使用电池时推迟计划任务
 tui.tools.defer_when_agents_active	Agent 活跃时推迟
 tui.tools.upgrade_release_cooldown	升级发布冷却期
-tui.tools.packet_bandwidth_probe	数据包带宽探测
+tui.tools.packet_bandwidth_probe	套接字统计诊断说明
 tui.tools.virustotal_v3_api_key	VirusTotal v3 API Key
 tui.tools.configured_masked	已配置（已掩码）
 tui.tools.not_set_enter_edit	未设置（按 [Enter] 编辑）
@@ -4100,7 +4103,7 @@ gui_m.dialog.filter_mp4_mov	MP4 / MOV 视频
 gui_m.dialog.filter_cleanerml	CleanerML XML
 gui_m.dialog.filter_winapp2	Winapp2 INI
 gui_m.dialog.filter_dataset	数据集包
-gui_m.dialog.filter_pcap	PCAP 抓包文件
+gui_m.dialog.filter_pcap	PCAP / 流量摘要文件
 gui_m.dialog.filter_ddrescue_map	ddrescue 映射文件
 gui_m.dialog.filter_carver_rules	数据雕刻规则 TOML
 gui_m.dialog.filter_rma_bundle	RMA 诊断包
@@ -5084,7 +5087,6 @@ cli.quarantine.col_path	路径
 cli.quarantine.finding_detail	  原因：{reason} | 操作：{action}
 cli.telemetry.missing_trim_report	后端未输出 SSD TRIM/基准测试报告
 cli.telemetry.mode_kernel	零驱动内核模式
-cli.telemetry.mode_cap_net_raw	Linux 数据包捕获 (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	不可用
 cli.telemetry.bandwidth_title	实时进程带宽（{ts} | 模式：{mode}）
 cli.telemetry.throughput_line	总吞吐量：RX {rx}/s | TX {tx}/s
@@ -5139,7 +5141,7 @@ cli.telemetry.boot_gantt_heading	\n== 启动阶段甘特图 ==
 cli.telemetry.slowest_services_heading	\n== 最慢服务 ({count}) ==
 cli.telemetry.boot_critical_tag	 [关键]
 cli.telemetry.critical_chain_heading	\n== 关键路径 ==
-cli.network.pcap_exported	已导出 PCAP：{path}（数据包：{packets}，字节：{bytes}）
+cli.network.pcap_exported	已导出合成流量摘要 PCAP：{path}（记录数：{packets}，字节数：{bytes}）
 cli.network.ecmp_header	ECMP 多路径路由追踪：{target}（工具：{tool}，流数：{flows}，不同路径：{paths}，检测到 ECMP：{detected}）
 cli.network.divergent_hops	分叉跳点 (TTL)：{hops}
 cli.network.no_hops	（未记录到跳点响应）
@@ -6818,6 +6820,7 @@ monitor.view_tree	进程树
 monitor.window_hint	时间窗
 key.hw_net	硬件/网络
 ecmp.status_divergent	多路径分流
+ecmp.status_fallback	单跳 TCP 回退
 ecmp.status_single	单路径
 ecmp.target_placeholder	目标 IP 或主机（如 1.1.1.1）
 locks.col_handle	句柄 / FD
@@ -6930,3 +6933,19 @@ agent_storage.custom_days_hint	输入最小天数（例如 15，或输入 0 显�
 agent_storage.custom_days_invalid	请输入有效的非负整数天数（例如 15，或 0 显示全部）。
 agent_storage.none_cleanable_filtered	当前筛选条件下没有可清理的 Agent 数据项。
 agent_storage.filter_empty	没有符合当前时长或搜索筛选条件的 Agent 数据项。
+opt.linux_pkg_cache.title	安全清理 Linux 软件包缓存
+opt.linux_pkg_cache.explain	安全回收缓存的 APT (.deb)、DNF/libdnf5 (.rpm 及元数据) 以及未被引用的 Flatpak 运行时/SDK。已安装软件包不受影响，包管理器会在需要时自动重新获取元数据。
+opt.win_delivery_optimization.title	Windows 传递优化缓存
+opt.win_delivery_optimization.explain	使用 Microsoft 内置的 Delete-DeliveryOptimizationCache 命令安全清理 Windows 更新 P2P 缓存；Windows 更新会在需要时自动重新下载文件。
+opt.win_crash_dumps.title	清理 Windows 崩溃转储文件
+opt.win_crash_dumps.explain	在调试完成后回收过期的内核 MEMORY.DMP、Minidump 及应用 CrashDumps 空间的操作建议。
+opt.win_wer_queue.title	Windows 错误报告 (WER) 队列
+opt.win_wer_queue.explain	在不禁用 Windows 诊断功能的前提下，清理已归档的 Windows 错误报告崩溃包的操作建议。
+opt.win_shader_cache.title	重置 DirectX 与 GPU 着色器缓存
+opt.win_shader_cache.explain	可逆清理过大的 DirectX 与显卡着色器缓存；下次启动 3D 应用或游戏时将自动重新编译新着色器。
+opt.win_update_download.title	Windows 更新下载缓存
+opt.win_update_download.explain	通过磁盘清理安全清除 SoftwareDistribution\Download 中残留的安装文件，不会中断正在进行的系统更新。
+opt.win_storage_sense.title	Windows 存储感知与临时文件夹清理
+opt.win_storage_sense.explain	当用户或系统 Temp 目录超过 1 GiB 时，建议启用 Windows 存储感知以按计划自动清理过期临时文件。
+opt.win_defender_cache.title	Defender 扫描历史与支持日志
+opt.win_defender_cache.explain	清理过大的 Defender 扫描历史和诊断支持日志，同时完全保留实时保护和隔离区记录。

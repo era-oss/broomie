@@ -1969,6 +1969,30 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 gui.keyboard_list_cursor = None;
             }
         }
+        GuiAction::ExplainEntity {
+            kind,
+            identifier,
+            detail,
+            use_ai_fallback,
+        } => {
+            gui.last_explainer_request = Some((*kind, identifier.clone(), detail.clone()));
+            if *use_ai_fallback && !(gui.config.explainer_ai_opt_in || gui.config.llm.enabled) {
+                let lang = gui.active_lang();
+                let hint = tr(lang, "explainer.ai_not_configured_hint").to_string();
+                gui.status_message = hint.clone();
+                gui.push_toast(GuiToastLevel::Info, tr(lang, "explainer.title"), hint, None);
+            }
+        }
+        GuiAction::AskAiForLastExplanation => {
+            if !(gui.config.explainer_ai_opt_in || gui.config.llm.enabled)
+                && (gui.last_explainer_request.is_some() || gui.last_explanation.is_some())
+            {
+                let lang = gui.active_lang();
+                let hint = tr(lang, "explainer.ai_not_configured_hint").to_string();
+                gui.status_message = hint.clone();
+                gui.push_toast(GuiToastLevel::Info, tr(lang, "explainer.title"), hint, None);
+            }
+        }
         GuiAction::CommandPaletteMove(delta) => {
             let entries = filtered_palette_entries(gui.active_lang(), &gui.command_palette.query);
             if !entries.is_empty() {

@@ -184,7 +184,7 @@ AI assistants can propose safe cleanups without ever gaining delete authority:
   - **Windows**: Named Pipe (`\\.\pipe\broomie-helper`) secured with an explicit user-SID + `SY` SDDL DACL (`build_helper_pipe_sddl`) and client token SID verification.
 - **Strictly 4 Operational RPCs + `Ping`** (`#[serde(tag = "op", deny_unknown_fields)]`):
   1. `Ping` — liveness & capability handshake (`HELPER_PROTOCOL_VERSION = 1`).
-  2. `StreamEbpfEvents` — bounded Linux CO-RE eBPF (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) or `UserSpaceFallback` (`max_events <= 4096`, `timeout_ms <= 30_000`).
+  2. `StreamEbpfEvents` — bounded runtime events (`ProcessExec`, `FileOpen`, `SocketConnect`; `max_events <= 4096`, `timeout_ms <= 30_000`) running in interim probe-only Linux eBPF verification + `/proc` `UserSpaceFallback` mode (persistent CO-RE ringbuf collector planned for Milestone 3).
   3. `InspectSystemLocks` — read-only open file handles/locks (`target_paths.len() <= 256`).
   4. `AdjustPrioritySafe` — lowers priority only (`cpu_nice` in `0..=19`, `cpu_nice >= current_nice` — **never boosts**), verifies `start_time_secs` against PID reuse, enforces `target_uid == peer_uid`, and blocks PID `<= 1`, self, ancestor, realtime, audio, and compositor processes.
   5. `ReadPrivilegedSensors` — read-only hardware/NVMe/thermal sensor inspection (`device_paths.len() <= 256`).

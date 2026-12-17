@@ -5177,3 +5177,82 @@ fn font_scale_115_narrow_apps_and_settings() {
         }
     });
 }
+
+#[test]
+fn font_scale_115_narrow_explainer_cards_across_views() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{ExplainerKind, Language, PlainEnglishExplanation};
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{AppsSubView, MonitorSubView, OptimizeSubView};
+
+        let base = build_rich_mock_state().await;
+        let sample_exp = PlainEnglishExplanation {
+            kind: ExplainerKind::Cleaner,
+            identifier: "unlisted.custom.cache".to_string(),
+            title: "Custom Build Cache & Diagnostic Archive".to_string(),
+            summary: "Stores incremental compiler intermediates and diagnostic telemetry."
+                .to_string(),
+            category: "dev_cleaner".to_string(),
+            safe_to_disable_or_clean: false,
+            safety_notes: "Review active workspace locks before deleting.".to_string(),
+            source: "heuristic".to_string(),
+            used_network: false,
+            ai_note: None,
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            for ai_on in [false, true] {
+                let mut cleaner = base.clone();
+                apply_scene_preset(&mut cleaner, "cleaner");
+                cleaner.ui_mode = GuiUiMode::Power;
+                cleaner.config.llm.enabled = ai_on;
+                cleaner.last_explanation = Some(Box::new(sample_exp.clone()));
+                cleaner.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-cleaner-ai{ai_on}-{lang:?}"),
+                    cleaner,
+                    lang,
+                );
+
+                let mut opt = base.clone();
+                apply_scene_preset(&mut opt, "optimize");
+                opt.ui_mode = GuiUiMode::Power;
+                opt.optimize_subview = OptimizeSubView::Rules;
+                opt.config.llm.enabled = ai_on;
+                opt.last_explanation = Some(Box::new(sample_exp.clone()));
+                opt.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-opt-ai{ai_on}-{lang:?}"),
+                    opt,
+                    lang,
+                );
+
+                let mut apps = base.clone();
+                apply_scene_preset(&mut apps, "apps");
+                apps.ui_mode = GuiUiMode::Power;
+                apps.apps_subview = AppsSubView::Uninstaller;
+                apps.config.llm.enabled = ai_on;
+                apps.last_explanation = Some(Box::new(sample_exp.clone()));
+                apps.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-apps-ai{ai_on}-{lang:?}"),
+                    apps,
+                    lang,
+                );
+
+                let mut mon = base.clone();
+                apply_scene_preset(&mut mon, "monitor");
+                mon.ui_mode = GuiUiMode::Power;
+                mon.monitor_subview = MonitorSubView::Processes;
+                mon.config.llm.enabled = ai_on;
+                mon.last_explanation = Some(Box::new(sample_exp.clone()));
+                mon.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-monitor-ai{ai_on}-{lang:?}"),
+                    mon,
+                    lang,
+                );
+            }
+        }
+    });
+}

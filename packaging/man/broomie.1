@@ -808,14 +808,14 @@ Time bucket width in seconds (minimum 60)
 Sample first\-seen outbound binary, Wi\-Fi Evil\-Twin, and new LAN device anomaly alerts
 .TP
 \fBbroomie network pcap\-export\fR
-Export a bounded libpcap (.pcap) snapshot of active flows without raw sockets
+Export a bounded Synthetic Flow\-Summary libpcap (.pcap) snapshot of active flows (flow telemetry metadata, not raw wire capture)
 .RS
 .TP
 \fIOUT_PATH\fR
 Destination .pcap file path
 .TP
 \fB\-\-max\-packets\fR \fIN\fR
-Maximum number of packet records to write
+Maximum number of synthetic flow\-summary records to write
 .RE
 .TP
 \fBbroomie network pcap\-inspect\fR
@@ -830,7 +830,7 @@ Maximum number of packet records to decode
 .RE
 .TP
 \fBbroomie network ecmp\fR
-Run an ECMP multi\-flow traceroute to detect divergent network paths
+Run an ECMP multi\-flow traceroute (or honest SingleHopTcpFallback RTT probe if traceroute tools are absent)
 .RS
 .TP
 \fITARGET\fR
@@ -1444,7 +1444,7 @@ Optional maximum number of ticks to emit in \-\-watch mode
 Include live per\-process and per\-host network bandwidth telemetry
 .TP
 \fB\-\-packet\-probe\fR
-Opt\-in packet\-capable probe when sampling bandwidth (falls back safely if unavailable)
+Include an explicit diagnostic note confirming zero\-driver kernel socket counters are active (no raw wire packet capture)
 .TP
 \fB\-\-sensors\fR
 Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
@@ -1465,7 +1465,7 @@ Sample live per\-process and per\-host network bandwidth
 .RS
 .TP
 \fB\-\-packet\-probe\fR
-Opt\-in packet\-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
+Include an explicit diagnostic note confirming zero\-driver kernel socket counters are active (no raw wire packet capture)
 .RE
 .TP
 \fBbroomie telemetry sensors\fR

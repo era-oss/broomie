@@ -17,7 +17,7 @@ use crate::components::filter_bar::{
     filter_popover_trigger, filter_search_input, filter_segment_track, is_filter_menu_open,
 };
 use crate::components::inspector::{
-    HubTabItem, bento_card, callout_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    HubTabItem, bento_card, explainer_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
     section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
@@ -849,15 +849,13 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
         );
 
     if let Some(exp) = &state.last_explanation {
-        body = body.child(callout_banner(
+        body = body.child(explainer_banner(
+            state,
             theme,
+            lang,
             "opt-explainer-banner",
-            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
-            format!("{} ({})", exp.summary, exp.safety_notes),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-            Vec::new(),
+            exp,
+            dispatch,
         ));
     }
 

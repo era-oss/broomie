@@ -1328,6 +1328,15 @@ fn v050_daemon_background_job_allowlist_and_mutating_classification() {
         skipped_cooldown_count: 0,
         manual_only_count: 0,
     };
+    let ddrescue_cmd = CoreCommand::CreateDdrescueImage {
+        source_path: PathBuf::from("/tmp/src.img"),
+        image_path: PathBuf::from("/tmp/dst.img"),
+        mapfile_path: PathBuf::from("/tmp/dst.map"),
+        options: DdrescueOptions::default(),
+    };
+    assert!(is_background_job_allowed(&ddrescue_cmd));
+    assert!(is_mutating_command(&ddrescue_cmd));
+
     let rejected_cmds = [
         CoreCommand::CleanCollectorBasket {
             items: Vec::new(),
@@ -1337,12 +1346,6 @@ fn v050_daemon_background_job_allowlist_and_mutating_classification() {
         CoreCommand::ApplyUniversalUpgrade {
             plan: Box::new(empty_plan),
             dry_run: true,
-        },
-        CoreCommand::CreateDdrescueImage {
-            source_path: PathBuf::from("/tmp/src.img"),
-            image_path: PathBuf::from("/tmp/dst.img"),
-            mapfile_path: PathBuf::from("/tmp/dst.map"),
-            options: DdrescueOptions::default(),
         },
         CoreCommand::ExportMachineBundle {
             out_path: Some(PathBuf::from("/tmp/bundle.json")),

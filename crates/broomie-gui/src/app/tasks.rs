@@ -1307,41 +1307,11 @@ pub(crate) fn command_wants_fan_sample(cmd: &CoreCommand) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn read_linux_hwmon_fan_rpm_sync() -> Option<u32> {
-    let entries = std::fs::read_dir(Path::new("/sys/class/hwmon")).ok()?;
-    for entry in entries.flatten() {
-        let Ok(files) = std::fs::read_dir(entry.path()) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let name = f.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with("fan")
-                && name_str.ends_with("_input")
-                && let Ok(raw) = std::fs::read_to_string(f.path())
-                && let Ok(rpm) = raw.trim().parse::<u32>()
-                && rpm > 0
-            {
-                return Some(rpm);
-            }
-        }
-    }
-    None
-}
-
 async fn sample_host_fan_rpm() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        tokio::task::spawn_blocking(read_linux_hwmon_fan_rpm_sync)
-            .await
-            .ok()
-            .flatten()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    tokio::task::spawn_blocking(broomie_core::monitor::sensors::sample_ambient_fan_rpm)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(super) async fn drain_batched_events<F>(mut ev_rx: mpsc::Receiver<CoreEvent>, mut on_flush: F)

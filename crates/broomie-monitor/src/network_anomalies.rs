@@ -6,8 +6,8 @@
 //! - Newly discovered LAN ARP/neighbor devices (`NewLanDevice`)
 //!
 //! Includes cross-OS pure parsers (`parse_linux_iw_link`, `parse_nmcli_wifi`,
-//! `parse_macos_airport`, `parse_windows_netsh_wlan`, `parse_linux_proc_arp`,
-//! `parse_ip_neigh`, `parse_bsd_win_arp`) and `detect_silent_focus_mode`.
+//! `parse_macos_system_profiler_wifi`, `parse_macos_airport`, `parse_windows_netsh_wlan`,
+//! `parse_linux_proc_arp`, `parse_ip_neigh`, `parse_bsd_win_arp`) and `detect_silent_focus_mode`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -187,7 +187,11 @@ fn wifi_security_rank(sec: Option<&str>) -> u8 {
         return 0;
     };
     let lower = s.to_ascii_lowercase();
-    if lower == "--" || lower == "none" || lower == "open" {
+    if lower == "--"
+        || lower == "none"
+        || lower == "open"
+        || lower == "spairport_security_mode_none"
+    {
         0
     } else if lower.contains("wep") {
         1
@@ -344,6 +348,170 @@ pub fn parse_macos_airport(raw: &str) -> Option<WifiConnectionObservation> {
         interface: None,
         is_connected: true,
     })
+}
+
+fn normalize_macos_security_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<redacted>") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "--"
+        || lower == "none"
+        || lower == "open"
+        || lower == "spairport_security_mode_none"
+    {
+        return Some("Open".to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("spairport_security_mode_") {
+        let mapped = match rest {
+            "wep" => "WEP".to_string(),
+            "wpa_personal" => "WPA Personal".to_string(),
+            "wpa_enterprise" => "WPA Enterprise".to_string(),
+            "wpa2_personal" => "WPA2 Personal".to_string(),
+            "wpa2_enterprise" => "WPA2 Enterprise".to_string(),
+            "wpa3_personal" => "WPA3 Personal".to_string(),
+            "wpa3_enterprise" => "WPA3 Enterprise".to_string(),
+            "wpa3_transition" => "WPA3/WPA2 Transition".to_string(),
+            "wpa2_wpa3_personal" | "wpa2_personal_wpa3_personal" => {
+                "WPA3/WPA2 Personal".to_string()
+            }
+            other => other.replace('_', " "),
+        };
+        return Some(mapped);
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_leading_i32(val: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = val.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    let raw = val.as_str()?.trim();
+    let tok = raw
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    tok.parse::<i32>().ok()
+}
+
+fn parse_leading_u32(val: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    let raw = val.as_str()?.trim();
+    let tok = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())?;
+    tok.parse::<u32>().ok()
+}
+
+fn parse_macos_sp_network_entry(
+    entry: &serde_json::Value,
+    interface: Option<String>,
+    is_connected: bool,
+) -> Option<WifiConnectionObservation> {
+    let ssid = entry
+        .get("_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("<redacted>"))?
+        .to_string();
+    let bssid = entry
+        .get("spairport_network_bssid")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_mac);
+    let security = entry
+        .get("spairport_security_mode")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_macos_security_mode);
+    let signal_dbm = entry
+        .get("spairport_signal_noise")
+        .and_then(parse_leading_i32);
+    let channel = entry
+        .get("spairport_network_channel")
+        .and_then(parse_leading_u32);
+
+    Some(WifiConnectionObservation {
+        ssid,
+        bssid,
+        security,
+        signal_dbm,
+        channel,
+        interface,
+        is_connected,
+    })
+}
+
+/// Parses macOS `system_profiler SPAirPortDataType -json` output into [`WifiConnectionObservation`] items.
+///
+/// Works on macOS 14.4+/Sequoia (where Apple removed the private `airport` CLI), including
+/// privacy-redacted `<redacted>` or missing BSSIDs and `<redacted>` SSIDs.
+#[must_use]
+pub fn parse_macos_system_profiler_wifi(raw: &str) -> Vec<WifiConnectionObservation> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(data_entries) = root.get("SPAirPortDataType").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for data_entry in data_entries {
+        let Some(ifaces) = data_entry
+            .get("spairport_airport_interfaces")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for iface in ifaces {
+            let iface_name = iface
+                .get("_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let status_str = iface
+                .get("spairport_status_information")
+                .and_then(|v| v.as_str())
+                .map(str::trim);
+            let is_iface_connected = status_str.is_none_or(|s| {
+                s == "spairport_status_connected" || s.eq_ignore_ascii_case("connected")
+            });
+
+            let mut connected_key: Option<(String, String)> = None;
+            if is_iface_connected
+                && let Some(cur) = iface.get("spairport_current_network_information")
+                && let Some(obs) = parse_macos_sp_network_entry(cur, iface_name.clone(), true)
+            {
+                if let Some(ref b) = obs.bssid {
+                    connected_key = Some((obs.ssid.clone(), b.clone()));
+                }
+                out.push(obs);
+            }
+
+            if let Some(others) = iface
+                .get("spairport_airport_other_local_wireless_networks")
+                .and_then(|v| v.as_array())
+            {
+                for net in others {
+                    if let Some(obs) = parse_macos_sp_network_entry(net, iface_name.clone(), false)
+                    {
+                        if let (Some((c_ssid, c_bssid)), Some(bssid)) =
+                            (&connected_key, obs.bssid.as_ref())
+                            && c_ssid == &obs.ssid
+                            && c_bssid == bssid
+                        {
+                            continue;
+                        }
+                        out.push(obs);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Parses Windows `netsh wlan show interfaces` output into a [`WifiConnectionObservation`].
@@ -828,12 +996,13 @@ pub fn sample_wifi_observations() -> Vec<WifiConnectionObservation> {
 
     #[cfg(target_os = "macos")]
     {
-        let airport = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
-        if let Some(raw) =
-            run_command_bounded(airport, &["-I"], ANOMALY_CMD_TIMEOUT, ANOMALY_CMD_MAX_BYTES)
-            && let Some(obs) = parse_macos_airport(&raw)
-        {
-            return vec![obs];
+        if let Some(raw) = run_command_bounded(
+            "system_profiler",
+            &["SPAirPortDataType", "-json"],
+            Duration::from_millis(4000),
+            ANOMALY_CMD_MAX_BYTES,
+        ) {
+            return parse_macos_system_profiler_wifi(&raw);
         }
         Vec::new()
     }
@@ -1495,5 +1664,129 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
         assert_eq!(win_if[0].gateway.as_deref(), Some("192.168.50.1"));
         assert_eq!(win_if[0].link_speed_mbps, Some(1200));
         assert!(win_if[0].is_up && win_if[0].is_wifi);
+    }
+
+    #[test]
+    fn macos_sequoia_system_profiler_parses_normal_and_redacted_wifi_json() {
+        let sequoia_json = serde_json::json!({
+            "SPAirPortDataType": [{
+                "spairport_airport_interfaces": [{
+                    "_name": "en0",
+                    "spairport_status_information": "spairport_status_connected",
+                    "spairport_current_network_information": {
+                        "_name": "Studio5G",
+                        "spairport_network_bssid": "AA:BB:CC:11:22:33",
+                        "spairport_security_mode": "spairport_security_mode_wpa3_personal",
+                        "spairport_signal_noise": "-48 dBm / -92 dBm",
+                        "spairport_network_channel": "36 (5GHz, 80MHz)"
+                    },
+                    "spairport_airport_other_local_wireless_networks": [
+                        {
+                            "_name": "Studio5G",
+                            "spairport_network_bssid": "de:ad:be:ef:00:99",
+                            "spairport_security_mode": "spairport_security_mode_none",
+                            "spairport_signal_noise": "-38 dBm / -92 dBm",
+                            "spairport_network_channel": "36 (5GHz, 20MHz)"
+                        },
+                        {
+                            "_name": "<redacted>",
+                            "spairport_network_bssid": "<redacted>",
+                            "spairport_security_mode": "spairport_security_mode_none"
+                        }
+                    ]
+                }]
+            }]
+        })
+        .to_string();
+
+        let obs = parse_macos_system_profiler_wifi(&sequoia_json);
+        assert_eq!(obs.len(), 2, "redacted SSID must be ignored cleanly");
+        assert!(obs[0].is_connected);
+        assert_eq!(obs[0].ssid, "Studio5G");
+        assert_eq!(obs[0].bssid.as_deref(), Some("aa:bb:cc:11:22:33"));
+        assert_eq!(obs[0].security.as_deref(), Some("WPA3 Personal"));
+        assert_eq!(obs[0].signal_dbm, Some(-48));
+        assert_eq!(obs[0].channel, Some(36));
+        assert_eq!(obs[0].interface.as_deref(), Some("en0"));
+
+        assert!(!obs[1].is_connected);
+        assert_eq!(obs[1].security.as_deref(), Some("Open"));
+
+        // Evil-Twin check fires cleanly when rogue Open AP shares SSID alongside WPA3 AP.
+        let mut detector = NetworkAnomalyDetector::new();
+        let alerts = detector.evaluate_wifi_observations(&obs, false, Utc::now());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, NetworkAnomalyKind::WifiEvilTwinOrDowngrade);
+
+        // Redacted or omitted BSSID on Sequoia still produces observation & catches downgrade.
+        let redacted_bssid_wpa3 = serde_json::json!({
+            "SPAirPortDataType": [{
+                "spairport_airport_interfaces": [{
+                    "_name": "en0",
+                    "spairport_status_information": "spairport_status_connected",
+                    "spairport_current_network_information": {
+                        "_name": "CorpNet",
+                        "spairport_network_bssid": "<redacted>",
+                        "spairport_security_mode": "spairport_security_mode_wpa3_transition",
+                        "spairport_signal_noise": "-52 dBm / -95 dBm",
+                        "spairport_network_channel": "149 (5GHz, 80MHz)"
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let base_obs = parse_macos_system_profiler_wifi(&redacted_bssid_wpa3);
+        assert_eq!(base_obs.len(), 1);
+        assert!(base_obs[0].bssid.is_none());
+        assert_eq!(
+            base_obs[0].security.as_deref(),
+            Some("WPA3/WPA2 Transition")
+        );
+
+        let mut d2 = NetworkAnomalyDetector::new();
+        assert!(
+            d2.evaluate_wifi_observations(&base_obs, false, Utc::now())
+                .is_empty()
+        );
+
+        let missing_bssid_open = serde_json::json!({
+            "SPAirPortDataType": [{
+                "spairport_airport_interfaces": [{
+                    "_name": "en0",
+                    "spairport_status_information": "spairport_status_connected",
+                    "spairport_current_network_information": {
+                        "_name": "CorpNet",
+                        "spairport_security_mode": "spairport_security_mode_none"
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let downgraded_obs = parse_macos_system_profiler_wifi(&missing_bssid_open);
+        assert_eq!(downgraded_obs.len(), 1);
+        assert!(downgraded_obs[0].bssid.is_none());
+        let downgrade_alerts = d2.evaluate_wifi_observations(&downgraded_obs, false, Utc::now());
+        assert_eq!(downgrade_alerts.len(), 1);
+        assert_eq!(
+            downgrade_alerts[0].kind,
+            NetworkAnomalyKind::WifiEvilTwinOrDowngrade
+        );
+
+        // Disconnected interface emits no connected observation, malformed JSON emits empty.
+        let disconnected = serde_json::json!({
+            "SPAirPortDataType": [{
+                "spairport_airport_interfaces": [{
+                    "_name": "en0",
+                    "spairport_status_information": "spairport_status_not_connected",
+                    "spairport_current_network_information": {
+                        "_name": "OldNet",
+                        "spairport_security_mode": "spairport_security_mode_wpa2_personal"
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        assert!(parse_macos_system_profiler_wifi(&disconnected).is_empty());
+        assert!(parse_macos_system_profiler_wifi("{invalid").is_empty());
     }
 }

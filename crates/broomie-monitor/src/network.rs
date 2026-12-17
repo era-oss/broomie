@@ -1027,6 +1027,15 @@ fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketCon
     use std::fmt::Write as _;
     use std::fs;
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pids = map_linux_proc_fd_inodes_multi(pid_to_name, &target_inodes);
+        return build_socket_rows_from_netlink_entries(&entries, &inode_to_pids, pid_to_name);
+    }
+
     let mut inode_map: HashMap<u64, ProcSocketEntry> = HashMap::new();
     for (path, is_ipv6, is_udp) in [
         ("/proc/net/tcp", false, false),
@@ -1415,6 +1424,15 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
         return Vec::new();
     }
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pids = map_linux_proc_fd_inodes_multi(pid_to_name, &target_inodes);
+        return build_socket_summaries_from_netlink_entries(&entries, &inode_to_pids, pid_to_name);
+    }
+
     let mut inode_map: HashMap<u64, CompactProcSocket> = HashMap::new();
     let tables = [
         ("/proc/net/tcp", false, false),
@@ -1570,10 +1588,10 @@ const MAX_GLOBAL_TOP_HOSTS: usize = 20;
 /// Acquisition mode used to collect per-process network bandwidth counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BandwidthCaptureMode {
-    /// Zero-driver local kernel counters (`ss`/NETLINK_SOCK_DIAG, `nettop`, or OS TCP stats).
+    /// Zero-driver local kernel socket/stats counters (Linux native `NETLINK_SOCK_DIAG`
+    /// with `ss -tinp` fallback, macOS `nettop` + `libproc`, or Windows IP Helper
+    /// `GetExtendedTcpTable` / TCP EStats).
     KernelZeroDriver,
-    /// Optional Linux `CAP_NET_RAW` packet-capable telemetry path.
-    LinuxPacketCapNetRaw,
     /// Bandwidth counters were unavailable on this platform or environment.
     Unavailable,
 }
@@ -2455,6 +2473,724 @@ pub fn enrich_socket_remote_endpoints(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Native Linux NETLINK_SOCK_DIAG (AF_NETLINK / NETLINK_INET_DIAG) Wire Protocol
+// ---------------------------------------------------------------------------
+
+/// Linux Netlink protocol constant for socket diagnostics (`NETLINK_SOCK_DIAG` / `NETLINK_INET_DIAG`).
+pub const NETLINK_SOCK_DIAG_PROTO: i32 = 4;
+/// Netlink message type for `SOCK_DIAG_BY_FAMILY`.
+pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
+
+const NLMSG_NOOP: u16 = 1;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_DUMP: u16 = 0x0300;
+const INET_DIAG_INFO: u16 = 2;
+const LINUX_AF_INET: u8 = 2;
+const LINUX_AF_INET6: u8 = 10;
+const LINUX_IPPROTO_TCP: u8 = 6;
+const LINUX_IPPROTO_UDP: u8 = 17;
+const NLMSG_HDRLEN: usize = 16;
+const INET_DIAG_REQ_V2_LEN: usize = 56;
+const INET_DIAG_MSG_LEN: usize = 72;
+const NLA_HDRLEN: usize = 4;
+const NLA_TYPE_MASK: u16 = 0x3FFF;
+const TCPI_BYTES_ACKED_OFFSET: usize = 120;
+const TCPI_BYTES_RECEIVED_OFFSET: usize = 128;
+const TCPI_BYTES_SENT_OFFSET: usize = 200;
+
+/// Decoded socket row from Linux `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetlinkInetDiagEntry {
+    /// Transport protocol (`Tcp` or `Udp`).
+    pub protocol: SocketProtocol,
+    /// Whether the socket belongs to `AF_INET6`.
+    pub is_ipv6: bool,
+    /// Raw Linux kernel socket state (`1` = ESTABLISHED, `10` = LISTEN, `7` = CLOSE/UDP, etc.).
+    pub raw_state: u8,
+    /// Normalized socket state.
+    pub state: SocketState,
+    /// Local IP address string.
+    pub local_addr: String,
+    /// Local port in host byte order.
+    pub local_port: u16,
+    /// Remote IP address string.
+    pub remote_addr: String,
+    /// Remote port in host byte order.
+    pub remote_port: u16,
+    /// Kernel socket inode (`idiag_inode`) mapped to PIDs via `/proc/<pid>/fd`.
+    pub inode: u64,
+    /// Cumulative received bytes from `INET_DIAG_INFO` (`tcpi_bytes_received`), `0` for UDP.
+    pub rx_bytes: u64,
+    /// Cumulative transmitted bytes from `INET_DIAG_INFO` (`tcpi_bytes_sent` or fallback
+    /// `tcpi_bytes_acked`), `0` for UDP.
+    pub tx_bytes: u64,
+}
+
+/// Outcome of decoding one `recv` datagram from a `NETLINK_SOCK_DIAG` multipart dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetlinkDiagChunkOutcome {
+    /// Additional netlink datagrams are expected before `NLMSG_DONE`.
+    Continue,
+    /// Received `NLMSG_DONE`; multipart dump completed cleanly.
+    Done,
+    /// Received `NLMSG_ERROR` with non-zero kernel `-errno`.
+    KernelError(i32),
+}
+
+const fn nlmsg_align(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+/// Builds a 72-byte Linux `NETLINK_SOCK_DIAG` (`nlmsghdr` + `inet_diag_req_v2`) dump request
+/// for IPv4/IPv6 TCP or UDP sockets.
+#[must_use]
+pub fn build_netlink_inet_diag_request(
+    is_ipv6: bool,
+    is_udp: bool,
+    seq: u32,
+) -> [u8; NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN] {
+    let mut buf = [0u8; NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN];
+    let total_len = (NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN) as u32;
+    let flags = NLM_F_REQUEST | NLM_F_DUMP;
+
+    // struct nlmsghdr (16 bytes, native endian)
+    buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    buf[6..8].copy_from_slice(&flags.to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[12..16].copy_from_slice(&0u32.to_ne_bytes());
+
+    // struct inet_diag_req_v2 (56 bytes)
+    let req = &mut buf[NLMSG_HDRLEN..];
+    req[0] = if is_ipv6 {
+        LINUX_AF_INET6
+    } else {
+        LINUX_AF_INET
+    };
+    req[1] = if is_udp {
+        LINUX_IPPROTO_UDP
+    } else {
+        LINUX_IPPROTO_TCP
+    };
+    req[2] = if is_udp {
+        0
+    } else {
+        1u8 << (INET_DIAG_INFO - 1)
+    };
+    req[3] = 0; // pad
+    req[4..8].copy_from_slice(&u32::MAX.to_ne_bytes()); // idiag_states = all
+    // req[8..56] = zeroed inet_diag_sockid
+    buf
+}
+
+/// Extracts `(rx_bytes, tx_bytes)` from a raw Linux `INET_DIAG_INFO` (`struct tcp_info`) payload.
+///
+/// Uses `tcpi_bytes_received` (offset 128) for RX and `tcpi_bytes_sent` (offset 200) for TX,
+/// falling back to `tcpi_bytes_acked` (offset 120) when the kernel returns a shorter `tcp_info`
+/// or zero `tcpi_bytes_sent`.
+#[must_use]
+pub fn parse_linux_tcp_info_bytes(info: &[u8]) -> (u64, u64) {
+    let bytes_acked = if info.len() >= TCPI_BYTES_ACKED_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_ACKED_OFFSET],
+            info[TCPI_BYTES_ACKED_OFFSET + 1],
+            info[TCPI_BYTES_ACKED_OFFSET + 2],
+            info[TCPI_BYTES_ACKED_OFFSET + 3],
+            info[TCPI_BYTES_ACKED_OFFSET + 4],
+            info[TCPI_BYTES_ACKED_OFFSET + 5],
+            info[TCPI_BYTES_ACKED_OFFSET + 6],
+            info[TCPI_BYTES_ACKED_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let bytes_received = if info.len() >= TCPI_BYTES_RECEIVED_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_RECEIVED_OFFSET],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 1],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 2],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 3],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 4],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 5],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 6],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let bytes_sent = if info.len() >= TCPI_BYTES_SENT_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_SENT_OFFSET],
+            info[TCPI_BYTES_SENT_OFFSET + 1],
+            info[TCPI_BYTES_SENT_OFFSET + 2],
+            info[TCPI_BYTES_SENT_OFFSET + 3],
+            info[TCPI_BYTES_SENT_OFFSET + 4],
+            info[TCPI_BYTES_SENT_OFFSET + 5],
+            info[TCPI_BYTES_SENT_OFFSET + 6],
+            info[TCPI_BYTES_SENT_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let tx_bytes = if bytes_sent > 0 {
+        bytes_sent
+    } else {
+        bytes_acked
+    };
+    (bytes_received, tx_bytes)
+}
+
+/// Parses a binary `NETLINK_SOCK_DIAG` response buffer into [`NetlinkInetDiagEntry`] records.
+///
+/// Unconditional cross-platform wire decoder safe against truncated or malformed netlink headers
+/// and attributes.
+pub fn parse_netlink_inet_diag_messages(
+    buf: &[u8],
+    protocol: SocketProtocol,
+    out: &mut Vec<NetlinkInetDiagEntry>,
+) -> NetlinkDiagChunkOutcome {
+    let mut offset = 0usize;
+    while offset + NLMSG_HDRLEN <= buf.len() {
+        let nlmsg_len = u32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let nlmsg_type = u16::from_ne_bytes([buf[offset + 4], buf[offset + 5]]);
+
+        if nlmsg_len < NLMSG_HDRLEN || offset.saturating_add(nlmsg_len) > buf.len() {
+            break;
+        }
+        let msg_end = offset + nlmsg_len;
+
+        match nlmsg_type {
+            NLMSG_NOOP => {}
+            NLMSG_DONE => return NetlinkDiagChunkOutcome::Done,
+            NLMSG_ERROR => {
+                if nlmsg_len >= NLMSG_HDRLEN + 4 {
+                    let err_code = i32::from_ne_bytes([
+                        buf[offset + NLMSG_HDRLEN],
+                        buf[offset + NLMSG_HDRLEN + 1],
+                        buf[offset + NLMSG_HDRLEN + 2],
+                        buf[offset + NLMSG_HDRLEN + 3],
+                    ]);
+                    if err_code != 0 {
+                        return NetlinkDiagChunkOutcome::KernelError(err_code);
+                    }
+                }
+            }
+            SOCK_DIAG_BY_FAMILY if nlmsg_len >= NLMSG_HDRLEN + INET_DIAG_MSG_LEN => {
+                let msg = &buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + INET_DIAG_MSG_LEN];
+                let family = msg[0];
+                let is_ipv6 = match family {
+                    LINUX_AF_INET => false,
+                    LINUX_AF_INET6 => true,
+                    _ => {
+                        let step = nlmsg_align(nlmsg_len);
+                        if step == 0 {
+                            break;
+                        }
+                        offset = offset.saturating_add(step);
+                        continue;
+                    }
+                };
+                let raw_state = msg[1];
+                let state = match raw_state {
+                    1 => SocketState::Established,
+                    10 => SocketState::Listen,
+                    _ => SocketState::Other,
+                };
+                let local_port = u16::from_be_bytes([msg[4], msg[5]]);
+                let remote_port = u16::from_be_bytes([msg[6], msg[7]]);
+                let (local_addr, remote_addr) = if is_ipv6 {
+                    let mut src16 = [0u8; 16];
+                    let mut dst16 = [0u8; 16];
+                    src16.copy_from_slice(&msg[8..24]);
+                    dst16.copy_from_slice(&msg[24..40]);
+                    (
+                        Ipv6Addr::from(src16).to_string(),
+                        Ipv6Addr::from(dst16).to_string(),
+                    )
+                } else {
+                    (
+                        Ipv4Addr::new(msg[8], msg[9], msg[10], msg[11]).to_string(),
+                        Ipv4Addr::new(msg[24], msg[25], msg[26], msg[27]).to_string(),
+                    )
+                };
+                let inode = u64::from(u32::from_ne_bytes([msg[68], msg[69], msg[70], msg[71]]));
+
+                let mut rx_bytes = 0u64;
+                let mut tx_bytes = 0u64;
+                let attrs = &buf[offset + NLMSG_HDRLEN + INET_DIAG_MSG_LEN..msg_end];
+                let mut attr_off = 0usize;
+                while attr_off + NLA_HDRLEN <= attrs.len() {
+                    let nla_len =
+                        u16::from_ne_bytes([attrs[attr_off], attrs[attr_off + 1]]) as usize;
+                    let nla_type = u16::from_ne_bytes([attrs[attr_off + 2], attrs[attr_off + 3]])
+                        & NLA_TYPE_MASK;
+                    if nla_len < NLA_HDRLEN || attr_off.saturating_add(nla_len) > attrs.len() {
+                        break;
+                    }
+                    if nla_type == INET_DIAG_INFO {
+                        let payload = &attrs[attr_off + NLA_HDRLEN..attr_off + nla_len];
+                        let (rx, tx) = parse_linux_tcp_info_bytes(payload);
+                        rx_bytes = rx;
+                        tx_bytes = tx;
+                    }
+                    let attr_step = nlmsg_align(nla_len);
+                    if attr_step == 0 {
+                        break;
+                    }
+                    attr_off = attr_off.saturating_add(attr_step);
+                }
+
+                out.push(NetlinkInetDiagEntry {
+                    protocol,
+                    is_ipv6,
+                    raw_state,
+                    state,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    inode,
+                    rx_bytes,
+                    tx_bytes,
+                });
+            }
+            _ => {}
+        }
+
+        let step = nlmsg_align(nlmsg_len);
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+    NetlinkDiagChunkOutcome::Continue
+}
+
+/// Converts decoded [`NetlinkInetDiagEntry`] rows and an `inode -> pid` map into
+/// [`BandwidthRawSample`] observations (covering both TCP byte counters and UDP/QUIC/DNS flows).
+#[must_use]
+pub fn build_bandwidth_samples_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pid: &HashMap<u64, u32>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<BandwidthRawSample> {
+    let mut observations = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        // Skip passive TCP LISTEN sockets with zero traffic and no remote peer (matches `ss -tinp`).
+        if entry.protocol == SocketProtocol::Tcp
+            && entry.state == SocketState::Listen
+            && entry.rx_bytes == 0
+            && entry.tx_bytes == 0
+            && entry.remote_port == 0
+        {
+            continue;
+        }
+        if entry.protocol == SocketProtocol::Udp && entry.local_port == 0 && entry.remote_port == 0
+        {
+            continue;
+        }
+        let Some(&pid) = inode_to_pid.get(&entry.inode) else {
+            continue;
+        };
+        let Some(process_name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        let remote_host = if is_unspecified_remote_host(&entry.remote_addr) {
+            None
+        } else {
+            Some(entry.remote_addr.clone())
+        };
+        let remote_port = (entry.remote_port > 0).then_some(entry.remote_port);
+        observations.push(BandwidthRawSample {
+            pid,
+            process_name: process_name.clone(),
+            remote_host,
+            remote_port,
+            rx_bytes: entry.rx_bytes,
+            tx_bytes: entry.tx_bytes,
+            active_sockets: 1,
+        });
+    }
+    observations
+}
+
+/// Converts decoded [`NetlinkInetDiagEntry`] rows and an `inode -> pids` map into
+/// [`SocketConnectionRow`] items for the Active Socket Inspector & Dev Ports explorer.
+#[must_use]
+pub fn build_socket_rows_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pids: &HashMap<u64, Vec<u32>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        let Some(pids) = inode_to_pids.get(&entry.inode) else {
+            continue;
+        };
+        let protocol = match entry.protocol {
+            SocketProtocol::Tcp => "TCP",
+            SocketProtocol::Udp => "UDP",
+        };
+        let state = match entry.protocol {
+            SocketProtocol::Udp => "UDP",
+            SocketProtocol::Tcp => match entry.state {
+                SocketState::Listen => "LISTEN",
+                SocketState::Established => "ESTABLISHED",
+                SocketState::Other => "OTHER",
+            },
+        };
+        let (remote_addr, remote_port) =
+            if entry.remote_port > 0 && !is_unspecified_remote_host(&entry.remote_addr) {
+                (Some(entry.remote_addr.clone()), Some(entry.remote_port))
+            } else {
+                (None, None)
+            };
+        for &pid in pids {
+            let Some(proc_name) = pid_to_name.get(&pid) else {
+                continue;
+            };
+            out.push(SocketConnectionRow {
+                pid,
+                process_name: proc_name.clone(),
+                protocol: protocol.to_string(),
+                state: state.to_string(),
+                local_addr: entry.local_addr.clone(),
+                local_port: entry.local_port,
+                remote_addr: remote_addr.clone(),
+                remote_port,
+                service: None,
+                country_code: None,
+                asn_org: None,
+            });
+        }
+    }
+    out
+}
+
+/// Summarizes decoded [`NetlinkInetDiagEntry`] rows into [`ProcessSocketSummary`] entries.
+#[must_use]
+pub fn build_socket_summaries_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pids: &HashMap<u64, Vec<u32>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<ProcessSocketSummary> {
+    let mut acc_map: HashMap<u32, ProcessAcc> = HashMap::new();
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        let Some(pids) = inode_to_pids.get(&entry.inode) else {
+            continue;
+        };
+        let remote_ep = if entry.remote_port > 0 && !is_unspecified_remote_host(&entry.remote_addr)
+        {
+            Some(if entry.is_ipv6 {
+                format!("[{}]:{}", entry.remote_addr, entry.remote_port)
+            } else {
+                format!("{}:{}", entry.remote_addr, entry.remote_port)
+            })
+        } else {
+            None
+        };
+        for &pid in pids {
+            let Some(proc_name) = pid_to_name.get(&pid) else {
+                continue;
+            };
+            let acc = acc_map.entry(pid).or_insert_with(|| ProcessAcc {
+                process_name: proc_name.clone(),
+                ..Default::default()
+            });
+            match entry.protocol {
+                SocketProtocol::Udp => acc.udp_sockets += 1,
+                SocketProtocol::Tcp => match entry.state {
+                    SocketState::Established => acc.tcp_established += 1,
+                    SocketState::Listen => acc.tcp_listen += 1,
+                    SocketState::Other => {}
+                },
+            }
+            if entry.local_port > 0 {
+                acc.local_ports.insert(entry.local_port);
+            }
+            if let Some(ref ep) = remote_ep {
+                acc.remote_endpoints.insert(ep.clone());
+            }
+        }
+    }
+
+    let mut summaries: Vec<ProcessSocketSummary> = acc_map
+        .into_iter()
+        .filter(|(_, acc)| acc.tcp_established > 0 || acc.tcp_listen > 0 || acc.udp_sockets > 0)
+        .map(|(pid, acc)| acc.into_summary(pid))
+        .collect();
+    sort_summaries(&mut summaries);
+    summaries
+}
+
+#[cfg(target_os = "linux")]
+struct NetlinkFdGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for NetlinkFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: `self.0` is an exclusively owned file descriptor opened by `libc::socket`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_netlink_sock_diag_table(
+    fd: libc::c_int,
+    is_ipv6: bool,
+    is_udp: bool,
+    seq: u32,
+    recv_buf: &mut [u8],
+    out: &mut Vec<NetlinkInetDiagEntry>,
+) -> Result<(), i32> {
+    let req = build_netlink_inet_diag_request(is_ipv6, is_udp, seq);
+    let mut addr: libc::sockaddr_nl = unsafe {
+        // SAFETY: `sockaddr_nl` is a plain C POD struct; zero-init sets `nl_pad`, `nl_pid`, and `nl_groups` to 0.
+        std::mem::zeroed()
+    };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+
+    loop {
+        // SAFETY: `fd` is a valid open netlink socket, `req` is a 72-byte stack buffer, and `addr` is a valid `sockaddr_nl`.
+        let sent = unsafe {
+            libc::sendto(
+                fd,
+                req.as_ptr().cast::<libc::c_void>(),
+                req.len(),
+                0,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(-err);
+        }
+        break;
+    }
+
+    let protocol = if is_udp {
+        SocketProtocol::Udp
+    } else {
+        SocketProtocol::Tcp
+    };
+    for _ in 0..4096 {
+        // SAFETY: `fd` is a valid open netlink socket and `recv_buf` is a valid mutable slice.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                recv_buf.as_mut_ptr().cast::<libc::c_void>(),
+                recv_buf.len(),
+                0,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(-err);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        match parse_netlink_inet_diag_messages(&recv_buf[..n as usize], protocol, out) {
+            NetlinkDiagChunkOutcome::Continue => {}
+            NetlinkDiagChunkOutcome::Done => return Ok(()),
+            NetlinkDiagChunkOutcome::KernelError(code) => return Err(code),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_netlink_all_inet_sockets() -> Option<Vec<NetlinkInetDiagEntry>> {
+    // SAFETY: Standard Linux `socket(2)` syscall with no pointer arguments; fd checked `< 0`.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            NETLINK_SOCK_DIAG_PROTO,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = NetlinkFdGuard(raw_fd);
+
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `fd.0` is an open netlink socket and `tv` is a valid stack `libc::timeval`.
+        unsafe {
+            libc::setsockopt(
+                fd.0,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
+    let mut recv_buf = vec![0u8; 32 * 1024];
+    let mut entries = Vec::with_capacity(128);
+    let mut any_ok = false;
+
+    for (seq, (is_ipv6, is_udp)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        if query_linux_netlink_sock_diag_table(
+            fd.0,
+            is_ipv6,
+            is_udp,
+            (seq as u32) + 1,
+            &mut recv_buf,
+            &mut entries,
+        )
+        .is_ok()
+        {
+            any_ok = true;
+        }
+    }
+
+    any_ok.then_some(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn map_linux_proc_fd_inodes_single(
+    pid_to_name: &HashMap<u32, String>,
+    target_inodes: &HashSet<u64>,
+) -> HashMap<u64, u32> {
+    use std::fmt::Write as _;
+    use std::fs;
+
+    if target_inodes.is_empty() || pid_to_name.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut pids: Vec<u32> = pid_to_name.keys().copied().collect();
+    pids.sort_unstable();
+
+    let mut inode_to_pid: HashMap<u64, u32> = HashMap::with_capacity(target_inodes.len());
+    let mut fd_dir = String::with_capacity(32);
+
+    for pid in pids {
+        if inode_to_pid.len() >= target_inodes.len() {
+            break;
+        }
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if target_inodes.contains(&inode) {
+                inode_to_pid.entry(inode).or_insert(pid);
+            }
+        }
+    }
+
+    inode_to_pid
+}
+
+#[cfg(target_os = "linux")]
+fn map_linux_proc_fd_inodes_multi(
+    pid_to_name: &HashMap<u32, String>,
+    target_inodes: &HashSet<u64>,
+) -> HashMap<u64, Vec<u32>> {
+    use std::fmt::Write as _;
+    use std::fs;
+
+    if target_inodes.is_empty() || pid_to_name.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut pids: Vec<u32> = pid_to_name.keys().copied().collect();
+    pids.sort_unstable();
+
+    let mut inode_to_pids: HashMap<u64, Vec<u32>> = HashMap::with_capacity(target_inodes.len());
+    let mut seen_for_pid = HashSet::new();
+    let mut fd_dir = String::with_capacity(32);
+
+    for pid in pids {
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        seen_for_pid.clear();
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if target_inodes.contains(&inode) && seen_for_pid.insert(inode) {
+                inode_to_pids.entry(inode).or_default().push(pid);
+            }
+        }
+    }
+
+    inode_to_pids
+}
+
 #[cfg(target_os = "linux")]
 fn collect_platform_bandwidth_observations(
     pid_to_name: &HashMap<u32, String>,
@@ -2464,29 +3200,31 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
-    let (capture_mode, mut fallback_note) = if enable_packet_probe {
-        let has_cap = std::fs::read_to_string("/proc/self/status")
-            .map(|s| parse_linux_cap_eff_has_net_raw(&s))
-            .unwrap_or(false);
-        if has_cap {
-            (BandwidthCaptureMode::LinuxPacketCapNetRaw, None)
-        } else {
-            (
-                BandwidthCaptureMode::KernelZeroDriver,
-                Some(
-                    "CAP_NET_RAW unavailable in CapEff; gracefully falling back to zero-driver Linux kernel counters (ss/NETLINK_SOCK_DIAG)."
-                        .to_string(),
-                ),
-            )
-        }
-    } else {
-        (BandwidthCaptureMode::KernelZeroDriver, None)
-    };
+    let packet_probe_note = enable_packet_probe.then(|| {
+        "Raw wire packet capture is not active; using native zero-driver Linux NETLINK_SOCK_DIAG kernel socket counters (IPv4/IPv6 TCP + UDP)."
+            .to_string()
+    });
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pid = map_linux_proc_fd_inodes_single(pid_to_name, &target_inodes);
+        let observations =
+            build_bandwidth_samples_from_netlink_entries(&entries, &inode_to_pid, pid_to_name);
+        return (
+            BandwidthCaptureMode::KernelZeroDriver,
+            packet_probe_note,
+            observations,
+        );
+    }
+
+    // Clean fallback when AF_NETLINK / NETLINK_SOCK_DIAG is blocked in a restricted sandbox.
     let Some(raw) = run_command_bounded("ss", &["-tinp"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
     else {
-        let note = fallback_note.take().unwrap_or_else(|| {
-            "ss -tinp unavailable or timed out; kernel socket byte counters unavailable."
+        let note = packet_probe_note.unwrap_or_else(|| {
+            "NETLINK_SOCK_DIAG and ss -tinp unavailable; kernel socket byte counters unavailable."
                 .to_string()
         });
         return (BandwidthCaptureMode::Unavailable, Some(note), Vec::new());
@@ -2527,7 +3265,15 @@ fn collect_platform_bandwidth_observations(
         });
     }
 
-    (capture_mode, fallback_note, observations)
+    let fallback_note = Some(
+        "NETLINK_SOCK_DIAG unavailable in this environment; using ss -tinp TCP socket stats fallback."
+            .to_string(),
+    );
+    (
+        BandwidthCaptureMode::KernelZeroDriver,
+        fallback_note,
+        observations,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2541,7 +3287,7 @@ fn collect_platform_bandwidth_observations(
 ) {
     let fallback_note = if enable_packet_probe {
         Some(
-            "Packet-level probe is Linux-only; using zero-driver macOS nettop + libproc kernel counters."
+            "Raw wire packet capture is not active; using zero-driver macOS nettop + libproc kernel socket counters."
                 .to_string(),
         )
     } else {
@@ -2584,15 +3330,9 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
-    let etw_ready = if enable_packet_probe {
-        probe_windows_etw_kernel_network_available()
-    } else {
-        false
-    };
-
-    let mut fallback_note = if enable_packet_probe && !etw_ready {
+    let mut fallback_note = if enable_packet_probe {
         Some(
-            "Elevated Kernel-Network ETW session unavailable; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats counters."
+            "Raw wire packet / ETW stream capture is not active; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats kernel socket counters."
                 .to_string(),
         )
     } else {
@@ -3155,43 +3895,9 @@ pub fn enrich_nettop_rows_with_endpoints(
     observations
 }
 
-#[cfg(target_os = "windows")]
-fn is_windows_process_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a stack out-pointer.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if ok == 0 || token.is_null() {
-        return false;
-    }
-
-    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-    let mut ret_len = 0u32;
-    // SAFETY: `token` is a valid token handle and `elevation` is a properly sized `TOKEN_ELEVATION`.
-    let info_ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            std::ptr::addr_of_mut!(elevation).cast(),
-            u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(0),
-            &mut ret_len,
-        )
-    };
-    // SAFETY: `token` was opened by `OpenProcessToken`.
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    info_ok != 0 && elevation.TokenIsElevated != 0
-}
-
 /// Allocates 8-byte-aligned backing storage for an `EVENT_TRACE_PROPERTIES` header followed by a
 /// null-terminated UTF-16 logger name at byte offset `props_size`, returning `(backing, total_bytes)`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn allocate_aligned_etw_properties_backing(
     props_size: usize,
     wide_name: &[u16],
@@ -3212,81 +3918,6 @@ fn allocate_aligned_etw_properties_backing(
         }
     }
     (backing, total_bytes)
-}
-
-#[cfg(target_os = "windows")]
-fn probe_windows_etw_kernel_network_available() -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Diagnostics::Etw::{
-        CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
-        EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
-    };
-
-    if !is_windows_process_elevated() {
-        return false;
-    }
-
-    // Microsoft-Windows-Kernel-Network {7DD42A49-5329-4832-8DFD-43D979153A88}
-    let kernel_network_guid = windows_sys::core::GUID {
-        data1: 0x7DD4_2A49,
-        data2: 0x5329,
-        data3: 0x4832,
-        data4: [0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88],
-    };
-
-    let session_name = format!("BroomieNetEtwProbe_{}", std::process::id());
-    let mut wide_name: Vec<u16> = std::ffi::OsStr::new(&session_name).encode_wide().collect();
-    wide_name.push(0);
-
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let (mut backing, total_bytes) =
-        allocate_aligned_etw_properties_backing(props_size, &wide_name);
-
-    let props_ptr = backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-    // SAFETY: `backing` is 8-byte aligned (`Vec<u64>`) and at least `size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes` bytes long.
-    unsafe {
-        let props = &mut *props_ptr;
-        props.Wnode.BufferSize = u32::try_from(total_bytes).unwrap_or(0);
-        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.Wnode.ClientContext = 1; // QPC clock resolution
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.LoggerNameOffset = u32::try_from(props_size).unwrap_or(0);
-    }
-
-    let mut trace_handle = CONTROLTRACE_HANDLE { Value: 0 };
-    // SAFETY: `trace_handle`, `wide_name`, and `props_ptr` are valid for the `StartTraceW` call.
-    let start_rc = unsafe { StartTraceW(&mut trace_handle, wide_name.as_ptr(), props_ptr) };
-    if start_rc != ERROR_SUCCESS {
-        return false;
-    }
-
-    // SAFETY: `trace_handle` is active; `EnableTraceEx2` enables the Kernel-Network provider.
-    let enable_rc = unsafe {
-        EnableTraceEx2(
-            trace_handle,
-            &kernel_network_guid,
-            1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
-            4, // TRACE_LEVEL_INFORMATION
-            0x30,
-            0,
-            0,
-            std::ptr::null(),
-        )
-    };
-
-    // Stop immediately so we never leave a background kernel ETW session active.
-    // SAFETY: `trace_handle` and `props_ptr` are valid; `EVENT_TRACE_CONTROL_STOP` tears down the session.
-    unsafe {
-        let _ = ControlTraceW(
-            trace_handle,
-            wide_name.as_ptr(),
-            props_ptr,
-            EVENT_TRACE_CONTROL_STOP,
-        );
-    }
-
-    enable_rc == ERROR_SUCCESS
 }
 
 #[cfg(target_os = "windows")]
@@ -4529,5 +5160,307 @@ Active Connections
         assert!(empty.processes.is_empty());
         assert_eq!(empty.total_rx_bytes_per_sec, 0);
         assert_eq!(empty.total_tx_bytes_per_sec, 0);
+    }
+
+    fn craft_netlink_inet_diag_msg(
+        family: u8,
+        state: u8,
+        sport: u16,
+        dport: u16,
+        src: [u8; 16],
+        dst: [u8; 16],
+        inode: u32,
+        tcp_info_payload: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        if let Some(info) = tcp_info_payload {
+            let nla_len = (NLA_HDRLEN + info.len()) as u16;
+            attrs.extend_from_slice(&nla_len.to_ne_bytes());
+            attrs.extend_from_slice(&INET_DIAG_INFO.to_ne_bytes());
+            attrs.extend_from_slice(info);
+            while attrs.len() % 4 != 0 {
+                attrs.push(0);
+            }
+        }
+        let nlmsg_len = (NLMSG_HDRLEN + INET_DIAG_MSG_LEN + attrs.len()) as u32;
+        let mut msg = Vec::with_capacity(nlmsg_align(nlmsg_len as usize));
+        msg.extend_from_slice(&nlmsg_len.to_ne_bytes());
+        msg.extend_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        msg.extend_from_slice(&0x0002u16.to_ne_bytes()); // NLM_F_MULTI
+        msg.extend_from_slice(&1u32.to_ne_bytes()); // seq
+        msg.extend_from_slice(&0u32.to_ne_bytes()); // pid
+
+        let mut body = [0u8; INET_DIAG_MSG_LEN];
+        body[0] = family;
+        body[1] = state;
+        body[4..6].copy_from_slice(&sport.to_be_bytes());
+        body[6..8].copy_from_slice(&dport.to_be_bytes());
+        body[8..24].copy_from_slice(&src);
+        body[24..40].copy_from_slice(&dst);
+        body[68..72].copy_from_slice(&inode.to_ne_bytes());
+        msg.extend_from_slice(&body);
+        msg.extend_from_slice(&attrs);
+        while msg.len() % 4 != 0 {
+            msg.push(0);
+        }
+        msg
+    }
+
+    fn craft_nlmsg_control(msg_type: u16, err_code: Option<i32>) -> Vec<u8> {
+        let payload_len = if err_code.is_some() { 4 } else { 0 };
+        let nlmsg_len = (NLMSG_HDRLEN + payload_len) as u32;
+        let mut msg = Vec::with_capacity(nlmsg_len as usize);
+        msg.extend_from_slice(&nlmsg_len.to_ne_bytes());
+        msg.extend_from_slice(&msg_type.to_ne_bytes());
+        msg.extend_from_slice(&0u16.to_ne_bytes());
+        msg.extend_from_slice(&1u32.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        if let Some(code) = err_code {
+            msg.extend_from_slice(&code.to_ne_bytes());
+        }
+        msg
+    }
+
+    #[test]
+    fn netlink_inet_diag_request_encodes_ipv4_ipv6_tcp_udp_wire_headers() {
+        let tcp4 = build_netlink_inet_diag_request(false, false, 7);
+        assert_eq!(tcp4.len(), 72);
+        assert_eq!(u32::from_ne_bytes([tcp4[0], tcp4[1], tcp4[2], tcp4[3]]), 72);
+        assert_eq!(u16::from_ne_bytes([tcp4[4], tcp4[5]]), SOCK_DIAG_BY_FAMILY);
+        assert_eq!(
+            u16::from_ne_bytes([tcp4[6], tcp4[7]]),
+            NLM_F_REQUEST | NLM_F_DUMP
+        );
+        assert_eq!(
+            u32::from_ne_bytes([tcp4[8], tcp4[9], tcp4[10], tcp4[11]]),
+            7
+        );
+        assert_eq!(tcp4[16], LINUX_AF_INET);
+        assert_eq!(tcp4[17], LINUX_IPPROTO_TCP);
+        assert_eq!(tcp4[18], 1u8 << (INET_DIAG_INFO - 1));
+        assert_eq!(
+            u32::from_ne_bytes([tcp4[20], tcp4[21], tcp4[22], tcp4[23]]),
+            u32::MAX
+        );
+
+        let udp6 = build_netlink_inet_diag_request(true, true, 42);
+        assert_eq!(udp6[16], LINUX_AF_INET6);
+        assert_eq!(udp6[17], LINUX_IPPROTO_UDP);
+        assert_eq!(udp6[18], 0);
+    }
+
+    #[test]
+    fn netlink_inet_diag_parser_decodes_ipv4_ipv6_tcp_udp_and_handles_control_and_truncation() {
+        // 1. IPv4 TCP with full tcp_info (bytes_sent > 0 takes precedence over bytes_acked)
+        let mut tcp_info_full = vec![0u8; 216];
+        tcp_info_full[TCPI_BYTES_ACKED_OFFSET..TCPI_BYTES_ACKED_OFFSET + 8]
+            .copy_from_slice(&4_000u64.to_ne_bytes());
+        tcp_info_full[TCPI_BYTES_RECEIVED_OFFSET..TCPI_BYTES_RECEIVED_OFFSET + 8]
+            .copy_from_slice(&123_456u64.to_ne_bytes());
+        tcp_info_full[TCPI_BYTES_SENT_OFFSET..TCPI_BYTES_SENT_OFFSET + 8]
+            .copy_from_slice(&65_432u64.to_ne_bytes());
+
+        let mut src4 = [0u8; 16];
+        src4[..4].copy_from_slice(&[10, 0, 0, 5]);
+        let mut dst4 = [0u8; 16];
+        dst4[..4].copy_from_slice(&[1, 1, 1, 1]);
+
+        // 2. IPv6 TCP with shorter tcp_info (falls back cleanly to bytes_acked)
+        let mut tcp_info_short = vec![0u8; 144];
+        tcp_info_short[TCPI_BYTES_ACKED_OFFSET..TCPI_BYTES_ACKED_OFFSET + 8]
+            .copy_from_slice(&9_999u64.to_ne_bytes());
+        tcp_info_short[TCPI_BYTES_RECEIVED_OFFSET..TCPI_BYTES_RECEIVED_OFFSET + 8]
+            .copy_from_slice(&8_888u64.to_ne_bytes());
+        let src6 = Ipv6Addr::LOCALHOST.octets();
+        let dst6 = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets();
+
+        // Combine NOOP + ACK(0) + TCP4 + TCP6 + LISTEN + DONE into one binary stream.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_NOOP, None));
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_ERROR, Some(0)));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            1, // ESTABLISHED
+            51234,
+            443,
+            src4,
+            dst4,
+            7777,
+            Some(&tcp_info_full),
+        ));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET6,
+            1, // ESTABLISHED
+            51235,
+            443,
+            src6,
+            dst6,
+            8888,
+            Some(&tcp_info_short),
+        ));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            10, // LISTEN
+            8080,
+            0,
+            [0u8; 16],
+            [0u8; 16],
+            9999,
+            None,
+        ));
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_DONE, None));
+
+        let mut tcp_entries = Vec::new();
+        let outcome =
+            parse_netlink_inet_diag_messages(&stream, SocketProtocol::Tcp, &mut tcp_entries);
+        assert_eq!(outcome, NetlinkDiagChunkOutcome::Done);
+        assert_eq!(tcp_entries.len(), 3);
+
+        assert_eq!(tcp_entries[0].protocol, SocketProtocol::Tcp);
+        assert!(!tcp_entries[0].is_ipv6);
+        assert_eq!(tcp_entries[0].state, SocketState::Established);
+        assert_eq!(tcp_entries[0].local_addr, "10.0.0.5");
+        assert_eq!(tcp_entries[0].local_port, 51234);
+        assert_eq!(tcp_entries[0].remote_addr, "1.1.1.1");
+        assert_eq!(tcp_entries[0].remote_port, 443);
+        assert_eq!(tcp_entries[0].inode, 7777);
+        assert_eq!(tcp_entries[0].rx_bytes, 123_456);
+        assert_eq!(tcp_entries[0].tx_bytes, 65_432);
+
+        assert!(tcp_entries[1].is_ipv6);
+        assert_eq!(tcp_entries[1].local_addr, "::1");
+        assert_eq!(tcp_entries[1].remote_addr, "2606:4700:4700::1111");
+        assert_eq!(tcp_entries[1].rx_bytes, 8_888);
+        assert_eq!(tcp_entries[1].tx_bytes, 9_999);
+
+        assert_eq!(tcp_entries[2].state, SocketState::Listen);
+        assert_eq!(tcp_entries[2].local_port, 8080);
+
+        // 3. UDP QUIC/HTTP3 (443) + DNS (53) entries
+        let mut udp_dst = [0u8; 16];
+        udp_dst[..4].copy_from_slice(&[8, 8, 8, 8]);
+        let mut udp_stream = Vec::new();
+        udp_stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            1,
+            54000,
+            443,
+            src4,
+            dst4,
+            4444,
+            None,
+        ));
+        udp_stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            7, // CLOSE/unconnected or connected DNS
+            54001,
+            53,
+            src4,
+            udp_dst,
+            5555,
+            None,
+        ));
+        let mut udp_entries = Vec::new();
+        let udp_outcome =
+            parse_netlink_inet_diag_messages(&udp_stream, SocketProtocol::Udp, &mut udp_entries);
+        assert_eq!(udp_outcome, NetlinkDiagChunkOutcome::Continue);
+        assert_eq!(udp_entries.len(), 2);
+        assert_eq!(udp_entries[0].protocol, SocketProtocol::Udp);
+        assert_eq!(udp_entries[0].remote_port, 443);
+        assert_eq!(udp_entries[1].remote_addr, "8.8.8.8");
+        assert_eq!(udp_entries[1].remote_port, 53);
+
+        // 4. Aggregation: maps inodes -> PIDs, includes TCP + UDP QUIC/DNS, skips idle TCP LISTEN.
+        let mut all_entries = tcp_entries;
+        all_entries.extend(udp_entries);
+        let mut inode_to_pid = HashMap::new();
+        inode_to_pid.insert(7777, 100);
+        inode_to_pid.insert(8888, 100);
+        inode_to_pid.insert(9999, 100);
+        inode_to_pid.insert(4444, 200);
+        inode_to_pid.insert(5555, 200);
+        let mut pid_to_name = HashMap::new();
+        pid_to_name.insert(100, "curl".to_string());
+        pid_to_name.insert(200, "chromium".to_string());
+
+        let bw =
+            build_bandwidth_samples_from_netlink_entries(&all_entries, &inode_to_pid, &pid_to_name);
+        assert_eq!(
+            bw.len(),
+            4,
+            "passive TCP LISTEN skipped, 2 TCP + 2 UDP kept"
+        );
+        assert!(
+            bw.iter()
+                .any(|s| s.pid == 100 && s.rx_bytes == 123_456 && s.tx_bytes == 65_432)
+        );
+        assert!(
+            bw.iter()
+                .any(|s| s.pid == 200 && s.remote_port == Some(443))
+        );
+        assert!(bw.iter().any(|s| s.pid == 200 && s.remote_port == Some(53)));
+
+        let mut inode_to_pids = HashMap::new();
+        for (&inode, &pid) in &inode_to_pid {
+            inode_to_pids.insert(inode, vec![pid]);
+        }
+        let rows =
+            build_socket_rows_from_netlink_entries(&all_entries, &inode_to_pids, &pid_to_name);
+        assert_eq!(
+            rows.len(),
+            5,
+            "all TCP (incl. LISTEN) and UDP rows included"
+        );
+        let summaries =
+            build_socket_summaries_from_netlink_entries(&all_entries, &inode_to_pids, &pid_to_name);
+        assert_eq!(summaries.len(), 2);
+        let curl = summaries.iter().find(|s| s.pid == 100).expect("curl");
+        assert_eq!(curl.tcp_established, 2);
+        assert_eq!(curl.tcp_listen, 1);
+        let chrome = summaries.iter().find(|s| s.pid == 200).expect("chromium");
+        assert_eq!(chrome.udp_sockets, 2);
+
+        // 5. Kernel error (-EPERM) and truncated buffers fail safely without panicking.
+        let err_buf = craft_nlmsg_control(NLMSG_ERROR, Some(-1));
+        let mut empty = Vec::new();
+        assert_eq!(
+            parse_netlink_inet_diag_messages(&err_buf, SocketProtocol::Tcp, &mut empty),
+            NetlinkDiagChunkOutcome::KernelError(-1)
+        );
+        assert!(empty.is_empty());
+
+        let trunc = &stream[..NLMSG_HDRLEN + 10];
+        assert_eq!(
+            parse_netlink_inet_diag_messages(trunc, SocketProtocol::Tcp, &mut empty),
+            NetlinkDiagChunkOutcome::Continue
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_native_netlink_sock_diag_captures_live_tcp_and_udp_sockets() {
+        let tcp_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp listener");
+        let tcp_port = tcp_listener.local_addr().expect("tcp addr").port();
+        let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp socket");
+        let udp_port = udp_sock.local_addr().expect("udp addr").port();
+
+        // If the sandbox blocks AF_NETLINK entirely, `query_linux_netlink_all_inet_sockets`
+        // returns `None` cleanly; on standard Linux kernels it must return both our TCP & UDP ports.
+        if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.protocol == SocketProtocol::Tcp && e.local_port == tcp_port),
+                "expected NETLINK_SOCK_DIAG to capture live TCP port {tcp_port}"
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.protocol == SocketProtocol::Udp && e.local_port == udp_port),
+                "expected NETLINK_SOCK_DIAG to capture live UDP port {udp_port}"
+            );
+        }
+        drop((tcp_listener, udp_sock));
     }
 }

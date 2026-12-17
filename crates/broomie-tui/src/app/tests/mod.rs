@@ -2410,3 +2410,102 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
     state.apply_action(Action::SelectLogsJobsOverlayTab(LogsJobsOverlayTab::Logs));
     assert_eq!(state.logs_selected, 0);
 }
+
+#[test]
+fn tui_explainer_keeps_offline_default_and_wires_alt_n_ask_ai() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{ExplainerKind, PlainEnglishExplanation, ScanSummary};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "c-1".to_string(),
+            cleaner_id: "unlisted.custom.cache".to_string(),
+            label: "Custom Cache".to_string(),
+            path: tmp.path().join("cache"),
+            allowed_root: Some(PathBuf::from("/tmp")),
+            size_bytes: 1024,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        }],
+        total_bytes: 1024,
+        selected_bytes: 0,
+        duration_ms: 1,
+    }));
+
+    // 1. `[N]` triggers offline default (`use_ai_fallback: false`).
+    let action_n = crate::action::map_key_event(
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(action_n, Action::ExplainSelectedItem);
+    let eff_offline = state.apply_action(action_n);
+    assert!(eff_offline.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExplainEntity {
+            kind: ExplainerKind::Cleaner,
+            identifier,
+            use_ai_fallback: false,
+            ..
+        }) if identifier == "unlisted.custom.cache"
+    )));
+
+    state.apply_event(CoreEvent::EntityExplained(Box::new(
+        PlainEnglishExplanation {
+            kind: ExplainerKind::Cleaner,
+            identifier: "unlisted.custom.cache".to_string(),
+            title: "unlisted.custom.cache".to_string(),
+            summary: "Offline summary".to_string(),
+            category: "cleaner".to_string(),
+            safe_to_disable_or_clean: false,
+            safety_notes: "Review first".to_string(),
+            source: "heuristic".to_string(),
+            used_network: false,
+            ai_note: None,
+        },
+    )));
+
+    // 2. `[Alt+N]` shows helpful hint and does not dispatch network fallback while LLM is off.
+    let action_alt_n =
+        crate::action::map_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), &state);
+    assert_eq!(action_alt_n, Action::ExplainSelectedItemWithAi);
+    let eff_disabled = state.apply_action(action_alt_n.clone());
+    assert!(eff_disabled.is_empty());
+    assert!(
+        state
+            .status_banner
+            .as_ref()
+            .is_some_and(|b| b.message.contains("BYOK"))
+    );
+
+    // 3. When LLM/explainer opt-in is enabled, `[Alt+N]` dispatches `use_ai_fallback: true`.
+    state.config.llm.enabled = true;
+    let eff_ai = state.apply_action(action_alt_n);
+    assert!(eff_ai.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExplainEntity {
+            kind: ExplainerKind::Cleaner,
+            identifier,
+            use_ai_fallback: true,
+            ..
+        }) if identifier == "unlisted.custom.cache"
+    )));
+}

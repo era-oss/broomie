@@ -27,9 +27,9 @@ use crate::components::filter_bar::{
 };
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
-    callout_banner, empty_state, empty_trash_header_pill, h_divider, hub_tabs_bar_with_badges,
-    kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout, section_card, status_pill,
-    unified_empty_state,
+    callout_banner, empty_state, empty_trash_header_pill, explainer_banner, h_divider,
+    hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
@@ -1107,15 +1107,13 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
         ));
     }
     if let Some(exp) = &state.last_explanation {
-        box_col = box_col.child(callout_banner(
+        box_col = box_col.child(explainer_banner(
+            state,
             theme,
+            lang,
             "apps-explainer-card",
-            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
-            format!("{} ({})", exp.summary, exp.safety_notes),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-            Vec::new(),
+            exp,
+            dispatch,
         ));
     }
     if let Some(batch) = &state.last_batch_uninstall {

@@ -19,7 +19,6 @@ use crate::error::MonitorError;
 use crate::network::{ProcessBandwidthSnapshot, sample_single_process_endpoints};
 
 const TOP_PROCESS_LIMIT: usize = 10;
-#[cfg(target_os = "linux")]
 const MAX_WAKEUP_SAMPLE_PIDS: usize = 64;
 
 /// Configurable per-subsystem refresh cadence (in sample ticks) for [`ResourceMonitor`].
@@ -35,7 +34,7 @@ pub struct ResourceSampleCadence {
     pub component_refresh_ticks: u64,
     /// Refresh GPU utilization backends every `N` ticks (`>= 1`). Default: `3`.
     pub gpu_refresh_ticks: u64,
-    /// Refresh Linux `/proc/<pid>/status` context-switch wakeups every `N` ticks (`>= 1`). Default: `2`.
+    /// Refresh per-process context-switch / wakeup rates every `N` ticks (`>= 1`). Default: `2`.
     pub wakeup_refresh_ticks: u64,
 }
 
@@ -101,7 +100,7 @@ pub struct ResourceRefreshStats {
     pub component_refreshes: u64,
     /// Number of times GPU utilization probes were refreshed.
     pub gpu_refreshes: u64,
-    /// Number of times per-process `/proc/<pid>/status` wakeup probes ran.
+    /// Number of times per-process wakeup / context-switch probes ran.
     pub wakeup_refreshes: u64,
 }
 
@@ -599,11 +598,8 @@ pub struct ResourceMonitor {
     cached_core_clusters: Vec<CoreClusterKind>,
     cached_static_spec: SystemHardwareSpec,
     prev_vm_paging: Option<(Instant, VmPagingCounters)>,
-    #[cfg(target_os = "linux")]
     prev_ctxt_switches: HashMap<u32, u64>,
-    #[cfg(target_os = "linux")]
     cached_wakeup_rates: HashMap<u32, f64>,
-    #[cfg(target_os = "linux")]
     last_wakeup_refresh_at: Instant,
     #[cfg(target_os = "linux")]
     proc_status_scratch: String,
@@ -753,11 +749,8 @@ impl ResourceMonitor {
             cached_core_clusters,
             cached_static_spec,
             prev_vm_paging: None,
-            #[cfg(target_os = "linux")]
             prev_ctxt_switches: HashMap::new(),
-            #[cfg(target_os = "linux")]
             cached_wakeup_rates: HashMap::new(),
-            #[cfg(target_os = "linux")]
             last_wakeup_refresh_at: baseline_at,
             #[cfg(target_os = "linux")]
             proc_status_scratch: String::with_capacity(2048),
@@ -1113,7 +1106,6 @@ impl ResourceMonitor {
             light_procs.sort_by(cmp_light_proc);
         }
 
-        #[cfg(target_os = "linux")]
         if refresh_wakeups {
             let top_slice_len = TOP_PROCESS_LIMIT.min(light_procs.len());
             let mut top_pids: Vec<u32> =
@@ -1143,15 +1135,9 @@ impl ResourceMonitor {
                 .as_secs_f64()
                 .max(0.001);
             self.last_wakeup_refresh_at = now_instant;
-            self.cached_wakeup_rates = self.sample_linux_wakeups_per_sec(&top_pids, wakeup_dt_secs);
+            self.cached_wakeup_rates =
+                self.sample_process_wakeups_per_sec(&top_pids, wakeup_dt_secs);
             self.stats.wakeup_refreshes = self.stats.wakeup_refreshes.saturating_add(1);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = now_instant;
-            if refresh_wakeups {
-                self.stats.wakeup_refreshes = self.stats.wakeup_refreshes.saturating_add(1);
-            }
         }
 
         #[derive(Clone, Copy)]
@@ -1176,12 +1162,9 @@ impl ResourceMonitor {
         let mut energy_candidates: Vec<ScoredEnergy> = light_procs
             .iter()
             .map(|p| {
-                #[cfg(target_os = "linux")]
                 let wakeups_per_sec = sanitize_nonneg_f64(
                     self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0),
                 );
-                #[cfg(not(target_os = "linux"))]
-                let wakeups_per_sec = 0.0;
                 let cpu_percent = sanitize_nonneg_f32(p.cpu_percent);
                 let disk_io_bytes_per_sec = sanitize_nonneg_f64(p.disk_io_bytes_per_sec);
                 let (power_score, impact_tier) = compute_process_energy_score(
@@ -1230,10 +1213,7 @@ impl ResourceMonitor {
             .into_iter()
             .take(TOP_PROCESS_LIMIT)
             .map(|p| {
-                #[cfg(target_os = "linux")]
                 let wakeups = self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0);
-                #[cfg(not(target_os = "linux"))]
-                let wakeups = 0.0;
                 let (score, _) = compute_process_energy_score(
                     p.cpu_percent,
                     wakeups,
@@ -1261,13 +1241,21 @@ impl ResourceMonitor {
         (top_processes, process_energy)
     }
 
+    fn sample_process_wakeups_per_sec(&mut self, pids: &[u32], dt_secs: f64) -> HashMap<u32, f64> {
+        let current = self.collect_os_wakeup_counters(pids);
+        let (rates, next) =
+            compute_process_wakeup_rates(&self.prev_ctxt_switches, current, dt_secs);
+        // Replace rather than accumulate so exited PIDs never leak memory.
+        self.prev_ctxt_switches = next;
+        rates
+    }
+
     #[cfg(target_os = "linux")]
-    fn sample_linux_wakeups_per_sec(&mut self, pids: &[u32], dt_secs: f64) -> HashMap<u32, f64> {
+    fn collect_os_wakeup_counters(&mut self, pids: &[u32]) -> HashMap<u32, u64> {
         use std::fmt::Write as _;
         use std::io::Read as _;
 
-        let mut next_switches = HashMap::with_capacity(pids.len());
-        let mut rates = HashMap::with_capacity(pids.len());
+        let mut counters = HashMap::with_capacity(pids.len());
         let mut path_buf = String::with_capacity(32);
 
         for &pid in pids.iter().take(MAX_WAKEUP_SAMPLE_PIDS) {
@@ -1283,17 +1271,44 @@ impl ResourceMonitor {
                 && let Some(total) =
                     crate::sensors::parse_linux_proc_status_ctxt_switches(&self.proc_status_scratch)
             {
-                if let Some(&prev) = self.prev_ctxt_switches.get(&pid)
-                    && total >= prev
-                {
-                    rates.insert(pid, (total - prev) as f64 / dt_secs);
-                }
-                next_switches.insert(pid, total);
+                counters.insert(pid, total);
             }
         }
-        // Replace rather than accumulate so exited PIDs never leak memory.
-        self.prev_ctxt_switches = next_switches;
-        rates
+        counters
+    }
+
+    #[cfg(target_os = "macos")]
+    fn collect_os_wakeup_counters(&mut self, pids: &[u32]) -> HashMap<u32, u64> {
+        let mut counters = HashMap::with_capacity(pids.len());
+        for &pid in pids.iter().take(MAX_WAKEUP_SAMPLE_PIDS) {
+            let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+                continue;
+            };
+            if raw_pid <= 0 {
+                continue;
+            }
+            // SAFETY: `rusage_info_v2` is a C POD struct valid when zero-initialized.
+            let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+            let mut ptr: libc::rusage_info_t = (&mut info as *mut libc::rusage_info_v2).cast();
+            // SAFETY: `proc_pid_rusage` writes `rusage_info_v2` into `info` for `RUSAGE_INFO_V2`.
+            let rc = unsafe { libc::proc_pid_rusage(raw_pid, libc::RUSAGE_INFO_V2, &mut ptr) };
+            if rc == 0 {
+                let total =
+                    combine_macos_rusage_wakeups(info.ri_pkg_idle_wkups, info.ri_interrupt_wkups);
+                counters.insert(pid, total);
+            }
+        }
+        counters
+    }
+
+    #[cfg(target_os = "windows")]
+    fn collect_os_wakeup_counters(&mut self, pids: &[u32]) -> HashMap<u32, u64> {
+        collect_windows_wakeup_counters(pids)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    fn collect_os_wakeup_counters(&mut self, _pids: &[u32]) -> HashMap<u32, u64> {
+        HashMap::new()
     }
 
     fn collect_temperatures(&self) -> (Option<f32>, Option<f32>) {
@@ -2922,6 +2937,265 @@ fn collect_os_thread_and_fd_counts(pid: u32) -> (Option<u32>, Option<u32>) {
     }
 }
 
+/// Computes per-PID wakeup / context-switch rates (`events/sec`) from monotonic cumulative
+/// counters and elapsed `dt_secs`, returning `(rates, next_counters)`.
+///
+/// Counter regressions (e.g. PID reuse) and non-positive or non-finite `dt_secs` fail safe by
+/// omitting a rate rather than emitting negative or NaN values. Exited PIDs absent from
+/// `current_counters` are naturally dropped from `next_counters`.
+#[must_use]
+pub fn compute_process_wakeup_rates(
+    prev_counters: &HashMap<u32, u64>,
+    current_counters: HashMap<u32, u64>,
+    dt_secs: f64,
+) -> (HashMap<u32, f64>, HashMap<u32, u64>) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return (HashMap::new(), current_counters);
+    }
+    let mut rates = HashMap::with_capacity(current_counters.len());
+    for (&pid, &total) in &current_counters {
+        if let Some(&prev) = prev_counters.get(&pid)
+            && total >= prev
+        {
+            rates.insert(pid, sanitize_nonneg_f64((total - prev) as f64 / dt_secs));
+        }
+    }
+    (rates, current_counters)
+}
+
+/// Combines macOS `rusage_info_v2` package idle wakeups and interrupt wakeups into a monotonic
+/// wakeup counter for [`compute_process_wakeup_rates`].
+#[must_use]
+pub const fn combine_macos_rusage_wakeups(pkg_idle_wkups: u64, interrupt_wkups: u64) -> u64 {
+    pkg_idle_wkups.saturating_add(interrupt_wkups)
+}
+
+/// Converts Windows `GetProcessTimes` 100-nanosecond kernel + user CPU intervals into 1ms
+/// scheduler quanta as a fallback monotonic counter when `NtQuerySystemInformation` is unavailable.
+#[must_use]
+pub const fn combine_windows_process_times_quanta(kernel_100ns: u64, user_100ns: u64) -> u64 {
+    kernel_100ns.saturating_add(user_100ns) / 10_000
+}
+
+/// Parses a 64-bit Windows `SYSTEM_PROCESS_INFORMATION` buffer (from `NtQuerySystemInformation`
+/// class `SystemProcessInformation = 5`), summing per-thread `ContextSwitches` for every PID in
+/// `target_pids`.
+#[must_use]
+pub fn parse_windows_system_process_context_switches_64(
+    buf: &[u8],
+    target_pids: &HashSet<u32>,
+) -> HashMap<u32, u64> {
+    const PROC_INFO_SIZE_64: usize = 0x100; // 256 bytes on 64-bit Windows
+    const THREAD_INFO_SIZE_64: usize = 0x50; // 80 bytes on 64-bit Windows
+    const MAX_PROCESS_ENTRIES: usize = 65_536;
+
+    let mut out = HashMap::new();
+    if target_pids.is_empty() || buf.len() < PROC_INFO_SIZE_64 {
+        return out;
+    }
+
+    let read_u32 = |off: usize| -> Option<u32> {
+        let slice = buf.get(off..off + 4)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let slice = buf.get(off..off + 8)?;
+        Some(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    };
+
+    let mut offset = 0usize;
+    for _ in 0..MAX_PROCESS_ENTRIES {
+        if offset.saturating_add(PROC_INFO_SIZE_64) > buf.len() {
+            break;
+        }
+        let Some(next_delta) = read_u32(offset) else {
+            break;
+        };
+        let Some(num_threads) = read_u32(offset + 0x04) else {
+            break;
+        };
+        let Some(unique_pid_u64) = read_u64(offset + 0x50) else {
+            break;
+        };
+        let entry_end = if next_delta == 0 {
+            buf.len()
+        } else {
+            let Some(end) = offset.checked_add(next_delta as usize) else {
+                break;
+            };
+            end.min(buf.len())
+        };
+
+        if let Ok(pid) = u32::try_from(unique_pid_u64)
+            && target_pids.contains(&pid)
+        {
+            let threads_start = offset + PROC_INFO_SIZE_64;
+            let available_threads = entry_end.saturating_sub(threads_start) / THREAD_INFO_SIZE_64;
+            let count = (num_threads as usize).min(available_threads);
+            let mut total_switches = 0u64;
+            for t_idx in 0..count {
+                let t_off = threads_start + t_idx * THREAD_INFO_SIZE_64;
+                let Some(client_pid) = read_u64(t_off + 0x28) else {
+                    break;
+                };
+                if client_pid != unique_pid_u64 {
+                    continue;
+                }
+                if let Some(switches) = read_u32(t_off + 0x40) {
+                    total_switches = total_switches.saturating_add(u64::from(switches));
+                }
+            }
+            out.insert(pid, total_switches);
+        }
+
+        if next_delta == 0 {
+            break;
+        }
+        let Some(next_off) = offset.checked_add(next_delta as usize) else {
+            break;
+        };
+        if next_off <= offset || next_off >= buf.len() {
+            break;
+        }
+        offset = next_off;
+    }
+
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_wakeup_counters(pids: &[u32]) -> HashMap<u32, u64> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+    const MAX_PROC_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+    struct LibGuard(HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was loaded by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    let target_pids: HashSet<u32> = pids.iter().copied().take(MAX_WAKEUP_SAMPLE_PIDS).collect();
+    if target_pids.is_empty() {
+        return HashMap::new();
+    }
+
+    // Primary path on 64-bit Windows: single `NtQuerySystemInformation(SystemProcessInformation)`
+    // call reading real kernel per-thread `ContextSwitches` without needing `OpenProcess`.
+    if std::mem::size_of::<usize>() == 8 {
+        let ntdll_w: Vec<u16> = std::ffi::OsStr::new("ntdll.dll")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: System32-only DLL lookup prevents DLL planting.
+        let ntdll = unsafe {
+            LoadLibraryExW(
+                ntdll_w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        let _guard = LibGuard(ntdll);
+        if !ntdll.is_null() {
+            type FnNtQuerySystemInformation =
+                unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+            // SAFETY: `NtQuerySystemInformation` is exported by `ntdll.dll`.
+            if let Some(nt_query) = unsafe {
+                GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<_, FnNtQuerySystemInformation>(p))
+            } {
+                let mut buf_size = 512 * 1024usize;
+                let mut buf = Vec::new();
+                for _ in 0..6 {
+                    buf.resize(buf_size, 0);
+                    let mut needed: u32 = 0;
+                    // SAFETY: `buf` provides `buf_size` writable bytes for `SystemProcessInformation`.
+                    let status = unsafe {
+                        nt_query(
+                            SYSTEM_PROCESS_INFORMATION_CLASS,
+                            buf.as_mut_ptr().cast(),
+                            u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                            &mut needed,
+                        )
+                    };
+                    if status >= 0 {
+                        let parsed =
+                            parse_windows_system_process_context_switches_64(&buf, &target_pids);
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                        break;
+                    }
+                    if status == STATUS_INFO_LENGTH_MISMATCH {
+                        let next_size = (needed as usize).max(buf_size.saturating_mul(2));
+                        if next_size > MAX_PROC_BUF_BYTES {
+                            break;
+                        }
+                        buf_size = next_size;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: per-process `GetProcessTimes` kernel+user CPU quanta.
+    let mut out = HashMap::with_capacity(target_pids.len());
+    let filetime_to_u64 = |ft: FILETIME| -> u64 {
+        (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+    };
+    for &pid in &target_pids {
+        // SAFETY: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` opens `pid` read-only.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            continue;
+        }
+        let mut create = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = create;
+        let mut kernel = create;
+        let mut user = create;
+        // SAFETY: `handle` is valid and all four `FILETIME` out-pointers are stack-allocated.
+        let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+        // SAFETY: Close the handle opened above.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok != 0 {
+            out.insert(
+                pid,
+                combine_windows_process_times_quanta(
+                    filetime_to_u64(kernel),
+                    filetime_to_u64(user),
+                ),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3455,5 +3729,72 @@ Pages occupied by compressor:              5000.
         let (snap2, _samples2) = monitor.sample_with_io_tracker(&mut tracker);
         assert!(!snap2.top_processes.is_empty());
         assert!(tracker.tracked_pid_count() > 0);
+    }
+
+    #[test]
+    fn process_wakeup_delta_math_and_macos_windows_parsers_work_cross_platform() {
+        // 1. Monotonic deltas, PID reuse regression guard, exited PID eviction, bad dt guard.
+        let mut prev = HashMap::new();
+        prev.insert(101, 1_000);
+        prev.insert(202, 5_000);
+        prev.insert(303, 9_000); // exits before next sample
+
+        let mut curr = HashMap::new();
+        curr.insert(101, 1_500); // +500 over 2.0s => 250.0/s
+        curr.insert(202, 4_200); // regressed (PID reuse) => omitted
+        curr.insert(404, 800); // new PID => baseline only
+
+        let (rates, next) = compute_process_wakeup_rates(&prev, curr.clone(), 2.0);
+        assert_eq!(rates.get(&101), Some(&250.0));
+        assert!(!rates.contains_key(&202));
+        assert!(!rates.contains_key(&303));
+        assert!(!rates.contains_key(&404));
+        assert!(!next.contains_key(&303));
+        assert_eq!(next.get(&404), Some(&800));
+
+        let (bad_dt_rates, _) = compute_process_wakeup_rates(&prev, curr.clone(), 0.0);
+        assert!(bad_dt_rates.is_empty());
+        let (nan_dt_rates, _) = compute_process_wakeup_rates(&prev, curr, f64::NAN);
+        assert!(nan_dt_rates.is_empty());
+
+        // 2. macOS rusage wakeup combiner & Windows process times fallback helper.
+        assert_eq!(combine_macos_rusage_wakeups(120, 45), 165);
+        assert_eq!(combine_macos_rusage_wakeups(u64::MAX, 10), u64::MAX);
+        assert_eq!(combine_windows_process_times_quanta(250_000, 150_000), 40);
+
+        // 3. Synthetic 64-bit Windows SYSTEM_PROCESS_INFORMATION buffer with 2 processes.
+        let entry1_size = 0x100 + 2 * 0x50; // PID 101 with 2 threads (300 + 450 = 750)
+        let entry2_size = 0x100 + 0x50; // PID 202 with 1 thread (90)
+        let mut buf = vec![0u8; entry1_size + entry2_size];
+
+        // Entry 1
+        buf[0x00..0x04].copy_from_slice(&(entry1_size as u32).to_le_bytes());
+        buf[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x50..0x58].copy_from_slice(&101u64.to_le_bytes());
+        // Thread 0 of PID 101
+        let t0 = 0x100;
+        buf[t0 + 0x28..t0 + 0x30].copy_from_slice(&101u64.to_le_bytes());
+        buf[t0 + 0x40..t0 + 0x44].copy_from_slice(&300u32.to_le_bytes());
+        // Thread 1 of PID 101
+        let t1 = 0x100 + 0x50;
+        buf[t1 + 0x28..t1 + 0x30].copy_from_slice(&101u64.to_le_bytes());
+        buf[t1 + 0x40..t1 + 0x44].copy_from_slice(&450u32.to_le_bytes());
+
+        // Entry 2 (NextEntryOffset = 0 -> end of list)
+        let e2 = entry1_size;
+        buf[e2 + 0x04..e2 + 0x08].copy_from_slice(&1u32.to_le_bytes());
+        buf[e2 + 0x50..e2 + 0x58].copy_from_slice(&202u64.to_le_bytes());
+        let e2_t0 = e2 + 0x100;
+        buf[e2_t0 + 0x28..e2_t0 + 0x30].copy_from_slice(&202u64.to_le_bytes());
+        buf[e2_t0 + 0x40..e2_t0 + 0x44].copy_from_slice(&90u32.to_le_bytes());
+
+        let targets: HashSet<u32> = [101, 202, 999].into_iter().collect();
+        let parsed = parse_windows_system_process_context_switches_64(&buf, &targets);
+        assert_eq!(parsed.get(&101), Some(&750));
+        assert_eq!(parsed.get(&202), Some(&90));
+        assert!(!parsed.contains_key(&999));
+
+        // Truncated buffer fails safely without panic.
+        assert!(parse_windows_system_process_context_switches_64(&buf[..32], &targets).is_empty());
     }
 }

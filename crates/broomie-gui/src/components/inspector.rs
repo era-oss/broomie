@@ -4,7 +4,7 @@
 //! badges, wrap-safe key-value rows, and Deletion Mode selector bar.
 
 use broomie_core::cleaners::RiskLevel;
-use broomie_core::{DeletionMode, Language};
+use broomie_core::{DeletionMode, Language, PlainEnglishExplanation};
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
     Anim, Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, spacer, text,
@@ -15,9 +15,10 @@ use rune_kit::{
 };
 
 use crate::state::{
-    GuiAction, GuiState, TaskSlot, format_bytes_localized, format_risk_level_localized,
+    GuiAction, GuiState, SettingsTab, TaskSlot, format_bytes_localized, format_risk_level_localized,
 };
 use crate::theme::BroomieTheme;
+use crate::widgets::GuiHost;
 
 /// Applies Broomie Design System 2.0 card elevation styling to `base`:
 /// - Continuous Apple-style squircle corners (`El::continuous_corners`)
@@ -286,9 +287,154 @@ pub fn callout_banner(
                 .child(text(detail).font(k.ty.small).color(k.c.text_base).wrap()),
         );
     if !actions.is_empty() {
-        inner = inner.child(row().gap(6.0).center_y().children(actions));
+        inner = inner.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .children(actions),
+        );
     }
     inner
+}
+
+/// Renders a wrap-safe Plain-English Explainer banner/card with offline/AI source badge,
+/// explicit "Ask AI" fallback button, and a helpful configuration hint when BYOK/Ollama is off.
+#[allow(clippy::too_many_arguments)]
+pub fn explainer_banner<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    exp: &PlainEnglishExplanation,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let ai_enabled = state.config.explainer_ai_opt_in || state.config.llm.enabled;
+    let source_badge = if exp.used_network {
+        tr(lang, "explainer.ai_opt_in_badge")
+    } else {
+        tr(lang, "explainer.offline_badge")
+    };
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text(format!("{} — {}", tr(lang, "explainer.title"), exp.title))
+                .font(k.ty.ui_medium)
+                .color(k.c.info.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(neutral_badge(theme, &exp.category))
+                .child(neutral_badge(theme, source_badge)),
+        )
+        .child(
+            text(format!(
+                "{}: {}",
+                tr(lang, "explainer.purpose_label"),
+                exp.summary
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(
+            text(format!(
+                "{}: {}",
+                tr(lang, "explainer.safety_tip_label"),
+                exp.safety_notes
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+
+    if let Some(ai) = &exp.ai_note {
+        content = content.child(
+            text(ai)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    if !exp.used_network {
+        let mut btn_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "explainer.ask_ai_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::AskAiForLastExplanation);
+                    })
+                    .build(k)
+                    .key(format!("{key}-ask-ai-btn")),
+            );
+        if !ai_enabled {
+            btn_row = btn_row.child(
+                Button::new(tr(lang, "explainer.configure_ai_btn"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenSettingsTab(SettingsTab::DaemonStartup),
+                        );
+                    })
+                    .build(k)
+                    .key(format!("{key}-configure-ai-btn")),
+            );
+        }
+        content = content.child(btn_row);
+        if !ai_enabled {
+            content = content.child(
+                text(tr(lang, "explainer.ai_not_configured_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+    }
+
+    col()
+        .key(key.to_string())
+        .role("status")
+        .label(format!("{}: {}", exp.title, exp.summary))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .radius(k.radius.md)
+        .fill(k.c.info.bg)
+        .border(1.0, k.c.info.border)
+        .child(content)
 }
 
 fn contrast_ratio(a: Color, b: Color) -> f32 {

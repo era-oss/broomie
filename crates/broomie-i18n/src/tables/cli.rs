@@ -1317,10 +1317,6 @@ crate::i18n_table! {
         en: "Zero-Driver Kernel Mode",
         vi: "Chế độ Kernel không cần Driver"
     },
-    "cli.telemetry.mode_cap_net_raw" => {
-        en: "Linux Packet Capture (CAP_NET_RAW)",
-        vi: "Bắt gói Linux (CAP_NET_RAW)"
-    },
     "cli.telemetry.mode_unavailable" => { en: "Unavailable", vi: "Không khả dụng" },
     "cli.telemetry.bandwidth_title" => {
         en: "Live Process Bandwidth ({ts} | mode: {mode})",
@@ -1447,8 +1443,8 @@ crate::i18n_table! {
 
     // ── Network ──
     "cli.network.pcap_exported" => {
-        en: "Exported PCAP: {path} (packets: {packets}, bytes: {bytes})",
-        vi: "Đã xuất tệp PCAP: {path} (gói tin: {packets}, dung lượng: {bytes})"
+        en: "Exported Synthetic Flow-Summary PCAP: {path} (records: {packets}, bytes: {bytes})",
+        vi: "Đã xuất tệp PCAP Tóm tắt Luồng Tổng hợp: {path} (bản ghi: {packets}, dung lượng: {bytes})"
     },
     "cli.network.ecmp_header" => {
         en: "ECMP Multi-Path Traceroute: {target} (tool: {tool}, flows: {flows}, distinct paths: {paths}, ECMP detected: {detected})",

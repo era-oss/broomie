@@ -1,4 +1,4 @@
-# Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab (`v1.1.0`)
+# Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab (`v1.6.1`)
 
 Tài liệu này hướng dẫn quy trình thực hành an toàn cho **Bộ Khôi phục Dữ liệu Chuyên sâu 4 tầng (Giai đoạn A/B/C)** và bộ công cụ **Tiện ích Homelab** trong Broomie.
 
@@ -70,8 +70,8 @@ Tài liệu này hướng dẫn quy trình thực hành an toàn cho **Bộ Khô
 ### Giai đoạn B — Phân tích 7 Họ Hệ tập tin & Mở khóa Mã hóa Hoàn toàn trong RAM
 
 - **7 họ hệ tập tin được hỗ trợ (`fs_meta`)**: `NTFS` (`$MFT` + `$Bitmap`), `FAT12/16/32`/`exFAT`, `ext2`–`ext4` (gồm JBD2 & HTree), `HFS+`/`HFSX` (Catalog B-tree), `APFS` (`NXSB`/`APSB`), `Btrfs` (`_BHRfS_M`), và `XFS` (`XFSB` AG/B+tree) — dựng lại cây thư mục ảo `[Orphaned Files]` kèm điểm khả năng khôi phục (`High`, `Partial`, `Overwritten`, `TrimSuspected`, `Unverified`).
-- **Mở khóa `BitLocker`, `LUKS2`, `FileVault` Chỉ trong RAM (`O_RDONLY`)**:
-  - Giải mã thuần Rust hoàn toàn trong bộ nhớ RAM qua `UnlockedVolumeReadAt`, không ghi khóa hay dữ liệu giải mã xuống đĩa.
+- **Mở khóa `BitLocker` (gồm cả AES-CBC + Elephant Diffuser), `LUKS1`/`LUKS2`, `FileVault` & `CoreStorage` Chỉ trong RAM (`O_RDONLY`)**:
+  - Giải mã thuần Rust hoàn toàn trong bộ nhớ RAM qua `UnlockedVolumeReadAt` (hỗ trợ cả BitLocker AES-XTS và AES-CBC-128/256 + **Elephant Diffuser** `AesCbcBitlockerElephant`), không ghi khóa hay dữ liệu giải mã xuống đĩa.
   - Nhận mật khẩu hoặc khóa khôi phục **chỉ qua `stdin`** (`--passphrase-stdin` hoặc `--recovery-key-stdin`), bảo vệ bằng `SecretRecoveryKey` (`ZeroizeOnDrop`) và giới hạn tham số KDF/AF chống DoS.
   ```bash
   # Mở khóa LUKS2/BitLocker/FileVault trong RAM và quét chỉ đọc ngay lập tức
@@ -146,15 +146,16 @@ broomie status --prometheus :9100
 Trong cả GUI (`Automation & Boot -> Exporters` / `Triggers`) và TUI (`Monitor -> Automation`, phím `[O]` / `[W]`), cấu hình OpenTelemetry (`[otlp]`) và các kênh `[[alert_sinks]]` (ntfy, Gotify, Slack, Discord, Telegram, webhook) hỗ trợ đẩy/gửi thử trực tiếp mà luôn che giấu token/mật khẩu nhúng.
 
 ### Dò Đa đường ECMP, Giao diện Mạng, Cổng Lắng nghe & Chỉ số Năng lượng (`PowerScore`)
-- **Dò định tuyến đa đường ECMP, Wi-Fi, Giao diện Mạng & Trình duyệt Cổng Dev**: Thử nhiều luồng 5-tuple để phát hiện phân nhánh mạng; tab `Monitor -> Network` và Thanh tra Tiến trình gắn nhãn dịch vụ 6.000+ cổng cùng Quốc gia/ASN `.mmdb`, Wi-Fi SSID/RSSI/kênh, thiết bị LAN, thẻ giao diện mạng (IPv4/IPv6/gateway/DNS/tốc độ), bảng **Cổng đang lắng nghe** (`Copy URL`, lọc `:port`, dừng an toàn có xác nhận) và **Kết nối Socket đang mở** (`All | Listen | Established`) chỉ quét khi mở tab Mạng (`[L]`/`[s]`/`[y]`/`[x]` trong TUI):
+- **Dò định tuyến đa đường ECMP, Linux `NETLINK_SOCK_DIAG`, PCAP Tóm tắt Luồng Tổng hợp, Wi-Fi, Giao diện Mạng & Trình duyệt Cổng Dev**: Thử nhiều luồng 5-tuple qua `paris-traceroute`/`traceroute`/`mtr`/`tracert` để phát hiện phân nhánh mạng, hoặc tự lùi trung thực về `SingleHopTcpFallback` (chỉ đo RTT TCP trực tiếp tới đích, không giả lập chặng trung gian) khi thiếu công cụ traceroute ngoài. Trên Linux, giám sát socket và băng thông truy vấn nhân trực tiếp qua `NETLINK_SOCK_DIAG` (`AF_NETLINK`, `NETLINK_INET_DIAG`) cho IPv4/IPv6 TCP + UDP (gồm QUIC/HTTP3/DNS, không tạo tiến trình `ss` mỗi nhịp; có dự phòng `ss -tinp` trong sandbox). Tab `Monitor -> Network` và Thanh tra Tiến trình gắn nhãn dịch vụ 6.000+ cổng cùng Quốc gia/ASN `.mmdb`, Wi-Fi SSID/RSSI/kênh, thiết bị LAN, thẻ giao diện mạng (IPv4/IPv6/gateway/DNS/tốc độ), bảng **Cổng đang lắng nghe** (`Copy URL`, lọc `:port`, dừng an toàn có xác nhận) và **Kết nối Socket đang mở** (`All | Listen | Established`) chỉ quét khi mở tab Mạng (`[L]`/`[s]`/`[y]`/`[x]` trong TUI):
   ```bash
   broomie network ecmp 1.1.1.1 --max-hops 24 --flows 4
   ```
   Kèm cấu hình phần cứng & thời gian chạy hệ thống, nhịp phân trang VM/swap-in, tiến trình chặn ngủ máy (`pmset`/`systemd-inhibit`/`powercfg`), công suất pin (`W`) & thời gian còn lại, ghim tiến trình `★` (`*`/`M`), thẻ dự báo số ngày còn lại của ổ đĩa, dòng thời gian Tự động & Cảnh báo nối sang `Causal Forensics`, so sánh `+ms/-ms` & xuất CSV hồ sơ khởi động (`[X]`), bảng Top tiến trình tiêu thụ năng lượng (`PowerScore`), và đo tốc độ đọc SSD an toàn (`[B]`).
-- **Network Time Machine, GeoIP & PCAP**:
+- **Network Time Machine, GeoIP & PCAP Tóm tắt Luồng Tổng hợp**:
   ```bash
   broomie network timeline --since 7d --country US
   broomie network anomalies
   broomie network pcap-export /tmp/capture.pcap --max-packets 500
   ```
+  Lưu ý: `broomie network pcap-export` xuất tệp **`.pcap` tóm tắt luồng tổng hợp** chứa siêu dữ liệu thống kê từ bộ đếm socket (không phải bản ghi bắt gói thô trên dây).
 - **Pin Thiết bị Bluetooth & Năng lượng Tiến trình (`PowerScore`)**: Thu thập tự động trong `broomie status --sensors --json` và hiển thị trực tiếp trong mục **Giám sát → Phần cứng / Tiến trình** của GUI và TUI.

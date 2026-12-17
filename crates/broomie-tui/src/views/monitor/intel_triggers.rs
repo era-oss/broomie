@@ -179,7 +179,16 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                     ],
                 )
             )));
-            if ecmp.ecmp_detected {
+            if ecmp.is_single_hop_fallback() {
+                footer_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {} ({})",
+                        tr(lang, "ecmp.status_fallback"),
+                        ecmp.tool_used
+                    ),
+                    Style::default().fg(palette.warning),
+                )));
+            } else if ecmp.ecmp_detected {
                 footer_lines.push(Line::from(Span::styled(
                     format!(
                         "  {}",

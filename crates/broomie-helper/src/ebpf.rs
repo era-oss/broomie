@@ -1,3 +1,21 @@
+//! Interim probe-only Linux CO-RE eBPF capability checker and `/proc` user-space fallback.
+//!
+//! ## Current Scope (Interim Probe-Only + `/proc` Fallback)
+//!
+//! `broomie-helper` currently implements:
+//! - Pure-Rust kernel version (`>= 5.8`), `/sys/kernel/btf/vmlinux` BTF header, and `CapEff`
+//!   (`CAP_BPF` + `CAP_PERFMON` or legacy `CAP_SYS_ADMIN`) eligibility checks.
+//! - Static bytecode verification ([`EbpfBytecodeVerifier`]) and probe-only `bpf(BPF_PROG_LOAD)`
+//!   verification of minimal no-op (`r0 = 0; exit`) `BPF_PROG_TYPE_TRACEPOINT` programs via
+//!   [`try_load_core_ebpf_hooks`], closing the returned file descriptors immediately.
+//! - Bounded `/proc` + `ProcessInspector` user-space event collection for `ProcessExec`,
+//!   `FileOpen`, and `SocketConnect` in [`stream_ebpf_events`].
+//!
+//! Persistent kernel tracepoint attachment and eBPF ringbuf event streaming are **not** active
+//! yet (planned for Milestone 3). Accordingly, [`probe_ebpf_support`] and [`stream_ebpf_events`]
+//! always report [`EbpfProbeMode::UserSpaceFallback`] honestly on live hosts rather than claiming
+//! live kernel ringbuf streaming.
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -49,10 +67,11 @@ pub const BPF_JA: u8 = 0x05;
 /// `BPF_LD | BPF_DW | BPF_IMM` (64-bit wide immediate load occupying 2 instruction slots).
 pub const BPF_LD_IMM64: u8 = 0x18;
 
-/// Maximum instructions permitted in a minimal helper CO-RE hook program.
+/// Maximum instructions permitted in a minimal helper CO-RE probe program.
 pub const MAX_VERIFIED_BPF_INSNS: usize = 4096;
 
-/// Tracepoint hooks supported by `broomie-helper`.
+/// Tracepoint hooks targeted by `broomie-helper` (probe-only `BPF_PROG_LOAD` verification
+/// today; persistent CO-RE tracepoint/ringbuf attachment lands in Milestone 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EbpfHookKind {
     SchedProcessExec,
@@ -131,7 +150,8 @@ impl BpfInsn {
     }
 }
 
-/// Descriptor for one CO-RE eBPF hook program.
+/// Descriptor for one minimal probe-only CO-RE eBPF stub (`r0 = 0; exit`) used to test
+/// `bpf(BPF_PROG_LOAD)` readiness without attaching persistent kernel tracepoints.
 #[derive(Debug, Clone)]
 pub struct CoreEbpfHookDescriptor {
     pub hook: EbpfHookKind,
@@ -140,7 +160,9 @@ pub struct CoreEbpfHookDescriptor {
     pub insns: Vec<BpfInsn>,
 }
 
-/// Returns the canonical minimal CO-RE eBPF descriptors for all supported tracepoint hooks.
+/// Returns the canonical minimal no-op (`r0 = 0; exit`) probe descriptors for all targeted
+/// tracepoint hooks. These stubs verify `BPF_PROG_LOAD` capability only; live event streaming
+/// currently runs via `/proc` user-space fallback until Milestone 3 attaches real CO-RE ringbufs.
 pub fn default_core_hook_descriptors() -> Vec<CoreEbpfHookDescriptor> {
     vec![
         CoreEbpfHookDescriptor {
@@ -331,7 +353,12 @@ pub const fn capability_mask_details(cap_eff: u64) -> (bool, bool, bool) {
     (cap_bpf, cap_perfmon, cap_sys_admin)
 }
 
-/// Evaluates a pure capability probe from explicit inputs (for cross-OS deterministic testing).
+/// Evaluates pure host eligibility for CO-RE eBPF from explicit inputs (deterministic across OSes).
+///
+/// Note: This helper evaluates prerequisite eligibility only (kernel >= 5.8, BTF, and capabilities).
+/// Live host probes go through [`probe_ebpf_support`], which currently downgrades eligible hosts to
+/// [`EbpfProbeMode::UserSpaceFallback`] because `broomie-helper` runs in interim probe-only + `/proc`
+/// fallback mode until Milestone 3 attaches real CO-RE ringbuf collectors.
 pub fn evaluate_ebpf_probe(
     os: &str,
     kernel_release: Option<&str>,
@@ -362,17 +389,21 @@ pub fn evaluate_ebpf_probe(
     let mode = if !kernel_ok {
         EbpfProbeMode::UserSpaceFallback {
             reason: format!(
-                "kernel {:?} is below minimum {}.{} for CO-RE eBPF",
+                "kernel {:?} is below minimum {}.{} for CO-RE eBPF; using /proc user-space fallback",
                 kernel_version, MIN_CORE_KERNEL_VERSION.0, MIN_CORE_KERNEL_VERSION.1
             ),
         }
     } else if !btf_present {
         EbpfProbeMode::UserSpaceFallback {
-            reason: format!("kernel BTF metadata missing at {KERNEL_BTF_PATH}"),
+            reason: format!(
+                "kernel BTF metadata missing at {KERNEL_BTF_PATH}; using /proc user-space fallback"
+            ),
         }
     } else if !(cap_bpf && cap_perfmon) && !cap_sys_admin {
         EbpfProbeMode::UserSpaceFallback {
-            reason: "unprivileged process lacks CAP_BPF + CAP_PERFMON".to_string(),
+            reason:
+                "unprivileged process lacks CAP_BPF + CAP_PERFMON; using /proc user-space fallback"
+                    .to_string(),
         }
     } else {
         EbpfProbeMode::CoreEbpfActive
@@ -392,10 +423,12 @@ pub fn evaluate_ebpf_probe(
 
 /// Probes the local host for CO-RE eBPF readiness (never panics, cleanly degrades to fallback).
 ///
-/// Note: Because `broomie-helper` does not yet attach persistent kernel tracepoint/ringbuf
-/// collectors, even hosts with `CAP_BPF + CAP_PERFMON` report [`EbpfProbeMode::UserSpaceFallback`]
-/// rather than falsely claiming `CoreEbpfActive`, and [`stream_ebpf_events`] collects all
-/// requested event kinds (`ProcessExec`, `FileOpen`, `SocketConnect`) via user-space inspection.
+/// **Interim probe-only + `/proc` fallback mode:** `broomie-helper` does not yet attach persistent
+/// kernel tracepoints or a CO-RE ringbuf collector (planned for Milestone 3). Even on hosts with
+/// `CAP_BPF + CAP_PERFMON` where probe-only `BPF_PROG_LOAD` succeeds, this function reports
+/// [`EbpfProbeMode::UserSpaceFallback`] honestly, and [`stream_ebpf_events`] collects all
+/// requested event kinds (`ProcessExec`, `FileOpen`, `SocketConnect`) via `/proc` user-space
+/// inspection.
 pub fn probe_ebpf_support() -> EbpfCapabilityReport {
     #[cfg(target_os = "linux")]
     {
@@ -413,11 +446,13 @@ pub fn probe_ebpf_support() -> EbpfCapabilityReport {
                     match try_load_core_ebpf_hooks() {
                         Ok(()) => {
                             report.mode = EbpfProbeMode::UserSpaceFallback {
-                                reason: "CO-RE BPF_PROG_LOAD verified; tracepoint/ringbuf collector not attached, using user-space ProcessExec/FileOpen/SocketConnect fallback".to_string(),
+                                reason: "probe-only BPF_PROG_LOAD verified minimal no-op hooks (CO-RE ringbuf collector not attached yet); streaming ProcessExec/FileOpen/SocketConnect via /proc UserSpaceFallback".to_string(),
                             };
                         }
                         Err(reason) => {
-                            report.mode = EbpfProbeMode::UserSpaceFallback { reason };
+                            report.mode = EbpfProbeMode::UserSpaceFallback {
+                                reason: format!("{reason}; using /proc UserSpaceFallback"),
+                            };
                         }
                     }
                 }
@@ -451,8 +486,11 @@ fn linux_kernel_release() -> Option<String> {
     Some(cstr.to_string_lossy().into_owned())
 }
 
-/// Attempts to verify and load all minimal CO-RE eBPF hook programs via `bpf(BPF_PROG_LOAD)`.
-/// Returns `Err(reason)` if verification or `bpf(2)` syscall fails, allowing clean fallback.
+/// Probe-only verification: loads minimal no-op (`r0 = 0; exit`) `BPF_PROG_TYPE_TRACEPOINT`
+/// stubs via `bpf(BPF_PROG_LOAD)` and immediately closes their file descriptors without attaching
+/// persistent tracepoints or ringbufs.
+///
+/// Returns `Err(reason)` if verification or `bpf(2)` syscall fails, allowing clean `/proc` fallback.
 #[cfg(target_os = "linux")]
 pub fn try_load_core_ebpf_hooks() -> Result<(), String> {
     for desc in default_core_hook_descriptors() {
@@ -557,8 +595,9 @@ pub fn bpf_prog_load_tracepoint(prog_name: &str, insns: &[BpfInsn]) -> Result<i3
     i32::try_from(rc).map_err(|_| "bpf(2) returned invalid fd".to_string())
 }
 
-/// Collects bounded runtime events (reporting `UserSpaceFallback` honestly when no kernel
-/// ringbuf collector is attached, and respecting `timeout_ms` and `filter.kinds`).
+/// Collects bounded runtime events via `/proc` + `ProcessInspector` user-space fallback
+/// (reporting [`EbpfProbeMode::UserSpaceFallback`] honestly in interim probe-only mode until
+/// Milestone 3 attaches CO-RE ringbuf collectors), respecting `timeout_ms` and `filter.kinds`.
 pub fn stream_ebpf_events(
     filter: &EbpfEventFilter,
     max_events: usize,

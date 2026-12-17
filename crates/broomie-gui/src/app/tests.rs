@@ -15754,3 +15754,209 @@ fn gui_agent_storage_reset_filters_clears_search_and_age_filter() {
     assert!(rt.state.widgets.search_edit.text.is_empty());
     assert_eq!(rt.state.sorted_agent_storage_entries().len(), 1);
 }
+
+#[tokio::test]
+async fn gui_explainer_keeps_offline_default_and_wires_explicit_ask_ai_to_llm() {
+    use super::dispatch::dispatch_live;
+    use crate::state::{GuiAction, GuiSection};
+    use broomie_core::llm::{LlmTransportResponse, LlmWireTransport};
+    use broomie_core::platform::{MockKeychainBackend, StandardPaths};
+    use broomie_core::{
+        BroomieConfig, CoreCommand, ExplainerKind, Language, LlmClient, LlmConfig, LlmProfile,
+        PlainEnglishExplanation, explain_entity_with_client, find_llm_preset,
+        store_profile_api_key,
+    };
+    use rune::Runtime;
+    use tokio_util::sync::CancellationToken;
+
+    let (mut rt, cmds, _notify) = new_capturing_live_app();
+
+    // 1. Initial ExplainEntity click stays offline (`use_ai_fallback: false`).
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::Cleaner;
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ExplainEntity {
+                kind: ExplainerKind::Cleaner,
+                identifier: "unlisted.custom.rule".to_string(),
+                detail: Some("Temp cache".to_string()),
+                use_ai_fallback: false,
+            },
+        );
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            rt.frame(0.0);
+            if !cmds.lock().expect("lock").is_empty()
+                && !rt.state.tasks.is_slot_active(TaskSlot::Startup)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("offline ExplainEntity settled");
+
+    {
+        let recorded = cmds.lock().expect("lock");
+        assert!(recorded.iter().any(|c| matches!(
+            c,
+            CoreCommand::ExplainEntity {
+                kind: ExplainerKind::Cleaner,
+                identifier,
+                use_ai_fallback: false,
+                ..
+            } if identifier == "unlisted.custom.rule"
+        )));
+    }
+
+    // Receive heuristic offline explanation in state.
+    rt.state
+        .gui
+        .apply_event(CoreEvent::EntityExplained(Box::new(
+            PlainEnglishExplanation {
+                kind: ExplainerKind::Cleaner,
+                identifier: "unlisted.custom.rule".to_string(),
+                title: "unlisted.custom.rule".to_string(),
+                summary: "Offline heuristic summary.".to_string(),
+                category: "cleaner".to_string(),
+                safe_to_disable_or_clean: false,
+                safety_notes: "Preview first.".to_string(),
+                source: "heuristic".to_string(),
+                used_network: false,
+                ai_note: None,
+            },
+        )));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("cleaner-explainer-banner-ask-ai-btn").is_some());
+    assert!(
+        rt.find("cleaner-explainer-banner-configure-ai-btn")
+            .is_some()
+    );
+
+    // 2. Clicking "Ask AI" when LLM is NOT configured shows helpful hint and does NOT send `use_ai_fallback: true`.
+    cmds.lock().expect("lock").clear();
+    let (bx, by) = rt
+        .find("cleaner-explainer-banner-ask-ai-btn")
+        .expect("ask ai btn");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(cmds.lock().expect("lock").is_empty());
+    assert!(rt.state.gui.status_message.contains(broomie_i18n::tr(
+        Language::En,
+        "explainer.ai_not_configured_hint"
+    )));
+
+    // 3. When LLM / explainer opt-in is enabled, clicking "Ask AI" dispatches `use_ai_fallback: true`.
+    rt.state.gui.config.llm.enabled = true;
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("cleaner-explainer-banner-configure-ai-btn")
+            .is_none()
+    );
+    let (bx2, by2) = rt
+        .find("cleaner-explainer-banner-ask-ai-btn")
+        .expect("ask ai btn enabled");
+    rt.pointer_down(bx2, by2);
+    rt.pointer_up(bx2, by2);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            rt.frame(0.0);
+            if !cmds.lock().expect("lock").is_empty()
+                && !rt.state.tasks.is_slot_active(TaskSlot::Startup)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Ask AI ExplainEntity settled");
+
+    {
+        let recorded = cmds.lock().expect("lock");
+        assert!(recorded.iter().any(|c| matches!(
+            c,
+            CoreCommand::ExplainEntity {
+                kind: ExplainerKind::Cleaner,
+                identifier,
+                detail: Some(d),
+                use_ai_fallback: true,
+            } if identifier == "unlisted.custom.rule" && d == "Temp cache"
+        )));
+    }
+
+    // 4. Verify mock LLM client resolves the `use_ai_fallback: true` request cleanly.
+    struct MockLlmTransport {
+        body: Vec<u8>,
+    }
+    impl LlmWireTransport for MockLlmTransport {
+        fn execute(
+            &self,
+            _profile: &LlmProfile,
+            _req: &broomie_core::llm::wire::WireHttpRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<LlmTransportResponse, broomie_core::LlmError> {
+            Ok(LlmTransportResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.body.clone(),
+            })
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let keychain = MockKeychainBackend::new();
+    let prof = find_llm_preset("openai-chat")
+        .expect("preset")
+        .to_profile("mock-openai", None);
+    store_profile_api_key(&keychain, "mock-openai", "sk-mock-key-12345").expect("store key");
+    let cfg = BroomieConfig {
+        llm: LlmConfig {
+            enabled: true,
+            active_profile_id: Some("mock-openai".to_string()),
+            profiles: vec![prof],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let transport = MockLlmTransport {
+        body: serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "{\"title\":\"Custom Rule\",\"summary\":\"Explained by mock LLM.\",\"category\":\"cleaner\",\"safety_notes\":\"Verify paths.\",\"safe_to_disable_or_clean\":true}"
+                }
+            }]
+        }))
+        .expect("json"),
+    };
+    let client = LlmClient::new(&keychain, &transport);
+    let ai_exp = explain_entity_with_client(
+        ExplainerKind::Cleaner,
+        "unlisted.custom.rule",
+        Some("Temp cache"),
+        true,
+        &cfg,
+        &paths,
+        &client,
+        &CancellationToken::new(),
+    );
+    assert!(ai_exp.used_network);
+    assert_eq!(ai_exp.summary, "Explained by mock LLM.");
+    assert!(!ai_exp.safe_to_disable_or_clean);
+
+    // Ensure Runtime drop stays clean inside async context if needed.
+    let _: Runtime<super::RuneAppState> = rt;
+}

@@ -1171,7 +1171,7 @@ smart.image_first_cta	先にディスクイメージを作成
 smart.override_failing	そのまま続行（安全でない上書き）
 telemetry.bandwidth.title	プロセス別＆ホストネットワーク帯域幅
 telemetry.bandwidth.zero_driver	ゼロドライバーカーネルモード
-telemetry.bandwidth.cap_net_raw	パケットプローブ (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	ソケット統計診断ノート（ゼロドライバー）
 telemetry.bandwidth.empty	アクティブなプロセス別ネットワークトラフィックはまだ観測されていません。
 telemetry.sensors.title	深層ハードウェアセンサー＆プレッシャー
 telemetry.sensors.apple_silicon	Apple Silicon ルートレスセンサー
@@ -1265,11 +1265,11 @@ anomalies.silent_mode_desc	会議、プレゼンテーション、画面共有�
 anomalies.suppressed_badge	抑制済み（サイレントモード）
 anomalies.scan_btn	異常をチェック
 anomalies.empty	ネットワーク異常は検出されませんでした。
-pcap.title	上限付き PCAP エクスポート＆インスペクター
-pcap.export_btn	上限付き .pcap をエクスポート
+pcap.title	合成フローサマリー PCAP エクスポート＆インスペクター
+pcap.export_btn	フローサマリー .pcap をエクスポート
 pcap.inspect_btn	.pcap ファイルを検査
-pcap.max_bounds_note	標準 libpcap 形式で {max_packets} パケット / {max_mib} MiB に安全に上限設定されています。
-pcap.empty	PCAP フレームはまだ読み込まれていません。エクスポートするか検査する .pcap ファイルを選択してください。
+pcap.max_bounds_note	合成フローサマリーメタデータ（生パケットキャプチャではありません）を標準 libpcap 形式で最大 {max_packets} 件 / {max_mib} MiB に制限して出力します。
+pcap.empty	PCAP レコードはまだ読み込まれていません。合成フローサマリー .pcap をエクスポートするか、検査する .pcap ファイルを選択してください。
 pup.title	ローカルオフラインアドウェア＆PUP スキャナー
 pup.scan_btn	高リスクホットスポットをスキャン
 pup.ondemand_note	ダウンロード、拡張機能、永続化項目、一時フォルダーを対象とした厳密なオンデマンドスキャン（カーネルフック不使用）。
@@ -1486,6 +1486,9 @@ explainer.offline_badge	オフラインルール DB（ネットワーク不使�
 explainer.ai_opt_in_badge	オプトイン AI フォールバック (Ollama / BYOK)
 explainer.ai_opt_in_notice	オフライン解説はデフォルトで組み込みルール辞書を使用します。Ollama または BYOK API 呼び出しは明示的に有効化した場合のみ実行されます。
 explainer.explain_btn	項目を解説
+explainer.ask_ai_btn	AI に質問
+explainer.configure_ai_btn	AI を設定
+explainer.ai_not_configured_hint	「AI に質問」を使う前に、設定 -> デーモンと起動 で外部 AI / LLM (BYOK または Ollama) を有効にしてください。
 explainer.loading	解説を検索中...
 explainer.unavailable	この項目の詳細な解説エントリは見つかりませんでした。
 agents.inspector.harness	ハーネス
@@ -2040,14 +2043,14 @@ helper.uninstall_btn	ヘルパーサービスをアンインストール
 helper.refresh_btn	ヘルパー状態を更新
 helper.dry_run_btn	インストール計画をプレビュー（ドライラン）
 helper.capabilities_title	最小限の限定 RPC 機能
-helper.cap_ebpf	StreamEbpfEvents（UserSpaceFallback 付きの読み取り専用トレースポイント）
+helper.cap_ebpf	StreamEbpfEvents（プローブ専用検証 + /proc UserSpaceFallback）
 helper.cap_locks	InspectSystemLocks（読み取り専用 FD/ハンドルロック検査）
 helper.cap_priority	AdjustPrioritySafe（nice 値の引き下げのみ。優先度引き上げや保護対象 PID への操作は不可）
 helper.cap_sensors	ReadPrivilegedSensors（SMART / NVMe / 温度テレメトリ）
 helper.peer_auth_label	ピア認証
 helper.peer_auth_desc	Unix SO_PEERCRED の UID 一致または Windows Named Pipe SDDL の SID 検証を強制します。
 helper.zero_destructive_guarantee	プロトコルにより、破壊的なファイル RPC および任意のシェル実行は完全に禁止されています。
-helper.ebpf_fallback_note	eBPF モード: カーネルの BTF または CAP_BPF がない場合は自動的に UserSpaceFallback へフォールバックします。
+helper.ebpf_fallback_note	eBPF モード: 現在はプローブ専用の検証のみ対応しており、ライブイベントは /proc UserSpaceFallback 経由で配信されます（CO-RE ringbuf は後日対応予定）。
 helper.install_confirm	オプトインの最小権限 `broomie-helper` システムサービスをインストールしますか？
 helper.uninstall_confirm	`broomie-helper` システムサービスをアンインストールしますか？
 tray.popover.title	Broomie ライブモニター
@@ -2278,7 +2281,7 @@ tui.tools.low_disk_alert_free	空き容量低下アラート (%)
 tui.tools.defer_schedule_on_battery	バッテリー駆動時はスケジュールを延期
 tui.tools.defer_when_agents_active	エージェント稼働中は延期
 tui.tools.upgrade_release_cooldown	アップグレードリリースのクールダウン
-tui.tools.packet_bandwidth_probe	パケット帯域幅プローブ
+tui.tools.packet_bandwidth_probe	ソケット統計診断ノート
 tui.tools.virustotal_v3_api_key	VirusTotal v3 API キー
 tui.tools.configured_masked	設定済み（マスク済み）
 tui.tools.not_set_enter_edit	未設定 ([Enter] で編集)
@@ -4099,7 +4102,7 @@ gui_m.dialog.filter_mp4_mov	MP4 / MOV 動画
 gui_m.dialog.filter_cleanerml	CleanerML XML
 gui_m.dialog.filter_winapp2	Winapp2 INI
 gui_m.dialog.filter_dataset	データセットパック
-gui_m.dialog.filter_pcap	PCAP キャプチャ
+gui_m.dialog.filter_pcap	PCAP / フローサマリーキャプチャ
 gui_m.dialog.filter_ddrescue_map	ddrescue マップファイル
 gui_m.dialog.filter_carver_rules	カービングルール TOML
 gui_m.dialog.filter_rma_bundle	RMA 診断バンドル
@@ -5083,7 +5086,6 @@ cli.quarantine.col_path	パス
 cli.quarantine.finding_detail	  理由: {reason} | アクション: {action}
 cli.telemetry.missing_trim_report	バックエンドが SSD TRIM/ベンチマークレポートを出力しませんでした
 cli.telemetry.mode_kernel	ゼロドライバーカーネルモード
-cli.telemetry.mode_cap_net_raw	Linux パケットキャプチャ (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	利用不可
 cli.telemetry.bandwidth_title	ライブプロセス帯域幅 ({ts} | モード: {mode})
 cli.telemetry.throughput_line	合計スループット: RX {rx}/s | TX {tx}/s
@@ -5138,7 +5140,7 @@ cli.telemetry.boot_gantt_heading	\n== 起動フェーズガント ==
 cli.telemetry.slowest_services_heading	\n== 低速サービス ({count}) ==
 cli.telemetry.boot_critical_tag	 [クリティカル]
 cli.telemetry.critical_chain_heading	\n== クリティカルチェーン ==
-cli.network.pcap_exported	PCAP をエクスポートしました: {path} (パケット: {packets}、バイト: {bytes})
+cli.network.pcap_exported	合成フローサマリー PCAP をエクスポートしました: {path}（レコード数: {packets}、バイト数: {bytes}）
 cli.network.ecmp_header	ECMP マルチパストレースルート: {target} (ツール: {tool}、フロー: {flows}、個別経路: {paths}、ECMP 検出: {detected})
 cli.network.divergent_hops	分岐ホップ (TTL): {hops}
 cli.network.no_hops	(ホップ応答は記録されませんでした)
@@ -6817,6 +6819,7 @@ monitor.view_tree	プロセスツリー
 monitor.window_hint	表示範囲
 key.hw_net	HW/通信
 ecmp.status_divergent	分岐経路
+ecmp.status_fallback	単一ホップ TCP フォールバック
 ecmp.status_single	単一経路
 ecmp.target_placeholder	宛先 IP またはホスト (例: 1.1.1.1)
 locks.col_handle	ハンドル / FD
@@ -6929,3 +6932,19 @@ agent_storage.custom_days_hint	最小経過日数を入力してください (�
 agent_storage.custom_days_invalid	0 以上の整数日数を入力してください (例: 15、0 で全期間)。
 agent_storage.none_cleanable_filtered	現在のフィルターに一致するクリーン可能なエージェントデータがありません。
 agent_storage.filter_empty	現在の経過日数または検索フィルターに一致するエージェントデータがありません。
+opt.linux_pkg_cache.title	安全な Linux パッケージキャッシュ整理
+opt.linux_pkg_cache.explain	キャッシュされた APT (.deb)、DNF/libdnf5 (.rpm + メタデータ)、および参照されていない Flatpak ランタイム/SDK を安全に回収します。インストール済みパッケージは保持され、必要に応じてメタデータは自動再取得されます。
+opt.win_delivery_optimization.title	Windows 配信の最適化キャッシュ
+opt.win_delivery_optimization.explain	Microsoft 標準の Delete-DeliveryOptimizationCache コマンドレットで Windows Update の P2P キャッシュを安全に削除します。必要なファイルは Windows Update が自動で再取得します。
+opt.win_crash_dumps.title	Windows クラッシュダンプの整理
+opt.win_crash_dumps.explain	デバッグ完了後に古いカーネル MEMORY.DMP、Minidump、およびアプリの CrashDumps から空き容量を回収するための案内です。
+opt.win_wer_queue.title	Windows エラー報告 (WER) キュー
+opt.win_wer_queue.explain	Windows の診断機能を無効化せずに、蓄積した Windows エラー報告のアーカイブパッケージを整理するための案内です。
+opt.win_shader_cache.title	DirectX・GPU シェーダーキャッシュのリセット
+opt.win_shader_cache.explain	肥大化した DirectX および GPU ベンダーのシェーダーキャッシュを安全にリセットします。次回の 3D アプリやゲーム起動時に自動で再コンパイルされます。
+opt.win_update_download.title	Windows Update ダウンロードキャッシュ
+opt.win_update_download.explain	実行中の更新を中断せずに、ディスククリーンアップ経由で SoftwareDistribution\Download に残った更新ファイルを整理するための案内です。
+opt.win_storage_sense.title	Windows ストレージセンサーと一時ファイル整理
+opt.win_storage_sense.explain	一時フォルダーが 1 GiB を超えた場合に Windows ストレージセンサーを有効化し、古い一時ファイルを自動整理することを推奨します。
+opt.win_defender_cache.title	Defender スキャン履歴とサポートログ
+opt.win_defender_cache.explain	リアルタイム保護や検疫項目に影響を与えずに、肥大化した Defender のスキャン履歴と診断ログを整理するための案内です。

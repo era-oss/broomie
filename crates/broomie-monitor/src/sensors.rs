@@ -2631,6 +2631,57 @@ pub fn parse_windows_fan_cim_json(raw: &str) -> Vec<FanSensorReading> {
     fans
 }
 
+/// Selects the highest positive RPM across sampled [`FanSensorReading`] entries.
+#[must_use]
+pub fn select_ambient_fan_rpm(fans: &[FanSensorReading]) -> Option<u32> {
+    fans.iter().filter(|f| f.rpm > 0).map(|f| f.rpm).max()
+}
+
+/// Lightweight cross-platform host ambient fan RPM probe for GUI/tray polling.
+///
+/// - Linux: reads `/sys/class/hwmon/hwmon*/fan*_input`
+/// - macOS: queries native IOKit `AppleSMC` (`F0Ac`..`F7Ac`) with bounded `ioreg -rn AppleSMC` fallback
+/// - Windows: queries `Win32_Fan` via bounded PowerShell CIM JSON
+#[must_use]
+pub fn sample_ambient_fan_rpm() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        select_ambient_fan_rpm(&collect_linux_hwmon_fans())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (fan_count, mut fans) = query_macos_smc_fans_native();
+        if fans.is_empty()
+            && fan_count != Some(0)
+            && let Some(raw) = run_command_bounded(
+                "ioreg",
+                &["-rn", "AppleSMC"],
+                Duration::from_millis(250),
+                SENSORS_MAX_CMD_BYTES,
+            )
+        {
+            fans = parse_macos_ioreg_fans(&raw);
+        }
+        select_ambient_fan_rpm(&fans)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps_cmd = "Get-CimInstance -ClassName Win32_Fan -ErrorAction SilentlyContinue | Select-Object Name,DesiredSpeed,VariableSpeed | ConvertTo-Json -Compress";
+        let raw = run_command_bounded(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            Duration::from_millis(500),
+            64 * 1024,
+        )?;
+        let fans = parse_windows_fan_cim_json(&raw);
+        select_ambient_fan_rpm(&fans)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Parses Windows `MSAcpi_ThermalZoneTemperature` (`CurrentTemperature` in tenths of Kelvin)
 /// CIM JSON into [`ThermalSensorReading`]s and inferred [`ThermalThrottleState`].
 #[must_use]
@@ -4556,5 +4607,36 @@ NVIDIA Tesla T4, [N/A], 1024, 15360, 44, [Not Supported], [N/A], 1590, 5000
         assert!(!decoded.fanless_hint);
         assert_eq!(decoded.gpus[0].fan_rpm, None);
         assert_eq!(decoded.gpus[0].core_clock_mhz, None);
+    }
+
+    #[test]
+    fn select_ambient_fan_rpm_picks_highest_positive_rpm() {
+        assert_eq!(select_ambient_fan_rpm(&[]), None);
+        assert_eq!(
+            select_ambient_fan_rpm(&[FanSensorReading {
+                label: "Idle Fan".into(),
+                rpm: 0,
+                ..Default::default()
+            }]),
+            None
+        );
+        let fans = vec![
+            FanSensorReading {
+                label: "Left Fan".into(),
+                rpm: 1420,
+                ..Default::default()
+            },
+            FanSensorReading {
+                label: "Right Fan".into(),
+                rpm: 2180,
+                ..Default::default()
+            },
+            FanSensorReading {
+                label: "Stopped Fan".into(),
+                rpm: 0,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(select_ambient_fan_rpm(&fans), Some(2180));
     }
 }

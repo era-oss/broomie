@@ -4828,7 +4828,8 @@ impl MockCoreBackend {
                 enable_packet_probe,
             } => {
                 let fallback_note = enable_packet_probe.unwrap_or(false).then(|| {
-                    "CAP_NET_RAW unavailable; using zero-driver kernel socket counters.".to_string()
+                    "Raw wire packet capture is not active; using zero-driver kernel socket counters."
+                        .to_string()
                 });
                 let snapshot = ProcessBandwidthSnapshot {
                     captured_at: Utc::now(),

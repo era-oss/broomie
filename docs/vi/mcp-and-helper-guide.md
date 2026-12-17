@@ -1,4 +1,4 @@
-# Hướng dẫn MCP Server (60 Công cụ), `broomie-helper` & `secret-run` (`v1.1.0 GA`)
+# Hướng dẫn MCP Server (60 Công cụ), `broomie-helper` & `secret-run` (`v1.6.1`)
 
 Tài liệu này mô tả 3 thành phần tích hợp chuyên biệt của Broomie trong môi trường tự động hóa AI và hệ thống đa người dùng:
 1. **`broomie mcp`** — Máy chủ Model Context Protocol (MCP) chỉ đọc tuyệt đối với **60 công cụ**.
@@ -114,7 +114,7 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
 
 - **Đúng 4 RPC Nghiệp vụ + `Ping`**:
   1. `Ping` — Kiểm tra phiên bản giao thức (`HELPER_PROTOCOL_VERSION`) và khả năng eBPF.
-  2. `StreamEbpfEvents` — Đọc luồng sự kiện Linux CO-RE eBPF (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) hoặc trả về `UserSpaceFallback` khi thiếu BTF/`CAP_BPF`.
+  2. `StreamEbpfEvents` — Đọc luồng sự kiện runtime có giới hạn (`ProcessExec`, `FileOpen`, `SocketConnect`) ở chế độ kiểm tra tải thử eBPF + dự phòng `/proc` `UserSpaceFallback` trung thực (bộ thu ringbuf CO-RE sẽ bổ sung ở Mốc 3).
   3. `InspectSystemLocks` — Kiểm tra tiến trình đang giữ khóa tệp ở cấp hệ thống (chỉ đọc).
   4. `AdjustPrioritySafe` — Chỉ hạ mức ưu tiên CPU (`cpu_nice >= current_nice`, kẹp trong `0..=19`) và **từ chối tuyệt đối** nâng ưu tiên, cross-UID (trừ `peer_uid == 0`), sai `start_time_secs` (chống tái sử dụng PID), `pid <= 1`, tiến trình chính mình/tiến trình cha, realtime, âm thanh hoặc compositor.
   5. `ReadPrivilegedSensors` — Đọc cảm biến phần cứng đặc quyền (chỉ đọc).

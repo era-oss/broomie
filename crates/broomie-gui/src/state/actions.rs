@@ -940,6 +940,7 @@ pub enum GuiAction {
         detail: Option<String>,
         use_ai_fallback: bool,
     },
+    AskAiForLastExplanation,
     ToggleExplainerAiOptIn,
     PickWindowTarget,
     AddToBatchUninstallQueue(Box<BatchUninstallItem>),

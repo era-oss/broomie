@@ -162,9 +162,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                                 BandwidthCaptureMode::KernelZeroDriver => {
                                     tr(state.language, "telemetry.bandwidth.zero_driver")
                                 }
-                                BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                                    tr(state.language, "telemetry.bandwidth.cap_net_raw")
-                                }
                                 BandwidthCaptureMode::Unavailable => {
                                     tr(state.language, "helper.status_unavailable")
                                 }

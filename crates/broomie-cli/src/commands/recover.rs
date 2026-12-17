@@ -448,6 +448,17 @@ async fn run_recover_detached_with_confirm(
             submit_detached_job(standalone, label, cmd, json, out).await
         }
         RecoverSubcommand::Image(img_args) => {
+            if img_args
+                .source
+                .to_str()
+                .is_some_and(|s| s.starts_with("unlocked://") || s.starts_with("raid://"))
+            {
+                return Err(CliExitError::usage(
+                    "detach_with_unlock",
+                    cli_tr("cli.recover.detach_with_unlock"),
+                )
+                .into());
+            }
             let (req, cmd_opt) = build_detached_image_command(&img_args, false)?;
             let Some(cmd) = cmd_opt else {
                 let plan = image_dry_run_plan(&req, &img_args);
@@ -458,6 +469,17 @@ async fn run_recover_detached_with_confirm(
             submit_detached_job(standalone, label, cmd, json, out).await
         }
         RecoverSubcommand::Ddrescue(img_args) => {
+            if img_args
+                .source
+                .to_str()
+                .is_some_and(|s| s.starts_with("unlocked://") || s.starts_with("raid://"))
+            {
+                return Err(CliExitError::usage(
+                    "detach_with_unlock",
+                    cli_tr("cli.recover.detach_with_unlock"),
+                )
+                .into());
+            }
             let (req, cmd_opt) = build_detached_image_command(&img_args, true)?;
             let Some(cmd) = cmd_opt else {
                 let plan = image_dry_run_plan(&req, &img_args);
@@ -4818,5 +4840,42 @@ mod tests {
             }
             other => panic!("expected CreateDdrescueImage for ddrescue --detach, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn recover_image_detach_rejects_unlocked_in_ram_source_uri() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let args = RecoverArgs {
+            command: RecoverSubcommand::Image(RecoverImageArgs {
+                source: PathBuf::from("unlocked://sess-1"),
+                out: tmp.path().join("out.img"),
+                map: None,
+                ddrescue: false,
+                domain_map: None,
+                allocated_only: false,
+                fill_mode: None,
+                thermal_pause: None,
+                thermal_resume: None,
+                retries: 2,
+                skip_size: 65_536,
+                block_size: 65_536,
+                allow_unknown_dest: false,
+                force: false,
+                dry_run: false,
+                yes: true,
+                detach: true,
+            }),
+        };
+        let mut out = Vec::new();
+        let err = run_recover_detached_with_confirm(
+            args,
+            true,
+            false,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out,
+        )
+        .await
+        .expect_err("unlocked:// must be rejected with --detach");
+        assert!(!err.to_string().is_empty());
     }
 }

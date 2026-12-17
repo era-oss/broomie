@@ -104,7 +104,7 @@ tui_p.applied_signed_proposal	Signierten Vorschlag angewendet: {count} Element, 
 tui_p.locks_holders	{count} Halter	{count} Halter
 tui_p.locks_target_paths	Zielpfad	Zielpfade
 tui_p.probalance_status_active	Aktiv · {count} Drosselung	Aktiv · {count} Drosselungen
-tui_p.pcap_exported_status	{count} Paket ({bytes}) nach {path} exportiert	{count} Pakete ({bytes}) nach {path} exportiert
+tui_p.pcap_exported_status	{count} synthetischer Flow-Summary-Eintrag ({bytes}) nach {path} exportiert	{count} synthetische Flow-Summary-Einträge ({bytes}) nach {path} exportiert
 tui_p.pcap_inspected_status	{count} Paket aus {path} gelesen	{count} Pakete aus {path} gelesen
 tui_p.ddrescue_fill_mode_done	{count} defekten Sektorbereich im Zielimage gefüllt	{count} defekte Sektorbereiche im Zielimage gefüllt
 tui_p.forensics_keyword_hits	{count} Treffer über {bytes} durchsucht	{count} Treffer über {bytes} durchsucht
@@ -339,7 +339,7 @@ gui_p.apps.packages_selected	{count} Paket ausgewählt	{count} Pakete ausgewähl
 gui_p.apps.ext_flags_a11y	{name} ({browser} {profile}) — {count} Flag	{name} ({browser} {profile}) — {count} Flags
 gui_p.monitor.sockets	{count} Socket	{count} Sockets
 gui_p.monitor.procs_count	{count} Proz.	{count} Proz.
-gui_p.monitor.pcap_exported	{count} Paket ({bytes}) nach {path} exportiert	{count} Pakete ({bytes}) nach {path} exportiert
+gui_p.monitor.pcap_exported	{count} synthetischer Flow-Summary-Eintrag ({bytes}) nach {path} exportiert	{count} synthetische Flow-Summary-Einträge ({bytes}) nach {path} exportiert
 gui_p.monitor.ecmp_paths	{count} unterschiedlicher Pfad erkannt	{count} unterschiedliche Pfade erkannt
 gui_p.monitor.tool_flows	{tool} • {count} Flow	{tool} • {count} Flows
 gui_p.disk.drives_parens	{rma} ({count} Laufwerk)	{rma} ({count} Laufwerke)
