@@ -1120,6 +1120,82 @@ pub(crate) fn capture_flight_checkpoint_for_match(
     capture_flight_checkpoint_with_context(paths, storage, matched, session_id_override, None)
 }
 
+/// Captures a pre-session `flight_vault` CoW checkpoint for `cwd` before launching a wrapped
+/// command (`broomie sandbox-run --flight` or `broomie secret-run --flight`), persisting the
+/// session record into `telemetry.db` when writable.
+pub fn capture_pre_session_flight_checkpoint(
+    paths: &StandardPaths,
+    cwd: &Path,
+    harness_id: &str,
+    command_args: &[String],
+) -> Result<AgentFlightSessionSummary, BroomieError> {
+    let pid = std::process::id();
+    let now_secs = u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0);
+    let process_name = command_args
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(harness_id)
+        .to_string();
+
+    let mut autonomy_flags = vec!["--flight".to_string()];
+    for arg in command_args.iter().skip(1) {
+        if broomie_monitor::HIGH_AUTONOMY_FLAGS.contains(&arg.as_str())
+            && !autonomy_flags.iter().any(|f| f == arg)
+        {
+            autonomy_flags.push(arg.clone());
+        }
+    }
+
+    let sanitized_harness: String = harness_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let session_id = format!("flight-{sanitized_harness}-{pid}-{now_secs}");
+    let matched = HighAutonomyAgentMatch {
+        pid,
+        start_time_secs: now_secs,
+        harness_id: harness_id.to_string(),
+        process_name,
+        cwd: Some(cwd.to_path_buf()),
+        autonomy_flags,
+        subtree_pids: vec![pid],
+    };
+
+    let storage = StorageDb::open(&paths.broomie_telemetry_db()).ok();
+    capture_flight_checkpoint_for_match(paths, storage.as_ref(), &matched, Some(session_id))
+}
+
+/// Converts a declared MCP server capability profile into a platform [`broomie_platform::SandboxCapabilityInput`]
+/// so `broomie sandbox-run` / `broomie secret-run --sandbox` can honor MCP path scopes without
+/// coupling `broomie-platform` to `broomie-monitor`.
+#[must_use]
+pub fn sandbox_capability_from_mcp_profile(
+    profile: &broomie_monitor::McpDeclaredCapabilityProfile,
+) -> broomie_platform::SandboxCapabilityInput {
+    let is_read_only = profile.is_read_only
+        || profile
+            .capabilities
+            .contains(&broomie_monitor::McpCapabilityTag::ReadOnly);
+    let allow_network = profile.allow_public_network
+        || profile
+            .capabilities
+            .contains(&broomie_monitor::McpCapabilityTag::NetworkOutbound);
+    broomie_platform::SandboxCapabilityInput {
+        profile_name: profile.server_name.clone(),
+        allowed_paths: profile.allowed_paths.clone(),
+        is_read_only,
+        allow_network,
+    }
+}
+
 fn capture_flight_checkpoint_with_context(
     paths: &StandardPaths,
     storage: Option<&StorageDb>,

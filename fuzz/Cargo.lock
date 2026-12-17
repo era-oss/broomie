@@ -145,6 +145,7 @@ dependencies = [
 name = "broomie-core"
 version = "1.6.1"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "blake3",
  "broomie-analyzer",

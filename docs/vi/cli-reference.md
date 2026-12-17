@@ -58,7 +58,7 @@ Khi `--json` được bật và bất kỳ lệnh nào thất bại (kể cả l
 | `BROOMIE_NO_UPDATE_CHECK` | Tắt kiểm tra phát hành GitHub nền và thông báo cập nhật trên stderr khi mang giá trị đúng. |
 | `RUST_LOG` | Điều khiển mức chi tiết log `tracing` ghi vào `broomie.log` hoặc stderr. |
 
-> **Lệnh Tiền-Runtime:** `broomie completions`, `broomie manpage`, và `broomie secret-run` chạy trước khi khởi tạo daemon/telemetry/tracing, không bao giờ phát thông báo cập nhật hay ghi `telemetry.db` (`secret-run` chỉ dựng một Tokio runtime `current_thread` nhẹ để chuyển tiếp tín hiệu).
+> **Lệnh Tiền-Runtime:** `broomie completions`, `broomie manpage`, `broomie sandbox-run`, và `broomie secret-run` chạy trước khi khởi tạo daemon/telemetry/tracing, không bao giờ phát thông báo cập nhật hay ghi `telemetry.db` mặc định (`sandbox-run` và `secret-run` chỉ dựng một Tokio runtime `current_thread` nhẹ để chuyển tiếp tín hiệu, và chỉ ghi `flight_vault`/`telemetry.db` khi bật tường minh `--flight`).
 
 ---
 
@@ -195,6 +195,8 @@ Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/k
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Kiểm tra hoặc tua lại điểm khôi phục CoW trong `flight_vault`.
 - `broomie agents quotas` — Đánh giá chỉ đọc hạn mức lưu trữ coding agent, ứng viên worktree nhàn rỗi và bảo vệ PID hoạt động/Git bẩn.
 - `broomie agents firewall` — Lấy mẫu chỉ đọc tường lửa hành vi thời gian chạy MCP (đọc thông tin xác thực nhạy cảm, socket ra ngoài công khai bất thường và khởi chạy shell bất thường; hỗ trợ `--json`).
+- `broomie agents ingest [--port 43180] [--bind 127.0.0.1]` — Máy chủ thu nhận OTLP JSON (`/v1/traces`) & hook vòng đời (`/v1/hooks`) tùy chọn chỉ gắn loopback (`127.0.0.1` / `::1`), giới hạn thân `<= 2 MiB`, giới hạn tần suất và phát hiện vòng lặp Agent bị kẹt.
+- `broomie agents sessions [--limit 25]` — Kiểm tra phiên telemetry agent đã lưu, phân bổ USD theo repo/nhánh, bão hòa cửa sổ ngữ cảnh và cảnh báo vòng lặp kẹt (`--json`).
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -296,7 +298,8 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 
 - `broomie mcp [--profile core|dev|security|recovery|full] [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 66 công cụ qua stdio JSON-RPC 2.0 hoặc Streamable HTTP.
 - `broomie mcp install [--client all|claude|cursor|codex|windsurf|zed|antigravity] [--profile core|dev|security|recovery|full] [--dry-run] [--uninstall]` — Cấu hình hoặc gỡ máy chủ MCP chỉ đọc của Broomie trong các AI coding agent đã phát hiện kèm sao lưu CoW.
-- `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua `Command::env` của tiến trình con.
+- `broomie sandbox-run [--allow-read <PATH>] [--allow-write <PATH>] [--flight] [--deny-network] [--dry-run] [--json] -- <COMMAND> [ARGS...]` — Chạy lệnh trong hộp cát gốc hệ điều hành không đặc quyền của Broomie (Linux Landlock LSM / dự phòng `bwrap`, macOS Seatbelt SBPL, Windows Restricted Token + Job Object) với cơ chế chặn mặc định tệp khóa nhạy cảm và tùy chọn chụp điểm khôi phục CoW `Agent Flight Recorder` (`--flight`).
+- `broomie secret-run --service <S> --key <K> [--env <VAR>] [--sandbox] [--flight] [--allow-read <PATH>] [--allow-write <PATH>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua biến môi trường tiến trình con, có thể xâu chuỗi với điểm khôi phục CoW `Agent Flight Recorder` (`--flight`) và hộp cát gốc OS (`--sandbox`).
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Quản lý dịch vụ tùy chọn tối giản quyền `broomie-helper`.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(lưu ý: `daemon attach --json` truyền dòng NDJSON tức thì từng sự kiện một)*
 - `broomie completions <bash|zsh|fish|powershell|elvish>` — Sinh script tự động hoàn thành lệnh cho shell.

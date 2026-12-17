@@ -1211,6 +1211,26 @@ fn render_usage_inspector(
             )));
         }
     }
+    if !report.mcp_context_tax.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "mcp_tax.title"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for srv in report.mcp_context_tax.iter().take(8) {
+            lines.push(Line::from(format!(
+                "  • [{}] {}: {} tools · {} tok ({:.0}%) · ${:.2}/wk",
+                srv.harness_id,
+                srv.server_name,
+                srv.tools_count,
+                srv.turn1_schema_tokens,
+                srv.share_of_harness_pct,
+                srv.estimated_weekly_usd,
+            )));
+        }
+    }
     super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 

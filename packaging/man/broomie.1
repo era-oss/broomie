@@ -1169,6 +1169,25 @@ Evaluate coding\-agent storage quotas and protected worktrees/active sessions (r
 .TP
 \fBbroomie agents firewall\fR
 Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read\-only)
+.TP
+\fBbroomie agents ingest\fR
+Start the opt\-in localhost\-only (127.0.0.1 / ::1) OTLP JSON & lifecycle hook ingest server
+.RS
+.TP
+\fB\-\-port\fR \fIPORT\fR
+Loopback port to listen on
+.TP
+\fB\-\-bind\fR \fIBIND\fR
+Loopback bind address (127.0.0.1 or ::1; non\-loopback addresses are rejected)
+.RE
+.TP
+\fBbroomie agents sessions\fR
+Inspect ingested agent telemetry sessions, per\-repo USD attribution, and stuck\-loop alerts
+.RS
+.TP
+\fB\-\-limit\fR \fILIMIT\fR
+Maximum number of ingested sessions to display
+.RE
 .RE
 .TP
 \fBbroomie report\fR
@@ -2592,6 +2611,52 @@ Remove Broomie's MCP server entry from client configs (creating CoW backups firs
 .RE
 .RE
 .TP
+\fBbroomie sandbox\-run\fR
+Execute a command inside Broomie's unprivileged OS\-native sandbox (Landlock/bwrap, Seatbelt, Restricted Token + Job Object)
+.RS
+.TP
+\fB\-\-allow\-read\fR \fIPATH\fR
+Additional read\-only path(s) allowed inside the sandbox (repeatable)
+.TP
+\fB\-\-allow\-write\fR \fIPATH\fR
+Additional read\-write path(s) allowed inside the sandbox (repeatable)
+.TP
+\fB\-\-flight\fR
+Capture a pre\-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+.TP
+\fB\-\-deny\-network\fR
+Disable network access inside the sandbox where supported by the OS backend
+.TP
+\fB\-\-dry\-run\fR
+Print the validated sandbox execution plan (backend, paths, profile) without spawning the command
+.TP
+\fICOMMAND\fR
+Command and arguments to execute inside the sandbox (passed after `\-\-`)
+.RE
+.TP
+\fBbroomie mcp\-guard\fR
+Wrap a third\-party stdio MCP server with BLAKE3 schema\-pinning, injection/stego scanning, and toxic\-flow defense
+.RS
+.TP
+\fB\-\-pin\fR \fIID\fR
+Server baseline ID, server name, or 64\-char BLAKE3 schema digest to pin against
+.TP
+\fB\-\-pin\-file\fR \fIPATH\fR
+Optional JSON pin file mapping server IDs to pinned BLAKE3 schema digests
+.TP
+\fB\-\-block\-toxic\-flow\fR
+Block dangerous\-sink / sensitive\-read tool calls after untrusted input or poisoned responses
+.TP
+\fB\-\-audit\fR
+Record metadata\-only guard block events to telemetry.db
+.TP
+\fB\-\-dry\-run\fR
+Log alerts to stderr without blocking frames or writing to telemetry.db
+.TP
+\fICOMMAND\fR
+Wrapped stdio MCP server command and arguments (passed after `\-\-`)
+.RE
+.TP
 \fBbroomie secret\-run\fR
 Execute a command with an OS Keychain secret injected into its environment
 .RS
@@ -2604,6 +2669,21 @@ Keychain key identifier (1..=128 ASCII [A\-Za\-z0\-9._:/\-])
 .TP
 \fB\-\-env\fR \fIVAR\fR
 Environment variable name to inject (must match [A\-Za\-z_][A\-Za\-z0\-9_]*; defaults to \-\-key)
+.TP
+\fB\-\-sandbox\fR
+Run the wrapped command inside Broomie's unprivileged OS\-native sandbox
+.TP
+\fB\-\-flight\fR
+Capture a pre\-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+.TP
+\fB\-\-allow\-read\fR \fIPATH\fR
+Additional read\-only path(s) allowed when `\-\-sandbox` is enabled (repeatable)
+.TP
+\fB\-\-allow\-write\fR \fIPATH\fR
+Additional read\-write path(s) allowed when `\-\-sandbox` is enabled (repeatable)
+.TP
+\fB\-\-redact\-output\fR
+Redact injected secret values (raw, Base64, URL\-encoded) from child stdout and stderr streams
 .TP
 \fICOMMAND\fR
 Command and arguments to execute (passed after `\-\-`)

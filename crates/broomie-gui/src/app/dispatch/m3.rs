@@ -365,6 +365,7 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::AssessAiModelsVramFit
         | GuiAction::DedupeAllAiModelWeights
         | GuiAction::EvaluateAgentQuotas
+        | GuiAction::RefreshAgentIngestSessions
         | GuiAction::ForecastDiskExhaustion
         | GuiAction::InspectStoragePools
         | GuiAction::InspectNixGcRoots
@@ -611,6 +612,14 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::EvaluateAgentQuotas => {
             let _ = s.try_spawn_scan_cmd(TaskSlot::Agents, CoreCommand::EvaluateAgentQuotas, true);
+            DispatchOutcome::Handled
+        }
+        GuiAction::RefreshAgentIngestSessions => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::Agents,
+                CoreCommand::ListAgentIngestSessions { limit: 25 },
+                true,
+            );
             DispatchOutcome::Handled
         }
         GuiAction::ForecastDiskExhaustion => {

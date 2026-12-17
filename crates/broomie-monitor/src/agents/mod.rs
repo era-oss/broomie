@@ -1,5 +1,6 @@
 pub mod classifier;
 pub mod flight_recorder;
+pub mod mcp_context_tax;
 pub mod mcp_firewall;
 pub mod reaper;
 pub mod signatures;
@@ -26,6 +27,7 @@ pub use signatures::{AgentRole, AgentSignatures, HarnessSignature, HelperSignatu
 pub use tree::{AgentNode, AgentTreeSnapshot, DuplicateMcpAlert, scan_agent_tree};
 pub use usage::{
     AgentUsageReport, DailyUsageSummary, HarnessUsageSummary, McpContextBloatAlert,
-    ModelPricingEntry, PricingCatalog, ProjectUsageSummary, RollingQuotaWindow, UsageTokenTotals,
-    format_statusline_compact, scan_agent_usage, scan_agent_usage_at,
+    McpServerContextTax, ModelPricingEntry, PricingCatalog, ProjectUsageSummary,
+    RollingQuotaWindow, UsageTokenTotals, format_statusline_compact, scan_agent_usage,
+    scan_agent_usage_at,
 };

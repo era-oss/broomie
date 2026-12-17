@@ -71,12 +71,12 @@ use broomie_core::storage::{
     TriggerRuleRecord,
 };
 use broomie_core::{
-    AgentBurnSnapshot, AgentFlightSessionSummary, AiModelsVramReport, AutoStartMode,
-    AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig,
-    CleanItemOutcome, CleanSummary, CleanupPlan, DaemonEvent, DaemonStatusInfo, DatasetPackKind,
-    DatasetStatusEntry, DeletionMode, DevInfraInventory, DiagnosticEntry, ExplainerKind,
-    FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightCleanResult, InstallPackaging,
-    LlmModelDescriptor, LlmProbeResult, McpClientTargetStatus, McpInstallReport,
+    AgentBurnSnapshot, AgentFlightSessionSummary, AgentIngestReport, AiModelsVramReport,
+    AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo,
+    BroomieConfig, CleanItemOutcome, CleanSummary, CleanupPlan, DaemonEvent, DaemonStatusInfo,
+    DatasetPackKind, DatasetStatusEntry, DeletionMode, DevInfraInventory, DiagnosticEntry,
+    ExplainerKind, FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightCleanResult,
+    InstallPackaging, LlmModelDescriptor, LlmProbeResult, McpClientTargetStatus, McpInstallReport,
     OptimizationApplyResult, OptimizationCategory, OptimizationRecommendation, OptimizationReport,
     OptimizationSeverity, PlainEnglishExplanation, PolicyDiffReport, PolicyEnvelopeEvalReport,
     PolicyEnvelopeListReport, PolicyValidationReport, PreMutationRollbackResult, RemoteUpgradePlan,
@@ -715,6 +715,7 @@ pub struct GuiState {
     pub ai_models_vram: Option<Box<AiModelsVramReport>>,
     pub last_ai_dedupe_report: Option<AiModelReflinkDedupeReport>,
     pub agent_quotas: Option<Box<AgentQuotaReport>>,
+    pub agent_ingest: Option<Box<AgentIngestReport>>,
 
     // Data Recovery & Disk Imaging
     pub recovery: Box<RecoveryState>,
@@ -1384,6 +1385,7 @@ impl GuiState {
             ai_models_vram: None,
             last_ai_dedupe_report: None,
             agent_quotas: None,
+            agent_ingest: None,
             recovery: Box::default(),
             install_baseline: None,
             install_diff_report: None,

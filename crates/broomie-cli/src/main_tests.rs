@@ -9613,6 +9613,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
         service: "broomie.mcp.test".to_string(),
         key: "API_TOKEN".to_string(),
         env_var: Some("1INVALID_ENV".to_string()),
+        sandbox: false,
+        flight: false,
+        allow_read: Vec::new(),
+        allow_write: Vec::new(),
+        redact_output: false,
         command: vec!["true".to_string()],
     };
     let err_bad_env = run_secret_run_with_backend(bad_env_args, &keychain)
@@ -9623,6 +9628,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
         service: "bad service with spaces".to_string(),
         key: "API_TOKEN".to_string(),
         env_var: None,
+        sandbox: false,
+        flight: false,
+        allow_read: Vec::new(),
+        allow_write: Vec::new(),
+        redact_output: false,
         command: vec!["true".to_string()],
     };
     assert!(run_secret_run_with_backend(bad_service_args, &keychain).is_err());
@@ -9631,6 +9641,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
         service: "broomie.mcp.test".to_string(),
         key: "MISSING_KEY".to_string(),
         env_var: None,
+        sandbox: false,
+        flight: false,
+        allow_read: Vec::new(),
+        allow_write: Vec::new(),
+        redact_output: false,
         command: vec!["true".to_string()],
     };
     let err_missing =
@@ -9653,6 +9668,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
             service: "broomie.mcp.test".to_string(),
             key: "API_TOKEN".to_string(),
             env_var: Some("INJECTED_MCP_TOKEN".to_string()),
+            sandbox: false,
+            flight: false,
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            redact_output: false,
             command: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
@@ -9679,6 +9699,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
             service: "broomie.mcp.test".to_string(),
             key: "API_TOKEN".to_string(),
             env_var: None,
+            sandbox: false,
+            flight: false,
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            redact_output: false,
             command: vec!["/bin/cat".to_string()],
         };
         let mut child = spawn_secret_run_with_stdio(
@@ -9707,6 +9732,224 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
             "raw binary + JSON-RPC stdio bytes must pass through unaltered"
         );
     }
+}
+
+#[test]
+fn cli_m3_sandbox_run_and_secret_run_sandbox_flight_parsing_and_dry_run() {
+    use broomie_core::monitor::{McpCapabilityTag, McpDeclaredCapabilityProfile};
+    use broomie_core::platform::{SandboxOs, SandboxPolicy, SandboxPolicyRequest, StandardPaths};
+    use broomie_core::{
+        capture_pre_session_flight_checkpoint, sandbox_capability_from_mcp_profile,
+    };
+
+    use crate::commands::command_supports_update_notice;
+    use crate::commands::sandbox_run::run_sandbox_run;
+
+    // 1. Parse `broomie sandbox-run` with all flags.
+    let parsed = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "sandbox-run",
+        "--allow-read",
+        "/tmp/readonly-data",
+        "--allow-write",
+        "/tmp/writable-out",
+        "--flight",
+        "--dry-run",
+        "--",
+        "echo",
+        "hello",
+    ])
+    .expect("parse sandbox-run");
+    assert!(parsed.json);
+    assert!(!command_supports_update_notice(&parsed));
+    match parsed.command {
+        Some(Commands::SandboxRun(ref args)) => {
+            assert_eq!(args.allow_read, vec![PathBuf::from("/tmp/readonly-data")]);
+            assert_eq!(args.allow_write, vec![PathBuf::from("/tmp/writable-out")]);
+            assert!(args.flight);
+            assert!(args.dry_run);
+            assert_eq!(args.command, vec!["echo", "hello"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Parse `broomie secret-run --sandbox --flight --redact-output`.
+    let parsed_secret = Cli::try_parse_from([
+        "broomie",
+        "secret-run",
+        "--service",
+        "broomie.mcp.github",
+        "--key",
+        "GITHUB_TOKEN",
+        "--sandbox",
+        "--flight",
+        "--redact-output",
+        "--allow-read",
+        "/tmp/ro",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-github",
+    ])
+    .expect("parse secret-run --sandbox --flight --redact-output");
+    match parsed_secret.command {
+        Some(Commands::SecretRun(ref args)) => {
+            assert!(args.sandbox);
+            assert!(args.flight);
+            assert!(args.redact_output);
+            assert_eq!(args.allow_read, vec![PathBuf::from("/tmp/ro")]);
+            assert_eq!(
+                args.command,
+                vec!["npx", "-y", "@modelcontextprotocol/server-github"]
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 3. Dry-run JSON output deserializes cleanly.
+    let dry_cli = Cli::try_parse_from([
+        "broomie",
+        "sandbox-run",
+        "--dry-run",
+        "--flight",
+        "--json",
+        "--",
+        "echo",
+        "sandbox-dry-run",
+    ])
+    .expect("parse dry-run");
+    let Some(Commands::SandboxRun(dry_args)) = dry_cli.command else {
+        panic!("expected SandboxRun");
+    };
+    let mut buf = Vec::new();
+    let status = run_sandbox_run(dry_args, true, &mut buf).expect("sandbox-run --dry-run");
+    assert!(status.success());
+    let parsed_json: serde_json::Value =
+        serde_json::from_slice(&buf).expect("valid dry-run JSON output");
+    assert_eq!(parsed_json["dry_run"], serde_json::Value::Bool(true));
+    assert_eq!(
+        parsed_json["flight_checkpoint_enabled"],
+        serde_json::Value::Bool(true)
+    );
+    assert!(parsed_json["plan"]["policy"]["denied_paths"].is_array());
+
+    // 4. `McpDeclaredCapabilityProfile` bridges cleanly into `SandboxPolicy`.
+    let mcp_profile = McpDeclaredCapabilityProfile {
+        server_id: "srv-docs".to_string(),
+        server_name: "docs".to_string(),
+        entrypoint_patterns: vec!["mcp-docs".to_string()],
+        capabilities: vec![McpCapabilityTag::ReadOnly, McpCapabilityTag::FilesystemRead],
+        allowed_paths: vec![PathBuf::from("/home/alice/knowledge")],
+        allow_public_network: false,
+        allow_shell_spawn: false,
+        is_read_only: true,
+    };
+    let cap_in = sandbox_capability_from_mcp_profile(&mcp_profile);
+    assert!(cap_in.is_read_only);
+    let policy = SandboxPolicy::from_request(
+        &SandboxPolicyRequest {
+            cwd: PathBuf::from("/home/alice/repo"),
+            home_dir: PathBuf::from("/home/alice"),
+            temp_dir: PathBuf::from("/tmp"),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            capability_profiles: vec![cap_in],
+            include_git_worktree_root: false,
+            deny_network: true,
+        },
+        SandboxOs::Linux,
+    )
+    .expect("build policy with MCP capability profile");
+    assert!(policy.permits_read(std::path::Path::new("/home/alice/knowledge/readme.md")));
+    assert!(!policy.permits_write(std::path::Path::new("/home/alice/knowledge/readme.md")));
+    assert!(!policy.permits_read(std::path::Path::new("/home/alice/.ssh/id_rsa")));
+
+    // 5. Pre-session CoW Agent Flight Recorder checkpoint captures workspace files cleanly.
+    let tmp = tempfile::tempdir().expect("flight tempdir");
+    let fake_home = tmp.path().join("home");
+    let ws = fake_home.join("project");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::write(ws.join("app.rs"), "fn main() {}\n").expect("write app.rs");
+    let std_paths = StandardPaths::for_home(fake_home);
+    let summary = capture_pre_session_flight_checkpoint(
+        &std_paths,
+        &ws,
+        "sandbox-run",
+        &["claude".to_string(), "--full-auto".to_string()],
+    )
+    .expect("capture pre-session flight checkpoint");
+    assert!(summary.session_id.starts_with("flight-sandbox-run-"));
+    assert_eq!(summary.checkpoint_file_count, 1);
+}
+
+#[test]
+fn cli_m3_secret_run_redact_output_and_mcp_guard_flag_parsing() {
+    use crate::cli::{Cli, Commands, SecretRunArgs};
+    use crate::commands::secret_run::run_secret_run_with_backend;
+    use broomie_core::platform::KeychainBackend;
+
+    let parsed = Cli::try_parse_from([
+        "broomie",
+        "secret-run",
+        "--service",
+        "broomie.mcp.test",
+        "--key",
+        "API_TOKEN",
+        "--redact-output",
+        "--",
+        "true",
+    ])
+    .expect("parse secret-run --redact-output");
+    match parsed.command {
+        Some(Commands::SecretRun(a)) => assert!(a.redact_output),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let parsed_guard = Cli::try_parse_from([
+        "broomie",
+        "mcp-guard",
+        "--pin",
+        "github",
+        "--pin-file",
+        "/tmp/pins.json",
+        "--block-toxic-flow",
+        "--audit",
+        "--dry-run",
+        "--",
+        "node",
+        "srv.js",
+    ])
+    .expect("parse mcp-guard");
+    match parsed_guard.command {
+        Some(Commands::McpGuard(g)) => {
+            assert_eq!(g.pin, "github");
+            assert!(g.pin_file.is_some());
+            assert!(g.block_toxic_flow);
+            assert!(g.audit);
+            assert!(g.dry_run);
+            assert_eq!(g.command, vec!["node", "srv.js"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let keychain = broomie_core::platform::MockKeychainBackend::new();
+    keychain
+        .set_secret("broomie.mcp.test", "API_TOKEN", "tok_m3_redact_987654")
+        .expect("seed mock keychain");
+    let redact_args = SecretRunArgs {
+        service: "broomie.mcp.test".to_string(),
+        key: "API_TOKEN".to_string(),
+        env_var: None,
+        sandbox: false,
+        flight: false,
+        allow_read: Vec::new(),
+        allow_write: Vec::new(),
+        redact_output: true,
+        command: vec!["true".to_string()],
+    };
+    let status = run_secret_run_with_backend(redact_args, &keychain).expect("run redacted");
+    assert!(status.success());
 }
 
 #[tokio::test]
@@ -14167,4 +14410,71 @@ async fn agents_firewall_dispatches_sample_mcp_firewall_json_and_human() {
     );
     assert!(text.contains("fetch"), "server name missing: {text}");
     assert!(text.contains("proc_fd"), "source missing: {text}");
+}
+
+#[tokio::test]
+async fn cli_agents_ingest_rejects_non_loopback_and_sessions_lists_report() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let capture_backend = Arc::new(M1cCaptureBackend::new(
+        tmp.path(),
+        M1cBackendOverrides::default(),
+    ));
+    let backend: Arc<dyn CoreBackend> = capture_backend.clone();
+
+    // 1. Non-loopback bind MUST fail closed.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut err_out = Vec::new();
+    let bad = crate::commands::agents::run_ingest(
+        "0.0.0.0",
+        43180,
+        true,
+        &backend,
+        cancel.clone(),
+        &mut err_out,
+    )
+    .await;
+    assert!(bad.is_err(), "non-loopback 0.0.0.0 must be rejected");
+
+    // 2. CLI parser accepts `agents ingest --port 43180 --bind 127.0.0.1 --json`.
+    let parsed_ingest = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "agents",
+        "ingest",
+        "--port",
+        "43180",
+        "--bind",
+        "127.0.0.1",
+    ])
+    .expect("parse agents ingest");
+    assert!(matches!(
+        parsed_ingest.command,
+        Some(Commands::Agents(crate::cli::AgentsArgs {
+            command: crate::cli::AgentsSubcommand::Ingest { port: 43180, .. }
+        }))
+    ));
+
+    // 3. `agents sessions --json` dispatches ListAgentIngestSessions & outputs report.
+    let cli_sessions =
+        Cli::try_parse_from(["broomie", "--json", "agents", "sessions"]).expect("parse sessions");
+    let mut json_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_sessions,
+        backend,
+        &ConfirmPolicy::AlwaysYes,
+        &mut json_out,
+    )
+    .await
+    .expect("execute agents sessions --json");
+
+    let dispatched = capture_backend.take_commands();
+    assert!(
+        dispatched
+            .iter()
+            .any(|cmd| matches!(cmd, CoreCommand::ListAgentIngestSessions { .. })),
+        "expected ListAgentIngestSessions, got: {dispatched:?}"
+    );
+    let val: serde_json::Value = serde_json::from_slice(&json_out).expect("valid sessions json");
+    assert_eq!(val["sessions"][0]["harness_id"], "claude");
+    assert_eq!(val["stuck_loop_alerts"][0]["tool_name"], "cargo test");
 }

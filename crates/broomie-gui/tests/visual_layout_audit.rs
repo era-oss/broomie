@@ -5347,3 +5347,158 @@ fn font_scale_115_narrow_agents_mcp_setup_card() {
         }
     });
 }
+
+#[test]
+fn font_scale_115_narrow_agents_ingest_panel() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{
+            AgentIngestReport, AgentIngestSessionSummary, ContextSaturationLevel, Language,
+            RepoBranchAttribution, StuckLoopAlert, StuckLoopSafeAction,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::AgentsSubView;
+
+        let base = build_rich_mock_state().await;
+        let sample_ingest = AgentIngestReport {
+            sessions: vec![
+                AgentIngestSessionSummary {
+                    session_id: "ingest-claude-audit-session-01".to_string(),
+                    harness_id: "claude".to_string(),
+                    source: "otlp_http".to_string(),
+                    repo: Some("broomie-desktop-monorepo".to_string()),
+                    branch: Some("feat/agent-ingest-otel-loop-guard".to_string()),
+                    cwd: Some("/Users/developer/src/broomie".to_string()),
+                    model: Some("claude-sonnet-4-5".to_string()),
+                    pid: Some(41002),
+                    flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                    started_at_ms: 1_730_000_000_000,
+                    ended_at_ms: None,
+                    updated_at_ms: 1_730_000_060_000,
+                    status: "active".to_string(),
+                    total_tokens: 184_500,
+                    tokens_in: 170_000,
+                    tokens_out: 14_500,
+                    estimated_usd: 0.728,
+                    span_count: 18,
+                    error_span_count: 3,
+                    latest_context_tokens: 186_000,
+                    context_window_tokens: 200_000,
+                    context_saturation_pct: 93.0,
+                    compaction_count: 1,
+                    context_saturation_level: ContextSaturationLevel::Critical,
+                },
+                AgentIngestSessionSummary {
+                    session_id: "ingest-codex-audit-session-02".to_string(),
+                    harness_id: "codex".to_string(),
+                    source: "hook".to_string(),
+                    repo: Some("broomie".to_string()),
+                    branch: Some("main".to_string()),
+                    cwd: Some("/Users/developer/src/broomie".to_string()),
+                    model: Some("gpt-5".to_string()),
+                    pid: Some(42009),
+                    flight_session_id: None,
+                    started_at_ms: 1_730_000_010_000,
+                    ended_at_ms: None,
+                    updated_at_ms: 1_730_000_050_000,
+                    status: "active".to_string(),
+                    total_tokens: 65_000,
+                    tokens_in: 58_000,
+                    tokens_out: 7_000,
+                    estimated_usd: 0.215,
+                    span_count: 9,
+                    error_span_count: 0,
+                    latest_context_tokens: 102_400,
+                    context_window_tokens: 128_000,
+                    context_saturation_pct: 80.0,
+                    compaction_count: 0,
+                    context_saturation_level: ContextSaturationLevel::Warning,
+                },
+            ],
+            repo_attribution: vec![RepoBranchAttribution {
+                repo: "broomie-desktop-monorepo".to_string(),
+                branch: "feat/agent-ingest-otel-loop-guard".to_string(),
+                session_count: 2,
+                total_tokens: 249_500,
+                estimated_usd: 0.943,
+                harnesses: vec!["claude".to_string(), "codex".to_string()],
+            }],
+            stuck_loop_alerts: vec![StuckLoopAlert {
+                alert_id: "stuck-loop:ingest-claude-audit-session-01:cargo test:4".to_string(),
+                session_id: "ingest-claude-audit-session-01".to_string(),
+                harness_id: "claude".to_string(),
+                repo: Some("broomie-desktop-monorepo".to_string()),
+                branch: Some("feat/agent-ingest-otel-loop-guard".to_string()),
+                tool_name: "cargo test --workspace".to_string(),
+                repeated_failures: 4,
+                tokens_burned: 22_400,
+                usd_burned: 0.142,
+                duration_ms: 64_000,
+                detected_at_ms: 1_730_000_060_000,
+                detail: "claude repeated `cargo test --workspace` failure 4x (22400 tokens, $0.1420, 64000ms) · Flight Recorder: flight-claude-41002-1700000000".to_string(),
+                pid: Some(41002),
+                flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                recommended_actions: vec![
+                    StuckLoopSafeAction::PauseProcess { pid: 41002 },
+                    StuckLoopSafeAction::RewindFlightRecorder {
+                        flight_session_id: "flight-claude-41002-1700000000".to_string(),
+                    },
+                ],
+            }],
+            total_tokens: 249_500,
+            total_estimated_usd: 0.943,
+            active_sessions: 2,
+            compacted_sessions: 1,
+        };
+
+        let sample_usage = broomie_core::monitor::AgentUsageReport {
+            mcp_context_tax: vec![
+                broomie_core::monitor::McpServerContextTax {
+                    harness_id: "claude".to_string(),
+                    server_name: "broomie-full-toolset".to_string(),
+                    config_path: std::path::PathBuf::from("/Users/developer/.claude.json"),
+                    transport: "stdio".to_string(),
+                    tools_count: 55,
+                    turn1_schema_tokens: 16_500,
+                    share_of_harness_pct: 68.4,
+                    estimated_weekly_usd: 1.98,
+                    weekly_sessions_observed: 42,
+                    is_projected: false,
+                    attribution_source: "broomie_profile".to_string(),
+                    recommendation: Some(
+                        "Switch to `broomie mcp --profile core|dev|security` to cut Turn-1 schema tokens by ~75%".to_string(),
+                    ),
+                },
+                broomie_core::monitor::McpServerContextTax {
+                    harness_id: "cursor".to_string(),
+                    server_name: "github".to_string(),
+                    config_path: std::path::PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                    transport: "stdio".to_string(),
+                    tools_count: 26,
+                    turn1_schema_tokens: 7_800,
+                    share_of_harness_pct: 100.0,
+                    estimated_weekly_usd: 0.46,
+                    weekly_sessions_observed: 0,
+                    is_projected: true,
+                    attribution_source: "baseline_manifest".to_string(),
+                    recommendation: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "agents");
+            st.ui_mode = GuiUiMode::Power;
+            st.agents_subview = AgentsSubView::UsageCost;
+            st.agent_ingest = Some(Box::new(sample_ingest.clone()));
+            st.agent_usage = Some(Box::new(sample_usage.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-agents-ingest-panel-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}

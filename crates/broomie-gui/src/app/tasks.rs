@@ -1762,6 +1762,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::SampleMcpFirewall,
                 CoreCommand::ListAgentFlightSessions { limit: 30 },
                 CoreCommand::EvaluateAgentQuotas,
+                CoreCommand::ListAgentIngestSessions { limit: 25 },
             ];
             if !gui.mcp_client_targets_loaded {
                 cmds.push(CoreCommand::DetectMcpClientTargets);

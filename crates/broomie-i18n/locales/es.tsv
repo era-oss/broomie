@@ -7100,3 +7100,53 @@ datasets.catalog_title	Catálogo firmado curado (Opt-In en 1 clic)
 datasets.catalog_desc	Las descargas solo se ejecutan al pulsar explícitamente y se verifican con Minisign + SHA-256.
 datasets.sync_btn	Sincronizar paquete firmado
 datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	error al capturar el punto de control previo Agent Flight Recorder: {error}
+cli.sandbox_run.missing_command	sandbox-run requiere un comando objetivo después de `--`
+cli.sandbox_run.cwd_failed	error al resolver el directorio de trabajo actual para sandbox-run: {error}
+cli.sandbox_run.paths_failed	error al resolver las rutas estándar de usuario para sandbox-run: {error}
+cli.sandbox_run.policy_failed	política de sandbox rechazada: {error}
+cli.sandbox_run.flight_failed	error al capturar el punto de control previo Agent Flight Recorder: {error}
+cli.sandbox_run.spawn_failed	error al lanzar el comando en sandbox '{program}': {error}
+cli.sandbox_run.wait_panicked	la tarea de espera sandbox-run falló con pánico: {error}
+cli.sandbox_run.dry_run_header	Plan de simulación Sandbox ({backend} en {os})
+cli.sandbox_run.dry_run_cwd	  Directorio (RW)  : {cwd}
+cli.sandbox_run.dry_run_worktree	  Worktree Git (RW): {path}
+cli.sandbox_run.dry_run_write_paths	  Escritura        : {count}
+cli.sandbox_run.dry_run_read_paths	  Lectura          : {count} explícito (+ runtime del sistema)
+cli.sandbox_run.dry_run_denied_paths	  Sensibles negados: {count} protegido
+cli.sandbox_run.dry_run_flight	  Punto Flight     : activado (captura previa al lanzamiento)
+cli.sandbox_run.dry_run_command	  Comando          : {command}
+cli.agents.usage_mcp_tax_header	== Coste de contexto MCP en Turno 1 por servidor ==
+mcp_tax.empty	No se detectaron servidores MCP instalados en las configuraciones de Claude, Cursor, Zed, Codex, Windsurf o Antigravity.
+mcp_tax.observed_badge	{sessions} sesiones/7d
+mcp_tax.projected_badge	Proyectado
+mcp_tax.row_metrics	{tools} herram. · {tokens} tok ({share}%) · ${usd}/sem
+mcp_tax.source_baseline	Esquema fijado
+mcp_tax.source_heuristic	Heurística
+mcp_tax.source_profile	Perfil
+mcp_tax.subtitle	Tokens estimados de esquema en Turno 1 y gasto semanal en USD por servidor MCP instalado.
+mcp_tax.summary_badge	{servers} servidores · {tokens} tok T1 · ${usd}/sem
+mcp_tax.title	Coste de contexto MCP (Turno 1)
+agent_ingest.title	Telemetría de Agentes Local y Guardia de Bucles
+agent_ingest.subtitle	Ingesta opt-in OTLP/hooks en 127.0.0.1, atribución USD por repo, saturación de contexto y detector de bucles atascados.
+agent_ingest.refresh_btn	Actualizar sesiones
+agent_ingest.endpoint_badge	API loopback: {addr}
+agent_ingest.empty	Aún no hay sesiones OTLP/hook registradas. Ejecuta `broomie agents ingest` para registrar spans locales.
+agent_ingest.loops_title	Alertas de bucle atascado
+agent_ingest.loops_none	No se detectaron bucles de fallo repetidos.
+agent_ingest.pause_btn	Pausar Agente
+agent_ingest.rewind_btn	Rebobinar en Flight Recorder
+agent_ingest.inspect_flight_btn	Abrir Flight Recorder
+agent_ingest.repo_usd_title	Atribución USD por Repo / Rama
+agent_ingest.sessions_title	Sesiones ingeridas y Saturación de contexto
+agent_ingest.ctx_normal	Contexto {pct}%
+agent_ingest.ctx_warning	Contexto {pct}% (Alto)
+agent_ingest.ctx_critical	Contexto {pct}% (Crítico)
+agent_ingest.compacted_badge	Compactado x{count}
+cli.agents.ingest_readonly_blocked	La ingesta de telemetría de agentes está desactivada en modo solo lectura
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest escuchando en loopback http://{addr}
+cli.agents.ingest_endpoints	  Endpoints: POST /v1/traces (OTLP JSON), POST /v1/hooks (hooks de ciclo de vida), GET /healthz
+cli.agents.sessions_header	Sesiones de agente ingeridas ({sessions}) — {tokens} tokens, ${usd}, alertas de bucle: {alerts}
+cli.agents.sessions_empty	(aún no hay sesiones de telemetría de agente registradas)
+cli.agents.sessions_repo_header	Atribución USD por Repo / Rama:
+cli.agents.sessions_alerts_header	Alertas activas de bucle atascado:

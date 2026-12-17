@@ -1556,6 +1556,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ListAgentIngestSessions { .. }
         | CoreCommand::ForecastDiskExhaustion { .. }
         | CoreCommand::InspectStoragePools
         | CoreCommand::InspectNixGcRoots
@@ -5567,6 +5568,7 @@ impl MockCoreBackend {
                     by_project: Vec::new(),
                     by_day: Vec::new(),
                     mcp_bloat_alerts: Vec::new(),
+                    mcp_context_tax: Vec::new(),
                     unpriced_model_count: 0,
                     files_scanned: 4,
                     files_cache_hit: 4,
@@ -7065,6 +7067,77 @@ impl MockCoreBackend {
                 };
                 RealCoreBackend::emit(&events, CoreEvent::AgentQuotasEvaluated(Box::new(report)))
                     .await;
+                Ok(())
+            }
+            CoreCommand::ListAgentIngestSessions { .. } => {
+                let report = crate::agent_ingest::AgentIngestReport {
+                    sessions: vec![crate::agent_ingest::AgentIngestSessionSummary {
+                        session_id: "ingest-claude-mock-1".to_string(),
+                        harness_id: "claude".to_string(),
+                        source: "otlp_http".to_string(),
+                        repo: Some("broomie".to_string()),
+                        branch: Some("main".to_string()),
+                        cwd: Some("/workspace/broomie".to_string()),
+                        model: Some("claude-sonnet-4-5".to_string()),
+                        pid: Some(41002),
+                        flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                        started_at_ms: 1_730_000_000_000,
+                        ended_at_ms: None,
+                        updated_at_ms: 1_730_000_060_000,
+                        status: "active".to_string(),
+                        total_tokens: 184_500,
+                        tokens_in: 170_000,
+                        tokens_out: 14_500,
+                        estimated_usd: 0.728,
+                        span_count: 18,
+                        error_span_count: 3,
+                        latest_context_tokens: 176_000,
+                        context_window_tokens: 200_000,
+                        context_saturation_pct: 88.0,
+                        compaction_count: 1,
+                        context_saturation_level:
+                            crate::agent_ingest::ContextSaturationLevel::Critical,
+                    }],
+                    repo_attribution: vec![crate::agent_ingest::RepoBranchAttribution {
+                        repo: "broomie".to_string(),
+                        branch: "main".to_string(),
+                        session_count: 1,
+                        total_tokens: 184_500,
+                        estimated_usd: 0.728,
+                        harnesses: vec!["claude".to_string()],
+                    }],
+                    stuck_loop_alerts: vec![crate::agent_ingest::StuckLoopAlert {
+                        alert_id: "stuck-loop:ingest-claude-mock-1:cargo test:3".to_string(),
+                        session_id: "ingest-claude-mock-1".to_string(),
+                        harness_id: "claude".to_string(),
+                        repo: Some("broomie".to_string()),
+                        branch: Some("main".to_string()),
+                        tool_name: "cargo test".to_string(),
+                        repeated_failures: 3,
+                        tokens_burned: 14_200,
+                        usd_burned: 0.085,
+                        duration_ms: 42_000,
+                        detected_at_ms: 1_730_000_060_000,
+                        detail: "claude repeated `cargo test` failure 3x (14200 tokens, $0.0850, 42000ms) · Flight Recorder: flight-claude-41002-1700000000".to_string(),
+                        pid: Some(41002),
+                        flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                        recommended_actions: vec![
+                            crate::agent_ingest::StuckLoopSafeAction::PauseProcess { pid: 41002 },
+                            crate::agent_ingest::StuckLoopSafeAction::RewindFlightRecorder {
+                                flight_session_id: "flight-claude-41002-1700000000".to_string(),
+                            },
+                        ],
+                    }],
+                    total_tokens: 184_500,
+                    total_estimated_usd: 0.728,
+                    active_sessions: 1,
+                    compacted_sessions: 1,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AgentIngestSessionsReady(Box::new(report)),
+                )
+                .await;
                 Ok(())
             }
             CoreCommand::ForecastDiskExhaustion { mount, .. } => {

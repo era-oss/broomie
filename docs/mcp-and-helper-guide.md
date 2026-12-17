@@ -171,14 +171,30 @@ Four read-only workflows guide AI assistants using strictly string-typed optiona
 Never store plaintext API keys inside `.mcp.json` or agent config files. Instead, migrate secrets into your OS Keychain and wrap MCP servers with `broomie secret-run`:
 
 ```bash
-broomie secret-run --service broomie.mcp.github --key GITHUB_TOKEN --env GITHUB_PERSONAL_ACCESS_TOKEN -- npx -y @modelcontextprotocol/server-github
+broomie secret-run --service broomie.mcp.github --key GITHUB_TOKEN --env GITHUB_PERSONAL_ACCESS_TOKEN --redact-output -- npx -y @modelcontextprotocol/server-github
 ```
 
 ### Security & Execution Guarantees
 - **Pre-Runtime Bypass**: Runs directly in `main()` before Tokio/daemon startup — never spawns the daemon, never writes `telemetry.db` or `broomie.log`, and never emits update notices on stdout/stderr.
 - **Strict Identifier & Env Validation**: `--service` and `--key` must be `1..=128` ASCII `[A-Za-z0-9._:/-]`; `--env` (defaults to `--key`) must match `^[A-Za-z_][A-Za-z0-9_]*$`; secrets containing `\0` fail closed before spawning.
 - **Zero Argv/Disk Leakage**: Fetches secrets via `OsKeychainBackend` (`security -i` stdin on macOS, `secret-tool` stdin on Linux, native Win32 `CredReadW` on Windows) into `zeroize::Zeroizing<String>`, injects strictly via child `Command::env`, and drops/zeroizes the buffer immediately after `spawn()`.
-- **Raw Stdio Pass-Through**: Inherits raw stdin/stdout/stderr untouched so binary and JSON-RPC 2.0 MCP streams remain uncorrupted.
+- **Streaming Output Redaction (`--redact-output`)**: Optional pure-Rust `aho-corasick` + `zeroize` sliding tail-overlap redactor scrubs raw, Base64, and URL-encoded secret variants (4+ bytes) across arbitrary chunk boundaries on stdout/stderr to `[REDACTED]`. Without `--redact-output`, raw stdin/stdout/stderr are inherited untouched.
+
+---
+
+## 2a. Opt-In Inline Stdio MCP Security Shim (`broomie mcp-guard`) & Context-Tax Profiler
+
+Wrap third-party stdio MCP servers transparently without touching `broomie mcp`'s read-only boundary:
+
+```bash
+broomie mcp-guard --pin github --block-toxic-flow --audit -- npx -y @modelcontextprotocol/server-github
+broomie mcp-guard --pin custom-srv --pin-file ~/.config/broomie/mcp_pins.json --dry-run -- node server.js
+```
+
+- **Live BLAKE3 Rug-Pull Defense**: Canonicalizes `tools/list` on handshake against `--pin-file`, `telemetry.db` `mcp_baselines`, or a 64-hex BLAKE3 digest (latching TOFU within a session if unpinned) and blocks drifted schemas with JSON-RPC `-32001`.
+- **Injection & Unicode Steganography Filter**: Scans `tools/call` results and manifests using `McpPoisoningRuleset` and `detect_unicode_steganography`, blocking poisoned frames with JSON-RPC `-32002`.
+- **Toxic Data-Flow Block (`--block-toxic-flow`) & Metadata Audit (`--audit`)**: Blocks `DangerousSink`/`SensitiveRead` calls after untrusted or poisoned session input (`-32003`) and writes metadata-only `AuditRecord` entries to `telemetry.db` (skipped in `--dry-run`).
+- **Turn-1 MCP Context-Tax Profiler**: `broomie agents usage` (and the Agents GUI/TUI hub) attributes Turn-1 tool-schema token overhead and estimated weekly USD spend per installed MCP server across Claude, Cursor, Zed, Codex, Windsurf, and Antigravity configs.
 
 ---
 

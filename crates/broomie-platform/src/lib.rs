@@ -22,6 +22,7 @@ pub mod paths;
 pub mod permissions;
 pub mod plist;
 pub mod process;
+pub mod sandbox;
 pub mod trust;
 pub mod window_pick;
 pub mod zstd_frame;
@@ -114,6 +115,18 @@ pub use process::{
     is_live_process_realtime_scheduled, is_process_realtime_scheduled,
     lower_process_priority_unprivileged, parse_linux_cgroup_v2, parse_macos_bundle_group,
     resolve_process_app_group, validate_unprivileged_renice,
+};
+pub use sandbox::{
+    PROTECTED_HOME_SENSITIVE_REL_PATHS, SandboxBackend, SandboxBackendPreference,
+    SandboxCapabilityInput, SandboxError, SandboxExecutionPlan, SandboxOs, SandboxPolicy,
+    SandboxPolicyRequest, SandboxSpawnOptions, SandboxedChild, WindowsSandboxPlan,
+    build_linux_bwrap_args, build_sandbox_execution_plan, build_windows_sandbox_plan,
+    derive_protected_sensitive_paths, discover_git_worktree_root, escape_sbpl_string,
+    find_bwrap_executable, is_protected_os_root, is_protected_sensitive_path,
+    is_windows_style_path_str, normalize_sandbox_path_str, path_starts_with, path_starts_with_os,
+    paths_equal_os, probe_linux_landlock_abi, quote_windows_arg, render_macos_seatbelt_profile,
+    select_sandbox_backend_for_os, spawn_sandboxed_command, truncate_path_for_error,
+    validate_sandbox_command,
 };
 pub use trust::{
     BinaryTrustInfo, Sha256, TrustStatus, VolumeSanitizationProfile, normalize_usrmerge_path,

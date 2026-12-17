@@ -175,7 +175,7 @@ broomie helper uninstall
 Khi chạy các MCP server hoặc công cụ cần API key, thay vì lưu khóa bí mật dạng chữ thuần trong `.mcp.json` hay biến môi trường toàn cục, hãy di trú khóa vào OS Keychain (hỗ trợ qua `broomie audit secrets` hoặc tab Kiểm toán Bí mật trong GUI) và khởi chạy bằng `broomie secret-run`:
 
 ```bash
-broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" -- npx -y my-mcp-server
+broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" --redact-output -- npx -y my-mcp-server
 ```
 
 ### Bảo đảm Kỹ thuật của `secret-run`
@@ -183,3 +183,20 @@ broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" -- npx -y my-m
 1. **Thực thi Tiền-Runtime (Pre-Runtime)**: Chạy trực tiếp trước khi khởi tạo daemon IPC hay kiểm tra cập nhật — không bao giờ phát biểu ngữ văn bản ra `stdout` làm hỏng luồng JSON-RPC.
 2. **Kiểm tra Đầu vào Nghiêm ngặt**: `--service` và `--key` giới hạn `1..=128` ký tự ASCII `[A-Za-z0-9._:/-]`; `--env` phải khớp `[A-Za-z_][A-Za-z0-9_]*`; từ chối ngay bí mật chứa byte `\0`.
 3. **Truyền Nguyên vẹn Stdio & Không Rò rỉ Tham số**: Chỉ tiêm bí mật qua `Command::env` cho tiến trình con (không xuất hiện trong `argv` của tiến trình con hay nhật ký `telemetry.db`/`broomie.log`), giữ nguyên từng byte của `stdin`/`stdout`/`stderr`, và xóa sạch `Zeroizing<String>` ngay sau khi spawn.
+4. **Che Bí mật Luồng Xuất (`--redact-output`)**: Bộ lọc `aho-corasick` + `zeroize` thuần Rust với bộ đệm trượt theo dõi biên đoạn đọc tự động thay thế bí mật dạng thuần, Base64 và URL-encoded (từ 4 ký tự trở lên) thành `[REDACTED]` trên `stdout`/`stderr`.
+
+---
+
+## 4. Proxy Bảo mật Stdio MCP (`broomie mcp-guard`) & Bộ đo Thuế Ngữ cảnh MCP
+
+Bọc các máy chủ MCP stdio bên thứ 3 một cách tách biệt hoàn toàn khỏi vùng chỉ đọc `broomie mcp`:
+
+```bash
+broomie mcp-guard --pin github --block-toxic-flow --audit -- npx -y @modelcontextprotocol/server-github
+broomie mcp-guard --pin custom-srv --pin-file ~/.config/broomie/mcp_pins.json --dry-run -- node server.js
+```
+
+- **Chống Rug-Pull BLAKE3 Trực tiếp**: Tính hash chuẩn `tools/list` khi bắt tay và đối chiếu với `--pin-file`, bảng `mcp_baselines` trong `telemetry.db` hoặc digest BLAKE3 64 ký tự hex; chặn ngay phản hồi sai lệch bằng mã JSON-RPC `-32001`.
+- **Quét Prompt-Injection & Steganography Unicode**: Kiểm tra kết quả `tools/call` và manifest bằng `McpPoisoningRuleset` và `detect_unicode_steganography`, chặn khung độc hại với mã `-32002`.
+- **Chặn Luồng Dữ liệu Độc hại (`--block-toxic-flow`) & Kiểm toán (`--audit`)**: Chặn gọi công cụ `DangerousSink`/`SensitiveRead` sau đầu vào không tin cậy hoặc bị đầu độc (`-32003`) và ghi siêu dữ liệu kiểm toán vào `telemetry.db` (tắt khi `--dry-run`).
+- **Bộ đo Thuế Ngữ cảnh MCP Lượt 1**: `broomie agents usage` (và bảng điều khiển Agents GUI/TUI) phân bổ số token lược đồ công cụ Lượt 1 và ước tính chi phí USD/tuần cho từng MCP server trên Claude, Cursor, Zed, Codex, Windsurf và Antigravity.

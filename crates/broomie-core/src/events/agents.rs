@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 use super::{CoreCommand, CoreEvent};
 #[allow(unused_imports)]
+use crate::agent_ingest::AgentIngestReport;
+#[allow(unused_imports)]
 use crate::autostart::{AutoStartMode, AutoStartStatus};
 #[allow(unused_imports)]
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
@@ -212,6 +214,9 @@ pub enum AgentsCommand {
         include_background_services: bool,
     },
     EvaluateAgentQuotas,
+    ListAgentIngestSessions {
+        limit: usize,
+    },
 }
 
 impl From<AgentsCommand> for CoreCommand {
@@ -296,6 +301,9 @@ impl From<AgentsCommand> for CoreCommand {
                 include_background_services,
             },
             AgentsCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
+            AgentsCommand::ListAgentIngestSessions { limit } => {
+                Self::ListAgentIngestSessions { limit }
+            }
         }
     }
 }
@@ -384,6 +392,9 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 include_background_services,
             }),
             CoreCommand::EvaluateAgentQuotas => Ok(Self::EvaluateAgentQuotas),
+            CoreCommand::ListAgentIngestSessions { limit } => {
+                Ok(Self::ListAgentIngestSessions { limit })
+            }
             other => Err(other),
         }
     }
@@ -413,6 +424,7 @@ pub enum AgentsEvent {
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
     ProBalancePassReady(Box<ProBalancePassReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
+    AgentIngestSessionsReady(Box<AgentIngestReport>),
 }
 
 impl From<AgentsEvent> for CoreEvent {
@@ -442,6 +454,7 @@ impl From<AgentsEvent> for CoreEvent {
             AgentsEvent::AppSleepStatesReady(v0) => Self::AppSleepStatesReady(v0),
             AgentsEvent::ProBalancePassReady(v0) => Self::ProBalancePassReady(v0),
             AgentsEvent::AgentQuotasEvaluated(v0) => Self::AgentQuotasEvaluated(v0),
+            AgentsEvent::AgentIngestSessionsReady(v0) => Self::AgentIngestSessionsReady(v0),
         }
     }
 }
@@ -475,6 +488,7 @@ impl TryFrom<CoreEvent> for AgentsEvent {
             CoreEvent::AppSleepStatesReady(v0) => Ok(Self::AppSleepStatesReady(v0)),
             CoreEvent::ProBalancePassReady(v0) => Ok(Self::ProBalancePassReady(v0)),
             CoreEvent::AgentQuotasEvaluated(v0) => Ok(Self::AgentQuotasEvaluated(v0)),
+            CoreEvent::AgentIngestSessionsReady(v0) => Ok(Self::AgentIngestSessionsReady(v0)),
             other => Err(other),
         }
     }

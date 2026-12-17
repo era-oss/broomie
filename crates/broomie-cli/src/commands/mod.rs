@@ -25,6 +25,7 @@ pub mod history;
 pub mod hygiene_deep;
 pub mod manpage;
 pub mod mcp;
+pub mod mcp_guard;
 pub mod monitor;
 pub mod network;
 pub mod optimize;
@@ -37,6 +38,7 @@ pub mod quarantine;
 pub mod radar;
 pub mod recover;
 pub mod rules;
+pub mod sandbox_run;
 pub mod scan_clean;
 pub mod secret_run;
 pub mod sentinel;
@@ -546,7 +548,9 @@ pub(crate) fn command_supports_update_notice(cli: &Cli) -> bool {
         None => false,
         Some(Commands::Mcp(m)) if m.command.is_none() => false,
         Some(
-            Commands::SecretRun(_)
+            Commands::SandboxRun(_)
+            | Commands::McpGuard(_)
+            | Commands::SecretRun(_)
             | Commands::Completions(_)
             | Commands::Manpage
             | Commands::Update(_),
@@ -754,6 +758,35 @@ async fn execute_cli_with_policies_inner(
         }
         Some(Commands::Fleet(args)) => Box::pin(fleet::run_fleet(args, json, &backend, out)).await,
         Some(Commands::Mcp(args)) => Box::pin(mcp::run_mcp(args, json, &backend, out)).await,
+        Some(Commands::SandboxRun(args)) => {
+            let status = sandbox_run::run_sandbox_run(args, json, out)?;
+            if status.success() {
+                Ok(())
+            } else {
+                let status_str = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| cli_tr("cli.common.signal").to_string());
+                Err(miette!(
+                    "{}",
+                    cli_tr_fmt("cli.mod.wrapped_cmd_exited", &[("status", &status_str)])
+                ))
+            }
+        }
+        Some(Commands::McpGuard(args)) => {
+            let code = mcp_guard::run_mcp_guard_cli(args)?;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.mod.wrapped_cmd_exited",
+                        &[("status", &code.to_string())],
+                    )
+                ))
+            }
+        }
         Some(Commands::SecretRun(args)) => {
             let status = secret_run::run_secret_run(args)?;
             if status.success() {

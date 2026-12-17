@@ -83,7 +83,15 @@ pub(crate) const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Homelab & Fleet",
-        &["fleet", "daemon", "helper", "mcp", "secret-run"],
+        &[
+            "fleet",
+            "daemon",
+            "helper",
+            "mcp",
+            "sandbox-run",
+            "mcp-guard",
+            "secret-run",
+        ],
     ),
     (
         "Policy & Automation",

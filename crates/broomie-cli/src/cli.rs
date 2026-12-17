@@ -186,6 +186,11 @@ pub enum Commands {
     Recover(RecoverArgs),
     /// Run the read-only MCP server over stdio or opt-in authenticated Streamable HTTP (JSON-RPC 2.0)
     Mcp(McpServeArgs),
+    /// Execute a command inside Broomie's unprivileged OS-native sandbox (Landlock/bwrap, Seatbelt, Restricted Token + Job Object)
+    #[command(name = "sandbox-run")]
+    SandboxRun(SandboxRunArgs),
+    /// Wrap a third-party stdio MCP server with BLAKE3 schema-pinning, injection/stego scanning, and toxic-flow defense
+    McpGuard(McpGuardArgs),
     /// Execute a command with an OS Keychain secret injected into its environment
     SecretRun(SecretRunArgs),
     /// Manage the opt-in minimal-privilege broomie-helper service
@@ -541,6 +546,50 @@ pub enum PlanSubcommand {
 }
 
 #[derive(Debug, Args)]
+pub struct SandboxRunArgs {
+    /// Additional read-only path(s) allowed inside the sandbox (repeatable)
+    #[arg(long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
+    /// Additional read-write path(s) allowed inside the sandbox (repeatable)
+    #[arg(long = "allow-write", value_name = "PATH")]
+    pub allow_write: Vec<PathBuf>,
+    /// Capture a pre-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+    #[arg(long)]
+    pub flight: bool,
+    /// Disable network access inside the sandbox where supported by the OS backend
+    #[arg(long)]
+    pub deny_network: bool,
+    /// Print the validated sandbox execution plan (backend, paths, profile) without spawning the command
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Command and arguments to execute inside the sandbox (passed after `--`)
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpGuardArgs {
+    /// Server baseline ID, server name, or 64-char BLAKE3 schema digest to pin against
+    #[arg(long, value_name = "ID")]
+    pub pin: String,
+    /// Optional JSON pin file mapping server IDs to pinned BLAKE3 schema digests
+    #[arg(long, value_name = "PATH")]
+    pub pin_file: Option<PathBuf>,
+    /// Block dangerous-sink / sensitive-read tool calls after untrusted input or poisoned responses
+    #[arg(long)]
+    pub block_toxic_flow: bool,
+    /// Record metadata-only guard block events to telemetry.db
+    #[arg(long)]
+    pub audit: bool,
+    /// Log alerts to stderr without blocking frames or writing to telemetry.db
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Wrapped stdio MCP server command and arguments (passed after `--`)
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct SecretRunArgs {
     /// Keychain service identifier (1..=128 ASCII [A-Za-z0-9._:/-])
     #[arg(long)]
@@ -551,6 +600,21 @@ pub struct SecretRunArgs {
     /// Environment variable name to inject (must match [A-Za-z_][A-Za-z0-9_]*; defaults to --key)
     #[arg(long = "env", value_name = "VAR")]
     pub env_var: Option<String>,
+    /// Run the wrapped command inside Broomie's unprivileged OS-native sandbox
+    #[arg(long)]
+    pub sandbox: bool,
+    /// Capture a pre-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+    #[arg(long)]
+    pub flight: bool,
+    /// Additional read-only path(s) allowed when `--sandbox` is enabled (repeatable)
+    #[arg(long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
+    /// Additional read-write path(s) allowed when `--sandbox` is enabled (repeatable)
+    #[arg(long = "allow-write", value_name = "PATH")]
+    pub allow_write: Vec<PathBuf>,
+    /// Redact injected secret values (raw, Base64, URL-encoded) from child stdout and stderr streams
+    #[arg(long)]
+    pub redact_output: bool,
     /// Command and arguments to execute (passed after `--`)
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -1112,6 +1176,21 @@ pub enum AgentsSubcommand {
     Quotas,
     /// Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read-only)
     Firewall,
+    /// Start the opt-in localhost-only (127.0.0.1 / ::1) OTLP JSON & lifecycle hook ingest server
+    Ingest {
+        /// Loopback port to listen on
+        #[arg(long, default_value_t = 43180)]
+        port: u16,
+        /// Loopback bind address (127.0.0.1 or ::1; non-loopback addresses are rejected)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+    /// Inspect ingested agent telemetry sessions, per-repo USD attribution, and stuck-loop alerts
+    Sessions {
+        /// Maximum number of ingested sessions to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Args)]

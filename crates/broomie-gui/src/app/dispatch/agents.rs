@@ -402,6 +402,13 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::SetAgentsSubView(sv) => match sv {
+            AgentsSubView::UsageCost if s.gui.agent_ingest.is_none() => {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::Agents,
+                    CoreCommand::ListAgentIngestSessions { limit: 25 },
+                    false,
+                );
+            }
             AgentsSubView::McpSecurity if !s.gui.mcp_client_targets_loaded => {
                 let _ = s.try_spawn_scan_cmd(
                     TaskSlot::Agents,

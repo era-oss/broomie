@@ -303,6 +303,40 @@ impl DaemonEventBus {
         published
     }
 
+    /// Publishes newly detected [`crate::agent_ingest::StuckLoopAlert`]s as [`DaemonEvent::TriggerAlert`],
+    /// skipping alert IDs already pushed recently.
+    pub fn publish_stuck_loop_alerts(
+        &self,
+        alerts: &[crate::agent_ingest::StuckLoopAlert],
+    ) -> usize {
+        let mut published = 0usize;
+        for alert in alerts {
+            let fresh = self.seen_trigger_ids.lock().is_ok_and(|mut seen| {
+                if seen.iter().any(|id| *id == alert.alert_id) {
+                    return false;
+                }
+                seen.push_back(alert.alert_id.clone());
+                while seen.len() > TRIGGER_DEDUP_WINDOW {
+                    seen.pop_front();
+                }
+                true
+            });
+            if fresh {
+                self.publish(DaemonEvent::TriggerAlert {
+                    rule_id: format!("agent_ingest.stuck_loop:{}", alert.session_id),
+                    title: format!(
+                        "Stuck-Agent Loop: {} ({})",
+                        alert.harness_id, alert.tool_name
+                    ),
+                    detail: alert.detail.clone(),
+                    triggered_at_ms: alert.detected_at_ms,
+                });
+                published += 1;
+            }
+        }
+        published
+    }
+
     /// Compares a fresh hardware snapshot with the last known per-drive grades and publishes
     /// [`DaemonEvent::SmartHealthTransition`] for every drive whose grade changed.
     ///

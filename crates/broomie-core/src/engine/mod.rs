@@ -863,6 +863,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ListAgentIngestSessions { .. }
         | CoreCommand::ForecastDiskExhaustion { .. }
         | CoreCommand::InspectStoragePools
         | CoreCommand::InspectNixGcRoots
@@ -1950,6 +1951,9 @@ impl RealCoreBackend {
                     .await
             }
             CoreCommand::EvaluateAgentQuotas => self.cmd_evaluate_agent_quotas(events).await,
+            CoreCommand::ListAgentIngestSessions { limit } => {
+                self.cmd_list_agent_ingest_sessions(limit, events).await
+            }
             CoreCommand::ForecastDiskExhaustion {
                 mount,
                 lookback_days,

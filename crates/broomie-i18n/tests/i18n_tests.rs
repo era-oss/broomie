@@ -723,6 +723,18 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "mcp_sec.cel_filter_placeholder",
         "mcp_sec.verify_live_opt_in",
         "mcp_sec.empty",
+        // Per-Server Turn-1 MCP Context Tax
+        "mcp_tax.title",
+        "mcp_tax.subtitle",
+        "mcp_tax.empty",
+        "mcp_tax.summary_badge",
+        "mcp_tax.row_metrics",
+        "mcp_tax.projected_badge",
+        "mcp_tax.observed_badge",
+        "mcp_tax.source_baseline",
+        "mcp_tax.source_profile",
+        "mcp_tax.source_heuristic",
+        "cli.agents.usage_mcp_tax_header",
         // Agent Flight Recorder & Behavioral Firewall
         "flight.title",
         "flight.recorder_enabled",

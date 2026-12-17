@@ -1144,6 +1144,72 @@ crate::i18n_table! {
         en: "failed to spawn wrapped command '{program}': {error}",
         vi: "không khởi chạy được lệnh được bọc '{program}': {error}"
     },
+    "cli.secret_run.flight_failed" => {
+        en: "failed to capture pre-session Agent Flight Recorder checkpoint: {error}",
+        vi: "không chụp được điểm khôi phục Agent Flight Recorder trước phiên: {error}"
+    },
+
+    // ── Sandbox Run ──
+    "cli.sandbox_run.missing_command" => {
+        en: "sandbox-run requires a target command after `--`",
+        vi: "sandbox-run yêu cầu lệnh đích sau `--`"
+    },
+    "cli.sandbox_run.cwd_failed" => {
+        en: "failed to resolve current working directory for sandbox-run: {error}",
+        vi: "không xác định được thư mục làm việc hiện tại cho sandbox-run: {error}"
+    },
+    "cli.sandbox_run.paths_failed" => {
+        en: "failed to resolve user home/standard paths for sandbox-run: {error}",
+        vi: "không xác định được đường dẫn chuẩn của người dùng cho sandbox-run: {error}"
+    },
+    "cli.sandbox_run.policy_failed" => {
+        en: "sandbox policy rejected: {error}",
+        vi: "chính sách sandbox bị từ chối: {error}"
+    },
+    "cli.sandbox_run.flight_failed" => {
+        en: "failed to capture pre-session Agent Flight Recorder checkpoint: {error}",
+        vi: "không chụp được điểm khôi phục Agent Flight Recorder trước phiên: {error}"
+    },
+    "cli.sandbox_run.spawn_failed" => {
+        en: "failed to spawn sandboxed command '{program}': {error}",
+        vi: "không khởi chạy được lệnh trong sandbox '{program}': {error}"
+    },
+    "cli.sandbox_run.wait_panicked" => {
+        en: "sandbox-run wait task panicked: {error}",
+        vi: "tác vụ chờ của sandbox-run gặp sự cố panic: {error}"
+    },
+    "cli.sandbox_run.dry_run_header" => {
+        en: "Sandbox Dry-Run Plan ({backend} on {os})",
+        vi: "Kế hoạch Chạy thử Sandbox ({backend} trên {os})"
+    },
+    "cli.sandbox_run.dry_run_cwd" => {
+        en: "  Working dir (RW) : {cwd}",
+        vi: "  Thư mục làm việc (Đọc/Ghi) : {cwd}"
+    },
+    "cli.sandbox_run.dry_run_worktree" => {
+        en: "  Git worktree (RW): {path}",
+        vi: "  Git worktree (Đọc/Ghi)     : {path}"
+    },
+    "cli.sandbox_run.dry_run_write_paths" => {
+        en: "  Allowed write    : {count}",
+        vi: "  Cho phép ghi     : {count}"
+    },
+    "cli.sandbox_run.dry_run_read_paths" => {
+        en: "  Allowed read     : {count} explicit (+ system runtime)",
+        vi: "  Cho phép đọc     : {count} tường minh (+ runtime hệ thống)"
+    },
+    "cli.sandbox_run.dry_run_denied_paths" => {
+        en: "  Denied sensitive : {count} protected",
+        vi: "  Chặn nhạy cảm    : {count} được bảo vệ"
+    },
+    "cli.sandbox_run.dry_run_flight" => {
+        en: "  Flight checkpoint: enabled (would snapshot workspace before spawn)",
+        vi: "  Hộp đen (Flight) : đã bật (sẽ chụp điểm khôi phục thư mục trước khi chạy)"
+    },
+    "cli.sandbox_run.dry_run_command" => {
+        en: "  Command          : {command}",
+        vi: "  Lệnh thực thi    : {command}"
+    },
 
     // ── Touch ID (macOS sudo) ──
     "cli.touchid.unsupported_note" => {
@@ -2746,6 +2812,10 @@ crate::i18n_table! {
         en: "  [BLOAT] {harness} session={session} context={ctx} cache_create={cc} — {reason}",
         vi: "  [PHÌNH] {harness} phiên={session} ngữ_cảnh={ctx} tạo_cache={cc} — {reason}"
     },
+    "cli.agents.usage_mcp_tax_header" => {
+        en: "== Per-Server Turn-1 MCP Context Tax ==",
+        vi: "== Chi phí ngữ cảnh MCP Lượt 1 theo Server =="
+    },
     "cli.agents.flight_terminate_note" => {
         en: " and terminate agent subtree",
         vi: " và kết thúc cây tiến trình tác tử"
@@ -2793,6 +2863,34 @@ crate::i18n_table! {
     "cli.agents.flight_note_line" => {
         en: "  note: {note}",
         vi: "  ghi chú: {note}"
+    },
+    "cli.agents.ingest_readonly_blocked" => {
+        en: "agent telemetry ingest is disabled in read-only mode",
+        vi: "thu nhận telemetry tác tử bị tắt ở chế độ chỉ đọc"
+    },
+    "cli.agents.ingest_listening" => {
+        en: "Broomie Agent Telemetry Ingest listening on loopback http://{addr}",
+        vi: "Broomie Agent Telemetry Ingest đang lắng nghe trên loopback http://{addr}"
+    },
+    "cli.agents.ingest_endpoints" => {
+        en: "  Endpoints: POST /v1/traces (OTLP JSON), POST /v1/hooks (lifecycle hooks), GET /healthz",
+        vi: "  Điểm cuối: POST /v1/traces (OTLP JSON), POST /v1/hooks (hook vòng đời), GET /healthz"
+    },
+    "cli.agents.sessions_header" => {
+        en: "Ingested Agent Sessions ({sessions}) — {tokens} tokens, ${usd}, stuck-loop alerts: {alerts}",
+        vi: "Phiên Agent đã thu nhận ({sessions}) — {tokens} token, ${usd}, cảnh báo kẹt vòng lặp: {alerts}"
+    },
+    "cli.agents.sessions_empty" => {
+        en: "(no ingested agent telemetry sessions recorded yet)",
+        vi: "(chưa có phiên telemetry agent nào được ghi nhận)"
+    },
+    "cli.agents.sessions_repo_header" => {
+        en: "Per-Repo / Branch USD Attribution:",
+        vi: "Phân bổ USD theo Repo / Nhánh:"
+    },
+    "cli.agents.sessions_alerts_header" => {
+        en: "Active Stuck-Agent Loop Alerts:",
+        vi: "Cảnh báo vòng lặp Agent bị kẹt:"
     },
     "cli.config.invalid_key" => {
         en: "invalid config key '{key}'",

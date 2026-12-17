@@ -25,6 +25,7 @@ use crate::components::inspector::{
     HubTabItem, InteractiveRow, bento_card, hub_tabs_bar_with_badges, kv_row, neutral_badge,
     section_card, status_pill, unified_empty_state,
 };
+use crate::components::mcp_context_tax::{McpContextTaxCardProps, render_mcp_context_tax_card};
 use crate::components::mcp_setup_card::{
     McpSetupCardCallbacks, McpSetupCardProps, McpSetupProfileChoice, render_mcp_setup_card,
 };
@@ -99,6 +100,11 @@ pub fn render<S: GuiHost>(
         .as_ref()
         .map(|r| r.alerts.len())
         .unwrap_or(0);
+    let ingest_loop_alerts = state
+        .agent_ingest
+        .as_ref()
+        .map(|r| r.stuck_loop_alerts.len())
+        .unwrap_or(0);
 
     let tab_items: Vec<HubTabItem<'_>> = AgentsSubView::ALL
         .iter()
@@ -111,6 +117,11 @@ pub fn render<S: GuiHost>(
                 GuiAction::SetAgentsSubView(sv),
             );
             match sv {
+                AgentsSubView::UsageCost if ingest_loop_alerts > 0 => {
+                    item = item
+                        .badge(ingest_loop_alerts.to_string())
+                        .badge_color(k.c.danger.fg);
+                }
                 AgentsSubView::McpSecurity if sec_findings > 0 => {
                     item = item
                         .badge(sec_findings.to_string())
@@ -1216,7 +1227,12 @@ fn render_usage_cost_subview<S: GuiHost>(
         .key("agents-subview-usage-cost")
         .w_full()
         .min_w(0.0)
-        .gap(12.0);
+        .gap(12.0)
+        .child(
+            crate::components::agent_ingest_panel::render_agent_ingest_panel(
+                state, theme, dispatch,
+            ),
+        );
 
     let Some(rep) = &state.agent_usage else {
         return out.child(bento_card(
@@ -1431,6 +1447,12 @@ fn render_usage_cost_subview<S: GuiHost>(
             bloat_col,
         ));
     }
+
+    out = out.child(render_mcp_context_tax_card(
+        McpContextTaxCardProps::new(&rep.mcp_context_tax),
+        theme,
+        lang,
+    ));
 
     let mut harness_col = col().w_full().min_w(0.0).gap(4.0);
     for h in rep.by_harness.iter().take(12) {

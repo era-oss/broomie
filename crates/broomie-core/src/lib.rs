@@ -1,5 +1,6 @@
 //! UI-agnostic async engine, [`SafetyGuard`], configuration, and `CoreCommand`/`CoreEvent` bus.
 
+pub mod agent_ingest;
 pub mod agents_catalog;
 pub mod autostart;
 pub mod ci_clean;
@@ -16,6 +17,7 @@ pub mod homebrew_zap;
 pub mod hygiene;
 pub mod llm;
 pub mod macos_signing;
+pub mod mcp_guard;
 pub mod mcp_install;
 pub mod media_cache;
 pub mod optimizer;
@@ -29,6 +31,7 @@ mod recovery_bridge;
 pub mod remote_upgrade;
 pub mod safety;
 pub mod script_emit;
+pub mod secret_redact;
 pub mod sentinel;
 pub mod sleep_mode;
 pub mod slim;
@@ -41,6 +44,14 @@ pub mod update_install;
 pub mod update_sig;
 pub mod upgrade;
 
+pub use agent_ingest::{
+    AgentIngestReport, AgentIngestServerConfig, AgentIngestSessionSummary, ContextSaturationLevel,
+    DEFAULT_AGENT_INGEST_HOST, DEFAULT_AGENT_INGEST_PORT, IngestBatchOutcome,
+    MAX_AGENT_INGEST_BODY_BYTES, RepoBranchAttribution, StuckLoopAlert, StuckLoopDetectorConfig,
+    StuckLoopSafeAction, build_agent_ingest_report, ingest_hook_event_json,
+    ingest_otlp_traces_json, parse_loopback_bind_spec, serve_agent_ingest,
+    serve_agent_ingest_on_listener, validate_loopback_bind,
+};
 pub use agents_catalog::{
     ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentCategory,
     SupportedAgentLiveStatus, SupportedAgentsDirectory, SupportedCodingAgent,
@@ -118,6 +129,9 @@ pub use diagnostics::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
+pub use engine::flight_recorder::{
+    capture_pre_session_flight_checkpoint, sandbox_capability_from_mcp_profile,
+};
 pub use engine::{RealCoreBackend, app_uninstall_item_preview, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
@@ -170,6 +184,12 @@ pub use macos_signing::{
     parse_security_find_identity_matching, plan_update_signing_action, reset_macos_tcc_for_bundle,
     stabilize_installed_app_bundle, stabilize_installed_target,
     trust_local_signing_certificate_for_codesign,
+};
+pub use mcp_guard::{
+    MAX_GUARD_LINE_BYTES, MCP_GUARD_ERR_POISONED_RESULT, MCP_GUARD_ERR_RUG_PULL,
+    MCP_GUARD_ERR_TOXIC_FLOW, McpGuardEngine, McpGuardOptions, McpGuardSessionReport,
+    PinnedSchemaExpectation, compute_tools_list_blake3, resolve_pinned_expectation, run_mcp_guard,
+    run_mcp_guard_with_streams,
 };
 pub use mcp_install::{
     McpClientKind, McpClientSelection, McpClientTargetStatus, McpConfigFormat, McpInstallAction,
@@ -256,6 +276,10 @@ pub use safety::{
 pub use script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,
     escape_powershell_arg,
+};
+pub use secret_redact::{
+    MIN_REDACT_NEEDLE_BYTES, REDACTED_TOKEN, SecretRedactor, StreamingSecretRedactor,
+    copy_redacted_stream,
 };
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
 pub use sleep_mode::{list_app_sleep_states, sleep_app, wake_app};

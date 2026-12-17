@@ -7100,3 +7100,53 @@ datasets.catalog_title	Catalogue signé curé (Opt-In 1 clic)
 datasets.catalog_desc	Les téléchargements ne s'exécutent qu'au clic explicite et sont vérifiés par Minisign + SHA-256.
 datasets.sync_btn	Synchroniser le pack signé
 datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	échec de capture du point de contrôle Agent Flight Recorder pré-session : {error}
+cli.sandbox_run.missing_command	sandbox-run nécessite une commande cible après `--`
+cli.sandbox_run.cwd_failed	échec de résolution du répertoire courant pour sandbox-run : {error}
+cli.sandbox_run.paths_failed	échec de résolution des chemins utilisateur standard pour sandbox-run : {error}
+cli.sandbox_run.policy_failed	politique sandbox rejetée : {error}
+cli.sandbox_run.flight_failed	échec de capture du point de contrôle Agent Flight Recorder pré-session : {error}
+cli.sandbox_run.spawn_failed	échec du lancement de la commande sandboxée '{program}' : {error}
+cli.sandbox_run.wait_panicked	la tâche d'attente sandbox-run a paniqué : {error}
+cli.sandbox_run.dry_run_header	Plan de simulation Sandbox ({backend} sur {os})
+cli.sandbox_run.dry_run_cwd	  Répertoire (RW)  : {cwd}
+cli.sandbox_run.dry_run_worktree	  Worktree Git (RW): {path}
+cli.sandbox_run.dry_run_write_paths	  Écriture permise : {count}
+cli.sandbox_run.dry_run_read_paths	  Lecture permise  : {count} explicite (+ runtime système)
+cli.sandbox_run.dry_run_denied_paths	  Sensibles bloqués: {count} protégé
+cli.sandbox_run.dry_run_flight	  Point Flight     : activé (instantané avant lancement)
+cli.sandbox_run.dry_run_command	  Commande         : {command}
+cli.agents.usage_mcp_tax_header	== Coût de contexte MCP au tour 1 par serveur ==
+mcp_tax.empty	Aucun serveur MCP détecté dans les configurations Claude, Cursor, Zed, Codex, Windsurf ou Antigravity.
+mcp_tax.observed_badge	{sessions} sessions/7j
+mcp_tax.projected_badge	Projeté
+mcp_tax.row_metrics	{tools} outils · {tokens} tok ({share}%) · ${usd}/sem
+mcp_tax.source_baseline	Schéma épinglé
+mcp_tax.source_heuristic	Heuristique
+mcp_tax.source_profile	Profil
+mcp_tax.subtitle	Tokens estimés des schémas d'outils au tour 1 et dépense hebdomadaire en USD par serveur MCP.
+mcp_tax.summary_badge	{servers} serveurs · {tokens} tok T1 · ${usd}/sem
+mcp_tax.title	Coût de contexte MCP (Tour 1)
+agent_ingest.title	Télémétrie Agent locale & Garde-boucle
+agent_ingest.subtitle	Collecte OTLP/hook opt-in sur 127.0.0.1, attribution USD par dépôt, saturation du contexte et détection de boucle bloquée.
+agent_ingest.refresh_btn	Actualiser les sessions
+agent_ingest.endpoint_badge	API locale : {addr}
+agent_ingest.empty	Aucune session OTLP/hook collectée. Lancez `broomie agents ingest` pour enregistrer les spans locaux.
+agent_ingest.loops_title	Alertes de boucle Agent bloquée
+agent_ingest.loops_none	Aucune boucle d'échec détectée.
+agent_ingest.pause_btn	Mettre l'Agent en pause
+agent_ingest.rewind_btn	Rembobiner dans Flight Recorder
+agent_ingest.inspect_flight_btn	Ouvrir Flight Recorder
+agent_ingest.repo_usd_title	Attribution USD par Dépôt / Branche
+agent_ingest.sessions_title	Sessions collectées & Saturation du contexte
+agent_ingest.ctx_normal	Contexte {pct}%
+agent_ingest.ctx_warning	Contexte {pct}% (Élevé)
+agent_ingest.ctx_critical	Contexte {pct}% (Critique)
+agent_ingest.compacted_badge	Compacté x{count}
+cli.agents.ingest_readonly_blocked	La collecte de télémétrie agent est désactivée en mode lecture seule
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest écoute sur loopback http://{addr}
+cli.agents.ingest_endpoints	  Points de terminaison : POST /v1/traces (OTLP JSON), POST /v1/hooks (hooks cycle de vie), GET /healthz
+cli.agents.sessions_header	Sessions Agent collectées ({sessions}) — {tokens} jetons, ${usd}, alertes de boucle : {alerts}
+cli.agents.sessions_empty	(aucune session de télémétrie agent enregistrée)
+cli.agents.sessions_repo_header	Attribution USD par Dépôt / Branche :
+cli.agents.sessions_alerts_header	Alertes actives de boucle Agent bloquée :

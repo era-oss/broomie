@@ -7099,3 +7099,53 @@ datasets.catalog_title	Kuratierter signierter Katalog (1-Klick Opt-In)
 datasets.catalog_desc	Downloads starten nur auf expliziten Klick und werden strikt mit Minisign + SHA-256 geprüft.
 datasets.sync_btn	Signiertes Paket laden
 datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	Vorab-Checkpoint des Agent Flight Recorders fehlgeschlagen: {error}
+cli.sandbox_run.missing_command	sandbox-run erfordert einen Zielbefehl nach `--`
+cli.sandbox_run.cwd_failed	Aktuelles Arbeitsverzeichnis für sandbox-run konnte nicht ermittelt werden: {error}
+cli.sandbox_run.paths_failed	Standard-Benutzerpfade für sandbox-run konnten nicht ermittelt werden: {error}
+cli.sandbox_run.policy_failed	Sandbox-Richtlinie abgelehnt: {error}
+cli.sandbox_run.flight_failed	Vorab-Checkpoint des Agent Flight Recorders fehlgeschlagen: {error}
+cli.sandbox_run.spawn_failed	Starten des Sandbox-Befehls '{program}' fehlgeschlagen: {error}
+cli.sandbox_run.wait_panicked	sandbox-run Warte-Task abgestürzt: {error}
+cli.sandbox_run.dry_run_header	Sandbox-Probelaufplan ({backend} auf {os})
+cli.sandbox_run.dry_run_cwd	  Arbeitsverzeichnis (RW): {cwd}
+cli.sandbox_run.dry_run_worktree	  Git-Worktree (RW)      : {path}
+cli.sandbox_run.dry_run_write_paths	  Schreibzugriff         : {count}
+cli.sandbox_run.dry_run_read_paths	  Lesezugriff            : {count} explizit (+ System-Runtime)
+cli.sandbox_run.dry_run_denied_paths	  Sensible Sperren       : {count} geschützt
+cli.sandbox_run.dry_run_flight	  Flight-Checkpoint      : aktiviert (erstellt vor Start einen Snapshot)
+cli.sandbox_run.dry_run_command	  Befehl                 : {command}
+cli.agents.usage_mcp_tax_header	== Turn-1 MCP-Kontextsteuer pro Server ==
+mcp_tax.empty	Keine installierten MCP-Server in Claude-, Cursor-, Zed-, Codex-, Windsurf- oder Antigravity-Konfigurationen gefunden.
+mcp_tax.observed_badge	{sessions} Sitzungen/7T
+mcp_tax.projected_badge	Hochgerechnet
+mcp_tax.row_metrics	{tools} Tools · {tokens} Tok ({share}%) · ${usd}/Wo
+mcp_tax.source_baseline	Fixiertes Schema
+mcp_tax.source_heuristic	Heuristik
+mcp_tax.source_profile	Profil
+mcp_tax.subtitle	Geschätzte Turn-1-Tool-Schema-Tokens und wöchentliche USD-Ausgaben pro installiertem MCP-Server.
+mcp_tax.summary_badge	{servers} Server · {tokens} Turn-1-Tok · ${usd}/Wo
+mcp_tax.title	Turn-1 MCP-Kontextsteuer
+agent_ingest.title	Localhost-Agent-Telemetrie & Schleifenschutz
+agent_ingest.subtitle	Opt-in 127.0.0.1 OTLP/Hook-Erfassung, Repo-USD-Zuordnung, Kontextsättigung & Endlosschleifen-Erkennung.
+agent_ingest.refresh_btn	Sitzungen aktualisieren
+agent_ingest.endpoint_badge	Loopback-API: {addr}
+agent_ingest.empty	Noch keine OTLP/Hook-Sitzungen erfasst. Starte `broomie agents ingest`, um lokale Spans aufzuzeichnen.
+agent_ingest.loops_title	Warnungen zu hängenden Agent-Schleifen
+agent_ingest.loops_none	Keine wiederholten Fehlerschleifen erkannt.
+agent_ingest.pause_btn	Agent pausieren
+agent_ingest.rewind_btn	Im Flight Recorder zurückspulen
+agent_ingest.inspect_flight_btn	Flight Recorder öffnen
+agent_ingest.repo_usd_title	USD-Zuordnung nach Repo / Branch
+agent_ingest.sessions_title	Erfasste Sitzungen & Kontextsättigung
+agent_ingest.ctx_normal	Kontext {pct}%
+agent_ingest.ctx_warning	Kontext {pct}% (Hoch)
+agent_ingest.ctx_critical	Kontext {pct}% (Kritisch)
+agent_ingest.compacted_badge	Komprimiert x{count}
+cli.agents.ingest_readonly_blocked	Agent-Telemetrie-Erfassung ist im Schreibschutzmodus deaktiviert
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest lauscht auf Loopback http://{addr}
+cli.agents.ingest_endpoints	  Endpunkte: POST /v1/traces (OTLP JSON), POST /v1/hooks (Lifecycle-Hooks), GET /healthz
+cli.agents.sessions_header	Erfasste Agent-Sitzungen ({sessions}) — {tokens} Tokens, ${usd}, Schleifenwarnungen: {alerts}
+cli.agents.sessions_empty	(noch keine erfassten Agent-Telemetriesitzungen)
+cli.agents.sessions_repo_header	USD-Zuordnung nach Repo / Branch:
+cli.agents.sessions_alerts_header	Aktive Stuck-Agent-Schleifenwarnungen:

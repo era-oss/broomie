@@ -958,6 +958,10 @@ pub enum CoreCommand {
         dry_run: bool,
     },
     EvaluateAgentQuotas,
+    ListAgentIngestSessions {
+        #[serde(default = "default_ingest_sessions_limit")]
+        limit: usize,
+    },
     // M4 Track C & D commands
     ForecastDiskExhaustion {
         #[serde(default)]
@@ -1423,6 +1427,7 @@ pub enum CoreEvent {
     AiModelsVramAssessed(Box<AiModelsVramReport>),
     AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
+    AgentIngestSessionsReady(Box<crate::agent_ingest::AgentIngestReport>),
     // M4 Track C & D events
     DiskForecastReady(Box<DiskForecastReport>),
     StoragePoolsInspected(Box<PoolHealthReport>),
@@ -1589,4 +1594,8 @@ pub enum BackendMode {
 pub struct BackendRuntimeInfo {
     pub mode: BackendMode,
     pub build_id: String,
+}
+
+const fn default_ingest_sessions_limit() -> usize {
+    25
 }

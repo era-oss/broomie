@@ -59,7 +59,7 @@ When `--json` is active and any command fails (including `clap` usage errors), `
 | `BROOMIE_NO_UPDATE_CHECK` | Disable background GitHub release update checks and stderr update notices when truthy. |
 | `RUST_LOG` | Control `tracing` log verbosity written to `broomie.log` or stderr. |
 
-> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, `broomie secret-run`, and internal `--apply-staged-update --manifest <PATH>` execute before daemon/telemetry/tracing initialization and never emit update notices or write `telemetry.db` (`secret-run` builds only a lightweight `current_thread` Tokio runtime for signal forwarding).
+> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, `broomie sandbox-run`, `broomie secret-run`, and internal `--apply-staged-update --manifest <PATH>` execute before daemon/telemetry/tracing initialization and never emit update notices or write `telemetry.db` by default (`sandbox-run` and `secret-run` build only a lightweight `current_thread` Tokio runtime for signal forwarding, writing to `flight_vault`/`telemetry.db` only when `--flight` is explicitly requested).
 
 ---
 
@@ -217,6 +217,8 @@ Network Time Machine rollups, anomaly detection, bounded Synthetic Flow-Summary 
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Inspect or rewind CoW `flight_vault` checkpoints.
 - `broomie agents quotas` — Read-only evaluation of coding-agent storage quotas, idle worktree candidates, and active-PID/dirty-Git protections.
 - `broomie agents firewall` — Read-only sample of the MCP Runtime Behavioral Firewall (sensitive credential reads, unexpected public outbound sockets, and unexpected shell spawns; supports `--json`).
+- `broomie agents ingest [--port 43180] [--bind 127.0.0.1]` — Opt-in loopback-only (`127.0.0.1` / `::1`) OTLP JSON (`/v1/traces`) & lifecycle hook (`/v1/hooks`) ingest server with `<= 2 MiB` body cap, rate limiting, and Stuck-Agent Loop Detection.
+- `broomie agents sessions [--limit 25]` — Inspect persisted agent telemetry sessions, per-repo/branch USD attribution, context-window saturation, and active stuck-loop alerts (`--json`).
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -321,7 +323,8 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 
 - `broomie mcp [--profile core|dev|security|recovery|full] [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Run the 66-tool strictly read-only MCP server over stdio (default) or opt-in authenticated Streamable HTTP (`2025-06-18`) + SSE.
 - `broomie mcp install [--client all|claude|cursor|codex|windsurf|zed|antigravity] [--profile core|dev|security|recovery|full] [--dry-run] [--uninstall]` — Configure or uninstall Broomie's read-only MCP server in detected AI coding-agent client configs with automatic CoW backup.
-- `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child `Command::env`.
+- `broomie sandbox-run [--allow-read <PATH>] [--allow-write <PATH>] [--flight] [--deny-network] [--dry-run] [--json] -- <COMMAND> [ARGS...]` — Execute a command inside Broomie's unprivileged OS-native sandbox (Linux Landlock LSM / `bwrap` fallback, macOS Seatbelt SBPL, Windows Restricted Token + Job Object) with deny-by-default credential isolation and optional pre-session CoW `Agent Flight Recorder` checkpoint (`--flight`).
+- `broomie secret-run --service <S> --key <K> [--env <VAR>] [--sandbox] [--flight] [--allow-read <PATH>] [--allow-write <PATH>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child environment, optionally chained with a pre-session CoW `Agent Flight Recorder` checkpoint (`--flight`) and Broomie's OS-native sandbox (`--sandbox`).
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*
 - `broomie skill install [--harness claude|codex|cursor|antigravity|all | --dir <PATH>] [--dry-run]` — Install Broomie's embedded official Agent Skill (`SKILL.md`) into standard harness skill directories or a custom directory.

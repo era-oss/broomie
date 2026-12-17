@@ -7100,3 +7100,53 @@ datasets.catalog_title	精选签名目录（一键按需安装）
 datasets.catalog_desc	所有目录下载仅在您主动点击时触发，并通过 Minisign + SHA-256 严格验签。
 datasets.sync_btn	同步签名包
 datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	捕获会话前 Agent Flight Recorder 检查点失败：{error}
+cli.sandbox_run.missing_command	sandbox-run 需要在 `--` 后提供目标命令
+cli.sandbox_run.cwd_failed	解析 sandbox-run 当前工作目录失败：{error}
+cli.sandbox_run.paths_failed	解析 sandbox-run 用户标准路径失败：{error}
+cli.sandbox_run.policy_failed	沙箱策略被拒绝：{error}
+cli.sandbox_run.flight_failed	捕获会话前 Agent Flight Recorder 检查点失败：{error}
+cli.sandbox_run.spawn_failed	在沙箱中启动命令 '{program}' 失败：{error}
+cli.sandbox_run.wait_panicked	sandbox-run 等待任务发生 panic：{error}
+cli.sandbox_run.dry_run_header	沙箱模拟运行计划（{backend} 于 {os}）
+cli.sandbox_run.dry_run_cwd	  工作目录（读写） : {cwd}
+cli.sandbox_run.dry_run_worktree	  Git 工作树（读写）: {path}
+cli.sandbox_run.dry_run_write_paths	  允许写入         : {count} 个路径
+cli.sandbox_run.dry_run_read_paths	  允许读取         : {count} 个显式路径（+ 系统运行时）
+cli.sandbox_run.dry_run_denied_paths	  敏感路径拒绝     : {count} 个受保护路径
+cli.sandbox_run.dry_run_flight	  Flight 检查点    : 已启用（启动前将快照工作区）
+cli.sandbox_run.dry_run_command	  执行命令         : {command}
+cli.agents.usage_mcp_tax_header	== 各 MCP 服务器首轮上下文开销 ==
+mcp_tax.empty	未在 Claude、Cursor、Zed、Codex、Windsurf 或 Antigravity 配置中检测到已安装的 MCP 服务器。
+mcp_tax.observed_badge	{sessions} 会话/7天
+mcp_tax.projected_badge	预估
+mcp_tax.row_metrics	{tools} 工具 · {tokens} tok ({share}%) · ${usd}/周
+mcp_tax.source_baseline	已锁定 Schema
+mcp_tax.source_heuristic	启发式估算
+mcp_tax.source_profile	配置档
+mcp_tax.subtitle	按已安装的 MCP 服务器归因的首轮工具 Schema Token 开销与每周预计 USD 花费。
+mcp_tax.summary_badge	{servers} 个服务器 · {tokens} 首轮 tok · ${usd}/周
+mcp_tax.title	首轮 MCP 上下文税
+agent_ingest.title	本地主机 Agent 遥测与死循环防护
+agent_ingest.subtitle	可选的 127.0.0.1 OTLP/钩子接收、按仓库 USD 归因、上下文饱和度与死循环检测。
+agent_ingest.refresh_btn	刷新会话
+agent_ingest.endpoint_badge	回环 API: {addr}
+agent_ingest.empty	尚无接收到的 OTLP/钩子会话。运行 `broomie agents ingest` 以记录本地 Agent 跨度。
+agent_ingest.loops_title	Agent 死循环告警
+agent_ingest.loops_none	未检测到 Agent 失败死循环。
+agent_ingest.pause_btn	暂停 Agent
+agent_ingest.rewind_btn	在黑匣子中回退
+agent_ingest.inspect_flight_btn	打开黑匣子
+agent_ingest.repo_usd_title	按仓库 / 分支 USD 归因
+agent_ingest.sessions_title	已接收会话与上下文饱和度
+agent_ingest.ctx_normal	上下文 {pct}%
+agent_ingest.ctx_warning	上下文 {pct}% (偏高)
+agent_ingest.ctx_critical	上下文 {pct}% (严重)
+agent_ingest.compacted_badge	已压缩 {count}次
+cli.agents.ingest_readonly_blocked	只读模式下已禁用 Agent 遥测接收
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest 正在回环地址 http://{addr} 监听
+cli.agents.ingest_endpoints	  端点: POST /v1/traces (OTLP JSON), POST /v1/hooks (生命周期钩子), GET /healthz
+cli.agents.sessions_header	已接收 Agent 会话 ({sessions}) — {tokens} tokens, ${usd}, {alerts} 条死循环告警
+cli.agents.sessions_empty	(尚未记录任何 Agent 遥测会话)
+cli.agents.sessions_repo_header	按仓库 / 分支 USD 归因:
+cli.agents.sessions_alerts_header	活动 Agent 死循环告警:

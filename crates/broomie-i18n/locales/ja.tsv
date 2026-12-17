@@ -7099,3 +7099,53 @@ datasets.catalog_title	署名済み厳選カタログ（1 クリック導入）
 datasets.catalog_desc	カタログの取得は明示的なクリック時のみ実行され、Minisign + SHA-256 で厳格に検証されます。
 datasets.sync_btn	署名済みパックを同期
 datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	セッション前の Agent Flight Recorder チェックポイント取得に失敗しました: {error}
+cli.sandbox_run.missing_command	sandbox-run には `--` の後にターゲットコマンドが必要です
+cli.sandbox_run.cwd_failed	sandbox-run の現在の作業ディレクトリ解決に失敗しました: {error}
+cli.sandbox_run.paths_failed	sandbox-run のユーザー標準パス解決に失敗しました: {error}
+cli.sandbox_run.policy_failed	サンドボックスポリシーが拒否されました: {error}
+cli.sandbox_run.flight_failed	セッション前の Agent Flight Recorder チェックポイント取得に失敗しました: {error}
+cli.sandbox_run.spawn_failed	サンドボックスコマンド '{program}' の起動に失敗しました: {error}
+cli.sandbox_run.wait_panicked	sandbox-run 待機タスクがパニックしました: {error}
+cli.sandbox_run.dry_run_header	サンドボックスドライラン計画 ({backend} / {os})
+cli.sandbox_run.dry_run_cwd	  作業ディレクトリ (RW): {cwd}
+cli.sandbox_run.dry_run_worktree	  Git ワークツリー (RW): {path}
+cli.sandbox_run.dry_run_write_paths	  書き込み許可         : {count} 件
+cli.sandbox_run.dry_run_read_paths	  読み取り許可         : {count} 件 (+ システムランタイム)
+cli.sandbox_run.dry_run_denied_paths	  機密保護拒否         : {count} 件
+cli.sandbox_run.dry_run_flight	  Flight チェックポイント: 有効 (起動前にワークスペースをスナップショット)
+cli.sandbox_run.dry_run_command	  実行コマンド         : {command}
+cli.agents.usage_mcp_tax_header	== サーバー別 Turn-1 MCP コンテキスト税 ==
+mcp_tax.empty	Claude、Cursor、Zed、Codex、Windsurf、Antigravity の設定に MCP サーバーが見つかりません。
+mcp_tax.observed_badge	{sessions} セッション/7日
+mcp_tax.projected_badge	推定値
+mcp_tax.row_metrics	{tools} ツール · {tokens} tok ({share}%) · ${usd}/週
+mcp_tax.source_baseline	固定スキーマ
+mcp_tax.source_heuristic	ヒューリスティック
+mcp_tax.source_profile	プロファイル
+mcp_tax.subtitle	インストール済み MCP サーバーごとの Turn-1 ツールスキーマトークンと週間 USD コストの推定。
+mcp_tax.summary_badge	{servers} サーバー · {tokens} Turn-1 tok · ${usd}/週
+mcp_tax.title	Turn-1 MCP コンテキスト税
+agent_ingest.title	ローカルホスト Agent テレメトリ＆ループ監視
+agent_ingest.subtitle	オプトインの 127.0.0.1 OTLP/フック受信、リポジトリ別 USD 帰属、コンテキスト飽和、スタックループ検出。
+agent_ingest.refresh_btn	セッションを更新
+agent_ingest.endpoint_badge	ループバック API: {addr}
+agent_ingest.empty	受信済みの OTLP/フックセッションはまだありません。`broomie agents ingest` を実行してローカルスパンを記録してください。
+agent_ingest.loops_title	スタック Agent ループ警告
+agent_ingest.loops_none	スタックした Agent の失敗ループは検出されませんでした。
+agent_ingest.pause_btn	Agent を一時停止
+agent_ingest.rewind_btn	フライトレコーダーで巻き戻し
+agent_ingest.inspect_flight_btn	フライトレコーダーを開く
+agent_ingest.repo_usd_title	リポジトリ／ブランチ別 USD 帰属
+agent_ingest.sessions_title	受信済みセッション＆コンテキスト飽和
+agent_ingest.ctx_normal	コンテキスト {pct}%
+agent_ingest.ctx_warning	コンテキスト {pct}% (高)
+agent_ingest.ctx_critical	コンテキスト {pct}% (危険)
+agent_ingest.compacted_badge	圧縮 {count}回
+cli.agents.ingest_readonly_blocked	読み取り専用モードではエージェントテレメトリ受信は無効です
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest がループバック http://{addr} で待機中
+cli.agents.ingest_endpoints	  エンドポイント: POST /v1/traces (OTLP JSON), POST /v1/hooks (ライフサイクルフック), GET /healthz
+cli.agents.sessions_header	受信済みエージェントセッション ({sessions}) — {tokens} トークン, ${usd}, スタックループ警告 {alerts}件
+cli.agents.sessions_empty	(記録されたエージェントテレメトリセッションはまだありません)
+cli.agents.sessions_repo_header	リポジトリ／ブランチ別 USD 帰属:
+cli.agents.sessions_alerts_header	有効なスタック Agent ループ警告:

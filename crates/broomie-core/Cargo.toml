@@ -23,6 +23,7 @@ mutating-engine = ["dep:broomie-helper", "dep:trash"]
 test-support = []
 
 [dependencies]
+aho-corasick = { workspace = true }
 async-trait = { workspace = true }
 broomie-analyzer = { workspace = true, default-features = false }
 broomie-cleaners = { workspace = true }

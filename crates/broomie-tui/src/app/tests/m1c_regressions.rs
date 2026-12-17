@@ -704,6 +704,7 @@ fn m1c_agents_viewport_windowing_renders_distant_selected_rows() {
         by_project: Vec::new(),
         by_day: Vec::new(),
         mcp_bloat_alerts: Vec::new(),
+        mcp_context_tax: Vec::new(),
         unpriced_model_count: 0,
         files_scanned: 0,
         files_cache_hit: 0,

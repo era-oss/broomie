@@ -288,7 +288,9 @@ impl CoreCommand {
             Self::AssessAiModelsVramFit | Self::InspectNixGcRoots => {
                 CommandPolicy::read_only(CommandDomain::Disk)
             }
-            Self::EvaluateAgentQuotas => CommandPolicy::read_only(CommandDomain::Agents),
+            Self::EvaluateAgentQuotas | Self::ListAgentIngestSessions { .. } => {
+                CommandPolicy::read_only(CommandDomain::Agents)
+            }
             Self::DedupeAiModelWeights { .. } => CommandPolicy::mutating(CommandDomain::Disk),
             Self::RollbackPreMutationSnapshot { .. } => {
                 CommandPolicy::mutating(CommandDomain::Recovery)
@@ -1373,6 +1375,10 @@ impl CoreCommand {
             Self::EvaluateAgentQuotas => (
                 "broomie_monitor::agent_quota",
                 "Agents / Quotas -> EvaluateAgentQuotas",
+            ),
+            Self::ListAgentIngestSessions { .. } => (
+                "broomie_core::agent_ingest",
+                "Agents / Ingest -> ListAgentIngestSessions",
             ),
             Self::ForecastDiskExhaustion { .. } => (
                 "broomie_monitor::forecast",

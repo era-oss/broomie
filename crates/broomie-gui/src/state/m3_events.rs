@@ -121,6 +121,12 @@ impl GuiState {
                 self.mark_section_loaded(GuiSection::Agents);
                 self.busy = false;
             }
+            CoreEvent::AgentIngestSessionsReady(report) => {
+                self.status_message = tr(lang, "agent_ingest.title").to_string();
+                self.agent_ingest = Some(report.clone());
+                self.mark_section_loaded(GuiSection::Agents);
+                self.busy = false;
+            }
             CoreEvent::DiskForecastReady(report) => {
                 if let (Some(mount), Some(days)) =
                     (&report.soonest_exhaustion_mount, report.min_days_remaining)

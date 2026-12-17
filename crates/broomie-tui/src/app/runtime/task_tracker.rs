@@ -218,6 +218,7 @@ pub enum TaskKind {
     AssessAiModelsVramFit,
     DedupeAiModelWeights,
     EvaluateAgentQuotas,
+    ListAgentIngestSessions,
     ForecastDiskExhaustion,
     InspectStoragePools,
     InspectNixGcRoots,
@@ -472,6 +473,7 @@ impl TaskKind {
             CoreCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
             CoreCommand::DedupeAiModelWeights { .. } => Self::DedupeAiModelWeights,
             CoreCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
+            CoreCommand::ListAgentIngestSessions { .. } => Self::ListAgentIngestSessions,
             CoreCommand::ForecastDiskExhaustion { .. } => Self::ForecastDiskExhaustion,
             CoreCommand::InspectStoragePools => Self::InspectStoragePools,
             CoreCommand::InspectNixGcRoots => Self::InspectNixGcRoots,
@@ -630,6 +632,7 @@ impl TaskKind {
                 | Self::AuditBackups
                 | Self::AssessAiModelsVramFit
                 | Self::EvaluateAgentQuotas
+                | Self::ListAgentIngestSessions
                 | Self::ForecastDiskExhaustion
                 | Self::InspectStoragePools
                 | Self::InspectNixGcRoots
@@ -841,7 +844,8 @@ impl TaskKind {
             | Self::AuditBackups
             | Self::AssessAiModelsVramFit
             | Self::DedupeAiModelWeights
-            | Self::EvaluateAgentQuotas => None,
+            | Self::EvaluateAgentQuotas
+            | Self::ListAgentIngestSessions => None,
             Self::ForecastDiskExhaustion => Some(BusyOp::DiskForecast),
             Self::InspectStoragePools => Some(BusyOp::StoragePools),
             Self::InspectNixGcRoots => Some(BusyOp::NixGcRoots),

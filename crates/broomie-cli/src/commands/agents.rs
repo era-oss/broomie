@@ -4,15 +4,19 @@ use std::sync::Arc;
 use broomie_core::monitor::{
     AgentNode, AgentQuotaReport, AgentQuotaResourceKind, AgentRole, AgentState, AgentTreeSnapshot,
     AgentUsageReport, DuplicateMcpAlert, McpAlertSeverity, McpFirewallReport, McpViolationKind,
-    ReapAction, ReapReport, UsageTokenTotals,
+    PricingCatalog, ReapAction, ReapReport, UsageTokenTotals,
 };
+use broomie_core::storage::StorageDb;
 use broomie_core::{
-    AgentFlightSessionSummary, CoreBackend, CoreCommand, CoreEvent, FlightRewindReport,
+    AgentFlightSessionSummary, AgentIngestReport, AgentIngestServerConfig, ContextSaturationLevel,
+    CoreBackend, CoreCommand, CoreEvent, FlightRewindReport, parse_loopback_bind_spec,
+    serve_agent_ingest_on_listener,
 };
 use miette::{IntoDiagnostic, miette};
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::{AgentsArgs, AgentsFlightArgs, AgentsFlightSubcommand, AgentsSubcommand};
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command};
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_age_secs, format_bytes,
     format_number, pad_display, write_json,
@@ -61,6 +65,12 @@ pub async fn run(
         }
         AgentsSubcommand::Quotas => run_quotas(json, backend, out).await,
         AgentsSubcommand::Firewall => run_firewall(json, backend, out).await,
+        AgentsSubcommand::Ingest { port, bind } => {
+            let cancel = CancellationToken::new();
+            let _ctrl_c = CtrlCGuard::spawn(&cancel);
+            run_ingest(&bind, port, json, backend, cancel, out).await
+        }
+        AgentsSubcommand::Sessions { limit } => run_sessions(limit, json, backend, out).await,
     }
 }
 
@@ -861,6 +871,9 @@ fn filter_usage_report_by_harness(report: &mut AgentUsageReport, target_harness:
     report
         .mcp_bloat_alerts
         .retain(|a| a.harness_id.to_ascii_lowercase() == needle);
+    report
+        .mcp_context_tax
+        .retain(|m| m.harness_id.to_ascii_lowercase() == needle);
     // `by_day`, `rolling_window`, `unpriced_model_count`, and `files_cache_hit` only carry
     // cross-harness aggregates in `AgentUsageReport`; clear/zero them so filtered reports never
     // present cross-harness figures as single-harness usage.
@@ -1114,6 +1127,61 @@ fn write_usage_human(
         }
     }
 
+    if !report.mcp_context_tax.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        let total_tokens: u64 = report
+            .mcp_context_tax
+            .iter()
+            .map(|m| m.turn1_schema_tokens)
+            .sum();
+        let total_weekly_usd: f64 = report
+            .mcp_context_tax
+            .iter()
+            .map(|m| m.estimated_weekly_usd)
+            .sum();
+        writeln!(
+            out,
+            "{} ({})",
+            cli_tr("cli.agents.usage_mcp_tax_header"),
+            cli_tr_fmt(
+                "mcp_tax.summary_badge",
+                &[
+                    ("servers", &format_number(report.mcp_context_tax.len())),
+                    ("tokens", &format_tokens_compact(total_tokens)),
+                    ("usd", &format!("{total_weekly_usd:.2}")),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+        for srv in &report.mcp_context_tax {
+            let mode_tag = if srv.is_projected {
+                cli_tr("mcp_tax.projected_badge").to_string()
+            } else {
+                cli_tr_fmt(
+                    "mcp_tax.observed_badge",
+                    &[("sessions", &srv.weekly_sessions_observed.to_string())],
+                )
+            };
+            writeln!(
+                out,
+                "  [{:<11}] {:<20} {} [{}]",
+                srv.harness_id,
+                srv.server_name,
+                cli_tr_fmt(
+                    "mcp_tax.row_metrics",
+                    &[
+                        ("tools", &srv.tools_count.to_string()),
+                        ("tokens", &format_tokens_compact(srv.turn1_schema_tokens)),
+                        ("share", &format!("{:.0}", srv.share_of_harness_pct)),
+                        ("usd", &format!("{:.2}", srv.estimated_weekly_usd)),
+                    ],
+                ),
+                mode_tag
+            )
+            .into_diagnostic()?;
+        }
+    }
+
     Ok(())
 }
 
@@ -1355,5 +1423,187 @@ fn write_flight_rewind_human(
         )
         .into_diagnostic()?;
     }
+    Ok(())
+}
+
+fn format_bind_host_port(bind: &str, port: u16) -> String {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() {
+        return format!("127.0.0.1:{port}");
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{port}")
+        }
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.to_string()
+    } else if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+pub(crate) async fn run_ingest(
+    bind: &str,
+    port: u16,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if backend.is_read_only() {
+        return Err(miette!("{}", cli_tr("cli.agents.ingest_readonly_blocked")));
+    }
+
+    let bind_spec = format_bind_host_port(bind, port);
+    let bind_addr = parse_loopback_bind_spec(&bind_spec, port).into_diagnostic()?;
+    let paths = backend.paths();
+    let db_path = paths.data_dir.join("telemetry.db");
+    let storage = Arc::new(StorageDb::open(&db_path).into_diagnostic()?);
+    let pricing = Arc::new(PricingCatalog::load(&paths).unwrap_or_default());
+
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .into_diagnostic()?;
+    let local_addr = listener.local_addr().into_diagnostic()?;
+
+    if json {
+        write_json(
+            out,
+            &serde_json::json!({
+                "status": "listening",
+                "bind": local_addr.to_string(),
+                "loopback_only": true,
+                "endpoints": ["/v1/traces", "/v1/hooks", "/healthz"],
+            }),
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.ingest_listening",
+                &[("addr", &local_addr.to_string())],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.ingest_endpoints")).into_diagnostic()?;
+    }
+    out.flush().into_diagnostic()?;
+
+    let cfg = AgentIngestServerConfig {
+        bind_addr: local_addr,
+        ..AgentIngestServerConfig::default()
+    };
+    serve_agent_ingest_on_listener(listener, cfg, storage, pricing, None, None, None, cancel)
+        .await
+        .into_diagnostic()
+}
+
+async fn run_sessions(
+    limit: usize,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::ListAgentIngestSessions { limit }).await?;
+    let report: AgentIngestReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentIngestSessionsReady(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentIngestSessionsReady")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_ingest_sessions_human(out, &report)
+}
+
+fn write_ingest_sessions_human(
+    out: &mut dyn Write,
+    report: &AgentIngestReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.sessions_header",
+            &[
+                ("sessions", &format_number(report.sessions.len())),
+                ("tokens", &format_number(report.total_tokens)),
+                ("usd", &format!("{:.4}", report.total_estimated_usd)),
+                ("alerts", &format_number(report.stuck_loop_alerts.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if report.sessions.is_empty() {
+        writeln!(out, "{}", cli_tr("cli.agents.sessions_empty")).into_diagnostic()?;
+        return Ok(());
+    }
+
+    for sess in &report.sessions {
+        let repo_branch = match (&sess.repo, &sess.branch) {
+            (Some(r), Some(b)) => format!("{r}@{b}"),
+            (Some(r), None) => r.clone(),
+            _ => "-".to_string(),
+        };
+        let sat_tag = match sess.context_saturation_level {
+            ContextSaturationLevel::Critical => "CRIT",
+            ContextSaturationLevel::Warning => "WARN",
+            ContextSaturationLevel::Normal => "OK",
+        };
+        writeln!(
+            out,
+            "  {} [{}] {} | repo={} | tok={} | ${:.4} | ctx={:.0}% ({})",
+            pad_display(&sess.session_id, 28),
+            sess.harness_id,
+            sess.status,
+            repo_branch,
+            format_number(sess.total_tokens),
+            sess.estimated_usd,
+            sess.context_saturation_pct,
+            sat_tag,
+        )
+        .into_diagnostic()?;
+    }
+
+    if !report.repo_attribution.is_empty() {
+        writeln!(out, "\n{}", cli_tr("cli.agents.sessions_repo_header")).into_diagnostic()?;
+        for attr in &report.repo_attribution {
+            writeln!(
+                out,
+                "  {}/{} — {} session(s), {} tok, ${:.4}",
+                attr.repo,
+                attr.branch,
+                attr.session_count,
+                format_number(attr.total_tokens),
+                attr.estimated_usd,
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.stuck_loop_alerts.is_empty() {
+        writeln!(out, "\n{}", cli_tr("cli.agents.sessions_alerts_header")).into_diagnostic()?;
+        for alert in &report.stuck_loop_alerts {
+            writeln!(out, "  [LOOP] {}", alert.detail).into_diagnostic()?;
+        }
+    }
+
     Ok(())
 }

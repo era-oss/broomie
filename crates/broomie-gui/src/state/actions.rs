@@ -1122,6 +1122,7 @@ pub enum GuiAction {
     AssessAiModelsVramFit,
     DedupeAllAiModelWeights,
     EvaluateAgentQuotas,
+    RefreshAgentIngestSessions,
 
     // Track C & D Smart Surface-Fit (M4 Wave 4C)
     ForecastDiskExhaustion,

@@ -536,6 +536,30 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_list_agent_ingest_sessions(
+        &self,
+        limit: usize,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let storage = self.storage.clone();
+        let report = tokio::task::spawn_blocking(move || match storage {
+            Some(ref db) => crate::agent_ingest::build_agent_ingest_report(
+                db,
+                limit,
+                &crate::agent_ingest::StuckLoopDetectorConfig::default(),
+            ),
+            None => Ok(crate::agent_ingest::AgentIngestReport::default()),
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("agent ingest list join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::AgentIngestSessionsReady(Box::new(report)),
+        )
+        .await;
+        Ok(())
+    }
+
     /// Evaluates configured coding-agent storage quotas and, under the strict **Two-Tier
     /// Autonomous Model**, persists a signed review proposal (`broomie://plan/...`) and
     /// pushes an alert via `alert_sinks` without ever deleting a single byte automatically.
