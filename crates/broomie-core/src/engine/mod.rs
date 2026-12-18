@@ -181,6 +181,7 @@ pub struct RealCoreBackend {
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
     pub(super) last_disk_scan_metrics: Mutex<Option<CachedDiskScanMetrics>>,
+    pub(super) last_disk_tree: Mutex<Option<broomie_analyzer::DiskTreeNode>>,
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
     pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
@@ -387,6 +388,7 @@ impl RealCoreBackend {
             registry,
             monitor_tx: Mutex::new(None),
             last_disk_scan_metrics: Mutex::new(None),
+            last_disk_tree: Mutex::new(None),
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
             bandwidth_sampler: Arc::new(Mutex::new(BandwidthSampler::new())),
             inspector: sys.clone(),
@@ -765,6 +767,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanCollectorBasket { .. }
         | CoreCommand::PlanUniversalUpgrade { .. }
         | CoreCommand::ApplyUniversalUpgrade { .. }
+        | CoreCommand::FetchPackageReleaseNotes { .. }
         | CoreCommand::ExportMachineBundle { .. }
         | CoreCommand::DiffMachineBundles { .. }
         | CoreCommand::SampleProcessBandwidth { .. }
@@ -821,6 +824,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
 
         CoreCommand::SleepApp { .. }
         | CoreCommand::WakeApp { .. }
+        | CoreCommand::RestoreAllAppSleep { .. }
         | CoreCommand::ListAppSleepStates
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
@@ -852,6 +856,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::PlanEmergencyEvacuation { .. }
         | CoreCommand::ExecuteEmergencyEvacuation { .. }
         | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::ScanRcloneDisk { .. }
         | CoreCommand::PlanRemoteUpgrade { .. }
         | CoreCommand::ApplyRemoteUpgrade { .. }
         | CoreCommand::RunEcmpTraceroute { .. }
@@ -1397,6 +1402,10 @@ impl RealCoreBackend {
                 self.cmd_apply_universal_upgrade(*plan, dry_run, events, cancel)
                     .await
             }
+            CoreCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                self.cmd_fetch_package_release_notes(manager, name, url, events, cancel)
+                    .await
+            }
             CoreCommand::ExportMachineBundle { out_path } => {
                 self.cmd_export_machine_bundle(out_path, events, cancel)
                     .await
@@ -1700,6 +1709,9 @@ impl RealCoreBackend {
             CoreCommand::WakeApp { app_id, dry_run } => {
                 self.cmd_wake_app(app_id, dry_run, events).await
             }
+            CoreCommand::RestoreAllAppSleep { dry_run } => {
+                self.cmd_restore_all_app_sleep(dry_run, events).await
+            }
             CoreCommand::ListAppSleepStates => self.cmd_list_app_sleep_states(events).await,
             CoreCommand::RunProBalancePass { dry_run } => {
                 self.cmd_run_probalance_pass(dry_run, events).await
@@ -1921,6 +1933,9 @@ impl RealCoreBackend {
             CoreCommand::ScanRemoteDiskSsh { target_uri } => {
                 self.cmd_scan_remote_disk_ssh(target_uri, events, cancel)
                     .await
+            }
+            CoreCommand::ScanRcloneDisk { target_uri } => {
+                self.cmd_scan_rclone_disk(target_uri, events, cancel).await
             }
             CoreCommand::PlanRemoteUpgrade {
                 hosts,

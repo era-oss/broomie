@@ -1,5 +1,5 @@
 .\" Generated deterministically by `broomie manpage`
-.TH BROOMIE 1 "" "broomie 1.6.1" "User Commands"
+.TH BROOMIE 1 "" "broomie 2.0.0" "User Commands"
 .SH NAME
 broomie \- Cross\-platform system/dev cleaner, resource monitor, agent reaper, and junk radar
 .SH SYNOPSIS
@@ -678,7 +678,7 @@ Analyze disk usage tree and find large/old files
 .RS
 .TP
 \fIPATH\fR
-Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
+Target directory, file path, remote `ssh://[user@]host[:port]/path`, or read\-only `rclone:<remote>/<path>` URI to analyze (defaults to current working directory)
 .TP
 \fB\-\-top\fR \fITOP\fR
 Maximum number of top entries and large files to display
@@ -995,12 +995,15 @@ Optional background unit/service name(s) associated with the application
 .RE
 .TP
 \fBbroomie sleep wake\fR
-Resume a previously slept application (SIGCONT / NtResumeProcess)
+Resume a previously slept application (SIGCONT / NtResumeProcess) and its OS service units
 .RS
 .TP
 \fIAPP_ID\fR
 Application group ID
 .RE
+.TP
+\fBbroomie sleep restore\-all\fR
+Restore all currently slept applications and persisted OS background service units
 .RE
 .TP
 \fBbroomie triggers\fR
@@ -1730,6 +1733,12 @@ Exclude these package manager IDs (repeatable)
 .TP
 \fB\-\-pin\fR \fIPKG\fR
 Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
+.TP
+\fB\-\-skip\-version\fR \fIPKG@VER\fR
+Skip a specific `package@version` or `manager:package@version` persistently in config
+.TP
+\fB\-\-include\-skipped\fR
+Include previously skipped package versions during this upgrade run
 .TP
 \fB\-\-min\-age\-days\fR \fIN\fR
 Minimum release age in days required before upgrading (supply\-chain cooldown)

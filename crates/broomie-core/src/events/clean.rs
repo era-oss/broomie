@@ -810,6 +810,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::InspectPackageDiskOwnership { .. } => Some("scan.pkg_ownership"),
         CoreCommand::InspectBtrfsCompsize { .. } => Some("scan.btrfs_compsize"),
         CoreCommand::ScanRemoteDiskSsh { .. } => Some("scan.remote_disk_ssh"),
+        CoreCommand::ScanRcloneDisk { .. } => Some("scan.rclone_disk"),
         // Recovery (scans/audits only — exports/imaging/empty-trash are mutations)
         CoreCommand::ScanTrashAndAuditUndo => Some("scan.recovery_trash"),
         CoreCommand::ListSnapshots => Some("scan.recovery_snapshots"),
@@ -831,6 +832,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::ScanOrphanedAppData => Some("scan.orphans"),
         CoreCommand::ScanOutdatedPackages => Some("scan.outdated"),
         CoreCommand::PlanUniversalUpgrade { .. } => Some("scan.upgrade_plan"),
+        CoreCommand::FetchPackageReleaseNotes { .. } => Some("scan.release_notes"),
         CoreCommand::PlanRemoteUpgrade { .. } => Some("scan.remote_upgrade_plan"),
         CoreCommand::ListStartup => Some("scan.startup"),
         CoreCommand::ListBrowserExtensions => Some("scan.browser_extensions"),

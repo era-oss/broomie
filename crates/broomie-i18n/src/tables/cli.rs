@@ -603,6 +603,19 @@ crate::i18n_table! {
     "cli.sleep.col_state" => { en: "STATE", vi: "TRẠNG THÁI" },
     "cli.sleep.col_est_ram" => { en: "EST RAM", vi: "RAM ƯỚC TÍNH" },
     "cli.sleep.col_pids" => { en: "PIDS", vi: "PIDS" },
+    "cli.sleep.restore_all_prompt" => {
+        en: "Restore all slept apps and OS background services?",
+        vi: "Khôi phục tất cả ứng dụng và dịch vụ nền OS đang ngủ?"
+    },
+    "cli.sleep.restore_all_action" => { en: "restore all slept apps", vi: "khôi phục toàn bộ ứng dụng ngủ" },
+    "cli.sleep.restore_all_aborted" => {
+        en: "Restore-all aborted by user.",
+        vi: "Người dùng đã hủy khôi phục tất cả."
+    },
+    "cli.sleep.restore_all_summary" => {
+        en: "App Sleep Restore All: apps={apps} units={units} failures={failures}",
+        vi: "Khôi phục App Sleep: ứng dụng={apps} dịch vụ={units} lỗi={failures}"
+    },
 
     // ── CoW Vault ──
     "cli.vault.cow_reflink" => { en: "[CoW Reflink]", vi: "[Liên kết CoW]" },
@@ -2268,6 +2281,7 @@ crate::i18n_table! {
         vi: "Chờ({age}n/{req}n)"
     },
     "cli.upgrade.dec_filtered" => { en: "Filtered", vi: "Đã lọc" },
+    "cli.upgrade.dec_skipped_version" => { en: "Skipped ({version})", vi: "Đã bỏ qua ({version})" },
     "cli.upgrade.dec_manual" => { en: "ManualOnly", vi: "Chỉ thủ công" },
     "cli.upgrade.plan_header" => {
         en: "Universal Upgrade {mode}: {items} (ready={ready}, pinned={pinned}, cooldown={cooldown}, manual_only={manual})",
@@ -2300,6 +2314,22 @@ crate::i18n_table! {
     "cli.upgrade.pre_snapshot_line" => {
         en: "Pre-upgrade snapshot ({provider}): attempted={attempted}, succeeded={succeeded} — {detail}",
         vi: "Bản chụp trước nâng cấp ({provider}): đã thử={attempted}, thành công={succeeded} — {detail}"
+    },
+    "cli.upgrade.skipped_version_saved" => {
+        en: "Persisted skipped package version: {spec}",
+        vi: "Đã lưu phiên bản gói bị bỏ qua: {spec}"
+    },
+    "cli.upgrade.invalid_skip_spec" => {
+        en: "invalid --skip-version spec '{spec}'; expected <pkg>@<version> or <manager>:<pkg>@<version>",
+        vi: "tham số --skip-version '{spec}' không hợp lệ; cần dạng <pkg>@<version> hoặc <manager>:<pkg>@<version>"
+    },
+    "cli.upgrade.locksmith_line" => {
+        en: "  Locksmith [{manager}:{name}] locked by: {holders}",
+        vi: "  Locksmith [{manager}:{name}] đang bị khóa bởi: {holders}"
+    },
+    "cli.upgrade.release_notes_line" => {
+        en: "  Release notes: {notes}",
+        vi: "  Ghi chú phát hành: {notes}"
     },
     "cli.bundle.drift_err" => {
         en: "machine bundle drift detected: {added} added, {removed} removed, {changed} changed",
@@ -4128,6 +4158,18 @@ crate::i18n_table! {
     "cli.analyze.remote_ssh_header" => {
         en: "Remote SSH Analysis: {uri} (entries: {entries}, total: {total}, apparent: {apparent}, basis: {basis}, {files}, {dirs})",
         vi: "Phân tích SSH từ xa: {uri} (mục: {entries}, tổng: {total}, biểu kiến: {apparent}, cơ sở: {basis}, {files}, {dirs})"
+    },
+    "cli.analyze.rclone_conflict" => {
+        en: "remote rclone: analysis cannot be combined with local snapshot, --packages, --breakdown, or --btrfs-* flags",
+        vi: "phân tích rclone: từ xa không thể dùng chung với snapshot cục bộ, --packages, --breakdown hoặc --btrfs-*"
+    },
+    "cli.analyze.rclone_header" => {
+        en: "Remote rclone Analysis (read-only): {uri} (total: {total}, apparent: {apparent}, basis: {basis}, {files}, {dirs})",
+        vi: "Phân tích rclone từ xa (chỉ đọc): {uri} (tổng: {total}, biểu kiến: {apparent}, cơ sở: {basis}, {files}, {dirs})"
+    },
+    "cli.analyze.rclone_truncated" => {
+        en: "Warning: rclone lsjson output reached the {limit} safety cap and was truncated.",
+        vi: "Cảnh báo: đầu ra rclone lsjson đã chạm ngưỡng an toàn {limit} và bị cắt bớt."
     },
     "cli.analyze.vis_media" => { en: "Media", vi: "Đa phương tiện" },
     "cli.analyze.vis_archive" => { en: "Archive", vi: "Nén" },

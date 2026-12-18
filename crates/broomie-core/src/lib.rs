@@ -288,7 +288,13 @@ pub use secret_redact::{
     copy_redacted_stream,
 };
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
-pub use sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
+pub use sleep_mode::{
+    AppSleepRestoreAllReport, CRITICAL_SERVICE_BLOCKLIST, ServiceSleepRunner, ServiceUnitKind,
+    SystemServiceSleepRunner, extract_raw_unit_name, is_critical_service_unit,
+    list_app_sleep_states, list_app_sleep_units, restore_all_slept_apps,
+    restore_all_slept_apps_with_service_runner, sleep_app, sleep_app_with_service_runner,
+    validate_sleep_service_unit, wake_app, wake_app_with_service_runner,
+};
 pub use slim::{
     CPU_TYPE_ARM, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64,
     CPU_TYPE_X86, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,
@@ -338,6 +344,9 @@ pub use update_sig::{
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,
-    execute_universal_upgrade_plan, execute_universal_upgrade_plan_with_runner,
-    try_create_pre_upgrade_snapshot, try_create_pre_upgrade_snapshot_with_runner,
+    UpgradeLockDiagnostic, close_locking_processes_and_retry_upgrade,
+    execute_universal_upgrade_plan, execute_universal_upgrade_plan_with_locksmith,
+    execute_universal_upgrade_plan_with_runner, extract_locked_candidate_paths,
+    is_upgrade_lock_error, try_create_pre_upgrade_snapshot,
+    try_create_pre_upgrade_snapshot_with_runner,
 };

@@ -7268,3 +7268,62 @@ cli.recover.bscan_redacted	  Remarque : les clés de déchiffrement en RAM ont �
 cli.recover.bscan_imported	Archive .bscan portable vérifiée [BLAKE3 OK] : session={session} | fs={fs} | candidats={count} | analysé={scanned}/{total} | reprise={offset}
 cli.recover.remote_scan_header	Analyse NAS SSH distante [LECTURE SEULE] : uri={uri} | fs={fs} | taille={size} | candidats={count}
 cli.recover.remote_export_done	Extraction locale SSH distante : exportés={ok} ignorés={skip} échecs={fail} octets={bytes} -> {dest}
+gui_m.fleet.containers	Principaux conteneurs
+gui_m.fleet.gpus	GPU
+monitor.spike.title	Relecture des processus sur pic
+monitor.spike.inspect_btn	Pic
+monitor.spike.clear_btn	Effacer
+monitor.spike.jump_forensics	Ouvrir l'analyse causale
+monitor.spike.empty	Aucun processus capturé sur cet échantillon.
+monitor.media.title	Indicateur caméra et micro actifs
+monitor.media.camera_active	Caméra active
+monitor.media.mic_active	Micro actif
+monitor.media.idle	Caméra et micro inactifs
+monitor.mad.badge	Anomalie MAD
+network.group.title	Grouper par
+network.group.app	Application
+network.group.domain	Domaine
+network.group.asn	ASN
+network.group.country	Pays
+network.dns_posture.title	Posture de chiffrement DNS
+network.dns_posture.encrypted	Chiffré (DoH/DoT)
+network.dns_posture.plaintext	Clair UDP:53
+network.dns_posture.stub	Stub local
+network.col_exposure	Exposition
+network.exposure.loopback	Loopback
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	Funnel public
+ecmp.jitter_label	Gigue
+sleep.restore_all_btn	Tout restaurer
+cli.sleep.restore_all_prompt	Restaurer toutes les applications et services système en veille ?
+cli.sleep.restore_all_action	restaurer toutes les apps en veille
+cli.sleep.restore_all_aborted	Restauration globale annulée par l'utilisateur.
+cli.sleep.restore_all_summary	Restauration App Sleep : apps={apps} unités={units} échecs={failures}
+cli.analyze.rclone_conflict	L'analyse rclone: distante ne peut pas être combinée avec les instantanés locaux, --packages, --breakdown ou --btrfs-*
+cli.analyze.rclone_header	Analyse rclone distante (lecture seule) : {uri} (total : {total}, apparent : {apparent}, base : {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	Avertissement : la sortie rclone lsjson a atteint la limite de sécurité {limit} et a été tronquée.
+cli.upgrade.dec_skipped_version	Ignorée ({version})
+cli.upgrade.skipped_version_saved	Version de paquet ignorée enregistrée : {spec}
+cli.upgrade.invalid_skip_spec	Spécification --skip-version '{spec}' invalide ; attendu <pkg>@<version> ou <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] verrouillé par : {holders}
+cli.upgrade.release_notes_line	  Notes de version : {notes}
+space_lens.query_placeholder	Filtre direct : age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	{files} fichiers correspondants ({bytes})
+media_dupes.badge_sharpest	La plus nette
+media_dupes.badge_blurry	Floue
+media_dupes.badge_overexposed	Surexposée
+media_dupes.badge_underexposed	Sous-exposée
+gui.apps.skip_this_version	Ignorer cette version
+gui.apps.skipped_version_badge	{version} ignorée
+gui.apps.skipped_version_status	{manager}:{name}@{version} ignorée
+gui.apps.release_notes_btn	Notes de version
+gui.apps.release_notes_loading	Chargement des notes de version...
+gui.apps.release_notes_empty	Aucune note de version disponible.
+gui.disk.quick_look_readonly	Aperçu sans écriture
+gui.disk.rclone_placeholder	rclone:remote/prefix (lecture seule)
+gui.disk.rclone_scan_btn	Analyser distant
+gui.disk.rclone_scanning	Calcul de taille des objets distants via {target}...
+gui.disk.rclone_scan_ready	Arborescence distante en lecture seule prête : {target}
+gui.disk.rclone_title	Dimensionnement distant (rclone)
+gui.disk.rclone_readonly_badge	Distant lecture seule (rclone)

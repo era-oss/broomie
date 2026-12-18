@@ -1,4 +1,4 @@
-# Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành (`v1.6.1`)
+# Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành (`v2.0.0`)
 
 Broomie kiểm chứng ngân sách hiệu năng bằng trình chạy benchmark xác định `--release --offline --locked`, đồng thời xác thực hành vi đa nền tảng thông qua các bài kiểm thử phân tích định dạng thuần Rust chạy trực tiếp trên mọi hệ điều hành và ma trận CI bản địa 3 hệ điều hành trên GitHub Actions.
 

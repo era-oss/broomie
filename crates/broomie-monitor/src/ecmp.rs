@@ -148,8 +148,58 @@ pub struct EcmpHopSummary {
     pub avg_rtt_ms: Option<f64>,
     /// Maximum observed RTT in milliseconds across responding flows.
     pub max_rtt_ms: Option<f64>,
+    /// Mean absolute successive RTT jitter in milliseconds across responding flows.
+    #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    /// Ordered per-flow RTT sample values in milliseconds for sparkline rendering.
+    #[serde(default)]
+    pub rtt_samples_ms: Vec<f64>,
     /// Number of flow probes at this hop that timed out (`*`).
     pub lost_flows: usize,
+}
+
+/// Computes mean absolute successive difference (RFC 3550-style inter-sample jitter) in ms.
+#[must_use]
+pub fn compute_rtt_jitter_ms(samples: &[f64]) -> Option<f64> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let mut sum_diff = 0.0f64;
+    let mut pairs = 0usize;
+    for w in samples.windows(2) {
+        if w[0].is_finite() && w[1].is_finite() {
+            sum_diff += (w[1] - w[0]).abs();
+            pairs += 1;
+        }
+    }
+    (pairs > 0).then_some(sum_diff / pairs as f64)
+}
+
+/// Renders a compact Unicode block sparkline (`▁▂▃▄▅▆▇█`) from per-hop RTT samples.
+#[must_use]
+pub fn render_rtt_sparkline_ascii(samples: &[f64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let finite: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    if finite.is_empty() {
+        return String::new();
+    }
+    let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    let mut out = String::with_capacity(finite.len() * 3);
+    for v in finite {
+        let idx = if span <= 1e-9 {
+            3usize
+        } else {
+            (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
+        };
+        out.push(BARS[idx]);
+    }
+    out
 }
 
 /// Reconstructed hop sequence for a single flow.
@@ -636,6 +686,8 @@ pub fn aggregate_ecmp_report(
             (Some(min), Some(avg), Some(max))
         };
 
+        let jitter_ms = compute_rtt_jitter_ms(&rtts);
+
         hops.push(EcmpHopSummary {
             hop_ttl: *hop_ttl,
             responders,
@@ -645,6 +697,8 @@ pub fn aggregate_ecmp_report(
             min_rtt_ms,
             avg_rtt_ms,
             max_rtt_ms,
+            jitter_ms,
+            rtt_samples_ms: rtts,
             lost_flows,
         });
     }

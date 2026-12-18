@@ -7,12 +7,13 @@ use broomie_core::analyzer::{
     DiskColorMode, DiskPathDelta, DiskSizeBasis, DiskSnapshotDiff, DiskTreeNode,
     DiskTreeScanExtras, DuplicateReport, ExtensionBreakdownEntry, FileAgeBucket,
     FileVisualCategory, FlatFileEntry, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry,
-    LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind, MimeHistogramEntry,
-    PackageOwnershipReport, RemoteSshScanReport, RemoteSshTarget, SmartSelectStrategy,
-    VolumeSpaceBreakdown, ZeroLossDedupeReport, build_age_matrix_and_mime_histogram,
-    build_flat_file_index, classify_file_age_bucket, classify_file_visual_category,
-    compute_group_media_diff_badges, format_btrfs_binary_bytes, import_ncdu_binary,
-    import_ncdu_json, probe_btrfs_qgroups, select_media_similars,
+    LargeOldFilter, MAX_RCLONE_STDOUT_BYTES, MediaDuplicateReport, MediaItem, MediaKind,
+    MimeHistogramEntry, PackageOwnershipReport, RcloneScanReport, RcloneTarget,
+    RemoteSshScanReport, RemoteSshTarget, SmartSelectStrategy, VolumeSpaceBreakdown,
+    ZeroLossDedupeReport, build_age_matrix_and_mime_histogram, build_flat_file_index,
+    classify_file_age_bucket, classify_file_visual_category, compute_group_media_diff_badges,
+    format_btrfs_binary_bytes, import_ncdu_binary, import_ncdu_json, probe_btrfs_qgroups,
+    select_media_similars,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
@@ -98,6 +99,24 @@ pub struct AnalyzeOutput {
     pub btrfs_compsize: Option<BtrfsCompsizeReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub btrfs_qgroups: Vec<BtrfsQgroupEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RcloneAnalyzeOutput {
+    #[serde(flatten)]
+    pub report: RcloneScanReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_by: Option<DiskColorMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colored_entries: Vec<ColoredDiskEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flat_files: Vec<FlatFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionBreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub age_matrix: Vec<AgeMatrixCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_histogram: Vec<MimeHistogramEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +225,12 @@ fn extract_ssh_target_uri(path: &Option<PathBuf>) -> Option<&str> {
         .filter(|s| s.starts_with("ssh://"))
 }
 
+fn extract_rclone_target_uri(path: &Option<PathBuf>) -> Option<&str> {
+    path.as_ref()
+        .and_then(|p| p.to_str())
+        .filter(|s| s.starts_with("rclone:"))
+}
+
 pub async fn run_analyze_detached(
     args: AnalyzeArgs,
     json: bool,
@@ -239,6 +264,14 @@ pub async fn run_analyze_detached(
         let target = RemoteSshTarget::parse(target_uri).into_diagnostic()?;
         let label = format!("analyze ssh://{}", target.ssh_destination());
         let cmd = CoreCommand::ScanRemoteDiskSsh {
+            target_uri: target_uri.to_string(),
+        };
+        return submit_detached_job(standalone, label, cmd, json, out).await;
+    }
+    if let Some(target_uri) = extract_rclone_target_uri(&args.path) {
+        let target = RcloneTarget::parse(target_uri).into_diagnostic()?;
+        let label = format!("analyze {}", target.rclone_spec());
+        let cmd = CoreCommand::ScanRcloneDisk {
             target_uri: target_uri.to_string(),
         };
         return submit_detached_job(standalone, label, cmd, json, out).await;
@@ -322,6 +355,50 @@ pub async fn run_analyze(
             return write_json(out, &ssh_output);
         }
         return write_remote_ssh_human(out, &ssh_output, args.top, basis);
+    }
+
+    if let Some(target_uri) = extract_rclone_target_uri(&args.path).map(ToString::to_string) {
+        if snapshot_mode_count > 0 || args.breakdown || args.btrfs_compsize || args.btrfs_qgroups {
+            return Err(CliExitError::usage(
+                "invalid_analyze_flags",
+                cli_tr("cli.analyze.rclone_conflict"),
+            )
+            .into());
+        }
+        let _validated = RcloneTarget::parse(&target_uri).into_diagnostic()?;
+        let events = run_command(backend, CoreCommand::ScanRcloneDisk { target_uri }).await?;
+        let report = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RcloneDiskScanReady(r) => Some(*r),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "RcloneDiskScanReady")],
+                    )
+                )
+            })?;
+        let basis: DiskSizeBasis = args.basis.into();
+        let view_flags = TreeViewFlags::from(&args);
+        let views =
+            compute_tree_analysis_views(&report.tree, Some(&report.extras), view_flags, basis);
+        let rclone_output = RcloneAnalyzeOutput {
+            report,
+            color_by: views.color_by,
+            colored_entries: views.colored_entries,
+            flat_files: views.flat_files,
+            extensions: views.extensions,
+            age_matrix: views.age_matrix,
+            mime_histogram: views.mime_histogram,
+        };
+        if json {
+            return write_json(out, &rclone_output);
+        }
+        return write_rclone_human(out, &rclone_output, args.top, basis);
     }
 
     if args.packages {
@@ -990,6 +1067,73 @@ fn write_remote_ssh_human(
         )
     )
     .into_diagnostic()?;
+
+    write_top_entries_section(
+        out,
+        &report.tree,
+        top,
+        basis,
+        output.color_by,
+        &output.colored_entries,
+    )?;
+    write_tree_views_sections(
+        out,
+        basis_label,
+        &output.flat_files,
+        &output.extensions,
+        &output.age_matrix,
+        &output.mime_histogram,
+    )
+}
+
+fn write_rclone_human(
+    out: &mut dyn Write,
+    output: &RcloneAnalyzeOutput,
+    top: usize,
+    basis: DiskSizeBasis,
+) -> miette::Result<()> {
+    let report = &output.report;
+    let basis_label = cli_tr(match basis {
+        DiskSizeBasis::Allocated => "cli.analyze.basis_allocated",
+        DiskSizeBasis::Apparent => "cli.analyze.basis_apparent",
+    });
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.file_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.file_count))],
+    );
+    let dirs_str = cli_tr_plural_fmt(
+        "cli.unit.dirs",
+        usize::try_from(report.dir_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.dir_count))],
+    );
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.rclone_header",
+            &[
+                ("uri", &report.target_uri),
+                ("total", &format_bytes(report.tree.size_bytes)),
+                ("apparent", &format_bytes(report.tree.apparent_bytes)),
+                ("basis", basis_label),
+                ("files", &files_str),
+                ("dirs", &dirs_str),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    if report.truncated {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.rclone_truncated",
+                &[("limit", &format_bytes(MAX_RCLONE_STDOUT_BYTES as u64))],
+            )
+        )
+        .into_diagnostic()?;
+    }
 
     write_top_entries_section(
         out,

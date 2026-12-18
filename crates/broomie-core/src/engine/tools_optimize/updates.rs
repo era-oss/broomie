@@ -252,14 +252,108 @@ impl RealCoreBackend {
         }
         let storage = self.storage_arc();
         let cancel_bg = cancel.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let mut result = tokio::task::spawn_blocking(move || {
             execute_universal_upgrade_plan(&plan, dry_run, storage.as_deref(), &cancel_bg)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("apply universal upgrade join error: {e}")))?;
+
+        if !dry_run && result.failed > 0 {
+            let mut lock_paths = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut failed_names = Vec::new();
+            for outcome in &result.outcomes {
+                if !outcome.succeeded
+                    && outcome.skipped_reason.is_none()
+                    && crate::upgrade::is_upgrade_lock_error(&outcome.output_snippet)
+                {
+                    failed_names.push((outcome.manager.clone(), outcome.name.clone()));
+                    for p in crate::upgrade::extract_locked_candidate_paths(
+                        &outcome.manager,
+                        &outcome.name,
+                        &outcome.output_snippet,
+                    ) {
+                        if seen.insert(p.clone()) {
+                            lock_paths.push(p);
+                        }
+                    }
+                }
+            }
+            if !lock_paths.is_empty() {
+                let helper_opt_in = self.read_config().helper_opt_in_enabled;
+                if let Ok(report) = crate::engine::v13::inspect_locks_merged(
+                    lock_paths.clone(),
+                    self.inspector.clone(),
+                    helper_opt_in,
+                    self.read_only,
+                )
+                .await
+                {
+                    for (mgr, pkg) in failed_names {
+                        result
+                            .lock_diagnostics
+                            .push(crate::upgrade::UpgradeLockDiagnostic {
+                                manager: mgr,
+                                name: pkg,
+                                target_paths: lock_paths.clone(),
+                                lock_report: report.clone(),
+                            });
+                    }
+                    if !report.holders.is_empty() {
+                        Self::emit(
+                            &events,
+                            CoreEvent::FileLocksDetectedForFailure {
+                                failed_operation: "universal_upgrade".to_string(),
+                                target_paths: lock_paths,
+                                lock_report: Box::new(report),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
         Self::emit(
             &events,
             CoreEvent::UniversalUpgradeApplied(Box::new(result)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(in crate::engine) async fn cmd_fetch_package_release_notes(
+        &self,
+        manager: String,
+        name: String,
+        url: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let url_bg = url.clone();
+        let cancel_bg = cancel.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            crate::update::fetch_public_release_notes_text(&url_bg, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("fetch release notes join error: {e}")))?;
+
+        let (notes, error) = match fetched {
+            Ok(n) => (n, None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        Self::emit(
+            &events,
+            CoreEvent::PackageReleaseNotesReady {
+                manager,
+                name,
+                url,
+                notes,
+                error,
+            },
         )
         .await;
         Ok(())
@@ -276,6 +370,8 @@ pub(crate) fn merge_upgrade_policy(
         pre_upgrade_snapshot: cfg.pre_upgrade_snapshot,
         included_managers: Vec::new(),
         excluded_managers: Vec::new(),
+        skipped_versions: cfg.skipped_package_versions.clone(),
+        include_skipped: false,
     };
     let Some(ov) = override_policy else {
         return base;
@@ -295,6 +391,10 @@ pub(crate) fn merge_upgrade_policy(
     base.pre_upgrade_snapshot = base.pre_upgrade_snapshot || ov.pre_upgrade_snapshot;
     base.included_managers = ov.included_managers;
     base.excluded_managers = ov.excluded_managers;
+    for (k, v) in ov.skipped_versions {
+        base.skipped_versions.insert(k, v);
+    }
+    base.include_skipped = base.include_skipped || ov.include_skipped;
     base
 }
 

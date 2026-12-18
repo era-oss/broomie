@@ -37,3 +37,7 @@ Mosquitto = "Mosquitto"
 rto = "rto"
 RTO = "RTO"
 conectix = "conectix"
+
+[default.extend-identifiers]
+key_datas = "key_datas"
+settingss = "settingss"

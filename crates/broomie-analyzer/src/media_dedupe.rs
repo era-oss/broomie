@@ -118,6 +118,8 @@ pub enum MediaDiffBadge {
     EarlierExif { label: String },
     /// Higher audio bitrate (`"Higher Bitrate"`).
     HigherBitrate { label: String, delta_kbps: u32 },
+    /// Sharpest frame in an EXIF burst or duplicate cluster (`"Sharpest"`).
+    SharpestFrame { label: String, sharpness_score: u64 },
 }
 
 impl MediaDiffBadge {
@@ -129,7 +131,8 @@ impl MediaDiffBadge {
             | Self::RawOrLossless { label }
             | Self::LargerFile { label, .. }
             | Self::EarlierExif { label }
-            | Self::HigherBitrate { label, .. } => label,
+            | Self::HigherBitrate { label, .. }
+            | Self::SharpestFrame { label, .. } => label,
         }
     }
 }

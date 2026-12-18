@@ -4035,3 +4035,84 @@ fn compact_path_display_handles_multibyte_utf8_at_byte_8_without_panicking() {
         );
     }
 }
+
+#[test]
+fn safety_guard_hard_blocks_messenger_databases_keys_cookies_and_local_storage() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let blocked_paths = [
+        home.join(".local/share/TelegramDesktop/tdata/key_datas"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/sneaky.db"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.sqlite3"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.db-wal"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.db-shm"),
+        home.join(".config/Slack/Cookies"),
+        home.join(".config/Slack/Local Storage/leveldb/000003.log"),
+        home.join(".config/discord/Local Storage/leveldb/000005.ldb"),
+        home.join("Library/Messages/chat.db"),
+        home.join("Documents/WeChat Files/wxid_1/Msg/MSG0.db"),
+    ];
+    for p in &blocked_paths {
+        assert!(
+            guard.is_protected_path(p),
+            "SafetyGuard must hard-block messenger artifact {}",
+            p.display()
+        );
+    }
+
+    let items: Vec<CleanItem> = blocked_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, b"secret-db").expect("write");
+            CleanItem {
+                id: format!("test:msg:{i}"),
+                cleaner_id: "system.messenger_cache".to_string(),
+                label: "Forbidden Messenger Artifact".to_string(),
+                path: p.clone(),
+                allowed_root: p.parent().map(Path::to_path_buf),
+                size_bytes: 9,
+                file_count: 1,
+                category: CleanerCategory::App,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            }
+        })
+        .collect();
+
+    for item in &items {
+        let res = guard.execute_clean(
+            std::slice::from_ref(item),
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(res, Err(BroomieError::SafetyViolation(_))),
+            "expected SafetyViolation for blocked item {}: {res:?}",
+            item.path.display()
+        );
+    }
+    for p in &blocked_paths {
+        assert!(
+            p.exists(),
+            "protected file must remain on disk: {}",
+            p.display()
+        );
+    }
+}

@@ -1,4 +1,4 @@
-# Mô hình An toàn Broomie (`v1.6.1`)
+# Mô hình An toàn Broomie (`v2.0.0`)
 
 Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**) trước mọi thao tác xóa tệp, sửa đổi SQLite, ngắt tiến trình, giải mã ổ đĩa hay thao tác từ xa.
 

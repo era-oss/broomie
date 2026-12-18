@@ -4251,6 +4251,8 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 min_rtt_ms: Some(1.2),
                 avg_rtt_ms: Some(1.4),
                 max_rtt_ms: Some(1.8),
+                jitter_ms: Some(0.25),
+                rtt_samples_ms: vec![1.2, 1.4, 1.8, 1.3],
                 lost_flows: 0,
             },
             EcmpHopSummary {
@@ -4262,6 +4264,8 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 min_rtt_ms: Some(7.8),
                 avg_rtt_ms: Some(9.2),
                 max_rtt_ms: Some(11.4),
+                jitter_ms: Some(1.6),
+                rtt_samples_ms: vec![7.8, 9.2, 11.4, 8.9],
                 lost_flows: 1,
             },
         ],
@@ -4307,6 +4311,7 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             process_name: "cargo-rustc-very-long-compiler-invocation".to_string(),
             applied: false,
             applied_nice: Some(10),
+            soft_ecore_hint: true,
             dry_run: true,
             note: "Dry-run preview: would renice sustained background build worker cleanly without affecting foreground audio or UI compositor responsiveness.".to_string(),
         }],
@@ -4479,8 +4484,36 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 is_wifi: false,
             },
         ],
+        dns_posture: Some(broomie_core::monitor::audit_dns_posture_from_config(
+            Some("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"),
+            Some(
+                "Global\n  Protocols: +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        )),
+        tailscale_exposures: vec![broomie_core::monitor::TailscaleServeExposure {
+            local_port: 3000,
+            exposure: broomie_core::monitor::ListeningPortExposure::PublicFunnel,
+            public_url: Some("https://studio.tail.ts.net/".to_string()),
+        }],
         sampled_at: now,
     }));
+    base.camera_mic = Some(broomie_core::monitor::CameraMicSnapshot {
+        active_accesses: vec![broomie_core::monitor::MediaDeviceAccess {
+            kind: broomie_core::monitor::MediaDeviceKind::Microphone,
+            pid: Some(4201),
+            process_name: "zoom".to_string(),
+            binary_path: None,
+            device_label: "USB Studio Mic".to_string(),
+            backend: "pipewire".to_string(),
+        }],
+        camera_active: false,
+        mic_active: true,
+        probe_backend: "pipewire".to_string(),
+        notes: Vec::new(),
+    });
     base.sleep_blockers = vec![SleepBlockerEntry {
         pid: Some(4201),
         process_name: "vite-dev-server-long-child-worker".to_string(),
@@ -5848,6 +5881,204 @@ fn font_scale_115_narrow_recovery_triage_hex_heatmap_unlock_en_vi() {
             assert_font_scale_115_narrow_clean(
                 &format!("115x-recovery-m4-imaging-hex-heatmap-{lang:?}"),
                 img,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_wave4b_space_query_quick_look_media_and_updater_en_vi() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::analyzer::{
+            DiskTreeNode, DiskTreeScanExtras, MediaDuplicateGroup, MediaDuplicateReport, MediaItem,
+            MediaKind, MediaQualityMetrics, RcloneScanReport, UniversalUpgradeCandidate,
+            UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{AppsSubView, DiskSubView, DupesMode, QuickLookState};
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+        let now = Utc::now();
+
+        for lang in [Language::En, Language::Vi] {
+            // 1. Space Lens with Live Query Bar + Quick Look Drawer + Read-Only Remote (rclone) badge
+            let mut sl = base.clone();
+            apply_scene_preset(&mut sl, "disk-treemap");
+            sl.ui_mode = GuiUiMode::Power;
+            sl.disk_subview = DiskSubView::SpaceLens;
+            sl.space_lens_query = "ext:zst size>1mb".to_string();
+            sl.space_lens_query_matches = Some((3, 512 * 1024 * 1024));
+            sl.rclone_target_input = "rclone:s3prod/backups".to_string();
+            sl.disk_is_remote_readonly = true;
+            sl.disk_rclone_report = Some(Box::new(RcloneScanReport {
+                remote_spec: "s3prod:backups".to_string(),
+                target_uri: "rclone:s3prod/backups".to_string(),
+                tree: DiskTreeNode {
+                    name: "backups".to_string(),
+                    path: PathBuf::from("rclone:s3prod/backups"),
+                    size_bytes: 512 * 1024 * 1024,
+                    apparent_bytes: 512 * 1024 * 1024,
+                    file_count: 3,
+                    dir_count: 1,
+                    is_dir: true,
+                    modified_at: Some(now),
+                    children: Vec::new(),
+                },
+                extras: DiskTreeScanExtras::default(),
+                total_bytes: 512 * 1024 * 1024,
+                file_count: 3,
+                dir_count: 1,
+                truncated: false,
+                read_only: true,
+            }));
+            sl.quick_look = Some(QuickLookState {
+                path: PathBuf::from("/var/log/very/long/archive/system-diagnostics-2026.log"),
+                name: "system-diagnostics-2026.log".to_string(),
+                is_dir: false,
+                is_cloud_placeholder: false,
+                is_remote_readonly: true,
+                size_bytes: 4_194_304,
+                apparent_bytes: 4_194_304,
+                modified_at: Some(now),
+                dimensions: Some((1920, 1080)),
+                exif_summary: Some("EXIF: 2026-12-18 06:00:00 UTC · Sharpness: 184.2".to_string()),
+                text_excerpt: Some("INFO startup ok\nWARN cache compacted".to_string()),
+                has_image_preview: false,
+            });
+            sl.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-space-query-quicklook-{lang:?}"),
+                sl,
+                lang,
+            );
+
+            // 2. Media Dupes with Sharpest / Blurry / Overexposed badges (zero auto-select)
+            let mut md = base.clone();
+            apply_scene_preset(&mut md, "disk-dupes");
+            md.disk_subview = DiskSubView::Duplicates;
+            md.dupes_mode = DupesMode::Media;
+            let p1 = PathBuf::from("/Users/alice/Photos/IMG_1001.jpg");
+            let p2 = PathBuf::from("/Users/alice/Photos/IMG_1002_blur.jpg");
+            md.media_duplicates = Some(MediaDuplicateReport {
+                scanned_images: 2,
+                scanned_audio: 0,
+                scanned_video: 0,
+                cache_hits: 0,
+                video_skipped_no_ffmpeg: false,
+                groups: vec![MediaDuplicateGroup {
+                    group_key: "burst-1".to_string(),
+                    kind: MediaKind::Image,
+                    max_hamming_distance: 2,
+                    wasted_bytes: 2_500_000,
+                    items: vec![
+                        MediaItem {
+                            path: p1.clone(),
+                            kind: MediaKind::Image,
+                            size_bytes: 2_500_000,
+                            width: Some(4032),
+                            height: Some(3024),
+                            bitrate: None,
+                            duration_ms: None,
+                            is_lossless: false,
+                            dhash: Some(1),
+                            audio_key: None,
+                            exif_taken_at: Some(now),
+                            acoustic_fp: None,
+                            is_recommended_keep: true,
+                        },
+                        MediaItem {
+                            path: p2.clone(),
+                            kind: MediaKind::Image,
+                            size_bytes: 2_400_000,
+                            width: Some(4032),
+                            height: Some(3024),
+                            bitrate: None,
+                            duration_ms: None,
+                            is_lossless: false,
+                            dhash: Some(2),
+                            audio_key: None,
+                            exif_taken_at: Some(now),
+                            acoustic_fp: None,
+                            is_recommended_keep: false,
+                        },
+                    ],
+                }],
+                total_wasted_bytes: 2_400_000,
+            });
+            md.selected_media_paths.clear();
+            md.media_quality_by_path.insert(
+                p1,
+                MediaQualityMetrics {
+                    sharpness_variance: 240.0,
+                    is_blurry: false,
+                    mean_luminance: 128.0,
+                    overexposed_ratio: 0.01,
+                    underexposed_ratio: 0.01,
+                    is_overexposed: false,
+                    is_underexposed: false,
+                },
+            );
+            md.media_quality_by_path.insert(
+                p2,
+                MediaQualityMetrics {
+                    sharpness_variance: 15.0,
+                    is_blurry: true,
+                    mean_luminance: 230.0,
+                    overexposed_ratio: 0.42,
+                    underexposed_ratio: 0.01,
+                    is_overexposed: true,
+                    is_underexposed: false,
+                },
+            );
+            md.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-media-blur-burst-{lang:?}"),
+                md,
+                lang,
+            );
+
+            // 3. Apps Outdated with Skip this version + expanded inline Release Notes
+            let mut up = base.clone();
+            apply_scene_preset(&mut up, "apps-outdated");
+            up.apps_subview = AppsSubView::Outdated;
+            up.universal_upgrade_plan = Some(UpgradePlan {
+                generated_at: now,
+                policy: UpgradePolicy::default(),
+                checked_managers: vec!["brew".into()],
+                items: vec![UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "brew".into(),
+                        name: "ripgrep".into(),
+                        current_version: "14.1.0".into(),
+                        latest_version: "14.1.1".into(),
+                        update_command: "brew upgrade ripgrep".into(),
+                        argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                        released_at: Some(now),
+                        release_notes_url: Some("https://example.com/notes".into()),
+                        release_notes: Some(
+                            "Security & performance release with improved PCRE2 JIT".into(),
+                        ),
+                        requires_elevation: false,
+                        semver_bucket: Default::default(),
+                    },
+                    decision: UpgradeDecision::Ready,
+                }],
+                ready_count: 1,
+                skipped_pinned_count: 0,
+                skipped_cooldown_count: 0,
+                skipped_version_count: 0,
+                manual_only_count: 0,
+            });
+            up.expanded_release_notes
+                .insert(("brew".into(), "ripgrep".into()));
+            up.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-apps-updater-notes-{lang:?}"),
+                up,
                 lang,
             );
         }

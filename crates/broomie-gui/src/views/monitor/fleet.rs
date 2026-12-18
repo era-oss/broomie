@@ -430,12 +430,84 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
                 .filter_map(|e| e.days_remaining.map(|d| (e.mount_point.as_str(), d)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
             {
-                node_col = node_col.child(kv_row(
-                    theme,
-                    tr(lang, "gui_m.fleet.disk_eta"),
-                    format!("{} · ~{:.1}d", eta.0, eta.1),
-                    true,
-                ));
+                let eta_tone = if eta.1 <= 7.0 {
+                    k.c.danger
+                } else if eta.1 <= 30.0 {
+                    k.c.warning
+                } else {
+                    k.c.info
+                };
+                node_col = node_col.child(
+                    row()
+                        .key(format!("fleet-node-disk-eta-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text(tr(lang, "gui_m.fleet.disk_eta"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(status_pill(
+                            theme,
+                            format!("{} · ~{:.1}d", eta.0, eta.1),
+                            eta_tone.fg,
+                            eta_tone.bg,
+                            eta_tone.border,
+                        )),
+                );
+            }
+            if !node.top_containers.is_empty() {
+                let summary = node
+                    .top_containers
+                    .iter()
+                    .take(3)
+                    .map(|c| {
+                        format!(
+                            "{} ({:.1}% · {})",
+                            c.name,
+                            c.cpu_percent,
+                            format_bytes_localized(lang, c.mem_bytes)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                node_col = node_col.child(
+                    kv_row(theme, tr(lang, "gui_m.fleet.containers"), summary, true)
+                        .key(format!("fleet-node-containers-{idx}")),
+                );
+            }
+            if !node.gpus.is_empty() {
+                let gpu_summary = node
+                    .gpus
+                    .iter()
+                    .take(2)
+                    .map(|g| {
+                        let mut parts = vec![g.name.clone()];
+                        if let Some(u) = g.utilization_percent {
+                            parts.push(format!("{u:.0}%"));
+                        }
+                        if let (Some(used), Some(total)) = (g.vram_used_bytes, g.vram_total_bytes) {
+                            parts.push(format!(
+                                "{}/{}",
+                                format_bytes_localized(lang, used),
+                                format_bytes_localized(lang, total)
+                            ));
+                        }
+                        if let Some(t) = g.temp_celsius {
+                            parts.push(format!("{t:.0}°C"));
+                        }
+                        parts.join(" ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                node_col = node_col.child(
+                    kv_row(theme, tr(lang, "gui_m.fleet.gpus"), gpu_summary, true)
+                        .key(format!("fleet-node-gpus-{idx}")),
+                );
             }
             if let Some(sz) = &node.smart_zfs {
                 node_col = node_col.child(kv_row(

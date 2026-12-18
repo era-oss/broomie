@@ -430,6 +430,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     res: &ResourceSnapshot,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let step_ms = state.monitor_cadence.millis();
@@ -442,6 +443,47 @@ pub(super) fn render_charts_row<S: GuiHost>(
     let gpu_series = windowed_monitor_series(&state.gpu_history, state.monitor_window);
     let cpu_temp_series = windowed_monitor_series(&state.cpu_temp_history, state.monitor_window);
     let gpu_temp_series = windowed_monitor_series(&state.gpu_temp_history, state.monitor_window);
+
+    let peak_idx = |series: &std::collections::VecDeque<f32>| -> Option<usize> {
+        series
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(idx, _)| idx)
+    };
+    let cpu_click_idx = state
+        .monitor_cpu_chart_hover
+        .filter(|&i| i < cpu_series.len())
+        .or_else(|| peak_idx(&cpu_series));
+    let mem_click_idx = state
+        .monitor_mem_chart_hover
+        .filter(|&i| i < mem_series.len())
+        .or_else(|| peak_idx(&mem_series));
+    let disk_click_idx = state
+        .monitor_disk_chart_hover
+        .filter(|&i| i < disk_r_series.len().max(disk_w_series.len()))
+        .or_else(|| {
+            (0..disk_r_series.len().max(disk_w_series.len())).max_by(|&a, &b| {
+                let va = disk_r_series.get(a).copied().unwrap_or(0.0)
+                    + disk_w_series.get(a).copied().unwrap_or(0.0);
+                let vb = disk_r_series.get(b).copied().unwrap_or(0.0)
+                    + disk_w_series.get(b).copied().unwrap_or(0.0);
+                va.total_cmp(&vb)
+            })
+        });
+    let net_click_idx = state
+        .monitor_net_chart_hover
+        .filter(|&i| i < net_rx_series.len().max(net_tx_series.len()))
+        .or_else(|| {
+            (0..net_rx_series.len().max(net_tx_series.len())).max_by(|&a, &b| {
+                let va = net_rx_series.get(a).copied().unwrap_or(0.0)
+                    + net_tx_series.get(a).copied().unwrap_or(0.0);
+                let vb = net_rx_series.get(b).copied().unwrap_or(0.0)
+                    + net_tx_series.get(b).copied().unwrap_or(0.0);
+                va.total_cmp(&vb)
+            })
+        });
+    let has_replay = !state.process_replay_ring.is_empty();
 
     let cpu_len = cpu_series.len();
     let cpu_readout = if let Some(idx) = state.monitor_cpu_chart_hover.filter(|&i| i < cpu_len) {
@@ -553,6 +595,59 @@ pub(super) fn render_charts_row<S: GuiHost>(
         )
     };
 
+    let make_clickable_chart =
+        |chart_el: El, chart_kind: &'static str, fallback_idx: Option<usize>| -> El {
+            if has_replay && let Some(idx) = fallback_idx {
+                el().w_full()
+                    .min_w(0.0)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let hovered = match chart_kind {
+                            "CPU" => s.gui().monitor_cpu_chart_hover,
+                            "RAM" => s.gui().monitor_mem_chart_hover,
+                            "Disk" => s.gui().monitor_disk_chart_hover,
+                            "Net" => s.gui().monitor_net_chart_hover,
+                            _ => None,
+                        };
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SelectTelemetrySpike {
+                                chart: chart_kind,
+                                window_idx: hovered.unwrap_or(idx),
+                            },
+                        );
+                    })
+                    .child(chart_el)
+            } else {
+                chart_el
+            }
+        };
+
+    let make_spike_btn =
+        |key: &str, chart_kind: &'static str, fallback_idx: Option<usize>| -> Option<El> {
+            if !(has_replay && fallback_idx.is_some()) {
+                return None;
+            }
+            let idx = fallback_idx?;
+            Some(
+                Button::new(tr(lang, "monitor.spike.inspect_btn"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SelectTelemetrySpike {
+                                chart: chart_kind,
+                                window_idx: idx,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(key.to_string()),
+            )
+        };
+
     col()
         .w_full()
         .min_w(0.0)
@@ -570,19 +665,24 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     cpu_readout,
                     state.monitor_cpu_chart_hover.is_some(),
                     theme.chart_palette[0],
-                    interactive_sparkline_chart(
-                        theme,
-                        "cpu-spark",
-                        tr(lang, "gui.monitor.cpu_chart"),
-                        &[("CPU", &cpu_series, theme.chart_palette[0])],
-                        130.0,
-                        Some((0.0, 100.0)),
-                        None,
-                        "%",
-                        state.monitor_cpu_chart_hover,
-                        |s: &mut S, idx| {
-                            s.gui_mut().monitor_cpu_chart_hover = idx;
-                        },
+                    make_spike_btn("monitor-cpu-spike-btn", "CPU", cpu_click_idx),
+                    make_clickable_chart(
+                        interactive_sparkline_chart(
+                            theme,
+                            "cpu-spark",
+                            tr(lang, "gui.monitor.cpu_chart"),
+                            &[("CPU", &cpu_series, theme.chart_palette[0])],
+                            130.0,
+                            Some((0.0, 100.0)),
+                            None,
+                            "%",
+                            state.monitor_cpu_chart_hover,
+                            |s: &mut S, idx| {
+                                s.gui_mut().monitor_cpu_chart_hover = idx;
+                            },
+                        ),
+                        "CPU",
+                        cpu_click_idx,
                     ),
                 ))
                 .child(chart_card(
@@ -592,19 +692,24 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     mem_readout,
                     state.monitor_mem_chart_hover.is_some(),
                     theme.chart_palette[3],
-                    interactive_sparkline_chart(
-                        theme,
-                        "mem-spark",
-                        mem_chart_title,
-                        &[("RAM", &mem_series, theme.chart_palette[3])],
-                        130.0,
-                        Some((0.0, 100.0)),
-                        None,
-                        "%",
-                        state.monitor_mem_chart_hover,
-                        |s: &mut S, idx| {
-                            s.gui_mut().monitor_mem_chart_hover = idx;
-                        },
+                    make_spike_btn("monitor-mem-spike-btn", "RAM", mem_click_idx),
+                    make_clickable_chart(
+                        interactive_sparkline_chart(
+                            theme,
+                            "mem-spark",
+                            mem_chart_title,
+                            &[("RAM", &mem_series, theme.chart_palette[3])],
+                            130.0,
+                            Some((0.0, 100.0)),
+                            None,
+                            "%",
+                            state.monitor_mem_chart_hover,
+                            |s: &mut S, idx| {
+                                s.gui_mut().monitor_mem_chart_hover = idx;
+                            },
+                        ),
+                        "RAM",
+                        mem_click_idx,
                     ),
                 ))
                 .child(chart_card(
@@ -614,22 +719,27 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     disk_readout,
                     state.monitor_disk_chart_hover.is_some(),
                     theme.chart_palette[4],
-                    interactive_sparkline_chart(
-                        theme,
-                        "disk-spark",
-                        tr(lang, "monitor.chart.disk_io"),
-                        &[
-                            ("R", &disk_r_series, theme.chart_palette[4]),
-                            ("W", &disk_w_series, theme.chart_palette[5]),
-                        ],
-                        130.0,
-                        None,
-                        None,
-                        " MB/s",
-                        state.monitor_disk_chart_hover,
-                        |s: &mut S, idx| {
-                            s.gui_mut().monitor_disk_chart_hover = idx;
-                        },
+                    make_spike_btn("monitor-disk-spike-btn", "Disk", disk_click_idx),
+                    make_clickable_chart(
+                        interactive_sparkline_chart(
+                            theme,
+                            "disk-spark",
+                            tr(lang, "monitor.chart.disk_io"),
+                            &[
+                                ("R", &disk_r_series, theme.chart_palette[4]),
+                                ("W", &disk_w_series, theme.chart_palette[5]),
+                            ],
+                            130.0,
+                            None,
+                            None,
+                            " MB/s",
+                            state.monitor_disk_chart_hover,
+                            |s: &mut S, idx| {
+                                s.gui_mut().monitor_disk_chart_hover = idx;
+                            },
+                        ),
+                        "Disk",
+                        disk_click_idx,
                     ),
                 )),
         )
@@ -646,22 +756,27 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     net_readout,
                     state.monitor_net_chart_hover.is_some(),
                     theme.chart_palette[1],
-                    interactive_sparkline_chart(
-                        theme,
-                        "net-spark",
-                        tr(lang, "gui.monitor.net_chart"),
-                        &[
-                            ("RX", &net_rx_series, theme.chart_palette[1]),
-                            ("TX", &net_tx_series, theme.chart_palette[2]),
-                        ],
-                        130.0,
-                        None,
-                        None,
-                        " KiB/s",
-                        state.monitor_net_chart_hover,
-                        |s: &mut S, idx| {
-                            s.gui_mut().monitor_net_chart_hover = idx;
-                        },
+                    make_spike_btn("monitor-net-spike-btn", "Net", net_click_idx),
+                    make_clickable_chart(
+                        interactive_sparkline_chart(
+                            theme,
+                            "net-spark",
+                            tr(lang, "gui.monitor.net_chart"),
+                            &[
+                                ("RX", &net_rx_series, theme.chart_palette[1]),
+                                ("TX", &net_tx_series, theme.chart_palette[2]),
+                            ],
+                            130.0,
+                            None,
+                            None,
+                            " KiB/s",
+                            state.monitor_net_chart_hover,
+                            |s: &mut S, idx| {
+                                s.gui_mut().monitor_net_chart_hover = idx;
+                            },
+                        ),
+                        "Net",
+                        net_click_idx,
                     ),
                 ))
                 .child(chart_card(
@@ -671,6 +786,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     gpu_readout,
                     state.monitor_gpu_chart_hover.is_some(),
                     theme.chart_palette[2],
+                    None,
                     interactive_sparkline_chart(
                         theme,
                         "gpu-spark",
@@ -693,6 +809,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
                     therm_readout,
                     state.monitor_thermals_chart_hover.is_some(),
                     k.c.warning.fg,
+                    None,
                     interactive_sparkline_chart(
                         theme,
                         "thermals-spark",
@@ -714,6 +831,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chart_card(
     theme: &BroomieTheme,
     key: &str,
@@ -721,38 +839,261 @@ fn chart_card(
     readout: String,
     is_hovered: bool,
     accent: Color,
+    trailing_action: Option<El>,
     chart: El,
 ) -> El {
     let k = &theme.kit;
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(el().size(7.0, 7.0).radius(3.5).fill(accent).a11y_hidden())
+        .child(
+            text(title)
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(btn) = trailing_action {
+        header = header.child(btn);
+    }
     let card = col()
         .key(key.to_string())
         .grow(1.0)
         .min_w(260.0)
         .padding(12.0)
         .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().size(7.0, 7.0).radius(3.5).fill(accent).a11y_hidden())
-                .child(
-                    text(title)
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .truncate(),
-                ),
-        )
+        .child(header)
         .child(
             text(readout)
                 .key(format!("{key}-readout"))
                 .font(theme.ty_mono_num)
                 .color(if is_hovered { accent } else { k.c.text_muted })
-                .truncate(),
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(chart);
     apply_card_surface(card, theme, k.radius.md)
+}
+
+/// Renders Click-a-Spike Process Replay inspector card whenever a historical spike is selected.
+pub(super) fn render_spike_replay_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    let ts_ms = state.selected_spike_timestamp_ms?;
+    let replay = state.process_replay_ring.resolve_by_timestamp_ms(ts_ms)?;
+    let k = &theme.kit;
+    let ts_label = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(replay.captured_at_ms)
+        .map(|dt| dt.format("%H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| replay.captured_at_ms.to_string());
+    let src_tag = state.selected_spike_source.unwrap_or("CPU");
+
+    let jump_btn = Button::new(tr(lang, "monitor.spike.jump_forensics"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::JumpSpikeToCausalForensics);
+        })
+        .build(k)
+        .key("monitor-spike-jump-forensics-btn");
+    let clear_btn = Button::new(tr(lang, "monitor.spike.clear_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ClearTelemetrySpike);
+        })
+        .build(k)
+        .key("monitor-spike-clear-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0).child(
+        text(format!(
+            "{src_tag} @ {ts_label} · CPU {:.1}% · RAM {:.1}% · Disk R {:.1}/W {:.1} MB/s · Net {:.0}/{:.0} KiB/s",
+            replay.cpu_total_percent,
+            replay.mem_used_percent,
+            replay.disk_read_mbs,
+            replay.disk_write_mbs,
+            replay.net_rx_kib_s,
+            replay.net_tx_kib_s,
+        ))
+        .key("monitor-spike-replay-summary")
+        .font(theme.ty_mono_num)
+        .color(k.c.text_muted)
+        .wrap()
+        .w_full()
+        .min_w(0.0),
+    );
+
+    if replay.processes.is_empty() {
+        body = body.child(
+            text(tr(lang, "monitor.spike.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for (idx, proc_entry) in replay.processes.iter().take(8).enumerate() {
+            body = body.child(
+                row()
+                    .key(format!("monitor-spike-proc-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .py(4.0)
+                    .px(8.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(neutral_badge(theme, format!("PID {}", proc_entry.pid)))
+                    .child(
+                        text(&proc_entry.name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(format!(
+                            "{:.1}% · {}",
+                            proc_entry.cpu_pct,
+                            format_bytes_localized(lang, proc_entry.mem_bytes)
+                        ))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                    ),
+            );
+        }
+    }
+
+    Some(section_card(
+        theme,
+        "monitor-spike-replay-card",
+        tr(lang, "monitor.spike.title"),
+        None,
+        Some(theme.chart_palette[0]),
+        None,
+        vec![jump_btn, clear_btn],
+        body,
+    ))
+}
+
+/// Renders compact rolling MAD anomaly badges and active Camera/Mic privacy indicators on Overview.
+pub(super) fn render_media_and_mad_strip(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+) -> Option<El> {
+    let k = &theme.kit;
+    let active_anomalies: Vec<&broomie_core::monitor::MadAnomalyScore> = state
+        .mad_anomalies
+        .iter()
+        .filter(|a| a.severity != broomie_core::monitor::MadAnomalySeverity::Normal)
+        .collect();
+    let media_active = state
+        .camera_mic
+        .as_ref()
+        .is_some_and(|m| m.camera_active || m.mic_active);
+    if active_anomalies.is_empty() && !media_active {
+        return None;
+    }
+
+    let mut strip = row()
+        .key("monitor-overview-mad-media-strip")
+        .w_full()
+        .min_w(0.0)
+        .py(8.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .shrink();
+
+    for (idx, a) in active_anomalies.iter().enumerate() {
+        let tone = match a.severity {
+            broomie_core::monitor::MadAnomalySeverity::Critical => k.c.danger,
+            _ => k.c.warning,
+        };
+        strip = strip.child(
+            status_pill(
+                theme,
+                format!(
+                    "{}: {} (z={:.1})",
+                    tr(lang, "monitor.mad.badge"),
+                    a.metric,
+                    a.modified_z
+                ),
+                tone.fg,
+                tone.bg,
+                tone.border,
+            )
+            .key(format!("monitor-mad-pill-{idx}")),
+        );
+    }
+
+    if let Some(media) = state.camera_mic.as_ref() {
+        if media.camera_active {
+            let procs: Vec<&str> = media
+                .active_accesses
+                .iter()
+                .filter(|x| x.kind == broomie_core::monitor::MediaDeviceKind::Camera)
+                .map(|x| x.process_name.as_str())
+                .take(2)
+                .collect();
+            strip = strip.child(
+                status_pill(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "monitor.media.camera_active"),
+                        procs.join(", ")
+                    ),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                )
+                .key("monitor-overview-camera-pill"),
+            );
+        }
+        if media.mic_active {
+            let procs: Vec<&str> = media
+                .active_accesses
+                .iter()
+                .filter(|x| x.kind == broomie_core::monitor::MediaDeviceKind::Microphone)
+                .map(|x| x.process_name.as_str())
+                .take(2)
+                .collect();
+            strip = strip.child(
+                status_pill(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "monitor.media.mic_active"),
+                        procs.join(", ")
+                    ),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                )
+                .key("monitor-overview-mic-pill"),
+            );
+        }
+    }
+
+    Some(apply_card_surface(strip, theme, k.radius.md))
 }
 
 fn render_memory_composition_bar(

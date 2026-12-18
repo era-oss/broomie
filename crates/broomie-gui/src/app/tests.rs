@@ -2159,6 +2159,8 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                 pre_upgrade_snapshot: true,
                 included_managers: Vec::new(),
                 excluded_managers: Vec::new(),
+                skipped_versions: Default::default(),
+                include_skipped: false,
             },
             checked_managers: vec!["brew".into(), "cargo".into()],
             items: vec![
@@ -2172,6 +2174,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                         argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -2187,6 +2190,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                         argv: vec!["cargo".into(), "install-update".into(), "bat".into()],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -2199,6 +2203,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             ready_count: 1,
             skipped_pinned_count: 0,
             skipped_cooldown_count: 1,
+            skipped_version_count: 0,
             manual_only_count: 0,
         };
         s.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(plan)));
@@ -2224,6 +2229,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                     skipped_reason: None,
                     output_snippet: "ok".into(),
                 }],
+                lock_diagnostics: Vec::new(),
             },
         )));
         s.apply_event(CoreEvent::MachineBundleReady {
@@ -3699,6 +3705,7 @@ fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
                         argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -3720,6 +3727,7 @@ fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
                         ],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -3739,6 +3747,7 @@ fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
                         ],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -3748,6 +3757,7 @@ fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
             ready_count: 3,
             skipped_pinned_count: 0,
             skipped_cooldown_count: 0,
+            skipped_version_count: 0,
             manual_only_count: 0,
         },
     )));
@@ -6225,6 +6235,8 @@ async fn shared_state_hooks_and_live_dispatch() {
             pre_upgrade_snapshot: false,
             included_managers: Vec::new(),
             excluded_managers: Vec::new(),
+            skipped_versions: Default::default(),
+            include_skipped: false,
         },
         checked_managers: vec!["brew".into()],
         items: vec![UpgradePlanItem {
@@ -6238,6 +6250,7 @@ async fn shared_state_hooks_and_live_dispatch() {
                 argv: vec!["brew".into(), "upgrade".into(), "bat".into()],
                 released_at: None,
                 release_notes_url: None,
+                release_notes: None,
                 semver_bucket: Default::default(),
             },
             decision: UpgradeDecision::Ready,
@@ -6245,6 +6258,7 @@ async fn shared_state_hooks_and_live_dispatch() {
         ready_count: 1,
         skipped_pinned_count: 0,
         skipped_cooldown_count: 0,
+        skipped_version_count: 0,
         manual_only_count: 0,
     });
 
@@ -15980,4 +15994,320 @@ async fn gui_explainer_keeps_offline_default_and_wires_explicit_ask_ai_to_llm() 
 
     // Ensure Runtime drop stays clean inside async context if needed.
     let _: Runtime<super::RuneAppState> = rt;
+}
+
+#[test]
+fn gui_m4_wave4b_space_query_quick_look_rclone_media_and_updater_polish() {
+    use crate::state::GuiAction;
+    use broomie_core::analyzer::{
+        DiskTreeNode, DiskTreeScanExtras, MediaDiffBadge, MediaDuplicateGroup,
+        MediaDuplicateReport, MediaItem, MediaKind, MediaQualityMetrics, RcloneScanReport,
+        UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+        compute_group_media_diff_badges_with_quality,
+    };
+    use broomie_core::{CoreBackend, CoreEvent, MockCoreBackend};
+    use chrono::{Duration, Utc};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let note_file = tmp.path().join("notes.txt");
+    std::fs::write(&note_file, "hello quick look\nline 2").expect("write notes");
+    let video_file = tmp.path().join("movie.mp4");
+    std::fs::write(&video_file, vec![0u8; 64]).expect("write video");
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Disk;
+    state.disk_subview = DiskSubView::SpaceLens;
+
+    let now = Utc::now();
+    let root_tree = DiskTreeNode {
+        name: "workspace".to_string(),
+        path: tmp.path().to_path_buf(),
+        size_bytes: 2048,
+        apparent_bytes: 2048,
+        file_count: 2,
+        dir_count: 0,
+        is_dir: true,
+        modified_at: Some(now),
+        children: vec![
+            DiskTreeNode {
+                name: "movie.mp4".to_string(),
+                path: video_file.clone(),
+                size_bytes: 1500,
+                apparent_bytes: 1500,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: Some(now - Duration::days(300)),
+                children: Vec::new(),
+            },
+            DiskTreeNode {
+                name: "notes.txt".to_string(),
+                path: note_file.clone(),
+                size_bytes: 548,
+                apparent_bytes: 548,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: Some(now - Duration::days(1)),
+                children: Vec::new(),
+            },
+        ],
+    };
+    state.apply_event(CoreEvent::DiskTreeReady(root_tree));
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+
+    // 1. Live Query Bar filtering without rescanning
+    rt.update(|s, tx| {
+        super::dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetSpaceLensQuery("ext:mp4 age>6m".to_string()),
+        );
+    });
+    assert!(rt.state.space_lens_query_error.is_none());
+    let filtered = rt.state.active_disk_node().expect("filtered node");
+    assert_eq!(filtered.children.len(), 1);
+    assert_eq!(filtered.children[0].name, "movie.mp4");
+
+    rt.update(|s, tx| {
+        super::dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetSpaceLensQuery("size>notanumber".to_string()),
+        );
+    });
+    assert!(rt.state.space_lens_query_error.is_some());
+
+    rt.update(|s, tx| {
+        super::dispatch_headless(s, tx, GuiAction::ClearSpaceLensQuery);
+    });
+    assert!(rt.state.space_lens_query_error.is_none());
+    assert_eq!(
+        rt.state
+            .active_disk_node()
+            .expect("restored")
+            .children
+            .len(),
+        2
+    );
+
+    // 2. Spacebar Quick Look zero-write preview + CloseQuickLook
+    rt.update(|s, tx| {
+        super::dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetDiskSelectedPath(Some(note_file.clone())),
+        );
+        super::dispatch_headless(s, tx, GuiAction::ToggleSpacebarQuickLook);
+    });
+    let ql = rt.state.quick_look.as_ref().expect("quick look opened");
+    assert_eq!(ql.path, note_file);
+    assert!(
+        ql.text_excerpt
+            .as_deref()
+            .is_some_and(|s| s.contains("hello quick look")),
+        "expected text excerpt in Quick Look"
+    );
+    rt.update(|s, tx| {
+        super::dispatch_headless(s, tx, GuiAction::ToggleSpacebarQuickLook);
+    });
+    assert!(rt.state.quick_look.is_none());
+
+    // 3. Read-only rclone remote scan disables collector basket staging
+    let remote_node = DiskTreeNode {
+        name: "mybucket".to_string(),
+        path: PathBuf::from("rclone:mybucket"),
+        size_bytes: 4096,
+        apparent_bytes: 4096,
+        file_count: 1,
+        dir_count: 0,
+        is_dir: true,
+        modified_at: Some(now),
+        children: vec![DiskTreeNode {
+            name: "archive.tar.zst".to_string(),
+            path: PathBuf::from("rclone:mybucket/archive.tar.zst"),
+            size_bytes: 4096,
+            apparent_bytes: 4096,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: false,
+            modified_at: Some(now),
+            children: Vec::new(),
+        }],
+    };
+    rt.state
+        .apply_event(CoreEvent::RcloneDiskScanReady(Box::new(RcloneScanReport {
+            remote_spec: "mybucket:".to_string(),
+            target_uri: "rclone:mybucket".to_string(),
+            tree: remote_node,
+            extras: DiskTreeScanExtras::default(),
+            total_bytes: 4096,
+            file_count: 1,
+            dir_count: 0,
+            truncated: false,
+            read_only: true,
+        })));
+    assert!(rt.state.disk_is_remote_readonly);
+    rt.state.add_to_collector_basket(
+        PathBuf::from("rclone:mybucket/archive.tar.zst"),
+        4096,
+        false,
+    );
+    assert!(rt.state.collector_basket.is_empty());
+
+    // 4. Media Dupes 2.0 blur/burst badges with STRICTLY ZERO auto-selection
+    let shot_a = PathBuf::from("/tmp/burst_a.jpg");
+    let shot_b = PathBuf::from("/tmp/burst_b.jpg");
+    let burst_ts = now;
+    let grp = MediaDuplicateGroup {
+        group_key: "burst-1".to_string(),
+        kind: MediaKind::Image,
+        max_hamming_distance: 2,
+        wasted_bytes: 1000,
+        items: vec![
+            MediaItem {
+                path: shot_a.clone(),
+                kind: MediaKind::Image,
+                size_bytes: 1000,
+                width: Some(4000),
+                height: Some(3000),
+                bitrate: None,
+                duration_ms: None,
+                is_lossless: false,
+                dhash: Some(1),
+                audio_key: None,
+                exif_taken_at: Some(burst_ts),
+                acoustic_fp: None,
+                is_recommended_keep: true,
+            },
+            MediaItem {
+                path: shot_b.clone(),
+                kind: MediaKind::Image,
+                size_bytes: 1000,
+                width: Some(4000),
+                height: Some(3000),
+                bitrate: None,
+                duration_ms: None,
+                is_lossless: false,
+                dhash: Some(2),
+                audio_key: None,
+                exif_taken_at: Some(burst_ts + Duration::seconds(1)),
+                acoustic_fp: None,
+                is_recommended_keep: false,
+            },
+        ],
+    };
+    rt.state
+        .apply_event(CoreEvent::MediaDuplicatesReady(MediaDuplicateReport {
+            scanned_images: 2,
+            scanned_audio: 0,
+            scanned_video: 0,
+            cache_hits: 0,
+            video_skipped_no_ffmpeg: false,
+            groups: vec![grp.clone()],
+            total_wasted_bytes: 1000,
+        }));
+    assert!(rt.state.selected_media_paths.is_empty());
+    rt.state.media_quality_by_path.insert(
+        shot_a.clone(),
+        MediaQualityMetrics {
+            sharpness_variance: 220.0,
+            is_blurry: false,
+            mean_luminance: 120.0,
+            overexposed_ratio: 0.01,
+            underexposed_ratio: 0.02,
+            is_overexposed: false,
+            is_underexposed: false,
+        },
+    );
+    rt.state.media_quality_by_path.insert(
+        shot_b.clone(),
+        MediaQualityMetrics {
+            sharpness_variance: 18.0,
+            is_blurry: true,
+            mean_luminance: 120.0,
+            overexposed_ratio: 0.01,
+            underexposed_ratio: 0.02,
+            is_overexposed: false,
+            is_underexposed: false,
+        },
+    );
+    let badges =
+        compute_group_media_diff_badges_with_quality(&grp, &rt.state.media_quality_by_path);
+    assert!(
+        badges[0]
+            .iter()
+            .any(|b| matches!(b, MediaDiffBadge::SharpestFrame { .. }))
+    );
+    assert!(rt.state.selected_media_paths.is_empty());
+
+    // 5. Updater Skip this version + inline release notes
+    rt.state
+        .apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(
+            UpgradePlan {
+                generated_at: now,
+                policy: UpgradePolicy::default(),
+                checked_managers: vec!["brew".into()],
+                items: vec![UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "brew".into(),
+                        name: "ripgrep".into(),
+                        current_version: "14.1.0".into(),
+                        latest_version: "14.1.1".into(),
+                        update_command: "brew upgrade ripgrep".into(),
+                        argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                        released_at: Some(now),
+                        release_notes_url: Some("https://example.com/notes".into()),
+                        release_notes: Some("Fixed SIMD search speed".into()),
+                        requires_elevation: false,
+                        semver_bucket: Default::default(),
+                    },
+                    decision: UpgradeDecision::Ready,
+                }],
+                ready_count: 1,
+                skipped_pinned_count: 0,
+                skipped_cooldown_count: 0,
+                skipped_version_count: 0,
+                manual_only_count: 0,
+            },
+        )));
+    rt.update(|s, tx| {
+        super::dispatch_headless(
+            s,
+            tx,
+            GuiAction::TogglePackageReleaseNotes {
+                manager: "brew".into(),
+                name: "ripgrep".into(),
+                url: None,
+                inline_notes: Some("Fixed SIMD search speed".into()),
+            },
+        );
+    });
+    assert!(
+        rt.state
+            .expanded_release_notes
+            .contains(&("brew".to_string(), "ripgrep".to_string()))
+    );
+    rt.update(|s, tx| {
+        super::dispatch_headless(
+            s,
+            tx,
+            GuiAction::SkipPackageVersion {
+                manager: "brew".into(),
+                name: "ripgrep".into(),
+                version: "14.1.1".into(),
+            },
+        );
+    });
+    assert!(
+        rt.state
+            .config
+            .is_package_version_skipped("brew", "ripgrep", "14.1.1")
+    );
+    let plan = rt.state.universal_upgrade_plan.as_ref().expect("plan");
+    assert_eq!(plan.skipped_version_count, 1);
+    assert_eq!(plan.ready_count, 0);
 }

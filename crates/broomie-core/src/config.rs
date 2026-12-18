@@ -412,6 +412,9 @@ pub struct BroomieConfig {
     /// Normalized release version (e.g. `"0.10.0"`) explicitly skipped by the user in update popups.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// Per-package versions skipped via "Skip this version" (`"manager:name"` -> `"version"`).
+    #[serde(default)]
+    pub skipped_package_versions: BTreeMap<String, String>,
     /// User-configured shell-free custom disk action hooks (`%p`, `%f`, `%d` placeholders).
     #[serde(default)]
     pub custom_disk_hooks: Vec<CustomDiskActionHook>,
@@ -743,6 +746,7 @@ impl std::fmt::Debug for BroomieConfig {
             .field("elevation_preference", &self.elevation_preference)
             .field("auto_check_updates", &self.auto_check_updates)
             .field("skipped_update_version", &self.skipped_update_version)
+            .field("skipped_package_versions", &self.skipped_package_versions)
             .field("custom_disk_hooks", &self.custom_disk_hooks)
             .field("media_selection_learning", &self.media_selection_learning)
             .field("helper_opt_in_enabled", &self.helper_opt_in_enabled)
@@ -826,6 +830,7 @@ impl Default for BroomieConfig {
             elevation_preference: ElevationPreference::default(),
             auto_check_updates: true,
             skipped_update_version: None,
+            skipped_package_versions: BTreeMap::new(),
             custom_disk_hooks: Vec::new(),
             media_selection_learning: MediaSelectionLearningConfig::default(),
             helper_opt_in_enabled: false,
@@ -1079,6 +1084,41 @@ impl BroomieConfig {
                 .skipped_update_version
                 .as_deref()
                 .is_some_and(|s| crate::update::strip_v_prefix(s).eq_ignore_ascii_case(norm))
+    }
+
+    /// Persists a per-package version skip (`"manager:name"` -> normalized version).
+    pub fn skip_package_version(&mut self, manager: &str, name: &str, version: &str) {
+        let norm = broomie_analyzer::normalize_version_for_skip(version);
+        if norm.is_empty() {
+            return;
+        }
+        let key = broomie_analyzer::package_skip_key(manager, name);
+        self.skipped_package_versions.insert(key, norm);
+    }
+
+    /// Clears a persisted per-package version skip for `(manager, name)`.
+    pub fn clear_skipped_package_version(&mut self, manager: &str, name: &str) -> bool {
+        let scoped = broomie_analyzer::package_skip_key(manager, name);
+        let unscoped = name.trim().to_ascii_lowercase();
+        let removed_scoped = self.skipped_package_versions.remove(&scoped).is_some();
+        let removed_unscoped = self.skipped_package_versions.remove(&unscoped).is_some();
+        removed_scoped || removed_unscoped
+    }
+
+    /// Returns `true` when `latest_version` is skipped for `(manager, name)` in config.
+    #[must_use]
+    pub fn is_package_version_skipped(
+        &self,
+        manager: &str,
+        name: &str,
+        latest_version: &str,
+    ) -> bool {
+        broomie_analyzer::is_package_version_skipped(
+            &self.skipped_package_versions,
+            manager,
+            name,
+            latest_version,
+        )
     }
 }
 

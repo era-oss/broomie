@@ -14,10 +14,12 @@ pub mod install_trace;
 pub mod malware_scan;
 pub mod mcp_security;
 pub mod media_dedupe;
+pub mod media_quality;
 pub mod outdated;
 pub mod persistence;
 pub mod pkg_lens;
 pub mod privacy_audit;
+pub mod rclone_lens;
 pub mod reflink;
 pub mod remote_ssh;
 pub mod secret_hygiene;
@@ -79,6 +81,7 @@ pub(crate) mod serde_i128_compat {
     }
 }
 pub mod space_lens;
+pub mod space_query;
 pub mod startup;
 pub mod treemap;
 pub mod uninstaller;
@@ -134,12 +137,13 @@ pub use error::AnalyzerError;
 pub use fleet::{
     DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_TIMEOUT_SECS, DEFAULT_REMOTE_BROOMIE_BIN,
     FleetBackupDrillSummary, FleetBackupFreshnessSummary, FleetCleanupProposalSummary,
-    FleetDiskEtaSummary, FleetExecOutput, FleetHost, FleetInventory, FleetNodeProposal,
-    FleetNodeStatus, FleetProposalsReport, FleetRemoteDiskSummary, FleetSmartZfsSummary,
-    FleetStatusReport, FleetStoragePoolSummary, FleetTransport, FleetTransportMode,
-    MAX_FLEET_CONFIG_BYTES, MAX_FLEET_MAX_CONCURRENCY, MAX_FLEET_STDOUT_BYTES,
-    SshStdioFleetTransport, import_ssh_config, import_tailscale_status_json, parse_ssh_config,
-    run_fleet_proposals, run_fleet_status, validate_fleet_tag, validate_ssh_target,
+    FleetContainerStat, FleetDiskEtaSummary, FleetExecOutput, FleetGpuStat, FleetHost,
+    FleetInventory, FleetNodeProposal, FleetNodeStatus, FleetProposalsReport,
+    FleetRemoteDiskSummary, FleetSmartZfsSummary, FleetStatusReport, FleetStoragePoolSummary,
+    FleetTransport, FleetTransportMode, MAX_FLEET_CONFIG_BYTES, MAX_FLEET_MAX_CONCURRENCY,
+    MAX_FLEET_STDOUT_BYTES, SshStdioFleetTransport, import_ssh_config,
+    import_tailscale_status_json, parse_ssh_config, run_fleet_proposals, run_fleet_status,
+    validate_fleet_tag, validate_ssh_target,
 };
 pub use hygiene_deep::{
     BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, CorruptedVideoEntry,
@@ -180,6 +184,11 @@ pub use media_dedupe::{
     hamming_distance, media_path_priority_rank, parse_exif_taken_at, read_jpeg_sof_dimensions,
     select_media_similars, split_png_stream,
 };
+pub use media_quality::{
+    DEFAULT_BLUR_VARIANCE_THRESHOLD, DEFAULT_EXIF_BURST_WINDOW_SECS, DEFAULT_EXPOSURE_CLIP_RATIO,
+    ExifBurstCluster, MediaQualityMetrics, analyze_image_quality_from_path, cluster_exif_bursts,
+    compute_group_media_diff_badges_with_quality, compute_laplacian_sharpness_and_exposure,
+};
 pub use outdated::{
     GoBinaryModule, OutdatedPackage, OutdatedPackageMeta, OutdatedReport,
     SUPPORTED_UPGRADE_MANAGERS, build_go_outdated_package, collect_outdated_packages,
@@ -202,16 +211,26 @@ pub use persistence::{
 };
 pub use pkg_lens::{
     PackageDiskBucket, PackageOwnershipReport, UnpackagedPathEntry,
-    classify_special_linux_path_owner, classify_tree_package_ownership,
-    inspect_package_disk_ownership, normalize_usrmerge_path, parse_apk_files_map, parse_dpkg_s_map,
-    parse_flatpak_installed_ids, parse_flatpak_owner_from_path, parse_nix_owner_from_path,
-    parse_pacman_qql_map, parse_rpm_qal_map, parse_snap_installed_names,
-    parse_snap_owner_from_path, parse_xbps_files_map, parse_zypper_rpm_map,
+    classify_special_linux_path_owner, classify_special_macos_path_owner,
+    classify_special_windows_path_owner, classify_tree_package_ownership,
+    collect_files_from_disk_tree, inspect_package_disk_ownership,
+    inspect_package_disk_ownership_from_tree, normalize_macos_private_prefix,
+    normalize_usrmerge_path, parse_apk_files_map, parse_dpkg_s_map, parse_flatpak_installed_ids,
+    parse_flatpak_owner_from_path, parse_homebrew_cellar_owner_from_path,
+    parse_msix_appx_install_locations, parse_msix_owner_from_path, parse_nix_owner_from_path,
+    parse_pacman_qql_map, parse_pkgutil_files_map, parse_pkgutil_pkg_info_prefix,
+    parse_pkgutil_pkgs, parse_rpm_qal_map, parse_scoop_owner_from_path, parse_snap_installed_names,
+    parse_snap_owner_from_path, parse_winget_list_ids, parse_winget_owner_from_path,
+    parse_xbps_files_map, parse_zypper_rpm_map,
 };
 pub use privacy_audit::{
     AppPermissionEntry, PermissionCategory, PrivacyPermissionsReport, audit_privacy_permissions,
     map_tcc_service_to_category, parse_flatpak_override, parse_tcc_access_lines,
     parse_windows_consent_store,
+};
+pub use rclone_lens::{
+    MAX_RCLONE_STDOUT_BYTES, RcloneCommandOutput, RcloneRunner, RcloneScanReport, RcloneTarget,
+    SystemRcloneRunner, parse_rclone_lsjson, scan_rclone_disk, scan_rclone_disk_with_runner,
 };
 pub use reflink::{
     DedupeAction, WORKTREE_DEPENDENCY_DIR_NAMES, WorktreeReflinkClusterSummary,
@@ -251,6 +270,10 @@ pub use space_lens::{
     probe_lvm_thin_volume_audit_with, probe_windows_volume_accounting_with,
     probe_zfs_volume_audit_with, reconcile_volume_space,
 };
+pub use space_query::{
+    QueryCompareOp, QueryEntryType, SpaceQuery, SpaceQueryPredicate, SpaceQueryStats,
+    SpaceQueryTerm, filter_disk_tree, glob_matches_ascii_case, summarize_filtered_disk_tree,
+};
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{
     NestedBarRow, NestedTreemapRect, TreemapRect, build_nested_bar_rows,
@@ -279,7 +302,8 @@ pub use upgrade::{
     SparkleAppInfo, UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem,
     UpgradePolicy, UpgradeSemverBucket, build_upgrade_command_argv, build_upgrade_plan,
     classify_semver_upgrade, diff_machine_bundles, discover_sparkle_apps_in_dirs,
-    export_machine_bundle, group_upgrade_plan_by_semver, parse_sparkle_appcast_xml,
-    plan_universal_upgrade_with_meta, plan_universal_upgrades, validate_safe_package_name,
-    verify_machine_bundle_live,
+    export_machine_bundle, group_upgrade_plan_by_semver, is_package_version_skipped,
+    normalize_version_for_skip, package_skip_key, parse_github_release_notes_json,
+    parse_sparkle_appcast_xml, plan_universal_upgrade_with_meta, plan_universal_upgrades,
+    sanitize_release_notes_text, validate_safe_package_name, verify_machine_bundle_live,
 };

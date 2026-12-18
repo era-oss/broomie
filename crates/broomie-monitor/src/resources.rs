@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
@@ -3196,6 +3196,376 @@ fn collect_windows_wakeup_counters(pids: &[u32]) -> HashMap<u32, u64> {
     out
 }
 
+/// Default 15-minute @ 1 Hz ring buffer capacity for Click-a-Spike process replay.
+pub const TELEMETRY_RING_CAPACITY: usize = 900;
+/// Fixed cap on unique interned process names so memory stays strictly bounded (`< 4 MiB`).
+pub const MAX_INTERNED_PROCESS_NAMES: usize = 2048;
+/// Maximum byte length retained for each interned process name.
+pub const MAX_INTERNED_PROCESS_NAME_BYTES: usize = 64;
+/// Strict hard memory ceiling (`4 MiB`) for a full 900-sample [`ProcessReplayRingBuffer`].
+pub const MAX_PROCESS_REPLAY_RING_BYTES: usize = 4 * 1024 * 1024;
+
+/// Compact per-process snapshot tuple stored inside [`ProcessReplayRingBuffer`] (`24` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CompactProcessSample {
+    /// Process identifier.
+    pub pid: u32,
+    /// Interned process-name index inside [`ProcessNameInterner`].
+    pub name_id: u32,
+    /// CPU utilization percentage at capture time.
+    pub cpu_pct: f32,
+    /// Resident memory footprint in bytes at capture time.
+    pub mem_bytes: u64,
+}
+
+/// Fixed-cap process-name interning table with bounded memory and deterministic slot recycling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessNameInterner {
+    max_entries: usize,
+    names: Vec<String>,
+    lookup: HashMap<String, u32>,
+    next_evict_slot: usize,
+}
+
+impl Default for ProcessNameInterner {
+    fn default() -> Self {
+        Self::with_max_entries(MAX_INTERNED_PROCESS_NAMES)
+    }
+}
+
+impl ProcessNameInterner {
+    /// Creates an interner bounded to at most `max_entries` (`>= 1`) distinct strings.
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            names: Vec::new(),
+            lookup: HashMap::new(),
+            next_evict_slot: 0,
+        }
+    }
+
+    /// Interns `name` (clamped to [`MAX_INTERNED_PROCESS_NAME_BYTES`] UTF-8 bytes) and returns
+    /// its compact `u32` identifier.
+    pub fn intern(&mut self, name: &str) -> u32 {
+        let trimmed = name.trim();
+        let bounded = truncate_utf8_bytes(
+            if trimmed.is_empty() {
+                "<unknown>"
+            } else {
+                trimmed
+            },
+            MAX_INTERNED_PROCESS_NAME_BYTES,
+        );
+        if let Some(&id) = self.lookup.get(bounded) {
+            return id;
+        }
+        if self.names.len() < self.max_entries {
+            let id = self.names.len() as u32;
+            let owned = bounded.to_string();
+            self.names.push(owned.clone());
+            self.lookup.insert(owned, id);
+            return id;
+        }
+        let slot = self.next_evict_slot % self.max_entries;
+        self.next_evict_slot = self.next_evict_slot.wrapping_add(1);
+        if let Some(old) = self.names.get(slot) {
+            self.lookup.remove(old);
+        }
+        let owned = bounded.to_string();
+        self.names[slot] = owned.clone();
+        self.lookup.insert(owned, slot as u32);
+        slot as u32
+    }
+
+    /// Resolves `name_id` back to its interned process name string.
+    #[must_use]
+    pub fn resolve(&self, name_id: u32) -> &str {
+        self.names
+            .get(name_id as usize)
+            .map(String::as_str)
+            .unwrap_or("<evicted>")
+    }
+
+    /// Number of currently interned distinct process names.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Returns `true` when no names have been interned yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Deterministic upper-bound heap footprint estimate in bytes.
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let vec_buf = self.names.capacity() * std::mem::size_of::<String>();
+        let str_bytes: usize = self.names.iter().map(String::capacity).sum();
+        let map_buf = self.lookup.capacity()
+            * (std::mem::size_of::<String>() + std::mem::size_of::<u32>() + 16);
+        let map_str_bytes: usize = self.lookup.keys().map(String::capacity).sum();
+        std::mem::size_of::<Self>() + vec_buf + str_bytes + map_buf + map_str_bytes
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Compact point-in-time telemetry + top-N process snapshot stored in [`ProcessReplayRingBuffer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryRingSample {
+    /// Capture timestamp in Unix epoch milliseconds.
+    pub captured_at_ms: i64,
+    /// Aggregate CPU utilization percentage (`0..=100`).
+    pub cpu_total_percent: f32,
+    /// Aggregate RAM utilization percentage (`0..=100`).
+    pub mem_used_percent: f32,
+    /// Aggregate disk read throughput in MiB/s.
+    pub disk_read_mbs: f32,
+    /// Aggregate disk write throughput in MiB/s.
+    pub disk_write_mbs: f32,
+    /// Aggregate network receive throughput in KiB/s.
+    pub net_rx_kib_s: f32,
+    /// Aggregate network transmit throughput in KiB/s.
+    pub net_tx_kib_s: f32,
+    /// Compact top-N process tuples captured at this exact timestamp.
+    pub top_processes: Vec<CompactProcessSample>,
+}
+
+/// Resolved historical process entry returned for Click-a-Spike replay inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedReplayProcess {
+    /// Process identifier (even if the short-lived process has since exited).
+    pub pid: u32,
+    /// Resolved executable / process name.
+    pub name: String,
+    /// CPU utilization percentage at the selected spike timestamp.
+    pub cpu_pct: f32,
+    /// Resident memory footprint in bytes at the selected spike timestamp.
+    pub mem_bytes: u64,
+}
+
+/// Resolved historical telemetry frame + top processes for Click-a-Spike replay inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedProcessReplaySnapshot {
+    /// Capture timestamp in Unix epoch milliseconds.
+    pub captured_at_ms: i64,
+    /// Aggregate CPU percentage at this spike.
+    pub cpu_total_percent: f32,
+    /// Aggregate RAM percentage at this spike.
+    pub mem_used_percent: f32,
+    /// Aggregate disk read throughput (MiB/s).
+    pub disk_read_mbs: f32,
+    /// Aggregate disk write throughput (MiB/s).
+    pub disk_write_mbs: f32,
+    /// Aggregate network RX throughput (KiB/s).
+    pub net_rx_kib_s: f32,
+    /// Aggregate network TX throughput (KiB/s).
+    pub net_tx_kib_s: f32,
+    /// Resolved top processes running at this exact timestamp.
+    pub processes: Vec<ResolvedReplayProcess>,
+}
+
+/// Bounded 900-sample telemetry ring buffer storing interned compact top-N process tuples
+/// in strictly `< 4 MiB` of RAM for Click-a-Spike historical replay.
+#[derive(Debug, Clone)]
+pub struct ProcessReplayRingBuffer {
+    capacity: usize,
+    top_n: usize,
+    interner: ProcessNameInterner,
+    samples: VecDeque<TelemetryRingSample>,
+}
+
+impl Default for ProcessReplayRingBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessReplayRingBuffer {
+    /// Creates a ring buffer with default limits (`900` samples, `2048` interned names, top `10`
+    /// processes per sample).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            TELEMETRY_RING_CAPACITY,
+            MAX_INTERNED_PROCESS_NAMES,
+            TOP_PROCESS_LIMIT,
+        )
+    }
+
+    /// Creates a ring buffer with custom `(capacity, max_names, top_n)` bounds.
+    #[must_use]
+    pub fn with_limits(capacity: usize, max_names: usize, top_n: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            top_n: top_n.clamp(1, 32),
+            interner: ProcessNameInterner::with_max_entries(max_names),
+            samples: VecDeque::with_capacity(cap),
+        }
+    }
+
+    /// Pushes a sampled [`ResourceSnapshot`] into the ring buffer, evicting the oldest frame
+    /// when `capacity` is reached.
+    pub fn push_snapshot(&mut self, snapshot: &ResourceSnapshot) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        let mem_pct = if snapshot.mem_total_bytes == 0 {
+            0.0
+        } else {
+            ((snapshot.mem_used_bytes as f64 / snapshot.mem_total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        };
+        let disk_read_mbs = snapshot
+            .disks
+            .iter()
+            .map(|d| d.read_bytes_per_sec / (1024.0 * 1024.0))
+            .sum::<f64>()
+            .max(0.0) as f32;
+        let disk_write_mbs = snapshot
+            .disks
+            .iter()
+            .map(|d| d.write_bytes_per_sec / (1024.0 * 1024.0))
+            .sum::<f64>()
+            .max(0.0) as f32;
+        let net_rx_kib_s = (snapshot.net_rx_bytes_per_sec / 1024.0).max(0.0) as f32;
+        let net_tx_kib_s = (snapshot.net_tx_bytes_per_sec / 1024.0).max(0.0) as f32;
+
+        let mut compact = Vec::with_capacity(snapshot.top_processes.len().min(self.top_n));
+        for proc_entry in snapshot.top_processes.iter().take(self.top_n) {
+            let name_id = self.interner.intern(&proc_entry.name);
+            compact.push(CompactProcessSample {
+                pid: proc_entry.pid,
+                name_id,
+                cpu_pct: sanitize_nonneg_f32(proc_entry.cpu_percent),
+                mem_bytes: proc_entry.mem_bytes,
+            });
+        }
+
+        self.samples.push_back(TelemetryRingSample {
+            captured_at_ms: snapshot.captured_at.timestamp_millis(),
+            cpu_total_percent: sanitize_nonneg_f32(snapshot.cpu_total_percent),
+            mem_used_percent: mem_pct,
+            disk_read_mbs,
+            disk_write_mbs,
+            net_rx_kib_s,
+            net_tx_kib_s,
+            top_processes: compact,
+        });
+    }
+
+    /// Number of retained telemetry samples (`<= capacity`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Returns `true` when no samples have been pushed yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Returns a reference to the `idx`-th retained sample (oldest = `0`).
+    #[must_use]
+    pub fn sample_at(&self, idx: usize) -> Option<&TelemetryRingSample> {
+        self.samples.get(idx)
+    }
+
+    /// Resolves a windowed chart index (`window_idx` inside the tail of length `window_len`)
+    /// into a full [`ResolvedProcessReplaySnapshot`].
+    #[must_use]
+    pub fn resolve_windowed_sample(
+        &self,
+        window_len: usize,
+        window_idx: usize,
+    ) -> Option<ResolvedProcessReplaySnapshot> {
+        let take = window_len.min(self.samples.len());
+        if window_idx >= take {
+            return None;
+        }
+        let abs_idx = self.samples.len().saturating_sub(take) + window_idx;
+        self.resolve_sample_at(abs_idx)
+    }
+
+    /// Resolves the `abs_idx`-th ring sample into a [`ResolvedProcessReplaySnapshot`].
+    #[must_use]
+    pub fn resolve_sample_at(&self, abs_idx: usize) -> Option<ResolvedProcessReplaySnapshot> {
+        let sample = self.samples.get(abs_idx)?;
+        Some(self.resolve_sample(sample))
+    }
+
+    /// Resolves the ring sample matching `captured_at_ms` (if still retained in the ring).
+    #[must_use]
+    pub fn resolve_by_timestamp_ms(
+        &self,
+        captured_at_ms: i64,
+    ) -> Option<ResolvedProcessReplaySnapshot> {
+        let sample = self
+            .samples
+            .iter()
+            .rev()
+            .find(|s| s.captured_at_ms == captured_at_ms)?;
+        Some(self.resolve_sample(sample))
+    }
+
+    fn resolve_sample(&self, sample: &TelemetryRingSample) -> ResolvedProcessReplaySnapshot {
+        let processes = sample
+            .top_processes
+            .iter()
+            .map(|p| ResolvedReplayProcess {
+                pid: p.pid,
+                name: self.interner.resolve(p.name_id).to_string(),
+                cpu_pct: p.cpu_pct,
+                mem_bytes: p.mem_bytes,
+            })
+            .collect();
+        ResolvedProcessReplaySnapshot {
+            captured_at_ms: sample.captured_at_ms,
+            cpu_total_percent: sample.cpu_total_percent,
+            mem_used_percent: sample.mem_used_percent,
+            disk_read_mbs: sample.disk_read_mbs,
+            disk_write_mbs: sample.disk_write_mbs,
+            net_rx_kib_s: sample.net_rx_kib_s,
+            net_tx_kib_s: sample.net_tx_kib_s,
+            processes,
+        }
+    }
+
+    /// Number of distinct interned process names currently cached.
+    #[must_use]
+    pub fn interned_name_count(&self) -> usize {
+        self.interner.len()
+    }
+
+    /// Deterministic total memory footprint estimate in bytes (struct + deque + compact tuples +
+    /// interned name table).
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let deque_buf = self.samples.capacity() * std::mem::size_of::<TelemetryRingSample>();
+        let tuple_buf: usize = self
+            .samples
+            .iter()
+            .map(|s| s.top_processes.capacity() * std::mem::size_of::<CompactProcessSample>())
+            .sum();
+        std::mem::size_of::<Self>() + deque_buf + tuple_buf + self.interner.estimated_heap_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3796,5 +4166,83 @@ Pages occupied by compressor:              5000.
 
         // Truncated buffer fails safely without panic.
         assert!(parse_windows_system_process_context_switches_64(&buf[..32], &targets).is_empty());
+    }
+
+    #[test]
+    fn process_replay_ring_buffer_stays_strictly_under_4mib_and_replays_exited_spikes() {
+        let mut ring = ProcessReplayRingBuffer::new();
+        let base_ts = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("ts");
+
+        // Push 1,200 samples (> 900 cap) with thousands of unique short-lived process names to
+        // stress-test interner eviction and memory cap.
+        for tick in 0..1_200u32 {
+            let mut top_processes = Vec::with_capacity(10);
+            for slot in 0..10u32 {
+                let is_spike = tick == 750 && slot == 0;
+                top_processes.push(TopProcessEntry {
+                    pid: 10_000 + tick * 10 + slot,
+                    name: if is_spike {
+                        "rustc-short-lived-spike".to_string()
+                    } else {
+                        format!("ephemeral-agent-worker-{tick:04}-{slot}")
+                    },
+                    cpu_percent: if is_spike { 98.5 } else { 4.2 + slot as f32 },
+                    mem_bytes: if is_spike {
+                        2 * 1024 * 1024 * 1024
+                    } else {
+                        64 * 1024 * 1024
+                    },
+                    ..Default::default()
+                });
+            }
+            ring.push_snapshot(&ResourceSnapshot {
+                captured_at: base_ts + chrono::Duration::seconds(i64::from(tick)),
+                cpu_total_percent: if tick == 750 { 99.0 } else { 18.0 },
+                cpu_per_core: vec![18.0],
+                load_avg: [1.0, 1.0, 1.0],
+                mem_total_bytes: 16 * 1024 * 1024 * 1024,
+                mem_used_bytes: 6 * 1024 * 1024 * 1024,
+                mem_available_bytes: 10 * 1024 * 1024 * 1024,
+                swap_total_bytes: 0,
+                swap_used_bytes: 0,
+                net_rx_bytes_per_sec: 1024.0,
+                net_tx_bytes_per_sec: 512.0,
+                net_total_rx_bytes: 0,
+                net_total_tx_bytes: 0,
+                disks: Vec::new(),
+                top_processes,
+                process_energy: Vec::new(),
+                gpu_usage_percent: None,
+                cpu_temp_celsius: None,
+                gpu_temp_celsius: None,
+                memory_composition: None,
+                cpu_core_clusters: Vec::new(),
+                hardware_spec: None,
+            });
+        }
+
+        assert_eq!(ring.len(), TELEMETRY_RING_CAPACITY);
+        assert!(ring.interned_name_count() <= MAX_INTERNED_PROCESS_NAMES);
+        let mem_bytes = ring.estimated_memory_bytes();
+        assert!(
+            mem_bytes < MAX_PROCESS_REPLAY_RING_BYTES,
+            "ring buffer footprint {mem_bytes} bytes must stay strictly < 4 MiB ({MAX_PROCESS_REPLAY_RING_BYTES})"
+        );
+        assert!(
+            std::mem::size_of::<CompactProcessSample>() <= 24,
+            "CompactProcessSample must remain compact (<= 24 bytes)"
+        );
+
+        // Tick 750 is still inside the 900-sample tail (ticks 300..1200 -> index 450).
+        let replay = ring
+            .resolve_sample_at(450)
+            .expect("spike sample at index 450 must exist");
+        assert!((replay.cpu_total_percent - 99.0).abs() < 0.01);
+        assert_eq!(replay.processes[0].pid, 10_000 + 750 * 10);
+        assert_eq!(replay.processes[0].mem_bytes, 2 * 1024 * 1024 * 1024);
+        assert!(
+            ring.resolve_by_timestamp_ms(replay.captured_at_ms)
+                .is_some()
+        );
     }
 }

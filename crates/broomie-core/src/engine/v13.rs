@@ -1415,6 +1415,46 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_restore_all_app_sleep(
+        &self,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let db = self.require_rw_storage()?;
+        let inspector = self.inspector.clone();
+        let signaler = self.signaler.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::sleep_mode::restore_all_slept_apps(
+                &db,
+                inspector.as_ref(),
+                signaler.as_ref(),
+                dry_run,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("restore all app sleep join error: {e}")))??;
+        let timeline_event = (!dry_run).then(|| AutomationEvent {
+            timestamp: Utc::now(),
+            kind: "app_sleep".to_string(),
+            title: "App Sleep Restore All".to_string(),
+            detail: format!(
+                "Restored {} app(s) and {} OS service unit(s)",
+                report.restored_apps.len(),
+                report.restored_units.len()
+            ),
+            severity: AlertSeverity::Info,
+        });
+        Self::emit(
+            &events,
+            CoreEvent::AppSleepRestoreAllReady(Box::new(report)),
+        )
+        .await;
+        if let Some(ev) = timeline_event {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
+        Ok(())
+    }
+
     pub(super) async fn cmd_list_app_sleep_states(
         &self,
         events: mpsc::Sender<CoreEvent>,
@@ -1649,10 +1689,20 @@ impl RealCoreBackend {
                     alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
                     alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
                     let interfaces = sample_network_interfaces(&wifi);
+                    let dns_posture = Some(broomie_monitor::audit_dns_posture_from_interfaces(
+                        &interfaces,
+                        &[],
+                    ));
+                    let tailscale_exposures =
+                        broomie_monitor::sample_tailscale_serve_exposures_with_probe(
+                            &broomie_monitor::SystemTailscaleServeProbe,
+                        );
                     Some(crate::events::NetworkContextSnapshot {
                         wifi,
                         lan_neighbors: lan,
                         interfaces,
+                        dns_posture,
+                        tailscale_exposures,
                         sampled_at: now,
                     })
                 } else {
@@ -1742,10 +1792,19 @@ impl RealCoreBackend {
             if cancel_bg.is_cancelled() {
                 return Err(BroomieError::Cancelled);
             }
+            let dns_posture = Some(broomie_monitor::audit_dns_posture_from_interfaces(
+                &interfaces,
+                &[],
+            ));
+            let tailscale_exposures = broomie_monitor::sample_tailscale_serve_exposures_with_probe(
+                &broomie_monitor::SystemTailscaleServeProbe,
+            );
             Ok(crate::events::NetworkContextSnapshot {
                 wifi,
                 lan_neighbors,
                 interfaces,
+                dns_posture,
+                tailscale_exposures,
                 sampled_at: Utc::now(),
             })
         })
@@ -3776,6 +3835,8 @@ mod tests {
                     wifi: Vec::new(),
                     lan_neighbors: Vec::new(),
                     interfaces: Vec::new(),
+                    dns_posture: None,
+                    tailscale_exposures: Vec::new(),
                     sampled_at: Utc::now(),
                 })
             })

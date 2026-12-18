@@ -427,12 +427,15 @@ impl GuiState {
                 self.disk_flat_files_page = 0;
                 self.disk_tree_extras = None;
                 self.disk_btrfs_compsize = None;
+                self.disk_is_remote_readonly = false;
+                self.disk_rclone_report = None;
                 self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
                 self.treemap_cache.invalidate();
                 self.space_lens_cache.invalidate();
                 let tree = Arc::new(tree);
                 self.push_disk_session_cache(Arc::clone(&tree), None);
                 self.disk_tree = Some(tree);
+                self.refresh_space_lens_filter();
                 self.pending_volume_reconcile_after_root_scan = true;
                 self.mark_section_loaded(GuiSection::Disk);
                 #[cfg(feature = "rune-ui")]
@@ -1444,6 +1447,29 @@ impl GuiState {
                         ("video", &report.scanned_video.to_string()),
                     ],
                 );
+                self.media_quality_by_path.clear();
+                let mut inspected = 0usize;
+                for grp in &report.groups {
+                    for item in &grp.items {
+                        if inspected >= 64 {
+                            break;
+                        }
+                        if item.kind == broomie_core::analyzer::MediaKind::Image
+                            && std::fs::symlink_metadata(&item.path).is_ok_and(|m| {
+                                !broomie_core::platform::is_cloud_placeholder_metadata(&m)
+                            })
+                            && let Some(metrics) =
+                                broomie_core::analyzer::analyze_image_quality_from_path(&item.path)
+                        {
+                            self.media_quality_by_path
+                                .insert(item.path.clone(), metrics);
+                            inspected += 1;
+                        }
+                    }
+                    if inspected >= 64 {
+                        break;
+                    }
+                }
                 self.media_duplicates = Some(report);
                 self.reset_list_page(GuiListKind::DiskMediaDupes);
                 self.media_thumbnails_requested.clear();

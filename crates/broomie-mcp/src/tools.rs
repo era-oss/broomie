@@ -4872,6 +4872,8 @@ async fn handle_plan_universal_upgrade(
         pre_upgrade_snapshot: false,
         included_managers,
         excluded_managers: Vec::new(),
+        skipped_versions: Default::default(),
+        include_skipped: false,
     });
 
     // Strictly read-only preview: NEVER dispatches ApplyUniversalUpgrade.

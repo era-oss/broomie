@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod dev;
 pub mod error;
 pub mod fs_util;
+pub mod messenger;
 pub mod privacy;
 pub mod registry;
 pub mod rule_engine;
@@ -111,10 +112,11 @@ pub use error::CleanerError;
 pub use fs_util::{
     active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
     is_active_service_working_dir_or_cloud_mount, is_cloud_sync_mount_path,
-    load_plain_whitelist_file, matching_process_pids, measure_path_dedup_inodes,
-    measure_path_with_progress, merge_whitelist_excludes, parse_launchd_working_dirs,
-    parse_systemd_service_working_dirs,
+    is_protected_messenger_artifact, load_plain_whitelist_file, matching_process_pids,
+    measure_path_dedup_inodes, measure_path_with_progress, merge_whitelist_excludes,
+    parse_launchd_working_dirs, parse_systemd_service_working_dirs,
 };
+pub use messenger::{MessengerCacheCleaner, is_forbidden_messenger_artifact};
 pub use privacy::{
     BrowserPrivacyCleaner, DomainStorageEntry, OsTracesCleaner, SUGGESTED_LOGIN_DOMAINS,
     SqliteVacuumCleaner, execute_sqlite_domain_prune, execute_sqlite_vacuum,

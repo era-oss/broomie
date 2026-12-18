@@ -119,6 +119,9 @@ pub struct UniversalUpgradeCandidate {
     pub released_at: Option<DateTime<Utc>>,
     /// Release notes URL if provided by the feed or manager.
     pub release_notes_url: Option<String>,
+    /// Optional sanitized inline release notes excerpt (parsed from Sparkle/GitHub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
     /// Whether executing this upgrade normally requires administrator/root elevation.
     pub requires_elevation: bool,
     /// Classified SemVer bump magnitude (`Patch`, `Minor`, `Major`, or `Unknown`).
@@ -144,6 +147,12 @@ pub struct UpgradePolicy {
     /// Manager IDs explicitly excluded from upgrades.
     #[serde(default)]
     pub excluded_managers: Vec<String>,
+    /// Per-package skipped versions (`"manager:name"` or `"name"` -> `"version"`).
+    #[serde(default)]
+    pub skipped_versions: BTreeMap<String, String>,
+    /// When `true`, include versions listed in `skipped_versions` as eligible (`--include-skipped`).
+    #[serde(default)]
+    pub include_skipped: bool,
 }
 
 /// Planning decision for a [`UniversalUpgradeCandidate`] under an [`UpgradePolicy`].
@@ -153,6 +162,11 @@ pub enum UpgradeDecision {
     Ready,
     /// Skipped because the package matches `pinned_packages`.
     SkippedPinned,
+    /// Skipped because this specific `latest_version` was marked "Skip this version".
+    SkippedVersion {
+        /// The skipped version string.
+        skipped_version: String,
+    },
     /// Skipped because the release is newer than `required_days` supply-chain cooldown.
     SkippedCooldown {
         /// Age of the release in whole days.
@@ -193,6 +207,9 @@ pub struct UpgradePlan {
     pub ready_count: usize,
     /// Number of items with [`UpgradeDecision::SkippedPinned`].
     pub skipped_pinned_count: usize,
+    /// Number of items with [`UpgradeDecision::SkippedVersion`].
+    #[serde(default)]
+    pub skipped_version_count: usize,
     /// Number of items with [`UpgradeDecision::SkippedCooldown`].
     pub skipped_cooldown_count: usize,
     /// Number of items with [`UpgradeDecision::ManualOnly`].
@@ -525,7 +542,132 @@ struct ParsedAppcastItem {
     version: String,
     released_at: Option<DateTime<Utc>>,
     release_notes_url: Option<String>,
+    release_notes: Option<String>,
     download_url: String,
+}
+
+/// Sanitizes Sparkle `<description>` HTML/CDATA or GitHub release-note markdown into a compact
+/// plain-text excerpt (`<= 1500` chars) safe for inline UI display.
+#[must_use]
+pub fn sanitize_release_notes_text(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if let Some(inner) = s
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+    {
+        s = inner.trim().to_string();
+    }
+    s = unescape_xml(&s);
+    // Replace common block/break HTML tags with newlines, strip remaining HTML tags cleanly.
+    for tag in [
+        "<br>", "<br/>", "<br />", "</p>", "</li>", "</h1>", "</h2>", "</h3>", "</h4>",
+    ] {
+        s = s.replace(tag, "\n");
+        s = s.replace(&tag.to_ascii_uppercase(), "\n");
+    }
+    s = s.replace("<li>", "• ").replace("<LI>", "• ");
+    let mut plain = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag && !ch.is_control() || ch == '\n' {
+            plain.push(ch);
+        }
+    }
+    let lines: Vec<String> = plain
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    let max_chars = 1500usize;
+    if joined.chars().count() <= max_chars {
+        Some(joined)
+    } else {
+        let truncated: String = joined.chars().take(max_chars - 1).collect();
+        Some(format!("{truncated}…"))
+    }
+}
+
+/// Parses a GitHub Releases API JSON response (`tag_name`, `html_url`, `body`) into
+/// `(tag_name, release_notes_url, sanitized_notes_excerpt)`.
+#[must_use]
+pub fn parse_github_release_notes_json(
+    raw: &str,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let tag = obj
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let url = obj
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .and_then(validate_safe_public_https_url);
+    let body = obj
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .and_then(sanitize_release_notes_text);
+    if tag.is_none() && url.is_none() && body.is_none() {
+        None
+    } else {
+        Some((tag, url, body))
+    }
+}
+
+/// Normalizes a package version string for per-package skip comparison (trims and drops leading `v`).
+#[must_use]
+pub fn normalize_version_for_skip(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).trim().to_string()
+}
+
+/// Canonical key `"manager:name"` (lowercase) used for per-package skipped versions.
+#[must_use]
+pub fn package_skip_key(manager: &str, name: &str) -> String {
+    format!(
+        "{}:{}",
+        manager.trim().to_ascii_lowercase(),
+        name.trim().to_ascii_lowercase()
+    )
+}
+
+/// Returns `true` when `(manager, name)` has `latest_version` recorded in `skipped_versions`.
+#[must_use]
+pub fn is_package_version_skipped(
+    skipped_versions: &BTreeMap<String, String>,
+    manager: &str,
+    name: &str,
+    latest_version: &str,
+) -> bool {
+    let latest_norm = normalize_version_for_skip(latest_version);
+    if latest_norm.is_empty() {
+        return false;
+    }
+    let scoped = package_skip_key(manager, name);
+    let unscoped = name.trim().to_ascii_lowercase();
+    for (k, ver) in skipped_versions {
+        let kl = k.trim().to_ascii_lowercase();
+        if (kl == scoped || kl == unscoped)
+            && normalize_version_for_skip(ver).eq_ignore_ascii_case(&latest_norm)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses a Sparkle Appcast RSS/XML feed string without performing any network I/O and returns
@@ -577,6 +719,8 @@ pub fn parse_sparkle_appcast_xml(
             extract_xml_tag_text(block, "pubDate").and_then(|d| parse_appcast_pub_date(&d));
         let release_notes_url = extract_xml_tag_text(block, "sparkle:releaseNotesLink")
             .and_then(|u| validate_safe_public_https_url(&u));
+        let release_notes = extract_xml_tag_text(block, "description")
+            .and_then(|d| sanitize_release_notes_text(&d));
         let raw_download_url = enclosure
             .and_then(|e| extract_xml_attr(e, "url"))
             .or_else(|| extract_xml_tag_text(block, "link"))
@@ -594,6 +738,7 @@ pub fn parse_sparkle_appcast_xml(
                 version: latest_version,
                 released_at,
                 release_notes_url,
+                release_notes,
                 download_url,
             });
         }
@@ -610,6 +755,7 @@ pub fn parse_sparkle_appcast_xml(
         argv: Vec::new(),
         released_at: item.released_at,
         release_notes_url: item.release_notes_url,
+        release_notes: item.release_notes,
         requires_elevation: false,
         semver_bucket,
     })
@@ -837,6 +983,19 @@ fn evaluate_candidate_decision(
         return UpgradeDecision::SkippedPinned;
     }
 
+    if !policy.include_skipped
+        && is_package_version_skipped(
+            &policy.skipped_versions,
+            &candidate.manager,
+            &candidate.name,
+            &candidate.latest_version,
+        )
+    {
+        return UpgradeDecision::SkippedVersion {
+            skipped_version: candidate.latest_version.clone(),
+        };
+    }
+
     if policy.min_release_age_days > 0 {
         let Some(released_at) = candidate.released_at else {
             return UpgradeDecision::ManualOnly {
@@ -892,6 +1051,7 @@ pub fn build_upgrade_plan(
     let mut items = Vec::with_capacity(candidates.len());
     let mut ready_count = 0usize;
     let mut skipped_pinned_count = 0usize;
+    let mut skipped_version_count = 0usize;
     let mut skipped_cooldown_count = 0usize;
     let mut manual_only_count = 0usize;
 
@@ -904,6 +1064,7 @@ pub fn build_upgrade_plan(
         match decision {
             UpgradeDecision::Ready => ready_count += 1,
             UpgradeDecision::SkippedPinned => skipped_pinned_count += 1,
+            UpgradeDecision::SkippedVersion { .. } => skipped_version_count += 1,
             UpgradeDecision::SkippedCooldown { .. } => skipped_cooldown_count += 1,
             UpgradeDecision::ManualOnly { .. } => manual_only_count += 1,
             UpgradeDecision::SkippedFiltered => {}
@@ -922,6 +1083,7 @@ pub fn build_upgrade_plan(
         items,
         ready_count,
         skipped_pinned_count,
+        skipped_version_count,
         skipped_cooldown_count,
         manual_only_count,
     }
@@ -967,6 +1129,7 @@ pub fn plan_universal_upgrade_with_meta(
                 argv,
                 released_at: pkg_meta.and_then(|m| m.released_at),
                 release_notes_url: pkg_meta.and_then(|m| m.release_notes_url.clone()),
+                release_notes: pkg_meta.and_then(|m| m.release_notes.clone()),
                 requires_elevation,
                 semver_bucket,
             }
@@ -1516,6 +1679,7 @@ mod tests {
             OutdatedPackageMeta {
                 released_at: None,
                 release_notes_url: None,
+                release_notes: None,
             },
         );
         let report = OutdatedReport {
@@ -1545,5 +1709,80 @@ mod tests {
         ));
         // SEC-32: case-insensitive requires_elevation check on "Pacman".
         assert!(plan.items[1].candidate.requires_elevation);
+    }
+
+    #[test]
+    fn sparkle_inline_release_notes_github_json_and_per_package_skip_work() {
+        let app = SparkleAppInfo {
+            app_name: "Demo".into(),
+            bundle_id: Some("com.example.demo".into()),
+            current_version: "1.0.0".into(),
+            feed_url: "https://example.com/appcast.xml".into(),
+            app_path: PathBuf::from("/Applications/Demo.app"),
+        };
+        let xml = r#"<rss><channel><item>
+            <title>Version 2.1.0</title>
+            <description><![CDATA[<p>Fixed <b>crash</b> on startup.</p><ul><li>Faster index</li></ul>]]></description>
+            <sparkle:releaseNotesLink>https://example.com/notes/2.1.0</sparkle:releaseNotesLink>
+            <enclosure url="https://cdn.example.com/demo-2.1.0.dmg" sparkle:shortVersionString="2.1.0"/>
+        </item></channel></rss>"#;
+        let cand = parse_sparkle_appcast_xml(&app, xml).expect("sparkle candidate");
+        assert_eq!(cand.latest_version, "2.1.0");
+        let notes = cand.release_notes.as_deref().expect("inline notes");
+        assert!(notes.contains("Fixed crash on startup."));
+        assert!(notes.contains("Faster index"));
+
+        let gh = serde_json::json!({
+            "tag_name": "v1.4.0",
+            "html_url": "https://github.com/org/app/releases/tag/v1.4.0",
+            "body": "## Changes\n- Added feature X"
+        })
+        .to_string();
+        let (tag, url, body) = parse_github_release_notes_json(&gh).expect("github notes");
+        assert_eq!(tag.as_deref(), Some("v1.4.0"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://github.com/org/app/releases/tag/v1.4.0")
+        );
+        assert!(body.as_deref().unwrap_or("").contains("Added feature X"));
+
+        let mut skipped = BTreeMap::new();
+        skipped.insert("brew:ripgrep".to_string(), "14.2.0".to_string());
+        let policy_skip = UpgradePolicy {
+            skipped_versions: skipped.clone(),
+            ..Default::default()
+        };
+        let report = OutdatedReport {
+            packages: vec![crate::outdated::OutdatedPackage {
+                manager: "brew".into(),
+                name: "ripgrep".into(),
+                current_version: "14.1.0".into(),
+                latest_version: "14.2.0".into(),
+                update_command: "brew upgrade ripgrep".into(),
+            }],
+            checked_managers: vec!["brew".into()],
+            duration_ms: 1,
+        };
+        let plan_skipped = plan_universal_upgrade_with_meta(
+            report.clone(),
+            &BTreeMap::new(),
+            &policy_skip,
+            Utc::now(),
+        );
+        assert_eq!(plan_skipped.skipped_version_count, 1);
+        assert_eq!(plan_skipped.ready_count, 0);
+        assert!(matches!(
+            plan_skipped.items[0].decision,
+            UpgradeDecision::SkippedVersion { .. }
+        ));
+
+        let policy_include = UpgradePolicy {
+            skipped_versions: skipped,
+            include_skipped: true,
+            ..Default::default()
+        };
+        let plan_inc =
+            plan_universal_upgrade_with_meta(report, &BTreeMap::new(), &policy_include, Utc::now());
+        assert_eq!(plan_inc.ready_count, 1);
     }
 }

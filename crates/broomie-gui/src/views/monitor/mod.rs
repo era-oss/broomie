@@ -190,16 +190,26 @@ pub fn render<S: GuiHost>(
                 {
                     root_col = root_col.child(spec_strip);
                 }
+                root_col = root_col.child(overview::render_summary_strip::<S>(
+                    state,
+                    theme,
+                    lang,
+                    res,
+                    health.as_ref(),
+                    dispatch,
+                ));
+                if let Some(strip) = overview::render_media_and_mad_strip(state, theme, lang) {
+                    root_col = root_col.child(strip);
+                }
+                root_col = root_col.child(overview::render_charts_row::<S>(
+                    state, theme, lang, res, dispatch,
+                ));
+                if let Some(spike_card) =
+                    overview::render_spike_replay_card::<S>(state, theme, lang, dispatch)
+                {
+                    root_col = root_col.child(spike_card);
+                }
                 root_col = root_col
-                    .child(overview::render_summary_strip::<S>(
-                        state,
-                        theme,
-                        lang,
-                        res,
-                        health.as_ref(),
-                        dispatch,
-                    ))
-                    .child(overview::render_charts_row::<S>(state, theme, lang, res))
                     .child(overview::render_compute_memory_thermals::<S>(
                         state, theme, lang, res, dispatch,
                     ))

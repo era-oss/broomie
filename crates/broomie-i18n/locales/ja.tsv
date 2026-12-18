@@ -7267,3 +7267,62 @@ cli.recover.bscan_redacted	  注意: RAM 内の復号鍵・ロック解除トー
 cli.recover.bscan_imported	ポータブル .bscan を検証しました [BLAKE3 OK]: セッション={session} | fs={fs} | 候補={count} | スキャン={scanned}/{total} | 再開位置={offset}
 cli.recover.remote_scan_header	リモート SSH NAS スキャン [読み取り専用]: uri={uri} | fs={fs} | サイズ={size} | 候補={count}
 cli.recover.remote_export_done	リモート SSH ローカル抽出: 成功={ok} スキップ={skip} 失敗={fail} バイト={bytes} -> {dest}
+gui_m.fleet.containers	上位コンテナ
+gui_m.fleet.gpus	GPU
+monitor.spike.title	スパイク時点プロセス再生
+monitor.spike.inspect_btn	スパイク
+monitor.spike.clear_btn	クリア
+monitor.spike.jump_forensics	因果フォレンジックを開く
+monitor.spike.empty	このサンプルに記録されたプロセスはありません。
+monitor.media.title	カメラ・マイク使用インジケーター
+monitor.media.camera_active	カメラ使用中
+monitor.media.mic_active	マイク使用中
+monitor.media.idle	カメラ・マイク未使用
+monitor.mad.badge	MAD 異常
+network.group.title	グループ化
+network.group.app	アプリ
+network.group.domain	ドメイン
+network.group.asn	ASN
+network.group.country	国
+network.dns_posture.title	DNS 暗号化状態
+network.dns_posture.encrypted	暗号化 (DoH/DoT)
+network.dns_posture.plaintext	平文 UDP:53
+network.dns_posture.stub	ループバックスタブ
+network.col_exposure	公開範囲
+network.exposure.loopback	ループバック
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	公開 Funnel
+ecmp.jitter_label	ジッター
+sleep.restore_all_btn	すべて復元
+cli.sleep.restore_all_prompt	スリープ中の全アプリと OS バックグラウンドサービスを復元しますか？
+cli.sleep.restore_all_action	スリープ中の全アプリ復元
+cli.sleep.restore_all_aborted	ユーザーにより一括復元が中止されました。
+cli.sleep.restore_all_summary	App Sleep 一括復元: アプリ={apps} ユニット={units} 失敗={failures}
+cli.analyze.rclone_conflict	リモート rclone: 解析はローカルスナップショット、--packages、--breakdown、または --btrfs-* フラグと併用できません
+cli.analyze.rclone_header	リモート rclone 解析 (読み取り専用): {uri} (合計: {total}, 見かけ: {apparent}, 基準: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	警告: rclone lsjson の出力が {limit} の安全上限に達したため切り詰められました。
+cli.upgrade.dec_skipped_version	スキップ ({version})
+cli.upgrade.skipped_version_saved	スキップ対象バージョンを保存しました: {spec}
+cli.upgrade.invalid_skip_spec	--skip-version の指定 '{spec}' が無効です。<pkg>@<version> または <manager>:<pkg>@<version> 形式で指定してください
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] ロック中のプロセス: {holders}
+cli.upgrade.release_notes_line	  リリースノート: {notes}
+space_lens.query_placeholder	ライブフィルタ: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	一致 {files} ファイル ({bytes})
+media_dupes.badge_sharpest	最も鮮明
+media_dupes.badge_blurry	ブレあり
+media_dupes.badge_overexposed	露出オーバー
+media_dupes.badge_underexposed	露出アンダー
+gui.apps.skip_this_version	このバージョンをスキップ
+gui.apps.skipped_version_badge	{version} をスキップ済み
+gui.apps.skipped_version_status	{manager}:{name}@{version} をスキップしました
+gui.apps.release_notes_btn	リリースノート
+gui.apps.release_notes_loading	リリースノートを読み込み中...
+gui.apps.release_notes_empty	リリースノートはありません。
+gui.disk.quick_look_readonly	書き込みなしプレビュー
+gui.disk.rclone_placeholder	rclone:remote/prefix (読み取り専用)
+gui.disk.rclone_scan_btn	リモートをスキャン
+gui.disk.rclone_scanning	{target} 経由でリモートオブジェクトを計算中...
+gui.disk.rclone_scan_ready	読み取り専用リモートツリー準備完了: {target}
+gui.disk.rclone_title	リモートストレージ計測 (rclone)
+gui.disk.rclone_readonly_badge	読み取り専用リモート (rclone)

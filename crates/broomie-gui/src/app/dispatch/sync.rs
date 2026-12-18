@@ -1396,6 +1396,45 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 &[("manager", manager), ("name", name)],
             );
         }
+        GuiAction::SkipPackageVersion {
+            manager,
+            name,
+            version,
+        } => {
+            let _ = gui.skip_package_version(manager, name, version);
+            gui.status_message = broomie_i18n::tr_fmt(
+                gui.active_lang(),
+                "gui.apps.skipped_version_status",
+                &[("manager", manager), ("name", name), ("version", version)],
+            );
+        }
+        GuiAction::TogglePackageReleaseNotes {
+            manager,
+            name,
+            url: _,
+            inline_notes,
+        } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            if let Some(notes) = inline_notes
+                && !notes.is_empty()
+            {
+                gui.package_release_notes
+                    .entry(key.clone())
+                    .or_insert_with(|| notes.clone());
+            }
+            if !gui.expanded_release_notes.remove(&key) {
+                gui.expanded_release_notes.insert(key);
+            }
+        }
+        GuiAction::FetchPackageReleaseNotes {
+            manager,
+            name,
+            url: _,
+        } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            gui.expanded_release_notes.insert(key.clone());
+            gui.package_release_notes_loading.insert(key);
+        }
         GuiAction::SetOptimizeSubView(sv) => {
             gui.active_filter_menu = None;
             gui.optimize_subview = *sv;

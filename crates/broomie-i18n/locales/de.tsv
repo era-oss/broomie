@@ -7267,3 +7267,62 @@ cli.recover.bscan_redacted	  Hinweis: Sensible Entschlüsselungsschlüssel im Ar
 cli.recover.bscan_imported	Portables .bscan verifiziert [BLAKE3 OK]: Sitzung={session} | FS={fs} | Kandidaten={count} | gescannt={scanned}/{total} | Fortsetzungs-Offset={offset}
 cli.recover.remote_scan_header	Remote-SSH-NAS-Scan [SCHREIBGESCHÜTZT]: URI={uri} | FS={fs} | Größe={size} | Kandidaten={count}
 cli.recover.remote_export_done	Lokale SSH-Extraktion: exportiert={ok} übersprungen={skip} fehlgeschlagen={fail} Bytes={bytes} -> {dest}
+gui_m.fleet.containers	Top-Container
+gui_m.fleet.gpus	GPUs
+monitor.spike.title	Click-a-Spike Prozess-Wiedergabe
+monitor.spike.inspect_btn	Spitze
+monitor.spike.clear_btn	Leeren
+monitor.spike.jump_forensics	Kausal-Forensik öffnen
+monitor.spike.empty	Keine Prozesse für dieses Sample erfasst.
+monitor.media.title	Kamera- & Mikrofon-Aktivitätsanzeige
+monitor.media.camera_active	Kamera aktiv
+monitor.media.mic_active	Mikrofon aktiv
+monitor.media.idle	Kamera & Mikrofon inaktiv
+monitor.mad.badge	MAD-Anomalie
+network.group.title	Gruppieren nach
+network.group.app	App
+network.group.domain	Domäne
+network.group.asn	ASN
+network.group.country	Land
+network.dns_posture.title	DNS-Verschlüsselungsstatus
+network.dns_posture.encrypted	Verschlüsselt (DoH/DoT)
+network.dns_posture.plaintext	Klartext UDP:53
+network.dns_posture.stub	Loopback-Stub
+network.col_exposure	Freigabe
+network.exposure.loopback	Loopback
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	Öffentlicher Funnel
+ecmp.jitter_label	Jitter
+sleep.restore_all_btn	Alle wiederherstellen
+cli.sleep.restore_all_prompt	Alle pausierten Apps und OS-Hintergrunddienste wiederherstellen?
+cli.sleep.restore_all_action	alle pausierten Apps wiederherstellen
+cli.sleep.restore_all_aborted	Wiederherstellung durch Benutzer abgebrochen.
+cli.sleep.restore_all_summary	App Sleep Alle wiederhergestellt: Apps={apps} Dienste={units} Fehler={failures}
+cli.analyze.rclone_conflict	Remote-rclone:-Analyse kann nicht mit lokalen Snapshots, --packages, --breakdown oder --btrfs-* kombiniert werden
+cli.analyze.rclone_header	Remote-rclone-Analyse (schreibgeschützt): {uri} (gesamt: {total}, scheinbar: {apparent}, Basis: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	Warnung: Die rclone-lsjson-Ausgabe hat das Sicherheitslimit {limit} erreicht und wurde gekürzt.
+cli.upgrade.dec_skipped_version	Übersprungen ({version})
+cli.upgrade.skipped_version_saved	Übersprungene Paketversion gespeichert: {spec}
+cli.upgrade.invalid_skip_spec	Ungültige --skip-version-Angabe '{spec}'; erwartet wird <pkg>@<version> oder <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] gesperrt durch: {holders}
+cli.upgrade.release_notes_line	  Versionshinweise: {notes}
+space_lens.query_placeholder	Live-Filter: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	{files} Dateien getroffen ({bytes})
+media_dupes.badge_sharpest	Schärfstes
+media_dupes.badge_blurry	Unscharf
+media_dupes.badge_overexposed	Überbelichtet
+media_dupes.badge_underexposed	Unterbelichtet
+gui.apps.skip_this_version	Diese Version überspringen
+gui.apps.skipped_version_badge	{version} übersprungen
+gui.apps.skipped_version_status	{manager}:{name}@{version} übersprungen
+gui.apps.release_notes_btn	Versionshinweise
+gui.apps.release_notes_loading	Versionshinweise werden geladen...
+gui.apps.release_notes_empty	Keine Versionshinweise verfügbar.
+gui.disk.quick_look_readonly	Schreibfreie Vorschau
+gui.disk.rclone_placeholder	rclone:remote/prefix (schreibgeschützt)
+gui.disk.rclone_scan_btn	Remote scannen
+gui.disk.rclone_scanning	Ermittle Remote-Objektgrößen über {target}...
+gui.disk.rclone_scan_ready	Schreibgeschützter Remote-Baum bereit: {target}
+gui.disk.rclone_title	Remote-Speicheranalyse (rclone)
+gui.disk.rclone_readonly_badge	Schreibgeschütztes Remote (rclone)

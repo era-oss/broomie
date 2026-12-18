@@ -1,5 +1,3 @@
-#[cfg(not(target_os = "macos"))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -34,103 +32,6 @@ use crate::state::{
 use crate::theme::theme_color_scheme;
 
 use super::*;
-
-pub(in crate::app) fn spawn_preview_file_safe(gui: &mut GuiState, path: PathBuf) {
-    let lang = gui.active_lang();
-    if let Some(entry) = gui.large_files.iter().find(|e| e.path == path)
-        && entry.is_cloud_placeholder
-    {
-        let msg = tr(lang, "gui.disk.quick_look_cloud_disabled").to_string();
-        gui.status_message = msg.clone();
-        gui.push_toast(
-            GuiToastLevel::Warn,
-            tr(lang, "gui.disk.quick_look"),
-            msg,
-            None,
-        );
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let preview_path = path;
-        if let Err(err) = std::thread::Builder::new()
-            .name("broomie-preview".to_string())
-            .spawn(move || {
-                if let Err(err) = std::process::Command::new("qlmanage")
-                    .arg("-p")
-                    .arg(&preview_path)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    tracing::debug!(%err, "failed to preview file via qlmanage");
-                }
-            })
-        {
-            tracing::debug!(%err, "failed to spawn broomie-preview thread");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let safe_preview_ext = matches!(
-            ext.as_str(),
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "svg"
-                | "pdf"
-                | "txt"
-                | "md"
-                | "json"
-                | "toml"
-                | "yaml"
-                | "yml"
-                | "csv"
-                | "log"
-                | "mp4"
-                | "mov"
-                | "mkv"
-                | "webm"
-                | "mp3"
-                | "wav"
-                | "flac"
-                | "m4a"
-        );
-        let target = if safe_preview_ext {
-            path
-        } else {
-            path.parent().map(Path::to_path_buf).unwrap_or(path)
-        };
-        if let Err(err) = std::thread::Builder::new()
-            .name("broomie-preview".to_string())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    if let Err(err) = std::process::Command::new("xdg-open").arg(&target).status() {
-                        tracing::debug!(%err, "failed to preview file via xdg-open");
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if let Err(err) = std::process::Command::new("explorer").arg(&target).status() {
-                        tracing::debug!(%err, "failed to preview file via explorer");
-                    }
-                }
-            })
-        {
-            tracing::debug!(%err, "failed to spawn broomie-preview thread");
-        }
-    }
-}
 
 pub(in crate::app) fn resolve_safe_update_release_url(gui: &GuiState) -> String {
     let url = gui

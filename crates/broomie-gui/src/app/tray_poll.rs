@@ -1276,6 +1276,10 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             }
             return true;
         }
+        if g.quick_look.is_some() {
+            dispatch(host, tx, GuiAction::CloseQuickLook);
+            return true;
+        }
         if g.shortcuts_modal_open {
             dispatch(host, tx, GuiAction::CloseShortcutsModal);
             return true;
@@ -1366,7 +1370,17 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         return true;
     }
     if Chord::parse("space").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        dispatch(host, tx, GuiAction::KeyboardNavToggle);
+        if g.section == GuiSection::Disk
+            && (matches!(
+                g.disk_subview,
+                DiskSubView::SpaceLens | DiskSubView::LargeOld
+            ) || (g.disk_subview == DiskSubView::Duplicates
+                && g.dupes_mode == crate::state::DupesMode::Media))
+        {
+            dispatch(host, tx, GuiAction::ToggleSpacebarQuickLook);
+        } else {
+            dispatch(host, tx, GuiAction::KeyboardNavToggle);
+        }
         return true;
     }
     if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {

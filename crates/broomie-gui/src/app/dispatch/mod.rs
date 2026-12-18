@@ -51,8 +51,8 @@ pub(super) use disk::{effective_disk_root, now_ms_epoch, spawn_disk_section_task
 pub(super) use recovery::build_recovery_undo_audit_modal;
 pub(super) use system::{
     dispatch_or_resolve_elevated_prompt, execute_force_self_update, open_gui_elevation_prompt,
-    restart_after_update, spawn_preview_file_safe, spawn_reveal_in_file_manager,
-    start_local_normal_self_update, submit_daemon_job_helper,
+    restart_after_update, spawn_reveal_in_file_manager, start_local_normal_self_update,
+    submit_daemon_job_helper,
 };
 
 pub(super) enum DispatchOutcome {

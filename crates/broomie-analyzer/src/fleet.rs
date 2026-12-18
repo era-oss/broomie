@@ -1199,6 +1199,36 @@ impl From<RemoteProposalWire> for FleetCleanupProposalSummary {
     }
 }
 
+/// Beszel-parity read-only per-container CPU & RAM summary reported by a fleet node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetContainerStat {
+    /// Container name or identifier.
+    pub name: String,
+    /// Instantaneous CPU utilization percentage.
+    pub cpu_percent: f32,
+    /// Resident memory usage in bytes.
+    pub mem_bytes: u64,
+}
+
+/// Beszel-parity read-only GPU utilization, VRAM, and temperature summary reported by a fleet node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetGpuStat {
+    /// GPU adapter name/model.
+    pub name: String,
+    /// GPU core utilization percentage (`0..=100`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_percent: Option<f32>,
+    /// Used VRAM in bytes, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_bytes: Option<u64>,
+    /// Total VRAM in bytes, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total_bytes: Option<u64>,
+    /// GPU temperature in degrees Celsius, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_celsius: Option<f32>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RemoteStatusWire {
     #[serde(default)]
@@ -1209,6 +1239,10 @@ struct RemoteStatusWire {
     backup_freshness: Option<FleetBackupFreshnessSummary>,
     #[serde(default)]
     disk_etas: Vec<FleetDiskEtaSummary>,
+    #[serde(default)]
+    top_containers: Vec<FleetContainerStat>,
+    #[serde(default)]
+    gpus: Vec<FleetGpuStat>,
     #[serde(default)]
     proposals: Vec<RemoteProposalWire>,
 }
@@ -1245,6 +1279,12 @@ pub struct FleetNodeStatus {
     /// Per-volume disk-full ETA summaries.
     #[serde(default)]
     pub disk_etas: Vec<FleetDiskEtaSummary>,
+    /// Beszel-parity top containers by CPU/RAM on this node.
+    #[serde(default)]
+    pub top_containers: Vec<FleetContainerStat>,
+    /// Beszel-parity GPU utilization / VRAM / thermal stats on this node.
+    #[serde(default)]
+    pub gpus: Vec<FleetGpuStat>,
     /// Signed cleanup proposal summaries returned by the node.
     #[serde(default)]
     pub proposals: Vec<FleetCleanupProposalSummary>,
@@ -1384,6 +1424,8 @@ fn probe_single_host_status(
                     smart_zfs: None,
                     backup_freshness: None,
                     disk_etas: Vec::new(),
+                    top_containers: Vec::new(),
+                    gpus: Vec::new(),
                     proposals: Vec::new(),
                     remote_scan: None,
                     error: Some("remote broomie --json status output truncated".to_string()),
@@ -1404,6 +1446,8 @@ fn probe_single_host_status(
                         smart_zfs: parsed.smart_zfs,
                         backup_freshness: parsed.backup_freshness,
                         disk_etas: parsed.disk_etas,
+                        top_containers: parsed.top_containers,
+                        gpus: parsed.gpus,
                         proposals,
                         remote_scan: None,
                         error: None,
@@ -1420,6 +1464,8 @@ fn probe_single_host_status(
                     smart_zfs: None,
                     backup_freshness: None,
                     disk_etas: Vec::new(),
+                    top_containers: Vec::new(),
+                    gpus: Vec::new(),
                     proposals: Vec::new(),
                     remote_scan: None,
                     error: Some(format!("invalid structured JSON from '{}': {err}", host.id)),
@@ -1447,6 +1493,8 @@ fn probe_single_host_status(
                         smart_zfs: None,
                         backup_freshness: None,
                         disk_etas,
+                        top_containers: Vec::new(),
+                        gpus: Vec::new(),
                         proposals: Vec::new(),
                         remote_scan: Some(report),
                         error: None,
@@ -1463,6 +1511,8 @@ fn probe_single_host_status(
                     smart_zfs: None,
                     backup_freshness: None,
                     disk_etas: Vec::new(),
+                    top_containers: Vec::new(),
+                    gpus: Vec::new(),
                     proposals: Vec::new(),
                     remote_scan: None,
                     error: Some(err.to_string()),
@@ -1490,6 +1540,8 @@ fn probe_single_host_status(
                 smart_zfs: None,
                 backup_freshness: None,
                 disk_etas: Vec::new(),
+                top_containers: Vec::new(),
+                gpus: Vec::new(),
                 proposals: Vec::new(),
                 remote_scan: None,
                 error: Some(detail),
@@ -1506,6 +1558,8 @@ fn probe_single_host_status(
             smart_zfs: None,
             backup_freshness: None,
             disk_etas: Vec::new(),
+            top_containers: Vec::new(),
+            gpus: Vec::new(),
             proposals: Vec::new(),
             remote_scan: None,
             error: Some(err.to_string()),

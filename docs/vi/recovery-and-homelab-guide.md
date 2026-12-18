@@ -1,4 +1,4 @@
-# Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab (`v1.6.1`)
+# Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab (`v2.0.0`)
 
 Tài liệu này hướng dẫn quy trình thực hành an toàn cho **Bộ Khôi phục Dữ liệu Chuyên sâu 4 tầng (Giai đoạn A/B/C)** và bộ công cụ **Tiện ích Homelab** trong Broomie.
 

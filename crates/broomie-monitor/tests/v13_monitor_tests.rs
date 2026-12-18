@@ -347,6 +347,7 @@ fn probalance_enforces_safety_exemptions_clamped_nice_and_dry_run_pass() {
         target_nice: -5, // must clamp to >= 5
         require_foreground_pressure: false,
         exempt_process_names: vec!["jackd".to_string(), "my-editor".to_string()],
+        ..ProBalancePolicy::default()
     };
     assert_eq!(policy.clamped_target_nice(), 5);
 

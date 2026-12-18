@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0](https://github.com/era-oss/broomie/releases/tag/v2.0.0) - 2026-12-18
+
+### Added
+
+- **Monitor 2.0 (Wave 4B)**: Click-a-Spike process replay (`Overview` chart spike selection + Causal Forensics jump), macOS/Linux/Windows Persistence & Camera/Mic activity watchers, Network 2.0 grouping (`App`/`Domain`/`ASN`/`Country`), DNS encryption posture (`DoH/DoT`/`UDP:53`/`Loopback Stub`), port Exposure badges (`Loopback`/`LAN`/`Tailscale Serve`/`Public Funnel`), ECMP jitter probe, Idle Container Radar, Soft Core Restraint (`broomie-helper` priority guardrails), MAD statistical anomaly detection, Beszel Fleet metrics ingestion, and App Sleep OS background service suspension + `broomie sleep --restore-all`.
+- **Cleaner & Space Lens 2.0 (Wave 4B)**: Space Lens live Query Bar (`age>6m size>100mb ext:mp4 *.log`) & read-only Quick Look preview, parallel 3-OS `pkg_lens` (`dpkg`/`rpm`/`pacman`/`apk`/Homebrew/WinGet), Updater Locksmith holder detection, Release Notes viewer & `--skip-version` persistence, Messenger cache cleaner, Media Dupes blur/overexposed/underexposed burst quality scoring, and strictly read-only remote `rclone lsjson` Space Lens (`rclone:remote/prefix`).
+- **Wave 4A Resilience, SMART 2.0 & Pro Recovery 2.0**: `SCHEMA_V15` migration resilience, DriveDx SMART 2.0 & emergency evacuation hardening, blind RAID/SHR geometry solver (`broomie recover raid-solve`), portable `.bscan` session export/import (`0o600`, BLAKE3-verified, key-redacted), and read-only remote SSH NAS recovery (`ssh://`).
+
+### Changed
+
+- **SemVer Major Release (`v2.0.0`)**: Bump workspace, lockfiles, packaging manifests, and generated `broomie(1)` manpage from `1.6.1` to `2.0.0`.
+
 ## [1.6.1](https://github.com/era-oss/broomie/releases/tag/v1.6.1) - 2026-12-17
 
 ### Performance

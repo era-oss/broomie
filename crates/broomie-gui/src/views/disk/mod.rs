@@ -24,17 +24,18 @@ use broomie_core::analyzer::{
     DiskTreeScanExtras, FlatFileEntry, LargeFileEntry, NodeProvenanceFlags,
 };
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::tr;
-use rune::{Cx, El, Icon, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use broomie_i18n::{format_datetime, tr};
+use rune::{Cx, El, Icon, SurfaceFit, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
 use crate::components::inspector::HubTabItem;
 #[cfg(feature = "rune-ui")]
 use crate::components::inspector::{
-    empty_trash_header_pill, hub_tabs_bar_with_badges, status_pill,
+    bento_card, empty_trash_header_pill, hub_tabs_bar_with_badges, status_pill,
 };
 use crate::state::{
     DiskSubView, DiskUiLocalState, FolderPickTarget, GuiAction, GuiState, LargeFileCategory,
+    QuickLookState, format_bytes_localized,
 };
 
 pub(super) static ICON_TRASH: Icon = Icon {
@@ -303,14 +304,188 @@ pub fn render<S: GuiHost>(
         DiskSubView::Insights => insights::render_insights_and_snapshots(state, theme, dispatch),
     };
 
-    col()
+    let mut root_col = col()
         .key("view-disk")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(10.0)
-        .child(header_bar)
-        .child(body)
+        .child(header_bar);
+
+    if let Some(ql) = &state.quick_look
+        && matches!(
+            state.disk_subview,
+            DiskSubView::SpaceLens | DiskSubView::LargeOld | DiskSubView::Duplicates
+        )
+    {
+        root_col = root_col.child(render_quick_look_drawer(state, ql, theme, lang, dispatch));
+    }
+
+    root_col.child(body)
+}
+
+fn render_quick_look_drawer<S: GuiHost>(
+    state: &GuiState,
+    ql: &QuickLookState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let close_btn = Button::new(tr(lang, "modal.btn_close"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Mini)
+        .icon(&glyphs::CLOSE)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::CloseQuickLook);
+        })
+        .build(k)
+        .key("disk-quick-look-close-btn");
+
+    let mut meta_pills = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(status_pill(
+            theme,
+            tr(lang, "gui.disk.quick_look_readonly"),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ))
+        .child(status_pill(
+            theme,
+            format_bytes_localized(lang, ql.size_bytes),
+            k.c.text_base,
+            k.c.layer_02,
+            k.c.border_muted,
+        ));
+
+    if ql.is_remote_readonly {
+        meta_pills = meta_pills.child(status_pill(
+            theme,
+            tr(lang, "gui.disk.rclone_readonly_badge"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ));
+    }
+    if ql.is_cloud_placeholder {
+        meta_pills = meta_pills.child(status_pill(
+            theme,
+            tr(lang, "gui.disk.quick_look_cloud_disabled"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ));
+    }
+    if let Some((w, h)) = ql.dimensions {
+        meta_pills = meta_pills.child(status_pill(
+            theme,
+            format!("{w}×{h}"),
+            k.c.text_muted,
+            k.c.layer_02,
+            k.c.border_muted,
+        ));
+    }
+    if let Some(mtime) = ql.modified_at {
+        meta_pills = meta_pills.child(status_pill(
+            theme,
+            format_datetime(lang, mtime),
+            k.c.text_muted,
+            k.c.layer_02,
+            k.c.border_muted,
+        ));
+    }
+
+    let mut details = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text(ql.path.display().to_string())
+                .font(theme.ty_mono_path)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(meta_pills);
+
+    if let Some(exif) = &ql.exif_summary {
+        details = details.child(
+            text(exif)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    if let Some(excerpt) = &ql.text_excerpt {
+        details = details.child(
+            col()
+                .key("disk-quick-look-text-excerpt")
+                .w_full()
+                .min_w(0.0)
+                .max_h(120.0)
+                .padding(8.0)
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(excerpt)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let mut content = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .items_start()
+        .flex_wrap();
+    if let Some((cached_path, px)) = &state.widgets.quick_look_pixels
+        && *cached_path == ql.path
+    {
+        content = content.child(
+            el().key("disk-quick-look-thumb")
+                .w(160.0)
+                .h(120.0)
+                .radius(k.radius.xs)
+                .pixels_fit(px, SurfaceFit::Fit),
+        );
+    } else if let Some(px) = state.widgets.media_thumbnail_pixels.get(&ql.path) {
+        content = content.child(
+            el().key("disk-quick-look-thumb")
+                .w(160.0)
+                .h(120.0)
+                .radius(k.radius.xs)
+                .pixels_fit(px, SurfaceFit::Fit),
+        );
+    }
+    content = content.child(details);
+
+    let header_actions = row().gap(6.0).center_y().child(spacer()).child(close_btn);
+
+    bento_card(
+        theme,
+        "disk-quick-look-drawer",
+        format!("{}: {}", tr(lang, "gui.disk.quick_look"), ql.name),
+        None,
+        None,
+        None,
+        vec![header_actions],
+        content,
+    )
 }
 
 pub(super) fn render_provenance_badges(

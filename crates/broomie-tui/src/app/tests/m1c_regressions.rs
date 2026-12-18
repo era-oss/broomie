@@ -180,6 +180,7 @@ fn m1c_left_rail_displays_preset_and_probalance_indicators() {
             process_name: "busy".to_string(),
             applied: true,
             applied_nice: Some(10),
+            soft_ecore_hint: false,
             dry_run: false,
             note: "throttled".to_string(),
         }],

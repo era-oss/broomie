@@ -18,6 +18,7 @@ use crate::dev::{
     VmCompactCleaner,
 };
 use crate::error::CleanerError;
+use crate::messenger::MessengerCacheCleaner;
 use crate::privacy::{BrowserPrivacyCleaner, OsTracesCleaner, SqliteVacuumCleaner};
 use crate::rule_engine::{RuleCleaner, load_rules};
 #[cfg(target_os = "linux")]
@@ -74,6 +75,7 @@ impl CleanerRegistry {
         registry.register(Arc::new(CommonSystemCleaner));
         registry.register(Arc::new(InstallerCleaner));
         registry.register(Arc::new(MailAttachmentsCleaner));
+        registry.register(Arc::new(MessengerCacheCleaner));
         registry.register(Arc::new(CloudDehydrationCleaner::new()));
         #[cfg(target_os = "linux")]
         registry.register(Arc::new(LinuxSystemCleaner));

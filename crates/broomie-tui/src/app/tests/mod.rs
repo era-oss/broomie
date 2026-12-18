@@ -363,6 +363,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
                 ready_count: 0,
                 skipped_pinned_count: 0,
                 skipped_cooldown_count: 0,
+                skipped_version_count: 0,
                 manual_only_count: 0,
             }),
             dry_run: true,
@@ -1429,6 +1430,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
                 argv: Vec::new(),
                 released_at: None,
                 release_notes_url: None,
+                release_notes: None,
                 requires_elevation: false,
                 semver_bucket: Default::default(),
             },
@@ -1439,6 +1441,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         ready_count: 1,
         skipped_pinned_count: 0,
         skipped_cooldown_count: 0,
+        skipped_version_count: 0,
         manual_only_count: 0,
     });
     state.apply_action(Action::ToggleUpgradeDryRun);
@@ -2324,6 +2327,7 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
                     argv: Vec::new(),
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -2335,6 +2339,7 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
         ready_count: count,
         skipped_pinned_count: 0,
         skipped_cooldown_count: 0,
+        skipped_version_count: 0,
         manual_only_count: 0,
     };
 

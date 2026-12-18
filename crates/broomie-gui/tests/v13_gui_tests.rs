@@ -629,6 +629,7 @@ fn bcu_4tier_definite_and_command_palette_deep_links_work() {
                     argv: vec!["brew".into(), "upgrade".into(), "fd".into()],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: UpgradeSemverBucket::Minor,
                 },
@@ -637,6 +638,7 @@ fn bcu_4tier_definite_and_command_palette_deep_links_work() {
             ready_count: 1,
             skipped_pinned_count: 0,
             skipped_cooldown_count: 0,
+            skipped_version_count: 0,
             manual_only_count: 0,
         },
     )));

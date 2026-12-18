@@ -6,8 +6,8 @@ use broomie_i18n::{format_date, tr, tr_args, tr_fmt, tr_plural_fmt};
 use chrono::Utc;
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, MenuEntry, MenuItem, Progress, ScrollBar,
-    SegmentedControl, Switch, TextInput, Tree, TreeItem, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, Progress, ScrollBar, SegmentedControl, Switch, TextInput, Tree, TreeItem, glyphs,
 };
 
 use crate::components::charts::{interactive_sunburst, interactive_treemap_v3, treemap_tile_color};
@@ -937,12 +937,15 @@ pub(super) fn render_space_lens<S: GuiHost>(
             .clamp(240.0, 440.0)
             .floor()
     } else {
-        (win_h * 0.22).clamp(136.0, 280.0).floor()
+        (win_h * 0.18).clamp(108.0, 280.0).floor()
     };
 
     let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(8.0);
     out = out.child(render_space_lens_top_strip(
         state, theme, lang, wide_split, layer, dispatch,
+    ));
+    out = out.child(render_space_lens_query_and_rclone_bar(
+        state, theme, lang, dispatch,
     ));
 
     // Breadcrumbs + `.. Up` + Color mode switcher on one crisp top control strip
@@ -1621,6 +1624,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Mini)
+                                .disabled(state.disk_is_remote_readonly)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
@@ -1674,6 +1678,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 (active.path.clone(), stage_bytes, active.is_dir)
             });
         {
+            let p_ql_hdr = stage_target.0.clone();
             let target_status = state.basket_path_status(&stage_target.0);
             let target_staged = target_status == BasketPathStatus::StagedDirect;
             let target_covered = target_status == BasketPathStatus::CoveredByAncestor;
@@ -1692,7 +1697,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .disabled(target_covered)
+                    .disabled(target_covered || state.disk_is_remote_readonly)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -1706,6 +1711,17 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     })
                     .build(k)
                     .key("disk-treemap-stage-basket-btn"),
+            );
+            treemap_actions.push(
+                IconButton::new(&glyphs::EYE)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(tr(lang, "gui.disk.quick_look"))
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenQuickLook(p_ql_hdr.clone()));
+                    })
+                    .build(k)
+                    .key("disk-treemap-quick-look-btn"),
             );
         }
 
@@ -1771,6 +1787,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
             let p_sel = child.path.clone();
             let p_check = child.path.clone();
             let p_basket = child.path.clone();
+            let p_ql = child.path.clone();
             let child_bytes = state.disk_size_basis.node_bytes(child);
             let child_is_dir = child.is_dir;
             let pct = (child_bytes as f32 / parent_bytes as f32).clamp(0.0, 1.0);
@@ -1807,7 +1824,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
             let stage_check = Checkbox::new(is_staged_direct || is_covered)
                 .label(tr_args(lang, "gui.disk.stage", &[&child.name]))
                 .hide_label()
-                .disabled(is_covered)
+                .disabled(is_covered || state.disk_is_remote_readonly)
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
@@ -1969,6 +1986,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
+                .disabled(state.disk_is_remote_readonly)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
@@ -1983,6 +2001,17 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 .build(k)
                 .key(format!("disk-stage-basket-{idx}"))
             };
+
+            let ql_btn = IconButton::new(&glyphs::EYE)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label(tr(lang, "gui.disk.quick_look"))
+                .disabled(child_prov.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenQuickLook(p_ql.clone()));
+                })
+                .build(k)
+                .key(format!("disk-quick-look-{idx}"));
 
             let item_row = row()
                 .key(format!("disk-tree-dir-{idx}"))
@@ -2005,6 +2034,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 .border(card_border_w, card_border_c)
                 .child(stage_check)
                 .child(body_col)
+                .child(ql_btn)
                 .child(stage_btn);
 
             dirs = dirs.child(item_row);
@@ -2150,4 +2180,114 @@ pub(super) fn render_space_lens<S: GuiHost>(
     }
 
     out
+}
+
+fn render_space_lens_query_and_rclone_bar<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let query_input = TextInput::new(&state.widgets.space_lens_query_edit)
+        .placeholder(tr(lang, "space_lens.query_placeholder"))
+        .label(tr(lang, "space_lens.query_placeholder"))
+        .width(Some(200.0))
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.space_lens_query_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.space_lens_query_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetSpaceLensQuery(val));
+        })
+        .build(k)
+        .key("disk-space-lens-query-input");
+
+    let mut bar = row()
+        .key("disk-space-lens-query-bar")
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(3.0)
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.md)
+        .continuous_corners()
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(query_input);
+
+    if !state.space_lens_query.is_empty() {
+        bar = bar.child(
+            Button::new(tr(lang, "key.clear"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearSpaceLensQuery);
+                })
+                .build(k)
+                .key("disk-space-lens-query-clear-btn"),
+        );
+    }
+
+    if let Some(err) = &state.space_lens_query_error {
+        bar = bar.child(status_pill(
+            theme,
+            err.clone(),
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+        ));
+    } else if let Some((files, bytes)) = state.space_lens_query_matches {
+        bar = bar.child(status_pill(
+            theme,
+            tr_fmt(
+                lang,
+                "space_lens.query_matches",
+                &[
+                    ("files", &files.to_string()),
+                    ("bytes", &format_bytes_localized(lang, bytes)),
+                ],
+            ),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    }
+
+    let rclone_input = TextInput::new(&state.widgets.rclone_target_edit)
+        .placeholder(tr(lang, "gui.disk.rclone_placeholder"))
+        .label(tr(lang, "gui.disk.rclone_placeholder"))
+        .width(Some(156.0))
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.rclone_target_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.rclone_target_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetRcloneTargetInput(val));
+        })
+        .build(k)
+        .key("disk-rclone-target-input");
+    let rclone_target_val = state.rclone_target_input.clone();
+    let rclone_scan_btn = Button::new(tr(lang, "gui.disk.rclone_scan_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(rclone_target_val.trim().is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ScanRcloneDisk(rclone_target_val.clone()));
+        })
+        .build(k)
+        .key("disk-rclone-scan-btn");
+
+    bar = bar
+        .child(spacer())
+        .child(rclone_input)
+        .child(rclone_scan_btn);
+    if state.disk_is_remote_readonly {
+        bar = bar.child(status_pill(
+            theme,
+            tr(lang, "gui.disk.rclone_readonly_badge"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ));
+    }
+    bar
 }

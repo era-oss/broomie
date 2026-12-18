@@ -1042,6 +1042,269 @@ fn uninstall_sentinel_service_for_os(
     }
 }
 
+/// Classification of OS startup/persistence location monitored by the `BlockBlock`-style
+/// user-space persistence watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceLocationKind {
+    /// macOS `LaunchAgents` / `LaunchDaemons` `.plist` entries.
+    LaunchAgent,
+    /// Linux `systemd/user` unit/timer files.
+    SystemdUserUnit,
+    /// Cron tables and `/etc/cron*` / `var/spool/cron` entries.
+    CronEntry,
+    /// Shell initialization profiles (`.zshrc`, `.bashrc`, `.profile`, etc.).
+    ShellProfile,
+    /// Windows registry `Run` / `RunOnce` persistence keys.
+    WindowsRunKey,
+}
+
+impl PersistenceLocationKind {
+    /// Stable lowercase identifier for alerts and telemetry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LaunchAgent => "launch_agent",
+            Self::SystemdUserUnit => "systemd_user_unit",
+            Self::CronEntry => "cron_entry",
+            Self::ShellProfile => "shell_profile",
+            Self::WindowsRunKey => "windows_run_key",
+        }
+    }
+}
+
+/// Snapshot entry representing a single persistence artifact observed by a [`PersistenceProbe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistenceEntryObservation {
+    /// Normalized location path or Windows registry key/value path.
+    pub target_path: String,
+    /// Persistence category.
+    pub kind: PersistenceLocationKind,
+    /// Content digest or modification fingerprint used to detect live creates/modifications.
+    pub fingerprint: String,
+    /// Optional writer PID if reported by the OS event source or process correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_pid: Option<u32>,
+    /// Optional writer process executable name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_name: Option<String>,
+    /// Optional writer executable path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_binary: Option<PathBuf>,
+    /// Optional parent PID of the writer process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    /// Optional parent process name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_name: Option<String>,
+}
+
+/// Live persistence write alert emitted by the user-space `Sentinel` persistence watchdog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistenceWriteEvent {
+    /// Deterministic deduplication identifier for Daemon Pub/Sub.
+    pub id: String,
+    /// Persistence location class.
+    pub kind: PersistenceLocationKind,
+    /// Target file path or Windows Run key that was created or modified.
+    pub target_path: String,
+    /// Writer process ID, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_pid: Option<u32>,
+    /// Writer process name, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_name: Option<String>,
+    /// Writer executable path, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_binary: Option<PathBuf>,
+    /// Parent process ID of the writer, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    /// Parent process name of the writer, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_name: Option<String>,
+    /// Detection timestamp in Unix epoch milliseconds.
+    pub detected_at_ms: i64,
+    /// Human-readable alert detail.
+    pub summary: String,
+}
+
+/// Mockable user-space persistence watcher/probe trait so CI never touches live OS files or
+/// Windows registry keys.
+pub trait PersistenceProbe: Send + Sync {
+    /// Captures the current persistence entries visible to the user-space watchdog.
+    fn snapshot_entries(&self) -> Result<Vec<PersistenceEntryObservation>, MonitorError>;
+}
+
+/// Classifies a POSIX, macOS, or Windows path/registry key into a [`PersistenceLocationKind`].
+#[must_use]
+pub fn classify_persistence_path(raw_path: &str) -> Option<PersistenceLocationKind> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts = split_path_components(trimmed);
+    let file_name = *parts.last()?;
+    let lower_path = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let lower_file = file_name.to_ascii_lowercase();
+
+    // Windows Run / RunOnce registry keys (HKCU/HKLM)
+    if lower_path.contains("microsoft/windows/currentversion/run")
+        || lower_path.contains("currentversion/runonce")
+    {
+        return Some(PersistenceLocationKind::WindowsRunKey);
+    }
+
+    // macOS LaunchAgents / LaunchDaemons
+    if lower_path.contains("/library/launchagents/")
+        || lower_path.contains("/library/launchdaemons/")
+        || lower_path.starts_with("library/launchagents/")
+    {
+        if lower_file.ends_with(".plist") && !is_noise_file_name(file_name) {
+            return Some(PersistenceLocationKind::LaunchAgent);
+        }
+        return None;
+    }
+
+    // Linux systemd user units
+    if lower_path.contains("systemd/user/") {
+        let is_unit = lower_file.ends_with(".service")
+            || lower_file.ends_with(".timer")
+            || lower_file.ends_with(".socket")
+            || lower_file.ends_with(".path");
+        if is_unit && !is_noise_file_name(file_name) {
+            return Some(PersistenceLocationKind::SystemdUserUnit);
+        }
+        return None;
+    }
+
+    // Cron entries
+    if lower_path.contains("/etc/cron")
+        || lower_path.contains("/var/spool/cron")
+        || lower_file == "crontab"
+    {
+        if !is_noise_file_name(file_name) {
+            return Some(PersistenceLocationKind::CronEntry);
+        }
+        return None;
+    }
+
+    // Shell startup profiles (`.zshrc`, `.bashrc`, `.bash_profile`, `.zprofile`, `.profile`)
+    if matches!(
+        lower_file.as_str(),
+        ".zshrc" | ".zshenv" | ".zprofile" | ".bashrc" | ".bash_profile" | ".profile"
+    ) {
+        return Some(PersistenceLocationKind::ShellProfile);
+    }
+
+    None
+}
+
+/// Diffs a `baseline` and `current` persistence snapshot, enriching any writer PID with parent
+/// process metadata from `live_processes`, and emits [`PersistenceWriteEvent`]s for every newly
+/// created or modified persistence entry.
+#[must_use]
+pub fn diff_persistence_snapshots(
+    baseline: &[PersistenceEntryObservation],
+    current: &[PersistenceEntryObservation],
+    live_processes: &[broomie_platform::ProcessInfo],
+    detected_at_ms: i64,
+) -> Vec<PersistenceWriteEvent> {
+    let base_map: HashMap<&str, &str> = baseline
+        .iter()
+        .map(|e| (e.target_path.as_str(), e.fingerprint.as_str()))
+        .collect();
+    let proc_by_pid: HashMap<u32, &broomie_platform::ProcessInfo> =
+        live_processes.iter().map(|p| (p.pid, p)).collect();
+
+    let mut events = Vec::new();
+    for obs in current {
+        let changed = match base_map.get(obs.target_path.as_str()) {
+            None => true,
+            Some(&prev_fp) => prev_fp != obs.fingerprint,
+        };
+        if !changed {
+            continue;
+        }
+        let writer_proc = obs
+            .writer_pid
+            .and_then(|pid| proc_by_pid.get(&pid).copied());
+        let writer_name = obs
+            .writer_name
+            .clone()
+            .or_else(|| writer_proc.map(|p| p.name.clone()));
+        let writer_binary = obs
+            .writer_binary
+            .clone()
+            .or_else(|| writer_proc.and_then(|p| p.exe.clone()));
+        let parent_pid = obs.parent_pid.or_else(|| writer_proc.and_then(|p| p.ppid));
+        let parent_name = obs.parent_name.clone().or_else(|| {
+            parent_pid
+                .and_then(|ppid| proc_by_pid.get(&ppid))
+                .map(|p| p.name.clone())
+        });
+
+        let verb = if base_map.contains_key(obs.target_path.as_str()) {
+            "modified"
+        } else {
+            "created"
+        };
+        let actor = match (&writer_name, obs.writer_pid) {
+            (Some(name), Some(pid)) => format!(" by {name} (PID {pid})"),
+            (Some(name), None) => format!(" by {name}"),
+            (None, Some(pid)) => format!(" by PID {pid}"),
+            (None, None) => String::new(),
+        };
+        let parent_clause = match (&parent_name, parent_pid) {
+            (Some(pname), Some(ppid)) => format!(" [parent {pname} PID {ppid}]"),
+            (None, Some(ppid)) => format!(" [parent PID {ppid}]"),
+            _ => String::new(),
+        };
+        let summary = format!(
+            "Persistence {} {} ({}){}{}",
+            obs.kind.as_str(),
+            verb,
+            obs.target_path,
+            actor,
+            parent_clause
+        );
+        let id = format!(
+            "sentinel.persistence:{}:{}:{}",
+            obs.kind.as_str(),
+            obs.target_path,
+            obs.fingerprint
+        );
+        events.push(PersistenceWriteEvent {
+            id,
+            kind: obs.kind,
+            target_path: obs.target_path.clone(),
+            writer_pid: obs.writer_pid,
+            writer_name,
+            writer_binary,
+            parent_pid,
+            parent_name,
+            detected_at_ms,
+            summary,
+        });
+    }
+    events.sort_by(|a, b| a.target_path.cmp(&b.target_path));
+    events
+}
+
+/// Evaluates the live user-space persistence watchdog against `baseline` using a mockable
+/// [`PersistenceProbe`], returning newly detected [`PersistenceWriteEvent`]s and the updated
+/// baseline snapshot.
+pub fn evaluate_persistence_watchdog_with_probe(
+    probe: &dyn PersistenceProbe,
+    baseline: &[PersistenceEntryObservation],
+    live_processes: &[broomie_platform::ProcessInfo],
+    detected_at_ms: i64,
+) -> Result<(Vec<PersistenceWriteEvent>, Vec<PersistenceEntryObservation>), MonitorError> {
+    let current = probe.snapshot_entries()?;
+    let events = diff_persistence_snapshots(baseline, &current, live_processes, detected_at_ms);
+    Ok((events, current))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1817,5 +2080,128 @@ mod tests {
         .unwrap_or_else(|| panic!("top-level trashed .app should still trigger"));
         assert_eq!(cand.app_name, "Slack");
         assert_eq!(cand.trigger_kind, SentinelTriggerKind::AppTrashed);
+    }
+
+    #[test]
+    fn persistence_watchdog_classifies_all_five_locations_and_attaches_writer_parent_metadata() {
+        assert_eq!(
+            classify_persistence_path("/Users/alice/Library/LaunchAgents/com.evil.agent.plist"),
+            Some(PersistenceLocationKind::LaunchAgent)
+        );
+        assert_eq!(
+            classify_persistence_path("/home/alice/.config/systemd/user/updater.service"),
+            Some(PersistenceLocationKind::SystemdUserUnit)
+        );
+        assert_eq!(
+            classify_persistence_path("/etc/cron.d/nightly-sync"),
+            Some(PersistenceLocationKind::CronEntry)
+        );
+        assert_eq!(
+            classify_persistence_path("/home/alice/.zshrc"),
+            Some(PersistenceLocationKind::ShellProfile)
+        );
+        assert_eq!(
+            classify_persistence_path("/home/alice/.bashrc"),
+            Some(PersistenceLocationKind::ShellProfile)
+        );
+        assert_eq!(
+            classify_persistence_path(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Updater"
+            ),
+            Some(PersistenceLocationKind::WindowsRunKey)
+        );
+        assert_eq!(classify_persistence_path("/tmp/normal.txt"), None);
+
+        struct MockPersistenceProbe(Vec<PersistenceEntryObservation>);
+        impl PersistenceProbe for MockPersistenceProbe {
+            fn snapshot_entries(&self) -> Result<Vec<PersistenceEntryObservation>, MonitorError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let baseline = vec![PersistenceEntryObservation {
+            target_path: "/home/alice/.zshrc".to_string(),
+            kind: PersistenceLocationKind::ShellProfile,
+            fingerprint: "sha256:aaa".to_string(),
+            writer_pid: None,
+            writer_name: None,
+            writer_binary: None,
+            parent_pid: None,
+            parent_name: None,
+        }];
+        let probe = MockPersistenceProbe(vec![
+            PersistenceEntryObservation {
+                target_path: "/home/alice/.zshrc".to_string(),
+                kind: PersistenceLocationKind::ShellProfile,
+                fingerprint: "sha256:bbb".to_string(),
+                writer_pid: Some(4200),
+                writer_name: None,
+                writer_binary: None,
+                parent_pid: None,
+                parent_name: None,
+            },
+            PersistenceEntryObservation {
+                target_path: "/Users/alice/Library/LaunchAgents/com.suspicious.plist".to_string(),
+                kind: PersistenceLocationKind::LaunchAgent,
+                fingerprint: "sha256:ccc".to_string(),
+                writer_pid: Some(4200),
+                writer_name: None,
+                writer_binary: None,
+                parent_pid: None,
+                parent_name: None,
+            },
+        ]);
+        let procs = vec![
+            broomie_platform::ProcessInfo {
+                pid: 4100,
+                ppid: Some(1),
+                pgid: Some(4100),
+                name: "zsh".to_string(),
+                cmd: vec!["zsh".to_string()],
+                exe: Some(PathBuf::from("/bin/zsh")),
+                cwd: None,
+                status: broomie_platform::ProcessStatus::Running,
+                cpu_percent: 0.0,
+                memory_bytes: 0,
+                written_bytes: 0,
+                start_time_secs: 100,
+                run_time_secs: 10,
+                listening_ports: Vec::new(),
+            },
+            broomie_platform::ProcessInfo {
+                pid: 4200,
+                ppid: Some(4100),
+                pgid: Some(4200),
+                name: "curl-installer".to_string(),
+                cmd: vec!["curl-installer".to_string()],
+                exe: Some(PathBuf::from("/tmp/curl-installer")),
+                cwd: None,
+                status: broomie_platform::ProcessStatus::Running,
+                cpu_percent: 1.0,
+                memory_bytes: 0,
+                written_bytes: 0,
+                start_time_secs: 110,
+                run_time_secs: 2,
+                listening_ports: Vec::new(),
+            },
+        ];
+
+        let (events, _next) =
+            evaluate_persistence_watchdog_with_probe(&probe, &baseline, &procs, 1_700_000_000_000)
+                .expect("watchdog eval");
+        assert_eq!(events.len(), 2);
+        let zshrc_ev = events
+            .iter()
+            .find(|e| e.target_path == "/home/alice/.zshrc")
+            .expect("zshrc event");
+        assert_eq!(zshrc_ev.writer_pid, Some(4200));
+        assert_eq!(zshrc_ev.writer_name.as_deref(), Some("curl-installer"));
+        assert_eq!(
+            zshrc_ev.writer_binary.as_deref(),
+            Some(Path::new("/tmp/curl-installer"))
+        );
+        assert_eq!(zshrc_ev.parent_pid, Some(4100));
+        assert_eq!(zshrc_ev.parent_name.as_deref(), Some("zsh"));
+        assert!(zshrc_ev.summary.contains("modified"));
     }
 }

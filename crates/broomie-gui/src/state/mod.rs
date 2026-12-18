@@ -20,7 +20,7 @@ pub mod tasks_toasts;
 pub mod ui_prefs;
 mod v14_events;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,10 +33,10 @@ use broomie_core::analyzer::{
     FilenameSanitizeApplyResult, FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport,
     HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
     LargeFileEntry, MachineBundle, MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport,
-    MediaDuplicateReport, MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport,
-    PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport, PupScanReport,
-    RemoteSshScanReport, SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan,
-    VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
+    MediaDuplicateReport, MediaElfHygieneReport, MediaQualityMetrics, OrphanedAppEntry,
+    OutdatedReport, PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport,
+    PupScanReport, RcloneScanReport, RemoteSshScanReport, SecretHygieneReport, SmartSelectStrategy,
+    StartupEntry, UpgradePlan, VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
@@ -108,8 +108,8 @@ pub use disk::{
     AgeThresholdFilter, BasketPathStatus, CustomDiskHookResultState, DEFAULT_MEDIA_MAX_DISTANCE,
     DiskSessionCacheEntry, DiskSortBy, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
     LargeFileCategory, LargeFileSortBy, LargeFilesCacheKey, LargeSelectionStats,
-    PendingIrreversibleCountdown, SpaceLensAnalyticsCache, SpaceLensViewMode,
-    format_compact_parent_path, is_likely_protected_large_path,
+    PendingIrreversibleCountdown, QuickLookState, SpaceLensAnalyticsCache, SpaceLensViewMode,
+    format_compact_parent_path, inspect_quick_look_readonly, is_likely_protected_large_path,
 };
 pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
@@ -461,6 +461,18 @@ pub struct GuiState {
     pub monitor_gpu_chart_hover: Option<usize>,
     pub monitor_thermals_chart_hover: Option<usize>,
     pub monitor_cpu_core_hover: Option<usize>,
+    /// Compact 900-sample interned process replay ring buffer (`< 4 MiB`) for Click-a-Spike.
+    pub process_replay_ring: broomie_core::monitor::ProcessReplayRingBuffer,
+    /// Selected spike timestamp in Unix epoch ms for Click-a-Spike replay card.
+    pub selected_spike_timestamp_ms: Option<i64>,
+    /// Source chart label for the selected spike (`"CPU"`, `"RAM"`, `"Disk"`, `"Net"`).
+    pub selected_spike_source: Option<&'static str>,
+    /// Latest rolling MAD statistical anomaly scores derived from `process_replay_ring`.
+    pub mad_anomalies: Vec<broomie_core::monitor::MadAnomalyScore>,
+    /// User-space active Camera / Microphone process indicator snapshot.
+    pub camera_mic: Option<broomie_core::monitor::CameraMicSnapshot>,
+    /// Active hierarchical grouping dimension for Network Intelligence 2.0.
+    pub network_group_by: broomie_core::monitor::NetworkGroupBy,
 
     // Coding Agents
     pub agents_subview: AgentsSubView,
@@ -579,6 +591,15 @@ pub struct GuiState {
     pub disk_selected_ext_filter: Option<String>,
     pub disk_selected_age_ym: Option<(i32, u8)>,
     pub disk_selected_mime_group: Option<String>,
+    pub space_lens_query: String,
+    pub space_lens_query_error: Option<String>,
+    pub space_lens_filtered_tree: Option<Arc<DiskTreeNode>>,
+    pub space_lens_query_matches: Option<(u64, u64)>,
+    pub rclone_target_input: String,
+    pub disk_is_remote_readonly: bool,
+    pub disk_rclone_report: Option<Box<RcloneScanReport>>,
+    pub quick_look: Option<QuickLookState>,
+    pub media_quality_by_path: HashMap<PathBuf, MediaQualityMetrics>,
     pub disk_hook_label_draft: String,
     pub disk_hook_template_draft: String,
     pub disk_hook_running: bool,
@@ -641,6 +662,10 @@ pub struct GuiState {
     pub outdated_manager_filter: Option<String>,
     pub universal_upgrade_plan: Option<UpgradePlan>,
     pub universal_upgrade_result: Option<UniversalUpgradeApplyResult>,
+    pub package_release_notes: BTreeMap<(String, String), String>,
+    pub package_release_notes_loading: BTreeSet<(String, String)>,
+    pub package_release_notes_errors: BTreeMap<(String, String), String>,
+    pub expanded_release_notes: BTreeSet<(String, String)>,
     pub machine_bundle: Option<MachineBundle>,
     pub machine_bundle_diff: Option<MachineBundleDiff>,
     pub startup_entries: Vec<StartupEntry>,
@@ -1161,6 +1186,12 @@ impl GuiState {
             monitor_gpu_chart_hover: None,
             monitor_thermals_chart_hover: None,
             monitor_cpu_core_hover: None,
+            process_replay_ring: broomie_core::monitor::ProcessReplayRingBuffer::new(),
+            selected_spike_timestamp_ms: None,
+            selected_spike_source: None,
+            mad_anomalies: Vec::new(),
+            camera_mic: None,
+            network_group_by: broomie_core::monitor::NetworkGroupBy::App,
             agents_subview: AgentsSubView::LiveTree,
             supported_agents_catalog_open: false,
             agents: None,
@@ -1282,6 +1313,15 @@ impl GuiState {
             disk_selected_ext_filter: None,
             disk_selected_age_ym: None,
             disk_selected_mime_group: None,
+            space_lens_query: String::new(),
+            space_lens_query_error: None,
+            space_lens_filtered_tree: None,
+            space_lens_query_matches: None,
+            rclone_target_input: String::new(),
+            disk_is_remote_readonly: false,
+            disk_rclone_report: None,
+            quick_look: None,
+            media_quality_by_path: HashMap::new(),
             disk_hook_label_draft: String::new(),
             disk_hook_template_draft: String::new(),
             disk_hook_running: false,
@@ -1347,6 +1387,10 @@ impl GuiState {
             outdated_manager_filter: None,
             universal_upgrade_plan: None,
             universal_upgrade_result: None,
+            package_release_notes: BTreeMap::new(),
+            package_release_notes_loading: BTreeSet::new(),
+            package_release_notes_errors: BTreeMap::new(),
+            expanded_release_notes: BTreeSet::new(),
             machine_bundle: None,
             machine_bundle_diff: None,
             startup_entries: Vec::new(),

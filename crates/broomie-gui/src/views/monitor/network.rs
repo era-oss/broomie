@@ -3,8 +3,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use broomie_core::monitor::{
-    AlertSeverity, BandwidthCaptureMode, EnrichedRemoteEndpoint, ListeningPortEntry,
-    NetworkAnomalyKind, SocketConnectionRow,
+    AlertSeverity, BandwidthCaptureMode, DnsTransportPosture, EnrichedRemoteEndpoint,
+    ListeningPortEntry, ListeningPortExposure, NetworkAnomalyKind, NetworkGroupBy,
+    SocketConnectionRow, classify_listening_port_exposure, group_socket_connections,
+    render_rtt_sparkline_ascii,
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Align, El, Tx, col, el, row, text};
@@ -514,12 +516,16 @@ fn render_live_traffic_ports<S: GuiHost>(
         body,
     );
 
-    col()
+    let mut stack = col()
         .key("monitor-live-traffic-ports-stack")
         .w_full()
         .min_w(0.0)
         .gap(12.0)
-        .child(render_network_interfaces_card(state, theme, lang, dispatch))
+        .child(render_network_interfaces_card(state, theme, lang, dispatch));
+    if let Some(dns_card) = render_dns_posture_card(state, theme, lang) {
+        stack = stack.child(dns_card);
+    }
+    stack
         .child(procs_card)
         .child(render_dev_listening_ports_card(
             host, state, theme, lang, dispatch,
@@ -527,6 +533,121 @@ fn render_live_traffic_ports<S: GuiHost>(
         .child(render_socket_connections_card(
             host, state, theme, lang, dispatch,
         ))
+}
+
+fn render_dns_posture_card(state: &GuiState, theme: &BroomieTheme, lang: Language) -> Option<El> {
+    let report = state
+        .network_context
+        .as_ref()
+        .and_then(|ctx| ctx.dns_posture.as_ref())?;
+    if report.resolvers.is_empty() {
+        return None;
+    }
+    let k = &theme.kit;
+    let overall_tone = if report.overall_encrypted {
+        k.c.success
+    } else if report.plaintext_count > 0 {
+        k.c.warning
+    } else {
+        k.c.info
+    };
+    let overall_lbl = if report.overall_encrypted {
+        tr(lang, "network.dns_posture.encrypted")
+    } else if report.plaintext_count > 0 {
+        tr(lang, "network.dns_posture.plaintext")
+    } else {
+        tr(lang, "network.dns_posture.stub")
+    };
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .shrink()
+            .child(
+                status_pill(
+                    theme,
+                    overall_lbl,
+                    overall_tone.fg,
+                    overall_tone.bg,
+                    overall_tone.border,
+                )
+                .key("monitor-dns-posture-overall"),
+            )
+            .child(
+                text(&report.summary)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+    );
+
+    for (idx, r) in report.resolvers.iter().take(6).enumerate() {
+        let (lbl, tone) = match r.posture {
+            DnsTransportPosture::EncryptedDoH
+            | DnsTransportPosture::EncryptedDoT
+            | DnsTransportPosture::EncryptedDoQ => {
+                (tr(lang, "network.dns_posture.encrypted"), k.c.success)
+            }
+            DnsTransportPosture::PlaintextUdp53 => {
+                (tr(lang, "network.dns_posture.plaintext"), k.c.warning)
+            }
+            _ => (tr(lang, "network.dns_posture.stub"), k.c.info),
+        };
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(p) = &r.provider_hint {
+            meta.push(p.clone());
+        }
+        if let Some(cc) = &r.country_code {
+            meta.push(cc.clone());
+        }
+        if let Some(asn) = &r.asn_org {
+            meta.push(asn.clone());
+        }
+        body = body.child(
+            row()
+                .key(format!("monitor-dns-resolver-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .child(
+                    text(format!("{}:{}", r.address, r.port))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(status_pill(theme, lbl, tone.fg, tone.bg, tone.border))
+                .child(
+                    text(meta.join(" · "))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    Some(section_card(
+        theme,
+        "monitor-dns-posture-card",
+        tr(lang, "network.dns_posture.title"),
+        None,
+        Some(overall_tone.fg),
+        None,
+        Vec::new(),
+        body,
+    ))
 }
 
 fn render_network_interfaces_card<S: GuiHost>(
@@ -731,9 +852,17 @@ fn render_dev_listening_ports_card<S: GuiHost>(
         ));
     } else {
         let rows_rc = Rc::new(ports);
+        let ts_exposures_rc = Rc::new(
+            state
+                .network_context
+                .as_ref()
+                .map(|ctx| ctx.tailscale_exposures.clone())
+                .unwrap_or_default(),
+        );
         let len_r = Rc::clone(&rows_rc);
         let id_r = Rc::clone(&rows_rc);
         let cell_r = Rc::clone(&rows_rc);
+        let ts_cell = Rc::clone(&ts_exposures_rc);
         let theme_cell = theme.clone();
 
         let table = Table::new(
@@ -773,6 +902,11 @@ fn render_dev_listening_ports_card<S: GuiHost>(
                 .min(84.0),
         )
         .column(
+            TableColumn::new("exposure", tr(lang, "network.col_exposure"))
+                .width(122.0)
+                .min(100.0),
+        )
+        .column(
             TableColumn::new("actions", tr(lang, "network.col_actions"))
                 .width(268.0)
                 .min(268.0),
@@ -809,6 +943,27 @@ fn render_dev_listening_ports_card<S: GuiHost>(
                         .truncate()
                         .w_full(),
                 ),
+                "exposure" => {
+                    let exposure = classify_listening_port_exposure(lp, &ts_cell);
+                    let (lbl, tone) = match exposure {
+                        ListeningPortExposure::Loopback => {
+                            (tr(lang, "network.exposure.loopback"), k_c.c.success)
+                        }
+                        ListeningPortExposure::LanAllInterfaces => {
+                            (tr(lang, "network.exposure.lan"), k_c.c.warning)
+                        }
+                        ListeningPortExposure::TailscaleServe => {
+                            (tr(lang, "network.exposure.ts_serve"), k_c.c.info)
+                        }
+                        ListeningPortExposure::PublicFunnel => {
+                            (tr(lang, "network.exposure.ts_funnel"), k_c.c.danger)
+                        }
+                    };
+                    Cell::el(
+                        status_pill(&theme_cell, lbl, tone.fg, tone.bg, tone.border)
+                            .key(format!("dev-port-exposure-{i}")),
+                    )
+                }
                 _ => {
                     let url = listening_port_url(lp);
                     let copy_toast = url.clone();
@@ -957,7 +1112,67 @@ fn render_socket_connections_card<S: GuiHost>(
         .build(k)
         .key("monitor-sockets-refresh");
 
-    let mut body = col().w_full().min_w(0.0).gap(10.0).child(state_track);
+    let group_opts: Vec<FilterSegmentOption> = NetworkGroupBy::ALL
+        .iter()
+        .map(|&gb| {
+            let lbl_key = match gb {
+                NetworkGroupBy::App => "network.group.app",
+                NetworkGroupBy::Domain => "network.group.domain",
+                NetworkGroupBy::Asn => "network.group.asn",
+                NetworkGroupBy::Country => "network.group.country",
+            };
+            FilterSegmentOption {
+                key: format!("monitor-sock-group-{}", gb.key_slug()),
+                label: tr(lang, lbl_key).to_string(),
+                count: None,
+                dot_color: None,
+                active: state.network_group_by == gb,
+                action: GuiAction::SetNetworkGroupBy(gb),
+            }
+        })
+        .collect();
+    let group_track = filter_segment_track(
+        theme,
+        "monitor-sock-group-track",
+        tr(lang, "network.group.title"),
+        group_opts,
+        dispatch,
+    );
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(state_track)
+            .child(group_track),
+    );
+    if let Some(sock_snap) = state.socket_inspection.as_ref()
+        && !sock_snap.connections.is_empty()
+    {
+        let grouped = group_socket_connections(
+            sock_snap,
+            state.process_bandwidth.as_ref(),
+            state.network_group_by,
+        );
+        let mut group_bar = row()
+            .key("monitor-sock-groups-summary")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink();
+        for (gi, g) in grouped.iter().take(6).enumerate() {
+            group_bar = group_bar.child(
+                neutral_badge(theme, format!("{} ({})", g.group_label, g.connection_count))
+                    .key(format!("monitor-sock-group-pill-{gi}")),
+            );
+        }
+        body = body.child(group_bar);
+    }
     if conns.is_empty() {
         body = body.child(empty_state(
             theme,
@@ -1800,8 +2015,19 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
             } else {
                 hop.responders.join(", ")
             };
+            let spark = render_rtt_sparkline_ascii(&hop.rtt_samples_ms);
+            let jitter_suffix = hop
+                .jitter_ms
+                .map(|j| format!(" · {} ±{j:.1}ms", tr(lang, "ecmp.jitter_label")))
+                .unwrap_or_default();
             let rtt = match (hop.min_rtt_ms, hop.avg_rtt_ms) {
-                (Some(mn), Some(av)) => format!("{mn:.1}/{av:.1} ms"),
+                (Some(mn), Some(av)) => {
+                    if spark.is_empty() {
+                        format!("{mn:.1}/{av:.1} ms{jitter_suffix}")
+                    } else {
+                        format!("{mn:.1}/{av:.1} ms{jitter_suffix} {spark}")
+                    }
+                }
                 _ => "—".to_string(),
             };
             let (pill_lbl, pill_tone) = if rep.is_single_hop_fallback() {
@@ -1840,7 +2066,14 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
                         pill_tone.bg,
                         pill_tone.border,
                     ))
-                    .child(text(rtt).font(theme.ty_mono_num).color(k.c.text_muted)),
+                    .child(
+                        text(rtt)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    ),
             );
         }
     }

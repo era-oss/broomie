@@ -1561,9 +1561,40 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 });
             }
         }
-        GuiAction::TogglePackagePin { .. } => {
+        GuiAction::TogglePackagePin { .. } | GuiAction::SkipPackageVersion { .. } => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+        }
+        GuiAction::TogglePackageReleaseNotes {
+            manager,
+            name,
+            url,
+            inline_notes: _,
+        } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            if s.gui.expanded_release_notes.contains(&key)
+                && !s.gui.package_release_notes.contains_key(&key)
+                && !s.gui.package_release_notes_loading.contains(&key)
+                && let Some(u) = url
+            {
+                s.gui.package_release_notes_loading.insert(key);
+                s.spawn_command(
+                    TaskSlot::Apps,
+                    CoreCommand::FetchPackageReleaseNotes {
+                        manager,
+                        name,
+                        url: u,
+                    },
+                );
+            }
+        }
+        GuiAction::FetchPackageReleaseNotes { manager, name, url } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            s.gui.package_release_notes_loading.insert(key);
+            s.spawn_command(
+                TaskSlot::Apps,
+                CoreCommand::FetchPackageReleaseNotes { manager, name, url },
+            );
         }
         GuiAction::ScanAiModels => {
             if s.try_spawn_scan_cmd(TaskSlot::DevAiModels, CoreCommand::ScanAiModels, true)

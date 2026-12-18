@@ -1031,7 +1031,7 @@ impl From<DiskSizeBasisArg> for DiskSizeBasis {
 
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
-    /// Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
+    /// Target directory, file path, remote `ssh://[user@]host[:port]/path`, or read-only `rclone:<remote>/<path>` URI to analyze (defaults to current working directory)
     pub path: Option<PathBuf>,
     /// Maximum number of top entries and large files to display
     #[arg(long, default_value_t = 20, conflicts_with = "detach")]
@@ -1949,6 +1949,12 @@ pub struct UpgradeArgs {
     /// Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
     #[arg(long = "pin", value_name = "PKG")]
     pub pin: Vec<String>,
+    /// Skip a specific `package@version` or `manager:package@version` persistently in config
+    #[arg(long = "skip-version", value_name = "PKG@VER")]
+    pub skip_version: Vec<String>,
+    /// Include previously skipped package versions during this upgrade run
+    #[arg(long = "include-skipped")]
+    pub include_skipped: bool,
     /// Minimum release age in days required before upgrading (supply-chain cooldown)
     #[arg(long, value_name = "N")]
     pub min_age_days: Option<u32>,
@@ -1960,7 +1966,7 @@ pub struct UpgradeArgs {
         long = "remote",
         value_name = "HOST_SPEC",
         num_args = 1..,
-        conflicts_with_all = ["manager", "exclude_manager", "pin", "min_age_days", "snapshot"]
+        conflicts_with_all = ["manager", "exclude_manager", "pin", "skip_version", "include_skipped", "min_age_days", "snapshot"]
     )]
     pub remote: Vec<String>,
     /// Optional non-shell pre-upgrade hook command to run on each remote host before upgrading
@@ -3402,12 +3408,14 @@ pub enum SleepSubcommand {
         #[arg(long = "unit", value_name = "UNIT")]
         units: Vec<String>,
     },
-    /// Resume a previously slept application (SIGCONT / NtResumeProcess)
+    /// Resume a previously slept application (SIGCONT / NtResumeProcess) and its OS service units
     Wake {
         /// Application group ID
         #[arg(value_name = "APP_ID")]
         app_id: String,
     },
+    /// Restore all currently slept applications and persisted OS background service units
+    RestoreAll,
 }
 
 #[derive(Debug, Args)]

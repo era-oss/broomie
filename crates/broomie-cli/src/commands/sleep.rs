@@ -38,6 +38,9 @@ pub async fn run_sleep(
         SleepSubcommand::Wake { app_id } => {
             run_wake_app(app_id, dry_run, yes, json, backend, confirm, out).await
         }
+        SleepSubcommand::RestoreAll => {
+            run_restore_all(dry_run, yes, json, backend, confirm, out).await
+        }
     }
 }
 
@@ -210,6 +213,61 @@ async fn run_wake_app(
     }
 
     write_sleep_record_human(out, &record)
+}
+
+async fn run_restore_all(
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if !dry_run && !yes {
+        let prompt = cli_tr("cli.sleep.restore_all_prompt");
+        if !confirm.confirm_action(prompt, cli_tr("cli.sleep.restore_all_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.sleep.restore_all_aborted")).into());
+        }
+    }
+
+    let events = run_command(backend, CoreCommand::RestoreAllAppSleep { dry_run }).await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AppSleepRestoreAllReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AppSleepRestoreAllReady")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.sleep.restore_all_summary",
+            &[
+                ("apps", &format_number(report.restored_apps.len())),
+                ("units", &format_number(report.restored_units.len())),
+                ("failures", &format_number(report.failures.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    for failure in &report.failures {
+        writeln!(out, "  ! {failure}").into_diagnostic()?;
+    }
+    Ok(())
 }
 
 fn write_sleep_record_human(out: &mut dyn Write, rec: &AppSleepStateRecord) -> miette::Result<()> {

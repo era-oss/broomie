@@ -113,6 +113,14 @@ impl RealCoreBackend {
             });
         }
 
+        {
+            let mut tree_guard = self
+                .last_disk_tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *tree_guard = Some(tree.clone());
+        }
+
         Self::emit(&events, CoreEvent::DiskTreeReady(tree)).await;
         Self::emit(&events, CoreEvent::DiskTreeExtrasReady(extras)).await;
         Ok(())

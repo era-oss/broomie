@@ -9,9 +9,9 @@ use broomie_analyzer::{
     FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport, HiddenSpaceInsight,
     HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle,
     MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport, MediaDuplicateReport,
-    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport, RemoteSshScanReport,
-    StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, WorktreeReflinkReport,
-    ZeroLossDedupeReport,
+    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport, RcloneScanReport,
+    RemoteSshScanReport, StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
+    WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_cleaners::{
     AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CloudStorageSummary,
@@ -516,6 +516,11 @@ pub enum CoreCommand {
         plan: Box<UpgradePlan>,
         dry_run: bool,
     },
+    FetchPackageReleaseNotes {
+        manager: String,
+        name: String,
+        url: String,
+    },
     ExportMachineBundle {
         out_path: Option<PathBuf>,
     },
@@ -724,6 +729,9 @@ pub enum CoreCommand {
         app_id: String,
         dry_run: bool,
     },
+    RestoreAllAppSleep {
+        dry_run: bool,
+    },
     ListAppSleepStates,
     RunProBalancePass {
         dry_run: bool,
@@ -922,6 +930,9 @@ pub enum CoreCommand {
         run_scan: bool,
     },
     ScanRemoteDiskSsh {
+        target_uri: String,
+    },
+    ScanRcloneDisk {
         target_uri: String,
     },
     PlanRemoteUpgrade {
@@ -1383,6 +1394,7 @@ pub enum CoreEvent {
     TriggersEvaluated(Vec<TriggerAlertEvent>),
     AppSleepUpdated(Box<AppSleepStateRecord>),
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
+    AppSleepRestoreAllReady(Box<crate::sleep_mode::AppSleepRestoreAllReport>),
     ProBalancePassReady(Box<ProBalancePassReport>),
     NetworkTimelineReady(Box<NetworkTimelineReport>),
     NetworkAnomaliesReady(Vec<NetworkAnomalyAlert>),
@@ -1457,6 +1469,14 @@ pub enum CoreEvent {
         inspection: Box<VirtualRaidInspection>,
     },
     RemoteDiskSshReady(Box<RemoteSshScanReport>),
+    RcloneDiskScanReady(Box<RcloneScanReport>),
+    PackageReleaseNotesReady {
+        manager: String,
+        name: String,
+        url: String,
+        notes: Option<String>,
+        error: Option<String>,
+    },
     RemoteUpgradePlanReady(Box<RemoteUpgradePlan>),
     RemoteUpgradeApplied(Box<RemoteUpgradeReport>),
     EcmpTracerouteReady(Box<EcmpTracerouteReport>),

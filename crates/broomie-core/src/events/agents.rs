@@ -206,6 +206,9 @@ pub enum AgentsCommand {
         app_id: String,
         dry_run: bool,
     },
+    RestoreAllAppSleep {
+        dry_run: bool,
+    },
     ListAppSleepStates,
     RunProBalancePass {
         dry_run: bool,
@@ -293,6 +296,7 @@ impl From<AgentsCommand> for CoreCommand {
                 dry_run,
             },
             AgentsCommand::WakeApp { app_id, dry_run } => Self::WakeApp { app_id, dry_run },
+            AgentsCommand::RestoreAllAppSleep { dry_run } => Self::RestoreAllAppSleep { dry_run },
             AgentsCommand::ListAppSleepStates => Self::ListAppSleepStates,
             AgentsCommand::RunProBalancePass { dry_run } => Self::RunProBalancePass { dry_run },
             AgentsCommand::SampleAggregatedApps {
@@ -384,6 +388,7 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 dry_run,
             }),
             CoreCommand::WakeApp { app_id, dry_run } => Ok(Self::WakeApp { app_id, dry_run }),
+            CoreCommand::RestoreAllAppSleep { dry_run } => Ok(Self::RestoreAllAppSleep { dry_run }),
             CoreCommand::ListAppSleepStates => Ok(Self::ListAppSleepStates),
             CoreCommand::RunProBalancePass { dry_run } => Ok(Self::RunProBalancePass { dry_run }),
             CoreCommand::SampleAggregatedApps {
@@ -422,6 +427,7 @@ pub enum AgentsEvent {
     AggregatedAppsReady(Vec<AggregatedAppGroup>),
     AppSleepUpdated(Box<AppSleepStateRecord>),
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
+    AppSleepRestoreAllReady(Box<crate::sleep_mode::AppSleepRestoreAllReport>),
     ProBalancePassReady(Box<ProBalancePassReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
     AgentIngestSessionsReady(Box<AgentIngestReport>),
@@ -452,6 +458,7 @@ impl From<AgentsEvent> for CoreEvent {
             AgentsEvent::AggregatedAppsReady(v0) => Self::AggregatedAppsReady(v0),
             AgentsEvent::AppSleepUpdated(v0) => Self::AppSleepUpdated(v0),
             AgentsEvent::AppSleepStatesReady(v0) => Self::AppSleepStatesReady(v0),
+            AgentsEvent::AppSleepRestoreAllReady(v0) => Self::AppSleepRestoreAllReady(v0),
             AgentsEvent::ProBalancePassReady(v0) => Self::ProBalancePassReady(v0),
             AgentsEvent::AgentQuotasEvaluated(v0) => Self::AgentQuotasEvaluated(v0),
             AgentsEvent::AgentIngestSessionsReady(v0) => Self::AgentIngestSessionsReady(v0),
@@ -486,6 +493,7 @@ impl TryFrom<CoreEvent> for AgentsEvent {
             CoreEvent::AggregatedAppsReady(v0) => Ok(Self::AggregatedAppsReady(v0)),
             CoreEvent::AppSleepUpdated(v0) => Ok(Self::AppSleepUpdated(v0)),
             CoreEvent::AppSleepStatesReady(v0) => Ok(Self::AppSleepStatesReady(v0)),
+            CoreEvent::AppSleepRestoreAllReady(v0) => Ok(Self::AppSleepRestoreAllReady(v0)),
             CoreEvent::ProBalancePassReady(v0) => Ok(Self::ProBalancePassReady(v0)),
             CoreEvent::AgentQuotasEvaluated(v0) => Ok(Self::AgentQuotasEvaluated(v0)),
             CoreEvent::AgentIngestSessionsReady(v0) => Ok(Self::AgentIngestSessionsReady(v0)),

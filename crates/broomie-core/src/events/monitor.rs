@@ -97,6 +97,12 @@ pub struct NetworkContextSnapshot {
     /// Active host network interface summaries (IPv4/IPv6, gateway, DNS, link speed).
     #[serde(default)]
     pub interfaces: Vec<NetworkInterfaceSummary>,
+    /// DNS Encryption Posture Audit (plaintext UDP:53 vs DoH/DoT/DoQ + resolver ASN/country).
+    #[serde(default)]
+    pub dns_posture: Option<broomie_monitor::DnsPostureAuditReport>,
+    /// Active Tailscale Serve / Funnel port exposures for `Dev Listening Ports` badges.
+    #[serde(default)]
+    pub tailscale_exposures: Vec<broomie_monitor::TailscaleServeExposure>,
     /// Capture timestamp.
     pub sampled_at: DateTime<Utc>,
 }

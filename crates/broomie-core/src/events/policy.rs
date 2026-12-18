@@ -268,6 +268,7 @@ impl CoreCommand {
             | Self::AuditSecretHygiene { .. }
             | Self::AuditPrivacyPermissions
             | Self::PlanUniversalUpgrade { .. }
+            | Self::FetchPackageReleaseNotes { .. }
             | Self::DiffMachineBundles { .. }
             | Self::CaptureInstallBaseline { .. }
             | Self::ListInstallTraces { .. }
@@ -312,6 +313,7 @@ impl CoreCommand {
                 CommandPolicy::mutating(CommandDomain::Recovery)
             }
             Self::ScanRemoteDiskSsh { .. }
+            | Self::ScanRcloneDisk { .. }
             | Self::PlanRemoteUpgrade { .. }
             | Self::RunEcmpTraceroute { .. }
             | Self::RenderPrometheusMetrics
@@ -575,6 +577,7 @@ impl CoreCommand {
             | Self::CaptureAgentFlightCheckpoint { .. }
             | Self::SleepApp { .. }
             | Self::WakeApp { .. }
+            | Self::RestoreAllAppSleep { .. }
             | Self::RunProBalancePass { .. } => CommandPolicy::mutating(CommandDomain::Agents),
             Self::ClearDiagnosticLogs { .. }
             | Self::SetStartupEnabled { .. }
@@ -963,6 +966,10 @@ impl CoreCommand {
                 "broomie_analyzer::upgrade",
                 "Apps / Universal Upgrade -> PlanUniversalUpgrade",
             ),
+            Self::FetchPackageReleaseNotes { .. } => (
+                "broomie_analyzer::upgrade",
+                "Apps / Universal Upgrade -> FetchPackageReleaseNotes",
+            ),
             Self::ApplyUniversalUpgrade { .. } => (
                 "broomie_core::upgrade",
                 "Apps / Universal Upgrade -> ApplyUniversalUpgrade",
@@ -1184,6 +1191,10 @@ impl CoreCommand {
             ),
             Self::SleepApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> SleepApp"),
             Self::WakeApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> WakeApp"),
+            Self::RestoreAllAppSleep { .. } => (
+                "broomie_core::sleep_mode",
+                "Monitor / Sleep -> RestoreAllAppSleep",
+            ),
             Self::ListAppSleepStates => (
                 "broomie_core::sleep_mode",
                 "Monitor / Sleep -> ListAppSleepStates",
@@ -1343,6 +1354,10 @@ impl CoreCommand {
             Self::ScanRemoteDiskSsh { .. } => (
                 "broomie_analyzer::remote_ssh",
                 "Disk / Remote SSH -> ScanRemoteDiskSsh",
+            ),
+            Self::ScanRcloneDisk { .. } => (
+                "broomie_analyzer::rclone_lens",
+                "Disk / Remote rclone -> ScanRcloneDisk",
             ),
             Self::PlanRemoteUpgrade { .. } => (
                 "broomie_core::remote_upgrade",

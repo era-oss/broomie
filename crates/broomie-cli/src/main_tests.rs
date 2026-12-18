@@ -14609,3 +14609,88 @@ async fn m4_resilience_smart_cli_commands_parse_and_execute() {
     assert!(snap_val["history"]["versions"].is_array());
     assert!(snap_val["diff"]["modified_count"].is_u64());
 }
+
+#[tokio::test]
+async fn cli_m4_wave4b_rclone_analyze_and_upgrade_skip_version() {
+    let backend = mock_backend();
+
+    // 1. `broomie analyze rclone:mybucket/backups --json`
+    let cli_rc = Cli::try_parse_from(["broomie", "--json", "analyze", "rclone:mybucket/backups"])
+        .expect("parse rclone analyze json");
+    let mut rc_out = Vec::new();
+    execute_cli(cli_rc, Arc::clone(&backend), &mut rc_out)
+        .await
+        .expect("execute rclone analyze json");
+    let rc_val: serde_json::Value = serde_json::from_slice(&rc_out).expect("rclone json");
+    assert_eq!(rc_val["read_only"], true);
+    assert_eq!(rc_val["target_uri"], "rclone:mybucket/backups");
+    assert!(rc_val["tree"]["size_bytes"].is_u64());
+
+    for (lang_flag, expected) in [
+        ("en", "Remote rclone Analysis (read-only)"),
+        ("vi", "Phân tích rclone từ xa (chỉ đọc)"),
+    ] {
+        let cli_rc_human = Cli::try_parse_from([
+            "broomie",
+            "--lang",
+            lang_flag,
+            "analyze",
+            "rclone:mybucket/backups",
+        ])
+        .expect("parse rclone analyze human");
+        rc_out.clear();
+        execute_cli(cli_rc_human, Arc::clone(&backend), &mut rc_out)
+            .await
+            .expect("execute rclone analyze human");
+        let text = String::from_utf8(rc_out.clone()).expect("utf8");
+        assert!(text.contains(expected), "lang={lang_flag}: {text}");
+    }
+
+    // 2. `broomie upgrade --skip-version brew:ripgrep@14.1.1 --json` persists in config
+    let cli_skip = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "upgrade",
+        "--skip-version",
+        "brew:ripgrep@14.1.1",
+    ])
+    .expect("parse upgrade --skip-version");
+    let mut up_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_skip,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut up_out,
+    )
+    .await
+    .expect("execute upgrade --skip-version");
+    assert_eq!(
+        backend
+            .config()
+            .skipped_package_versions
+            .get("brew:ripgrep")
+            .map(String::as_str),
+        Some("14.1.1"),
+        "expected persisted skipped_package_versions entry"
+    );
+    let up_val: serde_json::Value = serde_json::from_slice(&up_out).expect("upgrade json");
+    assert_eq!(
+        up_val["plan"]["policy"]["skipped_versions"]["brew:ripgrep"],
+        "14.1.1"
+    );
+
+    // 3. `broomie upgrade --include-skipped --json` flips include_skipped in policy
+    let cli_inc = Cli::try_parse_from(["broomie", "--json", "upgrade", "--include-skipped"])
+        .expect("parse upgrade --include-skipped");
+    up_out.clear();
+    execute_cli_with_confirm(
+        cli_inc,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut up_out,
+    )
+    .await
+    .expect("execute upgrade --include-skipped");
+    let inc_val: serde_json::Value = serde_json::from_slice(&up_out).expect("upgrade inc json");
+    assert_eq!(inc_val["plan"]["policy"]["include_skipped"], true);
+}

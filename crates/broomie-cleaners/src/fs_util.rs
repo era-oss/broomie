@@ -1023,7 +1023,7 @@ pub(crate) fn is_protected_cleaner_target_with_exception(
     path: &Path,
     exception: ProtectedTargetException,
 ) -> bool {
-    if is_container_or_vm_storage_path(path, None) {
+    if is_container_or_vm_storage_path(path, None) || is_protected_messenger_artifact(path) {
         return true;
     }
 
@@ -1185,6 +1185,75 @@ pub(crate) fn is_protected_cleaner_target_with_exception(
 const NON_SECRET_ENV_TEMPLATE_SUFFIXES: &[&str] = &[
     "example", "sample", "template", "tmpl", "tpl", "dist", "default", "defaults", "schema",
 ];
+
+/// Returns `true` if `path` identifies a protected messenger database, key, cookie, or storage
+/// artifact that must never be deleted by automated or manual cleaners (`SafetyGuard` hard-block).
+#[must_use]
+pub fn is_protected_messenger_artifact(path: &Path) -> bool {
+    let mut in_messenger_root = false;
+    let mut result = false;
+    with_path_segments(path, |segs| {
+        for seg in segs {
+            let lower = seg.to_ascii_lowercase();
+            // Unconditionally protected everywhere: Telegram account keys, Apple Messages chat DBs,
+            // WeChat message databases.
+            if lower == "key_datas"
+                || lower == "chat.db"
+                || lower == "chat.db-wal"
+                || lower == "chat.db-shm"
+                || lower == "chat.db-journal"
+                || lower.starts_with("micromsg.db")
+                || (lower.starts_with("msg") && lower.contains(".db"))
+            {
+                result = true;
+                return;
+            }
+            if matches!(
+                lower.as_str(),
+                "telegram"
+                    | "telegramdesktop"
+                    | "telegram desktop"
+                    | "tdata"
+                    | "slack"
+                    | "discord"
+                    | "discordptb"
+                    | "discordcanary"
+                    | "wechat"
+                    | "xinwechat"
+                    | "wechat files"
+                    | "xwechat"
+            ) || lower.contains("keepcoder.telegram")
+                || lower.contains("tencent.xinwechat")
+            {
+                in_messenger_root = true;
+                continue;
+            }
+            if in_messenger_root
+                && (matches!(
+                    lower.as_str(),
+                    "cookies"
+                        | "cookies-journal"
+                        | "local storage"
+                        | "session storage"
+                        | "indexeddb"
+                        | "usertag"
+                        | "settingss"
+                        | "msg"
+                ) || lower.starts_with("msg")
+                    || lower.ends_with(".db")
+                    || lower.ends_with(".sqlite")
+                    || lower.ends_with(".sqlite3")
+                    || lower.ends_with("-wal")
+                    || lower.ends_with("-shm")
+                    || lower.ends_with("-journal"))
+            {
+                result = true;
+                return;
+            }
+        }
+    });
+    result
+}
 
 /// Returns `true` if a single path component names a protected credential directory/file
 /// (`.ssh`, `.gnupg`, `.aws`, `.kube`), which is never exempted anywhere including inside build caches.

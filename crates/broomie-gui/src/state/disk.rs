@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 use broomie_core::analyzer::{
     AgeMatrixCell, BasketAddOutcome, BasketItem, DiskColorMode, DiskSizeBasis, DiskTreeNode,
     DiskTreeScanExtras, ExtensionBreakdownEntry, FileVisualCategory, FlatFileEntry, LargeFileEntry,
-    MediaKind, MimeHistogramEntry, NestedTreemapRect, NodeProvenanceFlags, SmartSelectStrategy,
-    SunburstArc, TreemapRect, build_age_matrix_and_mime_histogram, build_flat_file_index,
+    MediaItem, MediaKind, MediaQualityMetrics, MimeHistogramEntry, NestedTreemapRect,
+    NodeProvenanceFlags, SmartSelectStrategy, SpaceQuery, SunburstArc, TreemapRect,
+    analyze_image_quality_from_path, build_age_matrix_and_mime_histogram, build_flat_file_index,
     classify_file_visual_category, compute_squarified_treemap, compute_squarified_treemap_v3,
-    compute_sunburst_arcs, dynamic_treemap_tile_cap, select_media_similars,
+    compute_sunburst_arcs, dynamic_treemap_tile_cap, filter_disk_tree, parse_exif_taken_at,
+    read_jpeg_sof_dimensions, select_media_similars, summarize_filtered_disk_tree,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
@@ -1054,8 +1056,14 @@ impl GuiState {
             .collect()
     }
 
-    /// Returns the currently drilled-in [`DiskTreeNode`] based on [`Self::disk_breadcrumb`].
+    /// Returns the currently drilled-in [`DiskTreeNode`] based on [`Self::disk_breadcrumb`],
+    /// reflecting any active live [`Self::space_lens_query`] filter without rescanning.
     pub fn active_disk_node(&self) -> Option<&DiskTreeNode> {
+        if let Some(filtered) = self.space_lens_filtered_tree.as_deref()
+            && let Some(node) = resolve_active_disk_node(Some(filtered), &self.disk_breadcrumb)
+        {
+            return Some(node);
+        }
         resolve_active_disk_node(self.disk_tree.as_deref(), &self.disk_breadcrumb)
     }
 
@@ -1700,6 +1708,11 @@ impl GuiState {
         size_bytes: u64,
         is_dir: bool,
     ) -> BasketAddOutcome {
+        if self.disk_is_remote_readonly {
+            let lang = self.active_lang();
+            self.status_message = tr(lang, "gui.disk.rclone_readonly_badge").to_string();
+            return BasketAddOutcome::AlreadyPresent;
+        }
         let is_cloud_placeholder = self
             .disk_tree_extras
             .as_ref()
@@ -2771,6 +2784,342 @@ fn recompute_dir_totals_from_children(node: &mut DiskTreeNode) {
             .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+/// Strictly read-only, zero-write inline Quick Look preview metadata for Space Lens,
+/// Large & Old Files, and Media Dupes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickLookState {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_cloud_placeholder: bool,
+    pub is_remote_readonly: bool,
+    pub size_bytes: u64,
+    pub apparent_bytes: u64,
+    pub modified_at: Option<DateTime<Utc>>,
+    pub dimensions: Option<(u32, u32)>,
+    pub exif_summary: Option<String>,
+    pub text_excerpt: Option<String>,
+    pub has_image_preview: bool,
+}
+
+const MAX_QUICK_LOOK_TEXT_BYTES: usize = 2048;
+const MAX_QUICK_LOOK_EXIF_READ_BYTES: usize = 256 * 1024;
+
+fn is_image_extension_for_quick_look(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            )
+        })
+}
+
+fn find_disk_tree_node_by_path<'a>(
+    node: &'a DiskTreeNode,
+    target: &Path,
+) -> Option<&'a DiskTreeNode> {
+    if node.path == target {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_disk_tree_node_by_path(child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Inspects `path` strictly read-only without mutating metadata or hydrating cloud placeholders.
+pub fn inspect_quick_look_readonly(
+    path: &Path,
+    node_meta: Option<(&DiskTreeNode, bool)>,
+    large_entry: Option<&LargeFileEntry>,
+    media_item: Option<&MediaItem>,
+    quality: Option<&MediaQualityMetrics>,
+) -> QuickLookState {
+    use std::io::Read;
+
+    let name = node_meta
+        .map(|(n, _)| n.name.clone())
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| path.display().to_string());
+    if let Some((node, true)) = node_meta {
+        return QuickLookState {
+            path: path.to_path_buf(),
+            name,
+            is_dir: node.is_dir,
+            is_cloud_placeholder: false,
+            is_remote_readonly: true,
+            size_bytes: node.size_bytes,
+            apparent_bytes: node.apparent_bytes,
+            modified_at: node.modified_at,
+            dimensions: None,
+            exif_summary: None,
+            text_excerpt: None,
+            has_image_preview: false,
+        };
+    }
+
+    let fs_meta = std::fs::symlink_metadata(path).ok();
+    let is_cloud_placeholder = large_entry.is_some_and(|e| e.is_cloud_placeholder)
+        || fs_meta
+            .as_ref()
+            .is_some_and(broomie_core::platform::is_cloud_placeholder_metadata);
+    let is_dir = node_meta
+        .map(|(n, _)| n.is_dir)
+        .unwrap_or_else(|| fs_meta.as_ref().is_some_and(|m| m.is_dir()));
+    let size_bytes = node_meta
+        .map(|(n, _)| n.size_bytes)
+        .or_else(|| large_entry.map(|e| e.size_bytes))
+        .or_else(|| media_item.map(|m| m.size_bytes))
+        .or_else(|| fs_meta.as_ref().map(|m| m.len()))
+        .unwrap_or(0);
+    let apparent_bytes = node_meta
+        .map(|(n, _)| n.apparent_bytes)
+        .unwrap_or(size_bytes);
+    let modified_at = node_meta
+        .and_then(|(n, _)| n.modified_at)
+        .or_else(|| large_entry.map(|e| e.modified_at))
+        .or_else(|| {
+            fs_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from)
+        });
+
+    let mut dimensions = media_item.and_then(|m| match (m.width, m.height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    });
+    let mut exif_parts = Vec::new();
+    if let Some(exif_ts) = media_item.and_then(|m| m.exif_taken_at) {
+        exif_parts.push(format!("EXIF: {}", exif_ts.format("%Y-%m-%d %H:%M:%S UTC")));
+    }
+    if let Some(q) = quality {
+        exif_parts.push(format!("Sharpness: {:.1}", q.sharpness_variance));
+        if q.is_blurry {
+            exif_parts.push("Blurry".to_string());
+        }
+        if q.is_overexposed {
+            exif_parts.push("Overexposed".to_string());
+        }
+        if q.is_underexposed {
+            exif_parts.push("Underexposed".to_string());
+        }
+    }
+
+    let mut text_excerpt = None;
+    let is_image = is_image_extension_for_quick_look(path);
+    if !is_dir
+        && !is_cloud_placeholder
+        && fs_meta.as_ref().is_some_and(|m| m.file_type().is_file())
+        && let Ok(file) = std::fs::File::open(path)
+    {
+        if is_image {
+            let mut head = Vec::new();
+            if file
+                .take(MAX_QUICK_LOOK_EXIF_READ_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+                && !head.is_empty()
+            {
+                if dimensions.is_none() {
+                    dimensions = read_jpeg_sof_dimensions(&head);
+                }
+                if media_item.and_then(|m| m.exif_taken_at).is_none()
+                    && let Some(ts) = parse_exif_taken_at(&head)
+                {
+                    exif_parts.push(format!("EXIF: {}", ts.format("%Y-%m-%d %H:%M:%S UTC")));
+                }
+            }
+            if quality.is_none()
+                && let Some(q) = analyze_image_quality_from_path(path)
+            {
+                exif_parts.push(format!("Sharpness: {:.1}", q.sharpness_variance));
+                if q.is_blurry {
+                    exif_parts.push("Blurry".to_string());
+                }
+                if q.is_overexposed {
+                    exif_parts.push("Overexposed".to_string());
+                }
+                if q.is_underexposed {
+                    exif_parts.push("Underexposed".to_string());
+                }
+            }
+        } else {
+            let mut head = Vec::new();
+            if file
+                .take(MAX_QUICK_LOOK_TEXT_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+                && !head.is_empty()
+                && !head.contains(&0)
+            {
+                let snippet = String::from_utf8_lossy(&head).trim_end().to_string();
+                if !snippet.is_empty() {
+                    text_excerpt = Some(snippet);
+                }
+            }
+        }
+    }
+
+    let exif_summary = (!exif_parts.is_empty()).then(|| exif_parts.join(" · "));
+
+    QuickLookState {
+        path: path.to_path_buf(),
+        name,
+        is_dir,
+        is_cloud_placeholder,
+        is_remote_readonly: false,
+        size_bytes,
+        apparent_bytes,
+        modified_at,
+        dimensions,
+        exif_summary,
+        text_excerpt,
+        has_image_preview: is_image && !is_cloud_placeholder,
+    }
+}
+
+impl GuiState {
+    /// Updates [`Self::space_lens_query`] and filters the active [`Self::disk_tree`] live
+    /// without triggering a disk rescan.
+    pub fn set_space_lens_query(&mut self, query: String) {
+        if self.space_lens_query == query {
+            return;
+        }
+        self.space_lens_query = query;
+        self.refresh_space_lens_filter();
+    }
+
+    /// Recomputes [`Self::space_lens_filtered_tree`] from [`Self::disk_tree`] and [`Self::space_lens_query`].
+    pub fn refresh_space_lens_filter(&mut self) {
+        let trimmed = self.space_lens_query.trim();
+        if trimmed.is_empty() {
+            self.space_lens_query_error = None;
+            self.space_lens_filtered_tree = None;
+            self.space_lens_query_matches = None;
+            self.disk_children_page = 0;
+            self.treemap_cache.invalidate();
+            self.space_lens_cache.invalidate();
+            #[cfg(feature = "rune-ui")]
+            self.sync_active_disk_tree_widget();
+            return;
+        }
+        match SpaceQuery::parse(trimmed) {
+            Ok(parsed) => {
+                self.space_lens_query_error = None;
+                if let Some(root) = self.disk_tree.as_deref() {
+                    let filtered =
+                        filter_disk_tree(root, &parsed, Utc::now(), self.disk_size_basis)
+                            .unwrap_or_else(|| DiskTreeNode {
+                                name: root.name.clone(),
+                                path: root.path.clone(),
+                                size_bytes: 0,
+                                apparent_bytes: 0,
+                                file_count: 0,
+                                dir_count: 0,
+                                is_dir: true,
+                                modified_at: root.modified_at,
+                                children: Vec::new(),
+                            });
+                    let stats = summarize_filtered_disk_tree(&filtered, self.disk_size_basis);
+                    self.space_lens_query_matches =
+                        Some((stats.matching_files, stats.matching_bytes));
+                    self.space_lens_filtered_tree = Some(Arc::new(filtered));
+                } else {
+                    self.space_lens_filtered_tree = None;
+                    self.space_lens_query_matches = None;
+                }
+            }
+            Err(err) => {
+                self.space_lens_query_error = Some(err.to_string());
+                self.space_lens_filtered_tree = None;
+                self.space_lens_query_matches = None;
+            }
+        }
+        self.disk_children_page = 0;
+        self.treemap_cache.invalidate();
+        self.space_lens_cache.invalidate();
+        #[cfg(feature = "rune-ui")]
+        self.sync_active_disk_tree_widget();
+    }
+
+    /// Opens the strictly read-only inline Quick Look preview for `path`.
+    pub fn open_quick_look_for_path(&mut self, path: &Path) {
+        let node_meta = self
+            .disk_tree
+            .as_deref()
+            .and_then(|root| find_disk_tree_node_by_path(root, path))
+            .map(|node| (node, self.disk_is_remote_readonly));
+        let large_entry = self.large_files.iter().find(|e| e.path == path);
+        let media_item = self.media_duplicates.as_ref().and_then(|rep| {
+            rep.groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .find(|m| m.path == path)
+        });
+        let quality = self.media_quality_by_path.get(path);
+        let state = inspect_quick_look_readonly(path, node_meta, large_entry, media_item, quality);
+        #[cfg(feature = "rune-ui")]
+        if state.has_image_preview {
+            self.widgets.sync_quick_look_image_from_path(path);
+        } else {
+            self.widgets.clear_quick_look_pixels();
+        }
+        self.quick_look = Some(state);
+    }
+
+    /// Closes any active inline Quick Look preview.
+    pub fn close_quick_look(&mut self) {
+        self.quick_look = None;
+        #[cfg(feature = "rune-ui")]
+        self.widgets.clear_quick_look_pixels();
+    }
+
+    /// Resolves the focused/selected path in the active Disk sub-view (`SpaceLens`, `LargeOld`,
+    /// or `Duplicates(Media)`) for Spacebar Quick Look.
+    #[must_use]
+    pub fn quick_look_target_for_current_view(&self) -> Option<PathBuf> {
+        match self.disk_subview {
+            DiskSubView::SpaceLens => self
+                .disk_selected_path
+                .clone()
+                .or_else(|| self.treemap_hovered_path.clone())
+                .or_else(|| {
+                    self.active_disk_node()
+                        .and_then(|n| n.children.first().map(|c| c.path.clone()))
+                }),
+            DiskSubView::LargeOld => self
+                .large_inspect_path
+                .clone()
+                .or_else(|| self.selected_large_paths.iter().next().cloned())
+                .or_else(|| {
+                    self.filtered_large_files_with_bucket()
+                        .first()
+                        .map(|f| f.path.clone())
+                }),
+            DiskSubView::Duplicates if self.dupes_mode == DupesMode::Media => self
+                .selected_media_paths
+                .iter()
+                .next()
+                .cloned()
+                .or_else(|| {
+                    self.media_duplicates.as_ref().and_then(|r| {
+                        r.groups
+                            .iter()
+                            .flat_map(|g| g.items.iter())
+                            .next()
+                            .map(|m| m.path.clone())
+                    })
+                }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

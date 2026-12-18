@@ -102,6 +102,12 @@ impl GuiState {
             MONITOR_HISTORY_CAP,
         );
 
+        self.process_replay_ring.push_snapshot(snapshot);
+        self.mad_anomalies = broomie_core::monitor::detect_ring_anomalies(
+            &self.process_replay_ring,
+            &broomie_core::monitor::MadAnomalyConfig::default(),
+        );
+
         if let Some(sel_pid) = self.selected_process_pid
             && let Some(proc_entry) = snapshot.top_processes.iter().find(|p| p.pid == sel_pid)
         {

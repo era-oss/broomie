@@ -1,4 +1,4 @@
-# Kiến trúc Hệ thống Broomie (`v1.6.1`)
+# Kiến trúc Hệ thống Broomie (`v2.0.0`)
 
 `broomie` được tổ chức theo không gian làm việc Cargo gồm **13 crate** sắp xếp thành đồ thị có hướng không chu trình (DAG), sử dụng Rust Edition 2024 (`resolver = "3"`). Kiến trúc này tách bạch hoàn toàn lớp trừu tượng hệ điều hành, dịch vụ hỗ trợ tối giản quyền tùy chọn, lưu trữ SQLite, logic nghiệp vụ miền, điều phối ứng dụng, bản địa hóa dùng chung và các giao diện người dùng mỏng.
 

@@ -1279,6 +1279,48 @@ fn run_http_conditional_github_api(
     ))
 }
 
+/// Opt-in read-only fetch of public HTTPS release notes (GitHub API JSON, Sparkle XML, or plain/HTML),
+/// invoked strictly on explicit user interaction (zero startup network calls).
+#[cfg(feature = "http-client")]
+pub(crate) fn fetch_public_release_notes_text(
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, BroomieError> {
+    validate_https_url(url, "release notes")?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    opts.timeout = Duration::from_secs(10);
+    opts.connect_timeout = Some(Duration::from_secs(5));
+    opts.max_response_bytes = 512 * 1024;
+    opts.max_redirects = 3;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.user_agent = Some("broomie".to_string());
+    let resp =
+        broomie_platform::http::execute(&opts, cancel).map_err(map_release_check_http_err)?;
+    if resp.status >= 400 {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("release notes endpoint returned HTTP {}", resp.status),
+        });
+    }
+    let body = String::from_utf8_lossy(&resp.body);
+    if let Some((_, _, Some(gh_body))) = broomie_analyzer::parse_github_release_notes_json(&body) {
+        return Ok(Some(gh_body));
+    }
+    Ok(broomie_analyzer::sanitize_release_notes_text(&body))
+}
+
+#[cfg(not(feature = "http-client"))]
+pub(crate) fn fetch_public_release_notes_text(
+    url: &str,
+    _cancel: &CancellationToken,
+) -> Result<Option<String>, BroomieError> {
+    validate_https_url(url, "release notes")?;
+    Err(BroomieError::Other(
+        "http-client feature is disabled in read-only build".to_string(),
+    ))
+}
+
 fn fetch_github_release_conditional_for_channel(
     repo: &str,
     current_version: &str,

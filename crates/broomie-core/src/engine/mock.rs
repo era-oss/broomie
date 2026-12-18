@@ -1428,6 +1428,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanCollectorBasket { .. }
         | CoreCommand::PlanUniversalUpgrade { .. }
         | CoreCommand::ApplyUniversalUpgrade { .. }
+        | CoreCommand::FetchPackageReleaseNotes { .. }
         | CoreCommand::ExportMachineBundle { .. }
         | CoreCommand::DiffMachineBundles { .. }
         | CoreCommand::SampleProcessBandwidth { .. }
@@ -1517,6 +1518,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::EvaluateTriggersNow
         | CoreCommand::SleepApp { .. }
         | CoreCommand::WakeApp { .. }
+        | CoreCommand::RestoreAllAppSleep { .. }
         | CoreCommand::ListAppSleepStates
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
@@ -1548,6 +1550,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::PlanEmergencyEvacuation { .. }
         | CoreCommand::ExecuteEmergencyEvacuation { .. }
         | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::ScanRcloneDisk { .. }
         | CoreCommand::PlanRemoteUpgrade { .. }
         | CoreCommand::ApplyRemoteUpgrade { .. }
         | CoreCommand::RunEcmpTraceroute { .. }
@@ -4595,6 +4598,9 @@ impl MockCoreBackend {
                         release_notes_url: Some(
                             "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1".to_string(),
                         ),
+                        release_notes: Some(
+                            "Mock release notes: faster regex engine and bug fixes.".to_string(),
+                        ),
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4611,6 +4617,7 @@ impl MockCoreBackend {
                         ],
                         released_at: Some(now - ChronoDuration::days(1)),
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4624,6 +4631,7 @@ impl MockCoreBackend {
                         argv: Vec::new(),
                         released_at: Some(now - ChronoDuration::days(14)),
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4722,6 +4730,20 @@ impl MockCoreBackend {
                                 output_snippet: String::new(),
                             });
                         }
+                        UpgradeDecision::SkippedVersion { skipped_version } => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some(format!(
+                                    "Skipped: version {skipped_version} marked as skipped"
+                                )),
+                                output_snippet: String::new(),
+                            });
+                        }
                         UpgradeDecision::SkippedCooldown {
                             age_days,
                             required_days,
@@ -4775,10 +4797,25 @@ impl MockCoreBackend {
                     failed: 0,
                     skipped,
                     outcomes,
+                    lock_diagnostics: Vec::new(),
                 };
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::UniversalUpgradeApplied(Box::new(result)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PackageReleaseNotesReady {
+                        manager,
+                        name,
+                        url,
+                        notes: Some("Mock release notes summary.".to_string()),
+                        error: None,
+                    },
                 )
                 .await;
                 Ok(())
@@ -6348,6 +6385,20 @@ impl MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::AppSleepStatesReady(Vec::new())).await;
                 Ok(())
             }
+            CoreCommand::RestoreAllAppSleep { dry_run } => {
+                let report = crate::sleep_mode::AppSleepRestoreAllReport {
+                    restored_apps: Vec::new(),
+                    restored_units: Vec::new(),
+                    failures: Vec::new(),
+                    dry_run,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AppSleepRestoreAllReady(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
             CoreCommand::RunProBalancePass { dry_run } => {
                 let report = ProBalancePassReport {
                     evaluated_at: Utc::now(),
@@ -6884,6 +6935,34 @@ impl MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::ScanRcloneDisk { target_uri } => {
+                let target = broomie_analyzer::RcloneTarget::parse(&target_uri)?;
+                let spec = target.rclone_spec();
+                let report = broomie_analyzer::RcloneScanReport {
+                    remote_spec: spec.clone(),
+                    target_uri,
+                    tree: DiskTreeNode {
+                        name: spec,
+                        path: PathBuf::from("rclone:mock"),
+                        size_bytes: 2048,
+                        apparent_bytes: 2048,
+                        file_count: 1,
+                        dir_count: 0,
+                        is_dir: true,
+                        children: Vec::new(),
+                        modified_at: None,
+                    },
+                    extras: DiskTreeScanExtras::default(),
+                    total_bytes: 2048,
+                    file_count: 1,
+                    dir_count: 0,
+                    truncated: false,
+                    read_only: true,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::RcloneDiskScanReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
             CoreCommand::PlanRemoteUpgrade {
                 hosts,
                 pre_hook,
@@ -6962,6 +7041,8 @@ impl MockCoreBackend {
                         min_rtt_ms: Some(1.1),
                         avg_rtt_ms: Some(1.4),
                         max_rtt_ms: Some(1.8),
+                        jitter_ms: Some(0.35),
+                        rtt_samples_ms: vec![1.1, 1.4, 1.8, 1.3],
                         lost_flows: 0,
                     }],
                     flow_paths: vec![EcmpFlowPath {
@@ -7576,7 +7657,31 @@ impl MockCoreBackend {
                                 decryption_ready: true,
                             }),
                         }),
-                        disk_etas: Vec::new(),
+                        disk_etas: vec![broomie_analyzer::FleetDiskEtaSummary {
+                            mount_point: "/mnt/tank".to_string(),
+                            used_bytes: 580 * 1024 * 1024 * 1024,
+                            total_bytes: 1000 * 1024 * 1024 * 1024,
+                            days_remaining: Some(42.0),
+                        }],
+                        top_containers: vec![
+                            broomie_analyzer::FleetContainerStat {
+                                name: "postgres-16".to_string(),
+                                cpu_percent: 4.2,
+                                mem_bytes: 1536 * 1024 * 1024,
+                            },
+                            broomie_analyzer::FleetContainerStat {
+                                name: "ollama-serve".to_string(),
+                                cpu_percent: 12.8,
+                                mem_bytes: 6144 * 1024 * 1024,
+                            },
+                        ],
+                        gpus: vec![broomie_analyzer::FleetGpuStat {
+                            name: "NVIDIA RTX 4070".to_string(),
+                            utilization_percent: Some(38.0),
+                            vram_used_bytes: Some(5 * 1024 * 1024 * 1024),
+                            vram_total_bytes: Some(12 * 1024 * 1024 * 1024),
+                            temp_celsius: Some(54.0),
+                        }],
                         proposals: Vec::new(),
                         remote_scan: None,
                         error: None,
@@ -8314,6 +8419,20 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             link_speed_mbps: Some(866),
             is_up: true,
             is_wifi: true,
+        }],
+        dns_posture: Some(broomie_monitor::audit_dns_posture_from_config(
+            Some("nameserver 1.1.1.1\nnameserver 9.9.9.9\n"),
+            Some(
+                "Global\n  Protocols: +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        )),
+        tailscale_exposures: vec![broomie_monitor::TailscaleServeExposure {
+            local_port: 3000,
+            exposure: broomie_monitor::ListeningPortExposure::TailscaleServe,
+            public_url: Some("https://devbox.tail.ts.net/".to_string()),
         }],
         sampled_at: Utc::now(),
     }

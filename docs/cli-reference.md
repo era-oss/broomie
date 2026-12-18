@@ -143,9 +143,9 @@ Deep developer and media hygiene pack.
 ## Space Lens 3.0, Deduplication & Remote Analysis
 
 ### `broomie analyze`
-Analyze disk usage trees, volume space breakdown, snapshots, `ncdu2`, Btrfs, Linux packages, or remote SSH targets.
-- `broomie analyze [PATH_OR_SSH_URI] [OPTIONS]`
-  - Accepts local paths or `ssh://[user@]host[:port]/remote/path` (non-shell `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, strict host-key checking).
+Analyze disk usage trees, volume space breakdown, snapshots, `ncdu2`, Btrfs, Linux/macOS/Windows packages, remote SSH targets, or read-only `rclone` remotes.
+- `broomie analyze [PATH_OR_URI] [OPTIONS]`
+  - Accepts local paths, `ssh://[user@]host[:port]/remote/path` (non-shell `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, strict host-key checking), or read-only `rclone:<remote>/<path>` (non-shell `rclone lsjson --recursive --no-mimetype --fast-list`, zero OAuth tokens stored, zero remote mutations/deletes).
   - `--top <N>` (default `20`), `--large <SIZE>` (default `100M`), `--age-days <DAYS>`, `--depth <N>` (`0` for unlimited; default `3`), `--basis <allocated|apparent>` (default `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown` *(includes 3-OS Space Lens audits: Btrfs, ZFS `zfs_audit`, LVM thin-pool `lvm_thin_audit`, and Windows `windows_accounting`)*, `--color-by <type|age|size>` *(renders bracketed text tags)*.
   - Snapshots: `--save-snapshot [LABEL]`, `--list-snapshots`, `--diff <BEFORE_ID> [--after <AFTER_ID>]`, `--delete-snapshot <ID>`.
   - `ncdu` export/import: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>` *(alias `--import-ncdu`; auto-dispatches `ncdu 2.6+` `\xbfncduEX1` CBOR+Zstd, Broomie `.ncdu2`, and `.ncdu` JSON; positional `.ncdu`/`.ncdu2` files are also auto-detected)*.
@@ -190,8 +190,9 @@ Network Time Machine rollups, anomaly detection, bounded Synthetic Flow-Summary 
 
 ### `broomie sleep` & `broomie triggers`
 - `broomie sleep [--dry-run] [-y] list`
-- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]`
+- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]` — Suspends target PIDs and/or non-critical OS background service units (`systemd --user`, `launchd` user agents, Windows services) with critical-service blocklist protection and persistent `app_sleep_units` state.
 - `broomie sleep [--dry-run] [-y] wake <APP_ID>`
+- `broomie sleep [--dry-run] [-y] restore-all` — Restores all currently slept applications and persisted OS background service units across restarts.
 ### `broomie triggers`
 - `broomie triggers list`
 - `broomie triggers evaluate`
@@ -264,7 +265,7 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y] [--snapshot | --no-snapshot]`
 - `broomie uninstall trace {start <LABEL> [--root <DIR>...] [--out <FILE>] | diff <APP_NAME> --baseline <FILE> | list [--limit 25] | delete <ID>}`
 - `broomie outdated [--exit-code]`
-- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
+- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--skip-version <PKG@VER>...] [--include-skipped] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
 - `broomie bundle {export [--out <FILE>] | diff <BASELINE_FILE> | verify <BASELINE_JSON>}`
 - `broomie startup {list | enable <ID> [--dry-run] [-y] | disable <ID> [--dry-run] [-y]}`
 - `broomie autostart {status | enable [--mode daemon|gui|sentinel] [--dry-run] [-y] | disable [--dry-run] [-y]}`

@@ -164,6 +164,7 @@ pub enum TaskKind {
     EvaluateTriggersNow,
     SleepApp,
     WakeApp,
+    RestoreAllAppSleep,
     ListAppSleepStates,
     RunProBalancePass,
     SampleNetworkTimeline,
@@ -365,7 +366,8 @@ impl TaskKind {
             CoreCommand::InspectVolumeSpaceBreakdown { .. } => Self::InspectVolumeSpaceBreakdown,
             CoreCommand::InspectCollectorBasketRisks { .. } => Self::InspectCollectorBasketRisks,
             CoreCommand::CleanCollectorBasket { .. } => Self::CleanCollectorBasket,
-            CoreCommand::PlanUniversalUpgrade { .. } => Self::PlanUniversalUpgrade,
+            CoreCommand::PlanUniversalUpgrade { .. }
+            | CoreCommand::FetchPackageReleaseNotes { .. } => Self::PlanUniversalUpgrade,
             CoreCommand::ApplyUniversalUpgrade { .. } => Self::ApplyUniversalUpgrade,
             CoreCommand::ExportMachineBundle { .. } => Self::ExportMachineBundle,
             CoreCommand::DiffMachineBundles { .. } => Self::DiffMachineBundles,
@@ -424,6 +426,7 @@ impl TaskKind {
             CoreCommand::EvaluateTriggersNow => Self::EvaluateTriggersNow,
             CoreCommand::SleepApp { .. } => Self::SleepApp,
             CoreCommand::WakeApp { .. } => Self::WakeApp,
+            CoreCommand::RestoreAllAppSleep { .. } => Self::RestoreAllAppSleep,
             CoreCommand::ListAppSleepStates => Self::ListAppSleepStates,
             CoreCommand::RunProBalancePass { .. } => Self::RunProBalancePass,
             CoreCommand::SampleNetworkTimeline { .. } => Self::SampleNetworkTimeline,
@@ -467,7 +470,9 @@ impl TaskKind {
             CoreCommand::ExecuteEmergencyEvacuation { .. } => Self::ExecuteEmergencyEvacuation,
             CoreCommand::StitchCameraVideoAcr { .. } => Self::StitchCameraVideoAcr,
             CoreCommand::ScanVirtualRaid { .. } => Self::ScanVirtualRaid,
-            CoreCommand::ScanRemoteDiskSsh { .. } => Self::ScanRemoteDiskSsh,
+            CoreCommand::ScanRemoteDiskSsh { .. } | CoreCommand::ScanRcloneDisk { .. } => {
+                Self::ScanRemoteDiskSsh
+            }
             CoreCommand::PlanRemoteUpgrade { .. } => Self::PlanRemoteUpgrade,
             CoreCommand::ApplyRemoteUpgrade { .. } => Self::ApplyRemoteUpgrade,
             CoreCommand::RunEcmpTraceroute { .. } => Self::RunEcmpTraceroute,
@@ -792,7 +797,10 @@ impl TaskKind {
                 Some(BusyOp::TriggerRules)
             }
             Self::EvaluateTriggersNow => Some(BusyOp::TriggersEvaluate),
-            Self::SleepApp | Self::WakeApp | Self::ListAppSleepStates => Some(BusyOp::AppSleep),
+            Self::SleepApp
+            | Self::WakeApp
+            | Self::RestoreAllAppSleep
+            | Self::ListAppSleepStates => Some(BusyOp::AppSleep),
             Self::RunProBalancePass => Some(BusyOp::ProBalance),
             Self::SampleNetworkTimeline => Some(BusyOp::NetworkTimeline),
             Self::SampleNetworkAnomalies => Some(BusyOp::NetworkAnomalies),

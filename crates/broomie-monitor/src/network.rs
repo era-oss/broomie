@@ -5234,6 +5234,744 @@ fn collect_macos_libproc_socket_rows_checked(
     }
 }
 
+/// Hierarchical grouping dimension for Network Intelligence 2.0 connection inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkGroupBy {
+    /// Group live connections by owning application/process name.
+    #[default]
+    App,
+    /// Group live connections by remote host/domain/service endpoint.
+    Domain,
+    /// Group live connections by remote Autonomous System organization (`asn_org`).
+    Asn,
+    /// Group live connections by remote ISO country code (`country_code`).
+    Country,
+}
+
+impl NetworkGroupBy {
+    /// All supported grouping dimensions in UI display order.
+    pub const ALL: &'static [Self] = &[Self::App, Self::Domain, Self::Asn, Self::Country];
+
+    /// Stable lowercase slug for widget keys.
+    #[must_use]
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Domain => "domain",
+            Self::Asn => "asn",
+            Self::Country => "country",
+        }
+    }
+}
+
+/// Aggregated hierarchical connection group returned by [`group_socket_connections`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionGroup {
+    /// Stable grouping key.
+    pub group_key: String,
+    /// Display label for the group header.
+    pub group_label: String,
+    /// Total socket rows in this group.
+    pub connection_count: usize,
+    /// Count of `ESTABLISHED` sockets in this group.
+    pub established_count: usize,
+    /// Count of `LISTEN` sockets in this group.
+    pub listen_count: usize,
+    /// Aggregate estimated RX bytes/sec across distinct member PIDs.
+    pub rx_bytes_per_sec: u64,
+    /// Aggregate estimated TX bytes/sec across distinct member PIDs.
+    pub tx_bytes_per_sec: u64,
+    /// Member socket rows in deterministic order.
+    pub members: Vec<SocketConnectionRow>,
+}
+
+/// Groups live [`SocketConnectionRow`] entries hierarchically by [`NetworkGroupBy`]
+/// (`App`, `Domain`, `Asn`, or `Country`) with optional per-PID bandwidth attribution.
+#[must_use]
+pub fn group_socket_connections(
+    snapshot: &SocketInspectionSnapshot,
+    bandwidth: Option<&ProcessBandwidthSnapshot>,
+    group_by: NetworkGroupBy,
+) -> Vec<NetworkConnectionGroup> {
+    let bw_by_pid: HashMap<u32, (u64, u64)> = bandwidth
+        .map(|b| {
+            b.processes
+                .iter()
+                .map(|p| (p.pid, (p.rx_bytes_per_sec, p.tx_bytes_per_sec)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut groups: std::collections::BTreeMap<
+        String,
+        (String, Vec<SocketConnectionRow>, HashSet<u32>),
+    > = std::collections::BTreeMap::new();
+    for conn in &snapshot.connections {
+        let (key, label) = match group_by {
+            NetworkGroupBy::App => {
+                let name = if conn.process_name.trim().is_empty() {
+                    format!("PID {}", conn.pid)
+                } else {
+                    conn.process_name.clone()
+                };
+                (name.to_ascii_lowercase(), name)
+            }
+            NetworkGroupBy::Domain => {
+                let host = conn
+                    .remote_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|addr| match &conn.service {
+                        Some(svc) if !svc.is_empty() => format!("{addr} ({svc})"),
+                        _ => addr.to_string(),
+                    })
+                    .unwrap_or_else(|| "Local / Listening".to_string());
+                (host.to_ascii_lowercase(), host)
+            }
+            NetworkGroupBy::Asn => {
+                let asn = conn
+                    .asn_org
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Local / Unresolved ASN")
+                    .to_string();
+                (asn.to_ascii_lowercase(), asn)
+            }
+            NetworkGroupBy::Country => {
+                let cc = conn
+                    .country_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("LOCAL")
+                    .to_ascii_uppercase();
+                (cc.clone(), cc)
+            }
+        };
+        let entry = groups
+            .entry(key)
+            .or_insert_with(|| (label, Vec::new(), HashSet::new()));
+        entry.1.push(conn.clone());
+        entry.2.insert(conn.pid);
+    }
+
+    let mut out: Vec<NetworkConnectionGroup> = groups
+        .into_iter()
+        .map(|(group_key, (group_label, members, pids))| {
+            let established_count = members
+                .iter()
+                .filter(|c| c.state.eq_ignore_ascii_case("ESTABLISHED"))
+                .count();
+            let listen_count = members
+                .iter()
+                .filter(|c| c.state.eq_ignore_ascii_case("LISTEN"))
+                .count();
+            let mut rx_bps = 0u64;
+            let mut tx_bps = 0u64;
+            for pid in pids {
+                if let Some(&(r, t)) = bw_by_pid.get(&pid) {
+                    rx_bps = rx_bps.saturating_add(r);
+                    tx_bps = tx_bps.saturating_add(t);
+                }
+            }
+            let connection_count = members.len();
+            NetworkConnectionGroup {
+                group_key,
+                group_label,
+                connection_count,
+                established_count,
+                listen_count,
+                rx_bytes_per_sec: rx_bps,
+                tx_bytes_per_sec: tx_bps,
+                members,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let bw_a = a.rx_bytes_per_sec.saturating_add(a.tx_bytes_per_sec);
+        let bw_b = b.rx_bytes_per_sec.saturating_add(b.tx_bytes_per_sec);
+        bw_b.cmp(&bw_a)
+            .then_with(|| b.connection_count.cmp(&a.connection_count))
+            .then_with(|| a.group_label.cmp(&b.group_label))
+    });
+    out
+}
+
+/// DNS transport encryption posture derived purely from configured OS resolvers (zero wire capture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsTransportPosture {
+    /// DNS-over-HTTPS (DoH).
+    EncryptedDoH,
+    /// DNS-over-TLS (DoT, TCP/853 or explicit `DNSOverTLS=yes`).
+    EncryptedDoT,
+    /// DNS-over-QUIC (DoQ).
+    EncryptedDoQ,
+    /// Local loopback DNS stub resolver (`127.0.0.53`, `127.0.0.1`, `::1`) without explicit DoT/DoH proof.
+    LoopbackStub,
+    /// Unencrypted plaintext UDP/TCP port 53 resolver.
+    PlaintextUdp53,
+    /// Unclassified resolver endpoint.
+    Unknown,
+}
+
+/// Single audited DNS resolver entry with transport encryption posture and offline `.mmdb` ASN/country.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsResolverAuditEntry {
+    /// Configured resolver IP address or URI (`1.1.1.1`, `https://dns.quad9.net/dns-query`, etc.).
+    pub address: String,
+    /// Effective DNS port (`53`, `443`, `853`, etc.).
+    pub port: u16,
+    /// Classified transport encryption posture.
+    pub posture: DnsTransportPosture,
+    /// `true` when this resolver uses encrypted DNS (`DoH` / `DoT` / `DoQ`).
+    pub encrypted: bool,
+    /// Recognized public resolver provider hint, if matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_hint: Option<String>,
+    /// Autonomous System Number from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    /// Autonomous System Organization from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_org: Option<String>,
+    /// ISO 3166-1 alpha-2 country code from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    /// Optional OS interface or scope label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+}
+
+/// Read-only DNS Encryption Posture Audit report (zero raw packet capture).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsPostureAuditReport {
+    /// Deduplicated configured DNS resolvers with encryption posture and GeoIP/ASN context.
+    pub resolvers: Vec<DnsResolverAuditEntry>,
+    /// Count of encrypted resolvers (`DoH` / `DoT` / `DoQ`).
+    pub encrypted_count: usize,
+    /// Count of plaintext UDP:53 resolvers.
+    pub plaintext_count: usize,
+    /// Count of local loopback stub resolvers.
+    pub loopback_stub_count: usize,
+    /// `true` when at least one encrypted resolver is configured and zero plaintext resolvers exist.
+    pub overall_encrypted: bool,
+    /// Concise human-readable posture summary.
+    pub summary: String,
+}
+
+fn known_dns_provider_hint(addr: &str) -> Option<&'static str> {
+    let lower = addr.to_ascii_lowercase();
+    if lower.starts_with("1.1.1.")
+        || lower.starts_with("1.0.0.")
+        || lower.starts_with("2606:4700:4700::")
+        || lower.contains("cloudflare-dns.com")
+    {
+        Some("Cloudflare")
+    } else if lower == "8.8.8.8"
+        || lower == "8.8.4.4"
+        || lower.starts_with("2001:4860:4860::")
+        || lower.contains("dns.google")
+    {
+        Some("Google Public DNS")
+    } else if lower == "9.9.9.9"
+        || lower == "149.112.112.112"
+        || lower.starts_with("2620:fe::")
+        || lower.contains("quad9.net")
+    {
+        Some("Quad9")
+    } else if lower.contains("nextdns.io")
+        || lower.starts_with("45.90.28.")
+        || lower.starts_with("45.90.30.")
+    {
+        Some("NextDNS")
+    } else if lower == "100.100.100.100" {
+        Some("Tailscale MagicDNS")
+    } else {
+        None
+    }
+}
+
+/// Audits configured OS DNS resolvers for plaintext UDP:53 vs encrypted DoH/DoT/DoQ posture
+/// and enriches each IP via optional local `.mmdb` GeoIP/ASN databases (zero wire capture).
+#[must_use]
+pub fn audit_dns_posture_from_config(
+    resolv_conf: Option<&str>,
+    resolvectl_status: Option<&str>,
+    scutil_dns: Option<&str>,
+    windows_dns_json: Option<&str>,
+    mmdb_readers: &[&crate::mmdb::MmdbReader],
+) -> DnsPostureAuditReport {
+    let mut raw_entries: Vec<(String, u16, DnsTransportPosture, Option<String>)> = Vec::new();
+    let mut systemd_dot_enabled = false;
+
+    if let Some(rc) = resolvectl_status {
+        let mut current_iface: Option<String> = None;
+        let mut link_dot = false;
+        for line in rc.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Link ") {
+                current_iface = trimmed
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .map(str::to_string);
+                link_dot = false;
+            } else if trimmed.starts_with("Global") {
+                current_iface = Some("Global".to_string());
+                link_dot = false;
+            }
+            if trimmed.contains("+DNSOverTLS")
+                || trimmed.to_ascii_lowercase().contains("dnsovertls=yes")
+                || trimmed
+                    .to_ascii_lowercase()
+                    .contains("dnsovertls=opportunistic")
+            {
+                systemd_dot_enabled = true;
+                link_dot = true;
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("Current DNS Server:")
+                .or_else(|| trimmed.strip_prefix("DNS Servers:"))
+            {
+                for tok in rest.split_whitespace() {
+                    let (addr, port, explicit_posture) = parse_dns_endpoint_token(tok);
+                    if addr.is_empty() {
+                        continue;
+                    }
+                    let posture = match explicit_posture {
+                        DnsTransportPosture::PlaintextUdp53 if link_dot || systemd_dot_enabled => {
+                            DnsTransportPosture::EncryptedDoT
+                        }
+                        other => other,
+                    };
+                    let eff_port = if posture == DnsTransportPosture::EncryptedDoT && port == 53 {
+                        853
+                    } else {
+                        port
+                    };
+                    raw_entries.push((addr, eff_port, posture, current_iface.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some(rc) = resolv_conf {
+        for line in rc.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver")
+                && let Some(tok) = rest.split_whitespace().next()
+            {
+                let (addr, port, mut posture) = parse_dns_endpoint_token(tok);
+                if !addr.is_empty() {
+                    if posture == DnsTransportPosture::LoopbackStub && systemd_dot_enabled {
+                        posture = DnsTransportPosture::EncryptedDoT;
+                    }
+                    raw_entries.push((addr, port, posture, Some("resolv.conf".to_string())));
+                }
+            }
+        }
+    }
+
+    if let Some(sc) = scutil_dns {
+        let mut cur_iface: Option<String> = None;
+        for line in sc.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("if_index") {
+                cur_iface = rest
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .map(str::to_string);
+            } else if trimmed.starts_with("nameserver[")
+                && let Some((_, rhs)) = trimmed.split_once(':')
+            {
+                let tok = rhs.trim();
+                let (addr, port, posture) = parse_dns_endpoint_token(tok);
+                if !addr.is_empty() {
+                    raw_entries.push((addr, port, posture, cur_iface.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some(win_raw) = windows_dns_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(win_raw.trim())
+    {
+        let items: Vec<&serde_json::Value> = match &val {
+            serde_json::Value::Array(arr) => arr.iter().collect(),
+            serde_json::Value::Object(_) => vec![&val],
+            _ => Vec::new(),
+        };
+        for item in items {
+            let iface = item
+                .get("InterfaceAlias")
+                .or_else(|| item.get("interface"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let doh = item
+                .get("DohTemplate")
+                .or_else(|| item.get("doh_template"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(url) = doh {
+                let (addr, port, posture) = parse_dns_endpoint_token(url);
+                raw_entries.push((addr, port, posture, iface.clone()));
+            }
+            if let Some(servers) = item
+                .get("ServerAddresses")
+                .or_else(|| item.get("servers"))
+                .and_then(|v| v.as_array())
+            {
+                for s in servers {
+                    if let Some(tok) = s.as_str() {
+                        let (addr, port, mut posture) = parse_dns_endpoint_token(tok);
+                        if doh.is_some() && posture == DnsTransportPosture::PlaintextUdp53 {
+                            posture = DnsTransportPosture::EncryptedDoH;
+                        }
+                        if !addr.is_empty() {
+                            raw_entries.push((addr, port, posture, iface.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut resolvers: Vec<DnsResolverAuditEntry> = Vec::new();
+    for (address, port, posture, interface) in raw_entries {
+        if !seen.insert((address.clone(), port)) {
+            continue;
+        }
+        let encrypted = matches!(
+            posture,
+            DnsTransportPosture::EncryptedDoH
+                | DnsTransportPosture::EncryptedDoT
+                | DnsTransportPosture::EncryptedDoQ
+        );
+        let geo = if mmdb_readers.is_empty() {
+            None
+        } else {
+            let country_db = mmdb_readers.first().copied();
+            let asn_db = mmdb_readers.get(1).copied().or(country_db);
+            crate::mmdb::parse_and_lookup_ip(country_db, asn_db, &address)
+        };
+        resolvers.push(DnsResolverAuditEntry {
+            provider_hint: known_dns_provider_hint(&address).map(str::to_string),
+            asn: geo.as_ref().and_then(|g| g.asn),
+            asn_org: geo.as_ref().and_then(|g| g.asn_org.clone()),
+            country_code: geo.as_ref().and_then(|g| g.country_code.clone()),
+            address,
+            port,
+            posture,
+            encrypted,
+            interface,
+        });
+    }
+
+    let encrypted_count = resolvers.iter().filter(|r| r.encrypted).count();
+    let plaintext_count = resolvers
+        .iter()
+        .filter(|r| r.posture == DnsTransportPosture::PlaintextUdp53)
+        .count();
+    let loopback_stub_count = resolvers
+        .iter()
+        .filter(|r| r.posture == DnsTransportPosture::LoopbackStub)
+        .count();
+    let overall_encrypted = encrypted_count > 0 && plaintext_count == 0;
+    let summary = if resolvers.is_empty() {
+        "No configured DNS resolvers detected".to_string()
+    } else if overall_encrypted {
+        format!("Encrypted DNS active ({encrypted_count} DoH/DoT/DoQ resolver(s))")
+    } else if plaintext_count > 0 {
+        format!(
+            "Plaintext UDP:53 detected ({plaintext_count} plaintext, {encrypted_count} encrypted)"
+        )
+    } else {
+        format!("Local loopback stub only ({loopback_stub_count} stub resolver(s))")
+    };
+
+    DnsPostureAuditReport {
+        resolvers,
+        encrypted_count,
+        plaintext_count,
+        loopback_stub_count,
+        overall_encrypted,
+        summary,
+    }
+}
+
+fn parse_dns_endpoint_token(raw: &str) -> (String, u16, DnsTransportPosture) {
+    let clean = raw.trim().trim_end_matches(',');
+    if clean.is_empty() {
+        return (String::new(), 53, DnsTransportPosture::Unknown);
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return (clean.to_string(), 443, DnsTransportPosture::EncryptedDoH);
+    }
+    if lower.starts_with("tls://") {
+        return (clean.to_string(), 853, DnsTransportPosture::EncryptedDoT);
+    }
+    if lower.starts_with("quic://") {
+        return (clean.to_string(), 853, DnsTransportPosture::EncryptedDoQ);
+    }
+
+    // systemd-resolved syntax: `1.1.1.1#cloudflare-dns.com` or `1.1.1.1:853#cloudflare-dns.com`
+    let (before_hash, has_sni) = match clean.split_once('#') {
+        Some((lhs, rhs)) if !rhs.is_empty() => (lhs, true),
+        _ => (clean, false),
+    };
+    let (addr, port) = if let Ok(ip) = before_hash.parse::<IpAddr>() {
+        (ip.to_string(), 53u16)
+    } else if let Some((h, p_str)) = before_hash.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h.trim_matches(['[', ']']).to_string(), p)
+    } else {
+        (before_hash.to_string(), 53u16)
+    };
+
+    let posture = if port == 853 || has_sni {
+        DnsTransportPosture::EncryptedDoT
+    } else if port == 443 {
+        DnsTransportPosture::EncryptedDoH
+    } else if is_loopback_bind(&addr) || addr == "127.0.0.53" || addr == "127.0.0.54" {
+        DnsTransportPosture::LoopbackStub
+    } else if addr.parse::<IpAddr>().is_ok() {
+        DnsTransportPosture::PlaintextUdp53
+    } else {
+        DnsTransportPosture::Unknown
+    };
+    (addr, port, posture)
+}
+
+/// Audits DNS encryption posture from already-sampled [`crate::network_anomalies::NetworkInterfaceSummary`]
+/// entries plus optional local `.mmdb` databases.
+#[must_use]
+pub fn audit_dns_posture_from_interfaces(
+    interfaces: &[crate::network_anomalies::NetworkInterfaceSummary],
+    mmdb_readers: &[&crate::mmdb::MmdbReader],
+) -> DnsPostureAuditReport {
+    let mut synthetic_resolv = String::new();
+    for iface in interfaces {
+        for dns in &iface.dns_servers {
+            let trimmed = dns.trim();
+            if !trimmed.is_empty() {
+                synthetic_resolv.push_str("nameserver ");
+                synthetic_resolv.push_str(trimmed);
+                synthetic_resolv.push('\n');
+            }
+        }
+    }
+    audit_dns_posture_from_config(
+        (!synthetic_resolv.is_empty()).then_some(synthetic_resolv.as_str()),
+        None,
+        None,
+        None,
+        mmdb_readers,
+    )
+}
+
+/// Exposure classification badge for a `Dev Listening Port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningPortExposure {
+    /// Bound strictly to loopback (`127.0.0.1` / `::1`) with no Tailscale Serve/Funnel proxy.
+    Loopback,
+    /// Bound to all interfaces (`0.0.0.0` / `::` / `*`) or a LAN IP.
+    LanAllInterfaces,
+    /// Exposed to the private tailnet via `tailscale serve`.
+    TailscaleServe,
+    /// Exposed publicly to the internet via `tailscale funnel`.
+    PublicFunnel,
+}
+
+/// Parsed Tailscale Serve / Funnel exposure targeting a local listening port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleServeExposure {
+    /// Local target port being proxied by Tailscale Serve/Funnel.
+    pub local_port: u16,
+    /// Exposure scope (`TailscaleServe` vs `PublicFunnel`).
+    pub exposure: ListeningPortExposure,
+    /// Optional Tailscale DNS host/URL serving this port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+}
+
+/// Mockable non-shell runner for `tailscale serve status --json`.
+pub trait TailscaleServeProbe: Send + Sync {
+    /// Returns `Ok(Some(json))` when `tailscale serve status --json` succeeds, or `Ok(None)`
+    /// when Tailscale is not installed or serve is inactive.
+    fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError>;
+}
+
+/// Default live non-shell runner invoking `tailscale serve status --json`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemTailscaleServeProbe;
+
+impl TailscaleServeProbe for SystemTailscaleServeProbe {
+    fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            match crate::cmd::run_command_bounded(
+                "tailscale",
+                &["serve", "status", "--json"],
+                Duration::from_millis(1200),
+                512 * 1024,
+            ) {
+                Some(out) => {
+                    let text = out.trim().to_string();
+                    if text.is_empty() || text == "{}" {
+                        Ok(None)
+                    } else {
+                        Ok(Some(text))
+                    }
+                }
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Ok(None)
+        }
+    }
+}
+
+/// Extracts a local port number from Tailscale Serve proxy targets such as
+/// `"http://127.0.0.1:3000"`, `"127.0.0.1:8080"`, or `"localhost:5173"`.
+fn extract_tailscale_proxy_local_port(target: &str) -> Option<u16> {
+    let trimmed = target.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+        .or_else(|| trimmed.strip_prefix("http+insecure://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let port_str = authority.rsplit_once(':')?.1;
+    port_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Parses `tailscale serve status --json` output into per-port [`TailscaleServeExposure`] entries.
+pub fn parse_tailscale_serve_status_json(
+    raw: &str,
+) -> Result<Vec<TailscaleServeExposure>, crate::error::MonitorError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(Vec::new());
+    }
+    let doc: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        crate::error::MonitorError::InvalidAction(format!(
+            "invalid tailscale serve status JSON: {e}"
+        ))
+    })?;
+
+    let mut funnel_hosts: HashSet<String> = HashSet::new();
+    if let Some(af) = doc.get("AllowFunnel").and_then(|v| v.as_object()) {
+        for (host_port, enabled) in af {
+            if enabled.as_bool() == Some(true) {
+                funnel_hosts.insert(host_port.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut by_port: std::collections::BTreeMap<u16, TailscaleServeExposure> =
+        std::collections::BTreeMap::new();
+    let mut record = |port: u16, exposure: ListeningPortExposure, url: Option<String>| {
+        by_port
+            .entry(port)
+            .and_modify(|existing| {
+                if exposure == ListeningPortExposure::PublicFunnel {
+                    existing.exposure = ListeningPortExposure::PublicFunnel;
+                    if url.is_some() {
+                        existing.public_url = url.clone();
+                    }
+                }
+            })
+            .or_insert(TailscaleServeExposure {
+                local_port: port,
+                exposure,
+                public_url: url,
+            });
+    };
+
+    if let Some(web) = doc.get("Web").and_then(|v| v.as_object()) {
+        for (host_port, cfg) in web {
+            let is_funnel = funnel_hosts.contains(&host_port.to_ascii_lowercase());
+            let exposure = if is_funnel {
+                ListeningPortExposure::PublicFunnel
+            } else {
+                ListeningPortExposure::TailscaleServe
+            };
+            if let Some(handlers) = cfg.get("Handlers").and_then(|v| v.as_object()) {
+                for (mount, handler) in handlers {
+                    if let Some(proxy) = handler.get("Proxy").and_then(|v| v.as_str())
+                        && let Some(local_port) = extract_tailscale_proxy_local_port(proxy)
+                    {
+                        let url = format!("https://{host_port}{mount}");
+                        record(local_port, exposure, Some(url));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(tcp) = doc.get("TCP").and_then(|v| v.as_object()) {
+        for (ext_port, cfg) in tcp {
+            let is_funnel = funnel_hosts
+                .iter()
+                .any(|hp| hp.ends_with(&format!(":{ext_port}")));
+            let exposure = if is_funnel {
+                ListeningPortExposure::PublicFunnel
+            } else {
+                ListeningPortExposure::TailscaleServe
+            };
+            if let Some(fwd) = cfg.get("TCPForward").and_then(|v| v.as_str())
+                && let Some(local_port) = extract_tailscale_proxy_local_port(fwd)
+            {
+                record(local_port, exposure, Some(format!("tcp:{ext_port}")));
+            }
+        }
+    }
+
+    Ok(by_port.into_values().collect())
+}
+
+/// Queries Tailscale Serve/Funnel exposures using any mockable [`TailscaleServeProbe`].
+#[must_use]
+pub fn sample_tailscale_serve_exposures_with_probe(
+    probe: &dyn TailscaleServeProbe,
+) -> Vec<TailscaleServeExposure> {
+    match probe.serve_status_json() {
+        Ok(Some(raw)) => parse_tailscale_serve_status_json(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Classifies the effective exposure badge for a [`ListeningPortEntry`] given active Tailscale
+/// Serve/Funnel mappings (`PublicFunnel` > `TailscaleServe` > `LanAllInterfaces` > `Loopback`).
+#[must_use]
+pub fn classify_listening_port_exposure(
+    entry: &ListeningPortEntry,
+    ts_exposures: &[TailscaleServeExposure],
+) -> ListeningPortExposure {
+    if let Some(ts) = ts_exposures.iter().find(|e| e.local_port == entry.port) {
+        return ts.exposure;
+    }
+    if entry.is_loopback {
+        ListeningPortExposure::Loopback
+    } else {
+        ListeningPortExposure::LanAllInterfaces
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6051,5 +6789,164 @@ Active Connections
             );
         }
         drop((tcp_listener, udp_sock));
+    }
+
+    #[test]
+    fn network_2_0_grouping_dns_posture_and_tailscale_serve_funnel_badges() {
+        // 1. Hierarchical connection grouping (App / Domain / ASN / Country)
+        let snap = SocketInspectionSnapshot {
+            connections: vec![
+                SocketConnectionRow {
+                    pid: 10,
+                    process_name: "curl".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "ESTABLISHED".to_string(),
+                    local_addr: "192.168.1.5".to_string(),
+                    local_port: 50000,
+                    remote_addr: Some("1.1.1.1".to_string()),
+                    remote_port: Some(443),
+                    service: Some("HTTPS".to_string()),
+                    country_code: Some("US".to_string()),
+                    asn_org: Some("Cloudflare".to_string()),
+                },
+                SocketConnectionRow {
+                    pid: 20,
+                    process_name: "firefox".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "ESTABLISHED".to_string(),
+                    local_addr: "192.168.1.5".to_string(),
+                    local_port: 50001,
+                    remote_addr: Some("1.1.1.1".to_string()),
+                    remote_port: Some(443),
+                    service: Some("HTTPS".to_string()),
+                    country_code: Some("US".to_string()),
+                    asn_org: Some("Cloudflare".to_string()),
+                },
+                SocketConnectionRow {
+                    pid: 30,
+                    process_name: "node".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "LISTEN".to_string(),
+                    local_addr: "127.0.0.1".to_string(),
+                    local_port: 3000,
+                    remote_addr: None,
+                    remote_port: None,
+                    service: Some("HTTP".to_string()),
+                    country_code: None,
+                    asn_org: None,
+                },
+            ],
+            listening_ports: vec![
+                ListeningPortEntry {
+                    port: 3000,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 30,
+                    process_name: "node".to_string(),
+                    service: Some("HTTP".to_string()),
+                    is_loopback: true,
+                },
+                ListeningPortEntry {
+                    port: 8080,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 31,
+                    process_name: "vite".to_string(),
+                    service: Some("HTTP".to_string()),
+                    is_loopback: true,
+                },
+                ListeningPortEntry {
+                    port: 5432,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "0.0.0.0".to_string(),
+                    pid: 32,
+                    process_name: "postgres".to_string(),
+                    service: Some("PostgreSQL".to_string()),
+                    is_loopback: false,
+                },
+                ListeningPortEntry {
+                    port: 6379,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 33,
+                    process_name: "redis".to_string(),
+                    service: Some("Redis".to_string()),
+                    is_loopback: true,
+                },
+            ],
+        };
+        assert_eq!(
+            group_socket_connections(&snap, None, NetworkGroupBy::App).len(),
+            3
+        );
+        let by_asn = group_socket_connections(&snap, None, NetworkGroupBy::Asn);
+        assert_eq!(by_asn[0].group_label, "Cloudflare");
+        assert_eq!(by_asn[0].connection_count, 2);
+        let by_country = group_socket_connections(&snap, None, NetworkGroupBy::Country);
+        assert_eq!(by_country[0].group_label, "US");
+        let by_domain = group_socket_connections(&snap, None, NetworkGroupBy::Domain);
+        assert_eq!(by_domain[0].group_label, "1.1.1.1 (HTTPS)");
+
+        // 2. DNS Encryption Posture Audit (DoT/DoH vs plaintext UDP:53)
+        let dot_report = audit_dns_posture_from_config(
+            Some("nameserver 127.0.0.53\n"),
+            Some(
+                "Global\n  Protocols: +LLMNR +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        );
+        assert!(dot_report.overall_encrypted);
+        assert_eq!(dot_report.plaintext_count, 0);
+        assert!(dot_report.encrypted_count >= 1);
+
+        let plain_report =
+            audit_dns_posture_from_config(Some("nameserver 8.8.8.8\n"), None, None, None, &[]);
+        assert!(!plain_report.overall_encrypted);
+        assert_eq!(plain_report.plaintext_count, 1);
+        assert_eq!(
+            plain_report.resolvers[0].provider_hint.as_deref(),
+            Some("Google Public DNS")
+        );
+
+        // 3. Tailscale Serve / Funnel exposure badges via mockable probe
+        struct MockTsProbe(String);
+        impl TailscaleServeProbe for MockTsProbe {
+            fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let ts_probe = MockTsProbe(
+            r#"{
+              "AllowFunnel": { "devbox.tail123.ts.net:443": true },
+              "Web": {
+                "devbox.tail123.ts.net:443": {
+                  "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                },
+                "devbox.tail123.ts.net:8443": {
+                  "Handlers": { "/": { "Proxy": "http://127.0.0.1:8080" } }
+                }
+              }
+            }"#
+            .to_string(),
+        );
+        let exposures = sample_tailscale_serve_exposures_with_probe(&ts_probe);
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[0], &exposures),
+            ListeningPortExposure::PublicFunnel
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[1], &exposures),
+            ListeningPortExposure::TailscaleServe
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[2], &exposures),
+            ListeningPortExposure::LanAllInterfaces
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[3], &exposures),
+            ListeningPortExposure::Loopback
+        );
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
     MachineBundle, MachineBundleDiff, UpgradeDecision, UpgradePlan, UpgradePolicy,
+    normalize_version_for_skip,
 };
 use broomie_core::{
     CoreBackend, CoreCommand, CoreEvent, RemoteUpgradeHostSpec, RemoteUpgradePlan,
@@ -40,7 +42,40 @@ pub struct BundleExportOutput {
     pub bundle: MachineBundle,
 }
 
-/// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--min-age-days N] [--snapshot] [--remote ... --pre-hook ... --post-hook ...] [--json]`.
+/// Parses `--skip-version` spec (`pkg@version` or `manager:pkg@version`) into `(key, normalized_version)`.
+fn parse_skip_version_spec(spec: &str) -> Result<(String, String), CliExitError> {
+    let trimmed = spec.trim();
+    let Some((pkg_part, raw_ver)) = trimmed.rsplit_once('@') else {
+        return Err(CliExitError::usage(
+            "invalid_skip_version_spec",
+            cli_tr_fmt("cli.upgrade.invalid_skip_spec", &[("spec", spec)]),
+        ));
+    };
+    let pkg_part = pkg_part.trim();
+    let norm_ver = normalize_version_for_skip(raw_ver);
+    if pkg_part.is_empty() || norm_ver.is_empty() {
+        return Err(CliExitError::usage(
+            "invalid_skip_version_spec",
+            cli_tr_fmt("cli.upgrade.invalid_skip_spec", &[("spec", spec)]),
+        ));
+    }
+    let key = if let Some((mgr, pkg)) = pkg_part.split_once(':') {
+        let mgr = mgr.trim();
+        let pkg = pkg.trim();
+        if mgr.is_empty() || pkg.is_empty() {
+            return Err(CliExitError::usage(
+                "invalid_skip_version_spec",
+                cli_tr_fmt("cli.upgrade.invalid_skip_spec", &[("spec", spec)]),
+            ));
+        }
+        format!("{}:{}", mgr.to_ascii_lowercase(), pkg.to_ascii_lowercase())
+    } else {
+        pkg_part.to_ascii_lowercase()
+    };
+    Ok((key, norm_ver))
+}
+
+/// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--skip-version ...] [--include-skipped] [--min-age-days N] [--snapshot] [--remote ... --pre-hook ... --post-hook ...] [--json]`.
 pub async fn run_upgrade(
     args: UpgradeArgs,
     json: bool,
@@ -52,9 +87,37 @@ pub async fn run_upgrade(
         return run_remote_upgrade(args, json, backend, confirm, out).await;
     }
 
+    let mut persisted_skips: BTreeMap<String, String> = BTreeMap::new();
+    if !args.skip_version.is_empty() {
+        for spec in &args.skip_version {
+            let (k, v) = parse_skip_version_spec(spec)?;
+            persisted_skips.insert(k, v);
+        }
+        let mut cfg = backend.config();
+        for (k, v) in &persisted_skips {
+            cfg.skipped_package_versions.insert(k.clone(), v.clone());
+        }
+        if !args.dry_run {
+            let _ = run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+        }
+        if !json {
+            for (k, v) in &persisted_skips {
+                let spec_disp = format!("{k}@{v}");
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt("cli.upgrade.skipped_version_saved", &[("spec", &spec_disp)])
+                )
+                .into_diagnostic()?;
+            }
+        }
+    }
+
     let has_policy_override = !args.manager.is_empty()
         || !args.exclude_manager.is_empty()
         || !args.pin.is_empty()
+        || !persisted_skips.is_empty()
+        || args.include_skipped
         || args.min_age_days.is_some()
         || args.snapshot;
 
@@ -64,6 +127,8 @@ pub async fn run_upgrade(
         pre_upgrade_snapshot: args.snapshot,
         included_managers: args.manager,
         excluded_managers: args.exclude_manager,
+        skipped_versions: persisted_skips,
+        include_skipped: args.include_skipped,
     });
 
     let plan_events = run_command(
@@ -458,6 +523,10 @@ fn format_upgrade_decision(decision: &UpgradeDecision) -> String {
             ],
         ),
         UpgradeDecision::SkippedFiltered => cli_tr("cli.upgrade.dec_filtered").to_string(),
+        UpgradeDecision::SkippedVersion { skipped_version } => cli_tr_fmt(
+            "cli.upgrade.dec_skipped_version",
+            &[("version", skipped_version)],
+        ),
         UpgradeDecision::ManualOnly { .. } => cli_tr("cli.upgrade.dec_manual").to_string(),
     }
 }
@@ -552,6 +621,16 @@ fn write_upgrade_plan_human(
             c.update_command
         )
         .into_diagnostic()?;
+        if let Some(ref notes) = c.release_notes
+            && !notes.is_empty()
+        {
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.upgrade.release_notes_line", &[("notes", notes)])
+            )
+            .into_diagnostic()?;
+        }
         if let UpgradeDecision::ManualOnly { reason } = &item.decision {
             writeln!(
                 out,
@@ -650,6 +729,34 @@ fn write_upgrade_apply_human(
         if !outcome.output_snippet.is_empty() {
             writeln!(out, "    {}", outcome.output_snippet).into_diagnostic()?;
         }
+    }
+
+    for diag in &result.lock_diagnostics {
+        let holders = diag
+            .lock_report
+            .holders
+            .iter()
+            .map(|h| format!("{} (pid {})", h.process_name, h.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let holder_summary = if holders.is_empty() {
+            cli_tr("cli.common.none").to_string()
+        } else {
+            holders
+        };
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.upgrade.locksmith_line",
+                &[
+                    ("manager", &diag.manager),
+                    ("name", &diag.name),
+                    ("holders", &holder_summary),
+                ],
+            )
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())

@@ -1207,6 +1207,26 @@ impl AppState {
                 self.app_sleep_states = states;
                 self.mark_dirty_and_clamp_selections();
             }
+            CoreEvent::AppSleepRestoreAllReady(report) => {
+                self.finish_busy(BusyOp::AppSleep);
+                for rec in &report.restored_apps {
+                    if let Some(slot) = self
+                        .app_sleep_states
+                        .iter_mut()
+                        .find(|s| s.app_id == rec.app_id)
+                    {
+                        *slot = rec.clone();
+                    }
+                }
+                let msg = format!(
+                    "{}: {} apps · {} units",
+                    tr(self.language, "sleep.restore_all_btn"),
+                    report.restored_apps.len(),
+                    report.restored_units.len()
+                );
+                self.set_banner(StatusLevel::Success, msg);
+                self.mark_dirty_and_clamp_selections();
+            }
             CoreEvent::ProBalancePassReady(report) => {
                 self.finish_busy(BusyOp::ProBalance);
                 let applied_count = report.outcomes.iter().filter(|o| o.applied).count();

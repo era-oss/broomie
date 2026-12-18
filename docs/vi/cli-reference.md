@@ -132,7 +132,7 @@ Gói vệ sinh chuyên sâu cho lập trình viên và media.
 ### `broomie analyze`
 Phân tích cây dung lượng ổ đĩa, phân bổ dung lượng volume, bản chụp, `ncdu2`, Btrfs, gói phần mềm Linux hoặc mục tiêu SSH từ xa.
 - `broomie analyze [PATH_OR_SSH_URI] [OPTIONS]`
-  - Chấp nhận đường dẫn cục bộ hoặc `ssh://[user@]host[:port]/remote/path` (`ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes` không qua shell, kiểm tra chặt chẽ host key).
+  - Chấp nhận đường dẫn cục bộ, `ssh://[user@]host[:port]/remote/path` (`ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes` không qua shell, kiểm tra chặt chẽ host key), hoặc `rclone:<remote>/<path>` chỉ đọc (`rclone lsjson --recursive --no-mimetype --fast-list` không qua shell, không lưu token OAuth, không ghi/xóa từ xa).
   - `--top <N>` (mặc định `20`), `--large <SIZE>` (mặc định `100M`), `--age-days <DAYS>`, `--depth <N>` (`0` là không giới hạn; mặc định `3`), `--basis <allocated|apparent>` (mặc định `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown`, `--color-by <type|age|size>` *(hiển thị nhãn văn bản trong ngoặc)*.
   - Bản chụp: `--save-snapshot [LABEL]`, `--list-snapshots`, `--diff <BEFORE_ID> [--after <AFTER_ID>]`, `--delete-snapshot <ID>`.
   - Xuất/nhập `ncdu`: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>`.
@@ -168,8 +168,9 @@ Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/k
 
 ### `broomie sleep` & `broomie triggers`
 - `broomie sleep [--dry-run] [-y] list`
-- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]`
+- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]` — Tạm dừng các PID và/hoặc dịch vụ nền OS không thiết yếu (`systemd --user`, `launchd` user agent, dịch vụ Windows) với danh sách chặn dịch vụ hệ thống nghiêm ngặt và lưu trạng thái `app_sleep_units`.
 - `broomie sleep [--dry-run] [-y] wake <APP_ID>`
+- `broomie sleep [--dry-run] [-y] restore-all` — Khôi phục tất cả ứng dụng và dịch vụ nền OS đang ngủ ngay cả sau khi khởi động lại.
 ### `broomie triggers`
 - `broomie triggers list`
 - `broomie triggers evaluate`
@@ -238,7 +239,7 @@ Trình quét điểm nóng PUP/adware cục bộ và kho cách ly mã hóa ChaCh
 - `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y]`
 - `broomie uninstall trace {start <LABEL> [--root <DIR>...] [--out <FILE>] | diff <APP_NAME> --baseline <FILE> | list [--limit 25] | delete <ID>}`
 - `broomie outdated [--exit-code]`
-- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
+- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--skip-version <PKG@VER>...] [--include-skipped] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
 - `broomie bundle {export [--out <FILE>] | diff <BASELINE_FILE> | verify <BASELINE_JSON>}`
 - `broomie startup {list | enable <ID> [--dry-run] [-y] | disable <ID> [--dry-run] [-y]}`
 - `broomie autostart {status | enable [--mode daemon|gui|sentinel] [--dry-run] [-y] | disable [--dry-run] [-y]}`

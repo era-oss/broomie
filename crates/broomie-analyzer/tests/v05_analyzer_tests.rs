@@ -610,6 +610,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
         pre_upgrade_snapshot: true,
         included_managers: Vec::new(),
         excluded_managers: vec!["snap".to_string()],
+        ..Default::default()
     };
     let candidates = vec![
         UniversalUpgradeCandidate {
@@ -621,6 +622,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
             released_at: Some(now - ChronoDuration::days(30)),
             release_notes_url: None,
+            release_notes: None,
             requires_elevation: false,
             semver_bucket: Default::default(),
         },
@@ -638,6 +640,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             ],
             released_at: Some(now - ChronoDuration::days(2)),
             release_notes_url: None,
+            release_notes: None,
             requires_elevation: false,
             semver_bucket: Default::default(),
         },
@@ -650,6 +653,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             argv: vec!["brew".into(), "upgrade".into(), "fd".into()],
             released_at: Some(now - ChronoDuration::days(14)),
             release_notes_url: None,
+            release_notes: None,
             requires_elevation: false,
             semver_bucket: Default::default(),
         },
@@ -667,6 +671,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             ],
             released_at: Some(now - ChronoDuration::days(10)),
             release_notes_url: None,
+            release_notes: None,
             requires_elevation: true,
             semver_bucket: Default::default(),
         },
@@ -679,6 +684,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             argv: vec!["snap".into(), "refresh".into(), "firefox".into()],
             released_at: None,
             release_notes_url: None,
+            release_notes: None,
             requires_elevation: true,
             semver_bucket: Default::default(),
         },

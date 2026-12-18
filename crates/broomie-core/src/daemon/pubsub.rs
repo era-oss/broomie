@@ -337,6 +337,37 @@ impl DaemonEventBus {
         published
     }
 
+    /// Publishes newly detected live [`broomie_monitor::PersistenceWriteEvent`]s as
+    /// [`DaemonEvent::TriggerAlert`], deduplicating recently emitted alert IDs.
+    pub fn publish_persistence_alerts(
+        &self,
+        events: &[broomie_monitor::PersistenceWriteEvent],
+    ) -> usize {
+        let mut published = 0usize;
+        for ev in events {
+            let fresh = self.seen_trigger_ids.lock().is_ok_and(|mut seen| {
+                if seen.iter().any(|id| *id == ev.id) {
+                    return false;
+                }
+                seen.push_back(ev.id.clone());
+                while seen.len() > TRIGGER_DEDUP_WINDOW {
+                    seen.pop_front();
+                }
+                true
+            });
+            if fresh {
+                self.publish(DaemonEvent::TriggerAlert {
+                    rule_id: format!("sentinel.persistence:{}", ev.kind.as_str()),
+                    title: format!("Persistence Watchdog: {}", ev.kind.as_str()),
+                    detail: ev.summary.clone(),
+                    triggered_at_ms: ev.detected_at_ms,
+                });
+                published += 1;
+            }
+        }
+        published
+    }
+
     /// Compares a fresh hardware snapshot with the last known per-drive grades and publishes
     /// [`DaemonEvent::SmartHealthTransition`] for every drive whose grade changed.
     ///
@@ -767,5 +798,36 @@ mod tests {
         };
         assert_eq!(bus.publish_trigger_alerts(std::slice::from_ref(&alert)), 1);
         assert_eq!(bus.publish_trigger_alerts(std::slice::from_ref(&alert)), 0);
+    }
+
+    #[test]
+    fn persistence_watchdog_events_publish_deduped_trigger_alerts() {
+        let bus = DaemonEventBus::new(16);
+        let mut rx = bus.subscribe_raw();
+        let ev = broomie_monitor::PersistenceWriteEvent {
+            id: "sentinel.persistence:launch_agent:/Users/a/Library/LaunchAgents/x.plist:fp1"
+                .to_string(),
+            kind: broomie_monitor::PersistenceLocationKind::LaunchAgent,
+            target_path: "/Users/a/Library/LaunchAgents/x.plist".to_string(),
+            writer_pid: Some(4200),
+            writer_name: Some("installer".to_string()),
+            writer_binary: None,
+            parent_pid: Some(4100),
+            parent_name: Some("zsh".to_string()),
+            detected_at_ms: 1_700_000_000_000,
+            summary: "Persistence launch_agent created".to_string(),
+        };
+        assert_eq!(bus.publish_persistence_alerts(std::slice::from_ref(&ev)), 1);
+        assert_eq!(bus.publish_persistence_alerts(std::slice::from_ref(&ev)), 0);
+        let (_seq, msg) = rx.try_recv().expect("published DaemonEvent::TriggerAlert");
+        match msg.as_ref() {
+            DaemonEvent::TriggerAlert {
+                rule_id, detail, ..
+            } => {
+                assert_eq!(rule_id, "sentinel.persistence:launch_agent");
+                assert!(detail.contains("launch_agent"));
+            }
+            other => panic!("expected TriggerAlert, got {other:?}"),
+        }
     }
 }

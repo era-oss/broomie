@@ -3,9 +3,11 @@
 pub mod agent_quota;
 pub mod agents;
 pub mod alert_sinks;
+pub mod anomaly_mad;
 pub mod app_groups;
 pub mod backups;
 pub mod boot_profile;
+pub mod camera_mic;
 pub mod causal_forensics;
 mod cmd;
 pub mod context_guard;
@@ -15,6 +17,7 @@ pub mod export;
 pub mod forecast;
 pub mod hardware;
 pub mod health;
+pub mod idle_containers;
 pub mod junk_radar;
 pub mod local_llm;
 pub mod mmdb;
@@ -61,6 +64,10 @@ pub use alert_sinks::{
 };
 #[cfg(feature = "http-client")]
 pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
+pub use anomaly_mad::{
+    MAD_CONSISTENCY_FACTOR, MadAnomalyConfig, MadAnomalyScore, MadAnomalySeverity,
+    detect_ring_anomalies, score_rolling_mad,
+};
 pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
 };
@@ -78,6 +85,12 @@ pub use boot_profile::{
     parse_systemd_analyze_critical_chain, parse_systemd_analyze_summary, parse_systemd_duration_ms,
     parse_windows_boot_events_xml, profile_boot_time,
 };
+pub use camera_mic::{
+    CameraMicSnapshot, MediaAccessProbe, MediaDeviceAccess, MediaDeviceKind,
+    SystemMediaAccessProbe, parse_macos_media_access_output, parse_pactl_source_outputs,
+    parse_pipewire_pw_dump_json, parse_windows_capability_access_json, sample_camera_mic,
+    sample_camera_mic_with_probe,
+};
 pub use causal_forensics::{
     CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalForensicsInput, CausalNode,
     CausalNodeKind, CausalSpikeAttribution, ForensicsRemediationAction, TimestampedDirSnapshot,
@@ -90,8 +103,8 @@ pub use context_guard::{
 pub use ecmp::{
     ECMP_SINGLE_HOP_TCP_FALLBACK_TOOL, EcmpFlowPath, EcmpHopFlowSample, EcmpHopSummary,
     EcmpProbeConfig, EcmpProbeRunner, EcmpTracerouteReport, SystemEcmpProbeRunner,
-    aggregate_ecmp_report, parse_mtr_output, parse_paris_traceroute_output,
-    parse_traceroute_output, parse_tracert_output, run_ecmp_traceroute,
+    aggregate_ecmp_report, compute_rtt_jitter_ms, parse_mtr_output, parse_paris_traceroute_output,
+    parse_traceroute_output, parse_tracert_output, render_rtt_sparkline_ascii, run_ecmp_traceroute,
     run_ecmp_traceroute_with_runner,
 };
 pub use error::MonitorError;
@@ -129,6 +142,16 @@ pub use health::{
     apply_smart_predictive_reports, compute_health_score, compute_health_score_with_backups,
     compute_health_score_with_hardware, compute_health_score_with_smart_reports,
 };
+pub use idle_containers::{
+    ContainerProbeRunner, ContainerReclaimAction, ContainerReclaimOutcome, ContainerRuntimeKind,
+    DEFAULT_IDLE_CONTAINER_MAX_CPU_PCT, DEFAULT_IDLE_CONTAINER_MIN_IDLE_SECS,
+    DEFAULT_IDLE_CONTAINER_MIN_MEM_BYTES, IdleContainerCandidate, IdleContainerPolicy,
+    IdleContainerReport, RunningContainerSample, SystemContainerProbeRunner,
+    detect_idle_containers, parse_apple_container_list_json, parse_container_uptime_secs,
+    parse_devpod_list_json, parse_docker_stats_and_ps, parse_human_mem_bytes,
+    parse_orbstack_list_json, preview_reclaim_command, reclaim_idle_container_with_runner,
+    scan_idle_containers, scan_idle_containers_with_runner, validate_container_id,
+};
 pub use junk_radar::{
     IoTracker, JunkReport, OsTimerCommandRunner, SnapshotOptions, TimerCommandRunner, TimerStatus,
     build_junk_report, capture_hot_dir_snapshots, capture_hot_dir_snapshots_with_options,
@@ -146,23 +169,27 @@ pub use mmdb::{
     is_public_ip, lookup_merged, normalize_ip_for_mmdb, parse_and_lookup_ip,
 };
 pub use network::{
-    BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, EnrichedRemoteEndpoint,
-    LinuxSockTrafficRow, ListeningPortEntry, NETLINK_SOCK_DIAG_PROTO, NetlinkDiagChunkOutcome,
-    NetlinkInetDiagEntry, ProcSocketEntry, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
-    ProcessSocketSummary, RemoteHostTraffic, SOCK_DIAG_BY_FAMILY, SocketConnectionRow,
-    SocketInspectionSnapshot, SocketProtocol, SocketState,
+    BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, DnsPostureAuditReport,
+    DnsResolverAuditEntry, DnsTransportPosture, EnrichedRemoteEndpoint, LinuxSockTrafficRow,
+    ListeningPortEntry, ListeningPortExposure, NETLINK_SOCK_DIAG_PROTO, NetlinkDiagChunkOutcome,
+    NetlinkInetDiagEntry, NetworkConnectionGroup, NetworkGroupBy, ProcSocketEntry,
+    ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary, RemoteHostTraffic,
+    SOCK_DIAG_BY_FAMILY, SocketConnectionRow, SocketInspectionSnapshot, SocketProtocol,
+    SocketState, SystemTailscaleServeProbe, TailscaleServeExposure, TailscaleServeProbe,
+    audit_dns_posture_from_config, audit_dns_posture_from_interfaces,
     build_bandwidth_samples_from_netlink_entries, build_listening_port_entries,
     build_netlink_inet_diag_request, build_socket_rows_from_netlink_entries,
-    build_socket_summaries_from_netlink_entries, enrich_remote_endpoint,
-    enrich_remote_host_traffic, enrich_socket_remote_endpoints, is_loopback_bind,
-    parse_linux_cap_eff_has_net_raw, parse_linux_ss_tcp_info, parse_linux_tcp_info_bytes,
-    parse_lsof_network_output, parse_lsof_socket_rows, parse_macos_nettop_csv,
-    parse_netlink_inet_diag_messages, parse_proc_net_table, parse_remote_endpoint_host_port,
+    build_socket_summaries_from_netlink_entries, classify_listening_port_exposure,
+    enrich_remote_endpoint, enrich_remote_host_traffic, enrich_socket_remote_endpoints,
+    group_socket_connections, is_loopback_bind, parse_linux_cap_eff_has_net_raw,
+    parse_linux_ss_tcp_info, parse_linux_tcp_info_bytes, parse_lsof_network_output,
+    parse_lsof_socket_rows, parse_macos_nettop_csv, parse_netlink_inet_diag_messages,
+    parse_proc_net_table, parse_remote_endpoint_host_port, parse_tailscale_serve_status_json,
     parse_windows_net_tcp_json, parse_windows_netstat_ano, parse_windows_netstat_ano_rows,
     sample_process_bandwidth, sample_process_network_connections,
     sample_process_network_connections_with_processes, sample_process_network_for_pids,
     sample_single_process_endpoints, sample_socket_inspection,
-    sample_socket_inspection_with_processes,
+    sample_socket_inspection_with_processes, sample_tailscale_serve_exposures_with_probe,
 };
 pub use network_anomalies::{
     AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,
@@ -200,9 +227,10 @@ pub use pool_care::{
     parse_zfs_arcstats, parse_zfs_list_hp, parse_zpool_list_hp, parse_zpool_status,
 };
 pub use probalance::{
-    ProBalancePassReport, ProBalancePolicy, ProBalanceRestraintCandidate,
-    ProBalanceRestraintOutcome, ProBalanceTracker, evaluate_probalance_candidates,
-    evaluate_probalance_candidates_at, run_probalance_pass,
+    DEFAULT_BACKGROUND_COMPILER_NAMES, ProBalancePassReport, ProBalancePolicy,
+    ProBalanceRestraintCandidate, ProBalanceRestraintOutcome, ProBalanceTracker,
+    evaluate_probalance_candidates, evaluate_probalance_candidates_at,
+    is_background_compiler_or_indexer, run_probalance_pass,
 };
 pub use prometheus::{
     IntoPrometheusRender, MAX_PROMETHEUS_REQUEST_BYTES, PrometheusExtendedSnapshot,
@@ -212,15 +240,18 @@ pub use prometheus::{
     serve_prometheus_metrics_on_listener_with_config, serve_prometheus_metrics_with_config,
 };
 pub use resources::{
-    CoreClusterKind, DiskStats, EnergyImpactTier, MemoryComposition, ProcessDetailSnapshot,
-    ProcessEnergyImpact, ProcessEnergyInput, ProcessTreeRow, ProcessTreeSort, ProcessTreeSortBy,
-    ProcessTreeSortDir, ResourceMonitor, ResourceRefreshStats, ResourceSampleCadence,
-    ResourceSnapshot, SystemHardwareSpec, TopProcessEntry, VmPagingCounters, build_process_tree,
-    compute_process_energy_impacts, compute_process_energy_score, compute_vm_paging_rates,
-    enrich_top_processes_with_bandwidth, inspect_process_detail, parse_linux_cpu_clusters,
-    parse_linux_meminfo_composition, parse_linux_proc_status_threads, parse_linux_vmstat_paging,
-    parse_macos_perflevel_clusters, parse_macos_vm_stat_composition,
-    parse_windows_memory_composition,
+    CompactProcessSample, CoreClusterKind, DiskStats, EnergyImpactTier,
+    MAX_INTERNED_PROCESS_NAME_BYTES, MAX_INTERNED_PROCESS_NAMES, MAX_PROCESS_REPLAY_RING_BYTES,
+    MemoryComposition, ProcessDetailSnapshot, ProcessEnergyImpact, ProcessEnergyInput,
+    ProcessNameInterner, ProcessReplayRingBuffer, ProcessTreeRow, ProcessTreeSort,
+    ProcessTreeSortBy, ProcessTreeSortDir, ResolvedProcessReplaySnapshot, ResolvedReplayProcess,
+    ResourceMonitor, ResourceRefreshStats, ResourceSampleCadence, ResourceSnapshot,
+    SystemHardwareSpec, TELEMETRY_RING_CAPACITY, TelemetryRingSample, TopProcessEntry,
+    VmPagingCounters, build_process_tree, compute_process_energy_impacts,
+    compute_process_energy_score, compute_vm_paging_rates, enrich_top_processes_with_bandwidth,
+    inspect_process_detail, parse_linux_cpu_clusters, parse_linux_meminfo_composition,
+    parse_linux_proc_status_threads, parse_linux_vmstat_paging, parse_macos_perflevel_clusters,
+    parse_macos_vm_stat_composition, parse_windows_memory_composition,
 };
 pub use sensors::{
     AppleSiliconSensors, DeepSensorsSnapshot, FanSensorReading, GpuDeviceTelemetry,
@@ -237,10 +268,12 @@ pub use sensors::{
     parse_windows_thermal_zone_json, sample_deep_sensors,
 };
 pub use sentinel::{
-    SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_sentinel_fs_event,
-    default_sentinel_watch_paths, existing_sentinel_watch_paths, install_sentinel_service,
-    run_sentinel_watcher, run_sentinel_watcher_with_ready, send_sentinel_notification,
-    sentinel_service_status, uninstall_sentinel_service,
+    PersistenceEntryObservation, PersistenceLocationKind, PersistenceProbe, PersistenceWriteEvent,
+    SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_persistence_path,
+    classify_sentinel_fs_event, default_sentinel_watch_paths, diff_persistence_snapshots,
+    evaluate_persistence_watchdog_with_probe, existing_sentinel_watch_paths,
+    install_sentinel_service, run_sentinel_watcher, run_sentinel_watcher_with_ready,
+    send_sentinel_notification, sentinel_service_status, uninstall_sentinel_service,
 };
 pub use triggers::{
     ALLOWED_TRIGGER_HOOK_PRESETS, TriggerActionKind, TriggerAlertEvent, TriggerComparator,

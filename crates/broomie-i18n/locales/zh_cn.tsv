@@ -7268,3 +7268,62 @@ cli.recover.bscan_redacted	  提示：内存中的解密密钥/解锁令牌已�
 cli.recover.bscan_imported	已校验便携 .bscan 会话包 [BLAKE3 正常]：会话={session} | 文件系统={fs} | 候选={count} | 已扫描={scanned}/{total} | 断点偏移={offset}
 cli.recover.remote_scan_header	远程 SSH NAS 扫描 [只读]：uri={uri} | 文件系统={fs} | 大小={size} | 候选={count}
 cli.recover.remote_export_done	远程 SSH 本地提取：成功={ok} 跳过={skip} 失败={fail} 字节={bytes} -> {dest}
+gui_m.fleet.containers	高负载容器
+gui_m.fleet.gpus	GPU
+monitor.spike.title	峰值进程回放
+monitor.spike.inspect_btn	峰值
+monitor.spike.clear_btn	清除
+monitor.spike.jump_forensics	打开因果取证
+monitor.spike.empty	该采样点未记录进程。
+monitor.media.title	摄像头与麦克风占用指示
+monitor.media.camera_active	摄像头使用中
+monitor.media.mic_active	麦克风使用中
+monitor.media.idle	摄像头与麦克风空闲
+monitor.mad.badge	MAD 异常
+network.group.title	分组方式
+network.group.app	应用
+network.group.domain	域名
+network.group.asn	ASN
+network.group.country	国家/地区
+network.dns_posture.title	DNS 加密状态
+network.dns_posture.encrypted	已加密 (DoH/DoT)
+network.dns_posture.plaintext	明文 UDP:53
+network.dns_posture.stub	本地回环存根
+network.col_exposure	暴露范围
+network.exposure.loopback	仅本机
+network.exposure.lan	局域网 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	公网 Funnel
+ecmp.jitter_label	抖动
+sleep.restore_all_btn	全部恢复
+cli.sleep.restore_all_prompt	恢复所有休眠的应用及系统后台服务？
+cli.sleep.restore_all_action	恢复全部休眠应用
+cli.sleep.restore_all_aborted	用户已取消全部恢复。
+cli.sleep.restore_all_summary	App Sleep 全部恢复：应用={apps} 服务={units} 失败={failures}
+cli.analyze.rclone_conflict	远程 rclone: 分析不能与本地快照、--packages、--breakdown 或 --btrfs-* 参数同时使用
+cli.analyze.rclone_header	远程 rclone 分析（只读）: {uri} (总计: {total}, 表观: {apparent}, 基准: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	警告: rclone lsjson 输出达到 {limit} 安全上限并已被截断。
+cli.upgrade.dec_skipped_version	已跳过 ({version})
+cli.upgrade.skipped_version_saved	已持久化跳过的软件包版本: {spec}
+cli.upgrade.invalid_skip_spec	无效的 --skip-version 参数 '{spec}'；应为 <pkg>@<version> 或 <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] 占用进程: {holders}
+cli.upgrade.release_notes_line	  发行说明: {notes}
+space_lens.query_placeholder	实时筛选: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	匹配 {files} 个文件 ({bytes})
+media_dupes.badge_sharpest	最清晰
+media_dupes.badge_blurry	模糊
+media_dupes.badge_overexposed	过曝
+media_dupes.badge_underexposed	欠曝
+gui.apps.skip_this_version	跳过此版本
+gui.apps.skipped_version_badge	已跳过 {version}
+gui.apps.skipped_version_status	已跳过 {manager}:{name}@{version}
+gui.apps.release_notes_btn	发行说明
+gui.apps.release_notes_loading	正在加载发行说明...
+gui.apps.release_notes_empty	暂无可用发行说明。
+gui.disk.quick_look_readonly	零写入预览
+gui.disk.rclone_placeholder	rclone:remote/prefix（只读）
+gui.disk.rclone_scan_btn	扫描远程
+gui.disk.rclone_scanning	正在通过 {target} 统计远程对象大小...
+gui.disk.rclone_scan_ready	只读远程目录树就绪: {target}
+gui.disk.rclone_title	远程存储大小统计 (rclone)
+gui.disk.rclone_readonly_badge	只读远程 (rclone)

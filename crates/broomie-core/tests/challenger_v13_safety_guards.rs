@@ -388,6 +388,7 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
         target_nice: -20,
         require_foreground_pressure: true,
         exempt_process_names: Vec::new(),
+        ..ProBalancePolicy::default()
     };
     assert_eq!(policy.clamped_target_nice(), 5);
 

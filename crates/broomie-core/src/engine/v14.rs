@@ -1239,6 +1239,23 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_scan_rclone_disk(
+        &self,
+        target_uri: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let cancel_bg = cancel.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            broomie_analyzer::scan_rclone_disk(&target_uri, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("rclone disk scan join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::RcloneDiskScanReady(Box::new(report))).await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_plan_remote_upgrade(
         &self,
         hosts: Vec<String>,

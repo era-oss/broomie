@@ -7268,3 +7268,62 @@ cli.recover.bscan_redacted	  Aviso: se excluyeron las claves de descifrado en RA
 cli.recover.bscan_imported	Paquete .bscan portátil verificado [BLAKE3 OK]: sesión={session} | fs={fs} | candidatos={count} | escaneado={scanned}/{total} | desplazamiento={offset}
 cli.recover.remote_scan_header	Escaneo NAS SSH remoto [SOLO LECTURA]: uri={uri} | fs={fs} | tamaño={size} | candidatos={count}
 cli.recover.remote_export_done	Extracción local por SSH remoto: exportados={ok} omitidos={skip} fallidos={fail} bytes={bytes} -> {dest}
+gui_m.fleet.containers	Contenedores principales
+gui_m.fleet.gpus	GPUs
+monitor.spike.title	Reproducción de procesos por pico
+monitor.spike.inspect_btn	Pico
+monitor.spike.clear_btn	Limpiar
+monitor.spike.jump_forensics	Abrir Forense Causal
+monitor.spike.empty	No se capturaron procesos en esta muestra.
+monitor.media.title	Indicador activo de cámara y micrófono
+monitor.media.camera_active	Cámara activa
+monitor.media.mic_active	Micrófono activo
+monitor.media.idle	Cámara y micrófono inactivos
+monitor.mad.badge	Anomalía MAD
+network.group.title	Agrupar por
+network.group.app	Aplicación
+network.group.domain	Dominio
+network.group.asn	ASN
+network.group.country	País
+network.dns_posture.title	Estado de cifrado DNS
+network.dns_posture.encrypted	Cifrado (DoH/DoT)
+network.dns_posture.plaintext	Texto plano UDP:53
+network.dns_posture.stub	Stub local
+network.col_exposure	Exposición
+network.exposure.loopback	Loopback
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	Funnel público
+ecmp.jitter_label	Jitter
+sleep.restore_all_btn	Restaurar todo
+cli.sleep.restore_all_prompt	¿Restaurar todas las aplicaciones y servicios del SO suspendidos?
+cli.sleep.restore_all_action	restaurar todas las apps suspendidas
+cli.sleep.restore_all_aborted	Restauración total cancelada por el usuario.
+cli.sleep.restore_all_summary	App Sleep restaurar todo: apps={apps} unidades={units} fallos={failures}
+cli.analyze.rclone_conflict	El análisis rclone: remoto no puede combinarse con instantáneas locales, --packages, --breakdown ni --btrfs-*
+cli.analyze.rclone_header	Análisis rclone remoto (solo lectura): {uri} (total: {total}, aparente: {apparent}, base: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	Advertencia: la salida de rclone lsjson alcanzó el límite de seguridad {limit} y se truncó.
+cli.upgrade.dec_skipped_version	Omitida ({version})
+cli.upgrade.skipped_version_saved	Versión de paquete omitida guardada: {spec}
+cli.upgrade.invalid_skip_spec	Especificación --skip-version '{spec}' no válida; se esperaba <pkg>@<version> o <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] bloqueado por: {holders}
+cli.upgrade.release_notes_line	  Notas de la versión: {notes}
+space_lens.query_placeholder	Filtro en vivo: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	{files} archivos coinciden ({bytes})
+media_dupes.badge_sharpest	Más nítida
+media_dupes.badge_blurry	Borrosa
+media_dupes.badge_overexposed	Sobreexpuesta
+media_dupes.badge_underexposed	Subexpuesta
+gui.apps.skip_this_version	Omitir esta versión
+gui.apps.skipped_version_badge	Omitida {version}
+gui.apps.skipped_version_status	Omitida {manager}:{name}@{version}
+gui.apps.release_notes_btn	Notas de la versión
+gui.apps.release_notes_loading	Cargando notas de la versión...
+gui.apps.release_notes_empty	No hay notas de la versión disponibles.
+gui.disk.quick_look_readonly	Vista previa sin escritura
+gui.disk.rclone_placeholder	rclone:remote/prefix (solo lectura)
+gui.disk.rclone_scan_btn	Analizar remoto
+gui.disk.rclone_scanning	Calculando tamaños remotos mediante {target}...
+gui.disk.rclone_scan_ready	Árbol remoto de solo lectura listo: {target}
+gui.disk.rclone_title	Tamaño remoto (rclone)
+gui.disk.rclone_readonly_badge	Remoto solo lectura (rclone)

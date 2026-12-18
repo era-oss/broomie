@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use broomie_analyzer::{
     InstallDiffReport, InstallSnapshot, PackageOwnershipReport, capture_install_snapshot,
     default_install_trace_roots, diff_install_snapshots, inspect_package_disk_ownership,
+    inspect_package_disk_ownership_from_tree,
 };
 use broomie_cleaners::{import_cleanerml_xml, install_validated_rule_toml};
 use broomie_monitor::{
@@ -647,9 +648,20 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
+        let cached_tree = self
+            .last_disk_tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|t| t.path == root)
+            .cloned();
         let cancel_bg = cancel.clone();
         let report: PackageOwnershipReport = tokio::task::spawn_blocking(move || {
-            inspect_package_disk_ownership(&root, max_files, &cancel_bg)
+            if let Some(tree) = cached_tree {
+                inspect_package_disk_ownership_from_tree(&tree, max_files, &cancel_bg)
+            } else {
+                inspect_package_disk_ownership(&root, max_files, &cancel_bg)
+            }
         })
         .await
         .map_err(|e| {

@@ -43,7 +43,9 @@ pub(super) fn render_hardware_subview<S: GuiHost>(
     {
         root = root.child(spec_strip);
     }
-    root = root.child(render_summary_strip(state, theme, lang));
+    root = root
+        .child(render_summary_strip(state, theme, lang))
+        .child(render_camera_mic_indicator_card(state, theme, lang));
 
     let tab_opts: Vec<FilterSegmentOption> = HardwareSubTab::ALL
         .iter()
@@ -106,6 +108,74 @@ pub(super) fn render_hardware_subview<S: GuiHost>(
     }
 
     root
+}
+
+fn render_camera_mic_indicator_card(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
+    let k = &theme.kit;
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if let Some(media) = &state.camera_mic
+        && !media.active_accesses.is_empty()
+    {
+        for (idx, item) in media.active_accesses.iter().take(6).enumerate() {
+            let (kind_lbl, tone) = match item.kind {
+                broomie_core::monitor::MediaDeviceKind::Camera => {
+                    (tr(lang, "monitor.media.camera_active"), k.c.danger)
+                }
+                broomie_core::monitor::MediaDeviceKind::Microphone => {
+                    (tr(lang, "monitor.media.mic_active"), k.c.warning)
+                }
+            };
+            let pid_suffix = item.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+            body = body.child(
+                row()
+                    .key(format!("monitor-hw-media-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .shrink()
+                    .child(status_pill(theme, kind_lbl, tone.fg, tone.bg, tone.border))
+                    .child(
+                        text(format!("{}{pid_suffix}", item.process_name))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(&item.device_label)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "monitor.media.idle"))
+                .key("monitor-hw-media-idle")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    section_card(
+        theme,
+        "monitor-hw-camera-mic-card",
+        tr(lang, "monitor.media.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
 }
 
 fn render_summary_strip(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {

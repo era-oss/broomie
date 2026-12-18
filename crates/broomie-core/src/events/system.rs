@@ -240,6 +240,11 @@ pub enum SystemCommand {
         plan: Box<UpgradePlan>,
         dry_run: bool,
     },
+    FetchPackageReleaseNotes {
+        manager: String,
+        name: String,
+        url: String,
+    },
     ExportMachineBundle {
         out_path: Option<PathBuf>,
     },
@@ -413,6 +418,9 @@ impl From<SystemCommand> for CoreCommand {
             }
             SystemCommand::ApplyUniversalUpgrade { plan, dry_run } => {
                 Self::ApplyUniversalUpgrade { plan, dry_run }
+            }
+            SystemCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                Self::FetchPackageReleaseNotes { manager, name, url }
             }
             SystemCommand::ExportMachineBundle { out_path } => {
                 Self::ExportMachineBundle { out_path }
@@ -594,6 +602,9 @@ impl TryFrom<CoreCommand> for SystemCommand {
             CoreCommand::ApplyUniversalUpgrade { plan, dry_run } => {
                 Ok(Self::ApplyUniversalUpgrade { plan, dry_run })
             }
+            CoreCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                Ok(Self::FetchPackageReleaseNotes { manager, name, url })
+            }
             CoreCommand::ExportMachineBundle { out_path } => {
                 Ok(Self::ExportMachineBundle { out_path })
             }
@@ -726,6 +737,13 @@ pub enum SystemEvent {
     PrivacyPermissionsReady(Box<broomie_analyzer::PrivacyPermissionsReport>),
     UniversalUpgradePlanReady(Box<UpgradePlan>),
     UniversalUpgradeApplied(Box<UniversalUpgradeApplyResult>),
+    PackageReleaseNotesReady {
+        manager: String,
+        name: String,
+        url: String,
+        notes: Option<String>,
+        error: Option<String>,
+    },
     MachineBundleReady {
         bundle: Box<MachineBundle>,
         saved_path: Option<PathBuf>,
@@ -835,6 +853,19 @@ impl From<SystemEvent> for CoreEvent {
             SystemEvent::PrivacyPermissionsReady(v0) => Self::PrivacyPermissionsReady(v0),
             SystemEvent::UniversalUpgradePlanReady(v0) => Self::UniversalUpgradePlanReady(v0),
             SystemEvent::UniversalUpgradeApplied(v0) => Self::UniversalUpgradeApplied(v0),
+            SystemEvent::PackageReleaseNotesReady {
+                manager,
+                name,
+                url,
+                notes,
+                error,
+            } => Self::PackageReleaseNotesReady {
+                manager,
+                name,
+                url,
+                notes,
+                error,
+            },
             SystemEvent::MachineBundleReady { bundle, saved_path } => {
                 Self::MachineBundleReady { bundle, saved_path }
             }
@@ -949,6 +980,19 @@ impl TryFrom<CoreEvent> for SystemEvent {
             CoreEvent::PrivacyPermissionsReady(v0) => Ok(Self::PrivacyPermissionsReady(v0)),
             CoreEvent::UniversalUpgradePlanReady(v0) => Ok(Self::UniversalUpgradePlanReady(v0)),
             CoreEvent::UniversalUpgradeApplied(v0) => Ok(Self::UniversalUpgradeApplied(v0)),
+            CoreEvent::PackageReleaseNotesReady {
+                manager,
+                name,
+                url,
+                notes,
+                error,
+            } => Ok(Self::PackageReleaseNotesReady {
+                manager,
+                name,
+                url,
+                notes,
+                error,
+            }),
             CoreEvent::MachineBundleReady { bundle, saved_path } => {
                 Ok(Self::MachineBundleReady { bundle, saved_path })
             }

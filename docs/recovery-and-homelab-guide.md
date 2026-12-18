@@ -1,4 +1,4 @@
-# Pro Data Recovery & Homelab Guide (`v1.6.1`)
+# Pro Data Recovery & Homelab Guide (`v2.0.0`)
 
 Broomie pairs an `O_RDONLY` 4-tier / 3-stage Pro Data Recovery Suite (`broomie-recovery`) with read-only homelab diagnostics and non-shell remote automation.
 
