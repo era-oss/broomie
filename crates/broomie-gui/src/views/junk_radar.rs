@@ -500,7 +500,10 @@ fn render_writers_growth<S: GuiHost>(
                                 format_bytes_localized(lang, g.current_bytes)
                             ))
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_muted),
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                         ),
                 );
 

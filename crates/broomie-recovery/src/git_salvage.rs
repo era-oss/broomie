@@ -17,7 +17,8 @@ use crate::drives::check_destination;
 use crate::io_engine::{ReadAt, SourceFile};
 use crate::model::{ConflictPolicy, DestinationCheck, RecoveryError};
 use crate::safety::{
-    create_dir_all_nofollow, portable_name, validate_safe_restore_target, write_atomic_noclobber,
+    canonicalize_safe_restore_prefix, create_dir_all_nofollow, portable_name,
+    validate_safe_restore_target, write_atomic_noclobber,
 };
 
 const MAX_GIT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
@@ -741,10 +742,16 @@ fn finalize_and_export(
         objects_meta.push(obj.meta.clone());
     }
 
-    let mut reconstructed_files = 0usize;
-    if let Some(out_root) = dest_dir
+    let safe_dest = if let Some(out_root) = dest_dir
         && !options.dry_run
     {
+        Some(canonicalize_safe_restore_prefix(out_root)?)
+    } else {
+        None
+    };
+
+    let mut reconstructed_files = 0usize;
+    if let Some(out_root) = safe_dest.as_deref() {
         create_dir_all_nofollow(out_root)?;
         let objects_dir = out_root.join("objects");
         create_dir_all_nofollow(&objects_dir)?;
@@ -818,9 +825,7 @@ fn finalize_and_export(
         warnings: store.warnings,
     };
 
-    if let Some(out_root) = dest_dir
-        && !options.dry_run
-    {
+    if let Some(out_root) = safe_dest.as_deref() {
         let json = serde_json::to_vec_pretty(&report)?;
         let report_path = out_root.join("git_salvage_report.json");
         if !(matches!(options.conflict_policy, ConflictPolicy::Skip)
