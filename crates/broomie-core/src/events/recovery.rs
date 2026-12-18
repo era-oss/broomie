@@ -314,6 +314,18 @@ pub enum RecoveryCommand {
     RollbackPreMutationSnapshot {
         snapshot_ref: SnapshotRef,
     },
+    SearchSnapshotHistory {
+        query: SnapshotHistoryQuery,
+    },
+    DiffUnifiedSnapshots {
+        base_snapshot_id: String,
+        target_snapshot_id: String,
+        #[serde(default)]
+        max_entries: usize,
+    },
+    PreviewVaultThinning {
+        incoming_bytes: u64,
+    },
 }
 
 impl From<RecoveryCommand> for CoreCommand {
@@ -679,6 +691,21 @@ impl From<RecoveryCommand> for CoreCommand {
             }
             RecoveryCommand::RollbackPreMutationSnapshot { snapshot_ref } => {
                 Self::RollbackPreMutationSnapshot { snapshot_ref }
+            }
+            RecoveryCommand::SearchSnapshotHistory { query } => {
+                Self::SearchSnapshotHistory { query }
+            }
+            RecoveryCommand::DiffUnifiedSnapshots {
+                base_snapshot_id,
+                target_snapshot_id,
+                max_entries,
+            } => Self::DiffUnifiedSnapshots {
+                base_snapshot_id,
+                target_snapshot_id,
+                max_entries,
+            },
+            RecoveryCommand::PreviewVaultThinning { incoming_bytes } => {
+                Self::PreviewVaultThinning { incoming_bytes }
             }
         }
     }
@@ -1050,6 +1077,21 @@ impl TryFrom<CoreCommand> for RecoveryCommand {
             CoreCommand::RollbackPreMutationSnapshot { snapshot_ref } => {
                 Ok(Self::RollbackPreMutationSnapshot { snapshot_ref })
             }
+            CoreCommand::SearchSnapshotHistory { query } => {
+                Ok(Self::SearchSnapshotHistory { query })
+            }
+            CoreCommand::DiffUnifiedSnapshots {
+                base_snapshot_id,
+                target_snapshot_id,
+                max_entries,
+            } => Ok(Self::DiffUnifiedSnapshots {
+                base_snapshot_id,
+                target_snapshot_id,
+                max_entries,
+            }),
+            CoreCommand::PreviewVaultThinning { incoming_bytes } => {
+                Ok(Self::PreviewVaultThinning { incoming_bytes })
+            }
             other => Err(other),
         }
     }
@@ -1163,6 +1205,9 @@ pub enum RecoveryEvent {
     },
     NsrlKnownGoodFiltered(Box<NsrlFilterReport>),
     PreMutationSnapshotRolledBack(Box<PreMutationRollbackResult>),
+    SnapshotHistoryReady(Box<SnapshotHistoryReport>),
+    UnifiedSnapshotDiffReady(Box<UnifiedSnapshotDiffReport>),
+    VaultThinningPreviewReady(Box<VaultThinningPreview>),
 }
 
 impl From<RecoveryEvent> for CoreEvent {
@@ -1326,6 +1371,9 @@ impl From<RecoveryEvent> for CoreEvent {
             RecoveryEvent::PreMutationSnapshotRolledBack(v0) => {
                 Self::PreMutationSnapshotRolledBack(v0)
             }
+            RecoveryEvent::SnapshotHistoryReady(v0) => Self::SnapshotHistoryReady(v0),
+            RecoveryEvent::UnifiedSnapshotDiffReady(v0) => Self::UnifiedSnapshotDiffReady(v0),
+            RecoveryEvent::VaultThinningPreviewReady(v0) => Self::VaultThinningPreviewReady(v0),
         }
     }
 }
@@ -1493,6 +1541,9 @@ impl TryFrom<CoreEvent> for RecoveryEvent {
             CoreEvent::PreMutationSnapshotRolledBack(v0) => {
                 Ok(Self::PreMutationSnapshotRolledBack(v0))
             }
+            CoreEvent::SnapshotHistoryReady(v0) => Ok(Self::SnapshotHistoryReady(v0)),
+            CoreEvent::UnifiedSnapshotDiffReady(v0) => Ok(Self::UnifiedSnapshotDiffReady(v0)),
+            CoreEvent::VaultThinningPreviewReady(v0) => Ok(Self::VaultThinningPreviewReady(v0)),
             other => Err(other),
         }
     }

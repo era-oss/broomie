@@ -389,6 +389,8 @@ crate::i18n_table! {
     "datasets.catalog_desc" => { en: "All catalog downloads are strictly on-demand and fail-closed verified via Minisign + SHA-256.", vi: "Mọi lượt tải danh mục đều chỉ chạy khi bạn bấm và được xác minh nghiêm ngặt bằng Minisign + SHA-256." },
     "datasets.sync_btn" => { en: "Sync Signed Pack", vi: "Đồng bộ Gói Đã ký" },
     "datasets.sig_required_badge" => { en: "Minisign + SHA-256", vi: "Minisign + SHA-256" },
+    "datasets.winapp2_trim_installed_label" => { en: "Auto-trim Winapp2.ini to installed apps", vi: "Tự động lọc Winapp2.ini theo ứng dụng đã cài" },
+    "datasets.winapp2_trim_installed_hint" => { en: "Skip Winapp2.ini sections whose DetectFile or target paths are absent on this machine.", vi: "Bỏ qua các mục Winapp2.ini không tồn tại DetectFile hoặc đường dẫn mục tiêu trên máy này." },
     "upgrade.bucket_patch" => { en: "Patch Updates", vi: "Bản vá (Patch)" },
     "upgrade.bucket_minor" => { en: "Minor Updates", vi: "Bản nhỏ (Minor)" },
     "upgrade.bucket_major" => { en: "Major Updates", vi: "Bản lớn (Major)" },

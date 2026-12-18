@@ -5101,6 +5101,700 @@ pub fn sample_sleep_blockers() -> Vec<SleepBlockerEntry> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Scrutiny-Class Time-Series, NVMe 2.0 Logs & USB UASP Bridge Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Summary of S.M.A.R.T. / NVMe 2.0 error log entries (`smartctl -l error`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartErrorLogSummary {
+    /// Total logged error count across NVMe or ATA error logs.
+    pub total_errors: u64,
+    /// Concise human-readable summaries of recent error log entries.
+    pub recent_entries: Vec<String>,
+}
+
+/// Single read-only S.M.A.R.T. / NVMe self-test log record (`smartctl -l selftest`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartSelfTestRecord {
+    /// Self-test type (`Short`, `Extended`, `Conveyance`, etc.).
+    pub test_type: String,
+    /// Reported result status string (`Completed without error`, `Aborted`, etc.).
+    pub status: String,
+    /// Parsed pass/fail boolean when unambiguous (`Some(true)` passed, `Some(false)` failed).
+    pub passed: Option<bool>,
+    /// Power-on hours when the self-test executed.
+    pub lifetime_hours: Option<u64>,
+    /// First failing LBA if the self-test recorded a read failure.
+    pub failing_lba: Option<u64>,
+}
+
+/// USB-to-NVMe / SATA UASP enclosure passthrough diagnostic and `-d` remediation hint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbBridgeDiagnostic {
+    /// `true` when `smartctl` reported a USB bridge / UASP passthrough error or missing driver hint.
+    pub detected: bool,
+    /// Detected bridge chipset or USB hint when present.
+    pub bridge_hint: Option<String>,
+    /// Recommended read-only `smartctl -d ...` flag (e.g. `"-d sat"`, `"-d sntjmicron"`).
+    pub remediation_flag: Option<String>,
+    /// Human-readable remediation explanation.
+    pub detail: String,
+}
+
+/// Extended read-only `smartctl` diagnostics (`-j -H -A -l error -l selftest`) supporting
+/// smartmontools 7.5 / NVMe 2.0 JSON and USB bridge passthrough detection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SmartExtendedDiagnostics {
+    /// Device identifier probed.
+    pub device_id: String,
+    /// Hardware serial number reported by `smartctl`.
+    pub serial: String,
+    /// NVMe specification version string (e.g. `"2.0"`, `"1.4"`).
+    pub nvme_version: Option<String>,
+    /// `smartctl` version string (e.g. `"7.5"`).
+    pub smartctl_version: Option<String>,
+    /// Parsed `smartctl -l error` summary.
+    pub error_log: SmartErrorLogSummary,
+    /// Parsed `smartctl -l selftest` history entries (strictly read-only).
+    pub self_test_log: Vec<SmartSelfTestRecord>,
+    /// USB-to-NVMe / SATA UASP bridge passthrough diagnostic, if triggered.
+    pub usb_bridge: Option<UsbBridgeDiagnostic>,
+    /// Base predictive S.M.A.R.T. report when telemetry was readable.
+    pub report: Option<SmartPredictiveReport>,
+}
+
+/// Longitudinal Scrutiny-class degradation velocity & remaining lifetime estimate computed from
+/// persisted [`broomie_storage::SmartHistorySampleRecord`] snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SmartDegradationVelocity {
+    /// Device identifier.
+    pub device_id: String,
+    /// Drive model string.
+    pub model: String,
+    /// Drive serial number.
+    pub serial: String,
+    /// Number of time-series samples evaluated.
+    pub sample_count: usize,
+    /// Observation span in days between oldest and newest sample.
+    pub span_days: f64,
+    /// Most recent recorded temperature (°C).
+    pub latest_temp_c: Option<i32>,
+    /// Mean recorded temperature (°C) across the window.
+    pub avg_temp_c: Option<f64>,
+    /// Peak recorded temperature (°C) across the window.
+    pub max_temp_c: Option<i32>,
+    /// Temperature drift rate (°C per 30 days) when `span_days >= 1.0`.
+    pub temp_velocity_c_per_30d: Option<f64>,
+    /// Most recent endurance wear percentage (`0..=100+`).
+    pub latest_wear_pct: Option<u8>,
+    /// Rated wear consumption rate (% per 30 days) when `span_days >= 1.0`.
+    pub wear_velocity_pct_per_30d: Option<f64>,
+    /// Most recent total bytes written (TBW in bytes).
+    pub latest_tbw_bytes: Option<u64>,
+    /// Host write velocity (TB per 30 days) when `span_days >= 1.0`.
+    pub tbw_velocity_tb_per_30d: Option<f64>,
+    /// Net change in ATA reallocated sectors across the window.
+    pub reallocated_delta: i64,
+    /// Net change in ATA pending sectors across the window.
+    pub pending_delta: i64,
+    /// Estimated remaining SSD lifetime in days from wear velocity (or POH fallback).
+    pub estimated_remaining_days: Option<u64>,
+    /// Latest predictive health grade.
+    pub latest_grade: SmartHealthGrade,
+}
+
+/// Strictly read-only `smartctl` CLI arguments including error & self-test log queries
+/// (NEVER issues `-t` / self-test write commands).
+#[must_use]
+pub fn smartctl_extended_readonly_args<'a>(
+    dev_name: &'a str,
+    dev_type: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut args = vec!["-j", "-H", "-A", "-l", "error", "-l", "selftest"];
+    if let Some(dt) = dev_type
+        && !dt.is_empty()
+        && !dt.starts_with('-')
+    {
+        args.push("-d");
+        args.push(dt);
+    }
+    args.push(dev_name);
+    args
+}
+
+/// Parses `smartctl -j -H -A -l error -l selftest` JSON (smartmontools 7.5 / NVMe 2.0 & ATA)
+/// including error logs, self-test history, serial, NVMe version, and USB UASP bridge issues.
+#[must_use]
+pub fn parse_smartctl_extended_json(
+    device_id: &str,
+    json_str: &str,
+) -> Option<SmartExtendedDiagnostics> {
+    let root: Value = serde_json::from_str(json_str).ok()?;
+    let obj = root.as_object()?;
+
+    let serial = obj
+        .get("serial_number")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let nvme_version = obj.get("nvme_version").and_then(|v| {
+        v.get("string")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                let major = v.get("major")?.as_u64()?;
+                let minor = v.get("minor")?.as_u64()?;
+                Some(format!("{major}.{minor}"))
+            })
+    });
+
+    let smartctl_version = obj
+        .get("smartctl")
+        .and_then(|s| s.get("version"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .filter(|s| !s.is_empty());
+
+    let error_log = parse_smartctl_error_log(obj);
+    let self_test_log = parse_smartctl_selftest_log(obj);
+    let usb_bridge = detect_usb_bridge_passthrough_issue(device_id, obj);
+    let report = parse_smartctl_predictive_json(device_id, json_str);
+
+    if report.is_none()
+        && serial.is_empty()
+        && nvme_version.is_none()
+        && error_log.total_errors == 0
+        && self_test_log.is_empty()
+        && usb_bridge.is_none()
+    {
+        return None;
+    }
+
+    Some(SmartExtendedDiagnostics {
+        device_id: device_id.to_string(),
+        serial,
+        nvme_version,
+        smartctl_version,
+        error_log,
+        self_test_log,
+        usb_bridge,
+        report,
+    })
+}
+
+fn parse_smartctl_error_log(obj: &serde_json::Map<String, Value>) -> SmartErrorLogSummary {
+    let mut total_errors = 0u64;
+    let mut recent_entries = Vec::new();
+
+    // NVMe 1.x / 2.0 `nvme_error_information_log`
+    if let Some(nvme_err) = obj.get("nvme_error_information_log") {
+        let count = nvme_err
+            .get("size")
+            .and_then(json_u64)
+            .or_else(|| {
+                nvme_err
+                    .get("table")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+            })
+            .unwrap_or(0);
+        total_errors = total_errors.saturating_add(count);
+        if let Some(table) = nvme_err.get("table").and_then(Value::as_array) {
+            for entry in table.iter().take(8) {
+                let err_count = entry.get("error_count").and_then(json_u64).unwrap_or(0);
+                let status = entry
+                    .get("status_field")
+                    .and_then(|s| s.get("string"))
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get("status_field_raw").and_then(Value::as_str))
+                    .unwrap_or("unknown status");
+                let lba = entry.get("lba").and_then(json_u64);
+                let desc = if let Some(lba) = lba {
+                    format!("NVMe error #{err_count}: {status} (LBA {lba})")
+                } else {
+                    format!("NVMe error #{err_count}: {status}")
+                };
+                recent_entries.push(desc);
+            }
+        }
+    }
+
+    // ATA `ata_smart_error_log`
+    if let Some(ata_err) = obj.get("ata_smart_error_log") {
+        let summary = ata_err.get("summary").or_else(|| ata_err.get("extended"));
+        if let Some(sum) = summary {
+            let count = sum
+                .get("count")
+                .and_then(json_u64)
+                .or_else(|| {
+                    sum.get("table")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            total_errors = total_errors.saturating_add(count);
+            if let Some(table) = sum.get("table").and_then(Value::as_array) {
+                for entry in table.iter().take(8) {
+                    let num = entry.get("error_number").and_then(json_u64).unwrap_or(0);
+                    let lifetime = entry.get("lifetime_hours").and_then(json_u64);
+                    let desc_str = entry
+                        .get("error_description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ATA command error");
+                    let desc = if let Some(hrs) = lifetime {
+                        format!("ATA error #{num} @ {hrs}h: {desc_str}")
+                    } else {
+                        format!("ATA error #{num}: {desc_str}")
+                    };
+                    recent_entries.push(desc);
+                }
+            }
+        }
+    }
+
+    SmartErrorLogSummary {
+        total_errors,
+        recent_entries,
+    }
+}
+
+fn parse_smartctl_selftest_log(obj: &serde_json::Map<String, Value>) -> Vec<SmartSelfTestRecord> {
+    let mut out = Vec::new();
+
+    // NVMe 2.0 `nvme_self_test_log`
+    if let Some(nvme_st) = obj.get("nvme_self_test_log")
+        && let Some(table) = nvme_st.get("table").and_then(Value::as_array)
+    {
+        for entry in table.iter().take(16) {
+            let test_type = entry
+                .get("self_test_code")
+                .and_then(|c| c.get("string"))
+                .and_then(Value::as_str)
+                .unwrap_or("NVMe Self-Test")
+                .to_string();
+            let status = entry
+                .get("self_test_result")
+                .and_then(|r| r.get("string"))
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let result_val = entry
+                .get("self_test_result")
+                .and_then(|r| r.get("value"))
+                .and_then(json_u64);
+            let passed = result_val.map(|v| v == 0).or_else(|| {
+                let low = status.to_ascii_lowercase();
+                if low.contains("completed without error") || low.contains("no error") {
+                    Some(true)
+                } else if low.contains("fail") || low.contains("error") || low.contains("aborted") {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            let lifetime_hours = entry.get("power_on_hours").and_then(json_u64);
+            let failing_lba = entry.get("failing_lba").and_then(json_u64);
+            out.push(SmartSelfTestRecord {
+                test_type,
+                status,
+                passed,
+                lifetime_hours,
+                failing_lba,
+            });
+        }
+    }
+
+    // ATA `ata_smart_self_test_log`
+    if let Some(ata_st) = obj.get("ata_smart_self_test_log")
+        && let Some(table) = ata_st
+            .get("standard")
+            .and_then(|s| s.get("table"))
+            .and_then(Value::as_array)
+    {
+        for entry in table.iter().take(16) {
+            let test_type = entry
+                .get("type")
+                .and_then(|t| t.get("string"))
+                .and_then(Value::as_str)
+                .unwrap_or("ATA Self-Test")
+                .to_string();
+            let status_obj = entry.get("status");
+            let status = status_obj
+                .and_then(|s| s.get("string"))
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let passed = status_obj
+                .and_then(|s| s.get("passed"))
+                .and_then(Value::as_bool);
+            let lifetime_hours = entry.get("lifetime_hours").and_then(json_u64);
+            let failing_lba = entry.get("lba_of_first_error").and_then(json_u64);
+            out.push(SmartSelfTestRecord {
+                test_type,
+                status,
+                passed,
+                lifetime_hours,
+                failing_lba,
+            });
+        }
+    }
+
+    out
+}
+
+fn detect_usb_bridge_passthrough_issue(
+    device_id: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Option<UsbBridgeDiagnostic> {
+    let mut message_texts = Vec::new();
+    if let Some(msgs) = obj
+        .get("smartctl")
+        .and_then(|s| s.get("messages"))
+        .and_then(Value::as_array)
+    {
+        for msg in msgs {
+            if let Some(text) = msg.get("string").and_then(Value::as_str) {
+                message_texts.push(text.to_string());
+            }
+        }
+    }
+
+    let joined = message_texts.join(" | ");
+    let low = joined.to_ascii_lowercase();
+    let has_bridge_error = low.contains("unknown usb bridge")
+        || low.contains("please specify device type with the -d option")
+        || low.contains("unable to detect device type")
+        || low.contains("unsupported") && (low.contains("usb") || low.contains("scsi"))
+        || low.contains("uasp")
+        || (low.contains("scsi error") && low.contains("smart"));
+
+    let usb_vendor = obj
+        .get("device")
+        .and_then(|d| d.get("usb_id"))
+        .and_then(|u| u.get("vendor_name").or_else(|| u.get("id")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    if !has_bridge_error && usb_vendor.is_none() {
+        return None;
+    }
+    if !has_bridge_error
+        && (obj.get("ata_smart_attributes").is_some()
+            || obj.get("nvme_smart_health_information_log").is_some())
+    {
+        return None;
+    }
+
+    let remediation_flag = if low.contains("jmicron") {
+        "-d sntjmicron"
+    } else if low.contains("realtek") || low.contains("rtl9210") {
+        "-d sntrealtek"
+    } else if low.contains("asmedia") {
+        "-d sntasmedia"
+    } else if low.contains("nvme") {
+        "-d nvme"
+    } else {
+        "-d sat"
+    };
+
+    Some(UsbBridgeDiagnostic {
+        detected: true,
+        bridge_hint: usb_vendor.or_else(|| {
+            message_texts
+                .iter()
+                .find(|m| m.to_ascii_lowercase().contains("usb"))
+                .cloned()
+        }),
+        remediation_flag: Some(remediation_flag.to_string()),
+        detail: format!(
+            "USB-to-NVMe/SATA UASP bridge blocked SMART passthrough on {device_id}; retry read-only with `smartctl {remediation_flag} -j -H -A {device_id}`."
+        ),
+    })
+}
+
+/// Probes read-only extended `smartctl` diagnostics (`-j -H -A -l error -l selftest`)
+/// for local drives without ever issuing active `smartctl -t` self-tests.
+#[must_use]
+pub fn probe_smart_extended_diagnostics(device_id: Option<&str>) -> Vec<SmartExtendedDiagnostics> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = device_id;
+        Vec::new()
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let deadline = Instant::now() + HARDWARE_BUDGET;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let Some(scan_raw) = run_command_bounded(
+            "smartctl",
+            &["--scan", "-j"],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        ) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for (dev_name, dev_type) in parse_smartctl_scan_devices(&scan_raw, 8) {
+            if let Some(filter) = device_id
+                && dev_name != filter
+            {
+                continue;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let args = smartctl_extended_readonly_args(&dev_name, dev_type.as_deref());
+            if let Some(raw) = run_command_bounded(
+                "smartctl",
+                &args,
+                rem.min(HARDWARE_CMD_TIMEOUT),
+                MAX_CMD_OUTPUT_BYTES,
+            ) && let Some(parsed) = parse_smartctl_extended_json(&dev_name, &raw)
+            {
+                out.push(parsed);
+            }
+        }
+        out
+    }
+}
+
+/// Converts a [`SmartPredictiveReport`] (and optional [`SmartExtendedDiagnostics`]) into a
+/// [`broomie_storage::SmartHistorySampleRecord`] ready for `SCHEMA_V15` persistence.
+#[must_use]
+pub fn predictive_report_to_history_record(
+    report: &SmartPredictiveReport,
+    serial: &str,
+    sampled_at_ms: i64,
+    extended: Option<&SmartExtendedDiagnostics>,
+) -> broomie_storage::SmartHistorySampleRecord {
+    let tbw_bytes = report
+        .data_units_written_tb
+        .filter(|tb| tb.is_finite() && *tb >= 0.0)
+        .map(|tb| (tb * BYTES_PER_TB).round() as u64);
+
+    let effective_serial = if !serial.trim().is_empty() {
+        serial.trim().to_string()
+    } else {
+        extended.map(|e| e.serial.clone()).unwrap_or_default()
+    };
+
+    let metrics_json = serde_json::json!({
+        "protocol": format!("{:?}", report.protocol),
+        "power_on_hours": report.power_on_hours,
+        "reported_uncorrect": report.reported_uncorrect,
+        "command_timeouts": report.command_timeouts,
+        "uncorrectable_sectors": report.uncorrectable_sectors,
+        "nvme_critical_warning": report.nvme_critical_warning,
+        "nvme_available_spare": report.nvme_available_spare,
+        "nvme_media_errors": report.nvme_media_errors,
+        "nvme_version": extended.and_then(|e| e.nvme_version.clone()),
+        "error_log_total": extended.map(|e| e.error_log.total_errors),
+        "self_test_count": extended.map(|e| e.self_test_log.len()),
+        "usb_bridge_issue": extended.and_then(|e| e.usb_bridge.as_ref().map(|u| u.detected)),
+        "usb_bridge_hint": extended.and_then(|e| e.usb_bridge.as_ref().and_then(|u| u.remediation_flag.clone())),
+    })
+    .to_string();
+
+    let health_grade = match report.grade {
+        SmartHealthGrade::Healthy => "Healthy",
+        SmartHealthGrade::Warning => "Warning",
+        SmartHealthGrade::Failing => "Failing",
+        SmartHealthGrade::Unknown => "Unknown",
+    }
+    .to_string();
+
+    broomie_storage::SmartHistorySampleRecord {
+        id: None,
+        device_id: report.device_id.clone(),
+        model: report.model.clone(),
+        serial: effective_serial,
+        sampled_at_ms,
+        temp_c: report.temperature_c,
+        wear_pct: report.wear_percent,
+        tbw_bytes,
+        reallocated_sectors: report.reallocated_sectors,
+        pending_sectors: report.pending_sectors,
+        health_grade,
+        metrics_json,
+    }
+}
+
+/// Computes multi-month temperature, wear, and TBW degradation velocity and estimated remaining
+/// drive lifetime in days from persisted [`broomie_storage::SmartHistorySampleRecord`] history.
+#[must_use]
+pub fn compute_smart_degradation_velocity(
+    samples: &[broomie_storage::SmartHistorySampleRecord],
+) -> Option<SmartDegradationVelocity> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&broomie_storage::SmartHistorySampleRecord> = samples.iter().collect();
+    ordered.sort_by_key(|s| (s.sampled_at_ms, s.id.unwrap_or(0)));
+
+    let first = ordered[0];
+    let last = ordered[ordered.len() - 1];
+    let span_ms = last.sampled_at_ms.saturating_sub(first.sampled_at_ms);
+    let span_days = (span_ms as f64) / 86_400_000.0;
+
+    let temps: Vec<i32> = ordered.iter().filter_map(|s| s.temp_c).collect();
+    let avg_temp_c = if temps.is_empty() {
+        None
+    } else {
+        Some(temps.iter().map(|&t| f64::from(t)).sum::<f64>() / (temps.len() as f64))
+    };
+    let max_temp_c = temps.iter().copied().max();
+
+    let temp_velocity_c_per_30d = if span_days >= 1.0 {
+        ordered
+            .iter()
+            .find_map(|s| s.temp_c.map(|t| (s.sampled_at_ms, t)))
+            .zip(
+                ordered
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.temp_c.map(|t| (s.sampled_at_ms, t))),
+            )
+            .and_then(|((t0_ms, t0), (t1_ms, t1))| {
+                let d_days = (t1_ms.saturating_sub(t0_ms) as f64) / 86_400_000.0;
+                (d_days >= 1.0).then_some((f64::from(t1 - t0) / d_days) * 30.0)
+            })
+    } else {
+        None
+    };
+
+    let wear_velocity_pct_per_30d = if span_days >= 1.0 {
+        ordered
+            .iter()
+            .find_map(|s| s.wear_pct.map(|w| (s.sampled_at_ms, w)))
+            .zip(
+                ordered
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.wear_pct.map(|w| (s.sampled_at_ms, w))),
+            )
+            .and_then(|((t0_ms, w0), (t1_ms, w1))| {
+                let d_days = (t1_ms.saturating_sub(t0_ms) as f64) / 86_400_000.0;
+                if d_days >= 1.0 && w1 >= w0 {
+                    Some((f64::from(w1 - w0) / d_days) * 30.0)
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let tbw_velocity_tb_per_30d = if span_days >= 1.0 {
+        ordered
+            .iter()
+            .find_map(|s| s.tbw_bytes.map(|b| (s.sampled_at_ms, b)))
+            .zip(
+                ordered
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.tbw_bytes.map(|b| (s.sampled_at_ms, b))),
+            )
+            .and_then(|((t0_ms, b0), (t1_ms, b1))| {
+                let d_days = (t1_ms.saturating_sub(t0_ms) as f64) / 86_400_000.0;
+                if d_days >= 1.0 && b1 >= b0 {
+                    let delta_tb = ((b1 - b0) as f64) / BYTES_PER_TB;
+                    Some((delta_tb / d_days) * 30.0)
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let first_realloc = ordered
+        .iter()
+        .find_map(|s| s.reallocated_sectors)
+        .unwrap_or(0);
+    let last_realloc = ordered
+        .iter()
+        .rev()
+        .find_map(|s| s.reallocated_sectors)
+        .unwrap_or(0);
+    let reallocated_delta = i64::try_from(last_realloc)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(first_realloc).unwrap_or(i64::MAX));
+
+    let first_pending = ordered.iter().find_map(|s| s.pending_sectors).unwrap_or(0);
+    let last_pending = ordered
+        .iter()
+        .rev()
+        .find_map(|s| s.pending_sectors)
+        .unwrap_or(0);
+    let pending_delta = i64::try_from(last_pending)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(first_pending).unwrap_or(i64::MAX));
+
+    let latest_wear_pct = ordered.iter().rev().find_map(|s| s.wear_pct);
+    let latest_tbw_bytes = ordered.iter().rev().find_map(|s| s.tbw_bytes);
+    let latest_temp_c = ordered.iter().rev().find_map(|s| s.temp_c);
+
+    let poh_from_metrics: Option<u64> = serde_json::from_str::<Value>(&last.metrics_json)
+        .ok()
+        .and_then(|v| v.get("power_on_hours").and_then(json_u64));
+
+    let estimated_remaining_days = match (latest_wear_pct, wear_velocity_pct_per_30d) {
+        (Some(w), _) if w >= 100 => Some(0),
+        (Some(w), Some(vel_30d)) if vel_30d > 0.0 => {
+            let pct_per_day = vel_30d / 30.0;
+            let days = f64::from(100 - w) / pct_per_day;
+            (days.is_finite() && days >= 0.0).then_some(days.round() as u64)
+        }
+        (Some(w), _) if (1..100).contains(&w) => poh_from_metrics.and_then(|poh| {
+            if poh >= 24 {
+                let days = (f64::from(100 - w) / f64::from(w)) * (poh as f64 / 24.0);
+                (days.is_finite() && days >= 0.0).then_some(days.round() as u64)
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+
+    let latest_grade = match last.health_grade.as_str() {
+        "Healthy" => SmartHealthGrade::Healthy,
+        "Warning" => SmartHealthGrade::Warning,
+        "Failing" => SmartHealthGrade::Failing,
+        _ => SmartHealthGrade::Unknown,
+    };
+
+    Some(SmartDegradationVelocity {
+        device_id: last.device_id.clone(),
+        model: last.model.clone(),
+        serial: last.serial.clone(),
+        sample_count: ordered.len(),
+        span_days,
+        latest_temp_c,
+        avg_temp_c,
+        max_temp_c,
+        temp_velocity_c_per_30d,
+        latest_wear_pct,
+        wear_velocity_pct_per_30d,
+        latest_tbw_bytes,
+        tbw_velocity_tb_per_30d,
+        reallocated_delta,
+        pending_delta,
+        estimated_remaining_days,
+        latest_grade,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6086,5 +6780,115 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert_eq!(win_sb[0].assertion_type, "SYSTEM");
         assert_eq!(win_sb[0].process_name, "worker.exe");
         assert!(win_sb[0].reason.contains("Uploading backup archive"));
+    }
+
+    #[test]
+    fn scrutiny_nvme2_logs_usb_uasp_bridge_and_degradation_velocity() {
+        // 1. Smartmontools 7.5 / NVMe 2.0 extended JSON with error + self-test logs.
+        let nvme2_json = r#"{
+            "smartctl": { "version": [7, 5] },
+            "model_name": "WD_BLACK SN850X 2000GB",
+            "serial_number": "WDS200T2X0E-001",
+            "nvme_version": { "major": 2, "minor": 0, "string": "2.0" },
+            "smart_status": { "passed": true },
+            "power_on_time": { "hours": 4320 },
+            "temperature": { "current": 44 },
+            "nvme_smart_health_information_log": {
+                "critical_warning": 0,
+                "available_spare": 100,
+                "percentage_used": 8,
+                "media_errors": 1,
+                "data_units_written": 80000000
+            },
+            "nvme_error_information_log": {
+                "size": 1,
+                "table": [
+                    { "error_count": 1, "lba": 98304, "status_field": { "string": "Unrecovered Read Error" } }
+                ]
+            },
+            "nvme_self_test_log": {
+                "table": [
+                    {
+                        "self_test_code": { "string": "Short" },
+                        "self_test_result": { "value": 0, "string": "Completed without error" },
+                        "power_on_hours": 4300
+                    }
+                ]
+            }
+        }"#;
+        let ext = parse_smartctl_extended_json("/dev/nvme0n1", nvme2_json)
+            .expect("nvme 2.0 extended parse");
+        assert_eq!(ext.serial, "WDS200T2X0E-001");
+        assert_eq!(ext.nvme_version.as_deref(), Some("2.0"));
+        assert_eq!(ext.smartctl_version.as_deref(), Some("7.5"));
+        assert_eq!(ext.error_log.total_errors, 1);
+        assert!(ext.error_log.recent_entries[0].contains("LBA 98304"));
+        assert_eq!(ext.self_test_log.len(), 1);
+        assert_eq!(ext.self_test_log[0].passed, Some(true));
+        assert!(ext.usb_bridge.is_none());
+
+        // 2. USB-to-NVMe/SATA UASP bridge passthrough failure -> `-d sat` remediation hint.
+        let usb_json = r#"{
+            "smartctl": {
+                "version": [7, 5],
+                "exit_status": 2,
+                "messages": [
+                    { "string": "/dev/sdb: Unknown USB bridge [0x152d:0x0578 (0x0100)]", "severity": "error" },
+                    { "string": "Please specify device type with the -d option.", "severity": "error" }
+                ]
+            }
+        }"#;
+        let usb_ext = parse_smartctl_extended_json("/dev/sdb", usb_json).expect("usb bridge parse");
+        let bridge = usb_ext.usb_bridge.expect("usb bridge diagnostic");
+        assert!(bridge.detected);
+        assert_eq!(bridge.remediation_flag.as_deref(), Some("-d sat"));
+        assert!(bridge.detail.contains("-d sat"));
+
+        // 3. Multi-month degradation velocity & estimated remaining lifetime (days).
+        let t0 = 1_760_000_000_000i64;
+        let day_ms = 86_400_000i64;
+        let s1 = broomie_storage::SmartHistorySampleRecord {
+            id: Some(1),
+            device_id: "/dev/nvme0n1".to_string(),
+            model: "WD_BLACK SN850X".to_string(),
+            serial: "WDS200T2X0E-001".to_string(),
+            sampled_at_ms: t0,
+            temp_c: Some(40),
+            wear_pct: Some(5),
+            tbw_bytes: Some(20_000_000_000_000),
+            reallocated_sectors: Some(0),
+            pending_sectors: Some(0),
+            health_grade: "Healthy".to_string(),
+            metrics_json: r#"{"power_on_hours":2000}"#.to_string(),
+        };
+        let s2 = broomie_storage::SmartHistorySampleRecord {
+            id: Some(2),
+            device_id: "/dev/nvme0n1".to_string(),
+            model: "WD_BLACK SN850X".to_string(),
+            serial: "WDS200T2X0E-001".to_string(),
+            sampled_at_ms: t0 + 90 * day_ms,
+            temp_c: Some(46),
+            wear_pct: Some(14),
+            tbw_bytes: Some(50_000_000_000_000),
+            reallocated_sectors: Some(1),
+            pending_sectors: Some(0),
+            health_grade: "Healthy".to_string(),
+            metrics_json: r#"{"power_on_hours":4160}"#.to_string(),
+        };
+        let vel = compute_smart_degradation_velocity(&[s2, s1]).expect("velocity");
+        assert_eq!(vel.sample_count, 2);
+        assert!((vel.span_days - 90.0).abs() < 0.01);
+        assert_eq!(vel.max_temp_c, Some(46));
+        assert!(
+            vel.wear_velocity_pct_per_30d
+                .is_some_and(|v| (v - 3.0).abs() < 0.01)
+        );
+        assert!(
+            vel.tbw_velocity_tb_per_30d
+                .is_some_and(|v| (v - 10.0).abs() < 0.01)
+        );
+        assert_eq!(vel.reallocated_delta, 1);
+        // Remaining 86% at 0.1%/day -> 860 days.
+        assert_eq!(vel.estimated_remaining_days, Some(860));
     }
 }

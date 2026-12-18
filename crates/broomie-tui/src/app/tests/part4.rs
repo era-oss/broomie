@@ -827,6 +827,7 @@ async fn scoped_core_error_and_cancellation_clear_pending_flags_without_wiping_c
             ini_content: String::new(),
             expected_sha256: None,
             dry_run: true,
+            trim_installed: false,
         },
         CoreCommand::ScanDisk {
             root: PathBuf::from("/tmp/drill"),

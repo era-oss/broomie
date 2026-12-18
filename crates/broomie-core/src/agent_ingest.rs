@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::DaemonEventBus;
+use crate::daemon::{DaemonEndpoint, DaemonEventBus, forward_stuck_loop_alerts_to_daemon};
 use crate::error::BroomieError;
 
 /// Default localhost bind host for the opt-in OTLP/Hook ingest server.
@@ -92,6 +92,9 @@ pub struct AgentIngestServerConfig {
     pub rate_limit_window: Duration,
     /// Loop detector thresholds.
     pub loop_detector: StuckLoopDetectorConfig,
+    /// Optional reachable daemon IPC endpoint used to forward detected stuck-loop alerts when
+    /// running standalone (`bus == None`). Strictly opt-in and never auto-spawns a daemon.
+    pub daemon_endpoint: Option<DaemonEndpoint>,
 }
 
 impl Default for AgentIngestServerConfig {
@@ -103,6 +106,7 @@ impl Default for AgentIngestServerConfig {
             rate_limit_max_requests: DEFAULT_AGENT_INGEST_RATE_LIMIT_MAX,
             rate_limit_window: DEFAULT_AGENT_INGEST_RATE_LIMIT_WINDOW,
             loop_detector: StuckLoopDetectorConfig::default(),
+            daemon_endpoint: None,
         }
     }
 }
@@ -1728,6 +1732,17 @@ async fn handle_ingest_connection(
                     if !outcome.loop_alerts_detected.is_empty() {
                         if let Some(ref bus) = runtime.bus {
                             bus.publish_stuck_loop_alerts(&outcome.loop_alerts_detected);
+                        } else if let Some(ref endpoint) = runtime.config.daemon_endpoint
+                            && let Err(err) = forward_stuck_loop_alerts_to_daemon(
+                                endpoint,
+                                &outcome.loop_alerts_detected,
+                            )
+                            .await
+                        {
+                            tracing::debug!(
+                                %err,
+                                "failed to forward stuck-loop alerts to daemon pub/sub"
+                            );
                         }
                         if let Some(ref notify) = runtime.alert_notify {
                             notify.notify_waiters();
@@ -1849,6 +1864,7 @@ mod tests {
                 min_loop_duration_ms: 10_000,
                 window_ms: 300_000,
             },
+            daemon_endpoint: None,
         };
 
         let server_cancel = cancel.clone();

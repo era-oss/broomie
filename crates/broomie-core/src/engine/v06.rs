@@ -11,8 +11,9 @@ use broomie_monitor::{
 };
 use broomie_recovery::{
     ConflictPolicy, Mp4RepairReport, VaultConfig, VaultProtectOutcome, VaultPruneSummary,
-    VaultRestoreOutcome, VaultSnapshotItem, repair_mp4_file, vault_protect_file_with_total,
-    vault_prune_entries, vault_restore_entry,
+    VaultRestoreOutcome, VaultSnapshotItem, VaultThinningPreview, repair_mp4_file,
+    vault_preview_thinning, vault_protect_file_with_total, vault_prune_entries,
+    vault_restore_entry,
 };
 use broomie_storage::{InstallTraceRecord, SpaceReclaimedAnalytics, VaultEntryRecord};
 use chrono::Utc;
@@ -61,6 +62,7 @@ fn vault_record_to_item(rec: &VaultEntryRecord) -> VaultSnapshotItem {
         expires_at: rec.expires_at,
         watched_root: PathBuf::from(&rec.watched_root),
         used_cow_clone: rec.used_cow_clone,
+        used_hardlink: false,
     }
 }
 
@@ -459,6 +461,47 @@ impl RealCoreBackend {
             .map_err(|e| BroomieError::Other(format!("prune vault expired join error: {e}")))??;
 
         Self::emit(&events, CoreEvent::VaultPruned(summary)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_preview_vault_thinning(
+        &self,
+        incoming_bytes: u64,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let vault_cfg = self.effective_vault_config();
+        let storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+
+        let preview =
+            tokio::task::spawn_blocking(move || -> Result<VaultThinningPreview, BroomieError> {
+                let items: Vec<VaultSnapshotItem> =
+                    if let Some(db) = open_storage_or_read_only(storage, &db_path, &blocked)? {
+                        db.list_vault_entries(usize::MAX)?
+                            .iter()
+                            .map(vault_record_to_item)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                Ok(vault_preview_thinning(
+                    &items,
+                    Utc::now(),
+                    vault_cfg.max_total_bytes,
+                    incoming_bytes,
+                ))
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("preview vault thinning join error: {e}"))
+            })??;
+
+        Self::emit(
+            &events,
+            CoreEvent::VaultThinningPreviewReady(Box::new(preview)),
+        )
+        .await;
         Ok(())
     }
 

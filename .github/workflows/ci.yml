@@ -16,6 +16,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  NEXTEST_SHOW_PROGRESS: counter
   RUST_BACKTRACE: 1
   CARGO_DIST_VERSION: "0.34.0"
   CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
@@ -50,6 +51,11 @@ jobs:
 
       - name: Validate workflows and release eligibility rules
         run: bash scripts/audit/workflow_check.sh
+
+      - name: Run CI anti-recurrence hygiene self-tests & repo checks
+        run: |
+          bash scripts/audit/ci_hygiene_check.sh --self-test
+          bash scripts/audit/ci_hygiene_check.sh
 
       - name: Check lockfiles are current
         run: bash scripts/audit/lockfile_check.sh
@@ -188,14 +194,14 @@ jobs:
 
       - name: Run tests (non-v100_ on Linux)
         if: runner.os == 'Linux'
-        run: cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
+        run: cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'not binary(/^v100_/)'
 
       - name: Run tests
         if: runner.os != 'Linux'
-        run: cargo nextest run --workspace --locked --profile ci
+        run: cargo nextest run --workspace --locked --profile ci --no-input-handler
 
       - name: Run headless GUI tests (--no-default-features)
-        run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
+        run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci --no-input-handler
 
       - name: Install cargo-deny
         if: runner.os == 'Linux'
@@ -235,7 +241,7 @@ jobs:
 
       - name: Run v1.0.0 GA audit suites (Linux)
         if: runner.os == 'Linux'
-        run: cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
+        run: cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'binary(/^v100_/)'
 
   gui-smoke:
     name: Linux Xvfb GUI Binary Smoke

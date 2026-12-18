@@ -1741,6 +1741,7 @@ pub async fn run_tui_with_language(
                                     ini_content,
                                     expected_sha256,
                                     dry_run,
+                                    trim_installed: state.config.winapp2_trim_installed,
                                 },
                                 core_tx.clone(),
                             );

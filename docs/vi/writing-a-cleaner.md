@@ -55,7 +55,7 @@ Tuyệt đối không làm thay đổi hệ thống tệp bên trong `scan()`. M
 ## Tùy chọn 3: Gói Cộng đồng (`CleanerML` & `Winapp2.ini`)
 
 - **CleanerML XML (`broomie rules import-cleanerml <XML_FILE>`)**: Phân tích tĩnh và kiểm định bằng `lint_rule_definition` mà không thực thi lệnh shell hay ghi tệp ra đĩa.
-- **`Winapp2.ini` (`broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>]`)**: Chuyển đổi kèm xác minh SHA-256 FIPS 180-4 tùy chọn và bộ kiểm lỗi an toàn nghiêm ngặt (`winapp2.rs`):
+- **`Winapp2.ini` (`broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--trim-installed]`)**: Chuyển đổi kèm xác minh SHA-256 FIPS 180-4 tùy chọn, tự động lọc theo ứng dụng đã cài, và bộ kiểm lỗi an toàn nghiêm ngặt (`winapp2.rs`):
   - **Không bao giờ** chuyển đổi các mục `RegKey#` thành công cụ dọn registry.
   - Từ chối các mẫu glob quá rộng hoặc không neo vào thư mục con ứng dụng (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`, `%UserProfile%\Desktop\*`), đường dẫn mạng UNC (`\\server\share\*`), và mục tiêu `CurDir`.
   - Yêu cầu tính cụ thể của thư mục con ứng dụng/cache trước khi xuất quy tắc vào `paths.data_dir`.

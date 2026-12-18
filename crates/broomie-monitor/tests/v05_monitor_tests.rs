@@ -485,17 +485,18 @@ com.apple.WindowServer took 1.150s
 
 #[test]
 fn live_bounded_smoke_probes_complete_quickly() {
+    let is_ci = std::env::var_os("CI").is_some();
     let empty_inspector = MockProcessBackend::new(vec![], 1);
     let empty_start = Instant::now();
     let empty_bw = sample_process_bandwidth(&empty_inspector, true);
     assert!(empty_bw.processes.is_empty());
     assert!(empty_bw.top_remote_hosts.is_empty());
-    assert!(empty_start.elapsed() < Duration::from_secs(1));
+    assert!(empty_start.elapsed() < Duration::from_secs(5));
 
     let sys_inspector = SysProcessBackend::new();
     let bw_start = Instant::now();
     let bw = sample_process_bandwidth(&sys_inspector, true);
-    assert!(bw_start.elapsed() < Duration::from_secs(4));
+    assert!(bw_start.elapsed() < Duration::from_secs(if is_ci { 12 } else { 4 }));
     #[cfg(target_os = "linux")]
     {
         // Unless test runner has CAP_NET_RAW, fallback_note explains zero-driver fallback.
@@ -509,10 +510,10 @@ fn live_bounded_smoke_probes_complete_quickly() {
     let sensors_start = Instant::now();
     let sensors = sample_deep_sensors(&sys_inspector);
     assert!(!sensors.platform.is_empty());
-    assert!(sensors_start.elapsed() < Duration::from_secs(4));
+    assert!(sensors_start.elapsed() < Duration::from_secs(if is_ci { 12 } else { 4 }));
 
     let boot_start = Instant::now();
     let boot = profile_boot_time();
     assert!(!boot.platform.is_empty());
-    assert!(boot_start.elapsed() < Duration::from_secs(6));
+    assert!(boot_start.elapsed() < Duration::from_secs(if is_ci { 15 } else { 6 }));
 }

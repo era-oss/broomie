@@ -448,6 +448,9 @@ pub struct BroomieConfig {
     /// Optional local Winapp2.ini community cleaner pack path.
     #[serde(default)]
     pub winapp2_ini_path: Option<PathBuf>,
+    /// Auto-trim `Winapp2.ini` rules to applications detected on this host (`winapp2ool`-style).
+    #[serde(default = "default_true")]
+    pub winapp2_trim_installed: bool,
     /// ProBalance adaptive CPU/nice restraint policy.
     #[serde(default)]
     pub probalance_policy: broomie_monitor::ProBalancePolicy,
@@ -761,6 +764,7 @@ impl std::fmt::Debug for BroomieConfig {
             )
             .field("geoip_mmdb_path", &self.geoip_mmdb_path)
             .field("winapp2_ini_path", &self.winapp2_ini_path)
+            .field("winapp2_trim_installed", &self.winapp2_trim_installed)
             .field("probalance_policy", &self.probalance_policy)
             .field("public_ip_trigger_opt_in", &self.public_ip_trigger_opt_in)
             .field("explainer_ai_opt_in", &self.explainer_ai_opt_in)
@@ -834,6 +838,7 @@ impl Default for BroomieConfig {
             network_time_machine_enabled: true,
             geoip_mmdb_path: None,
             winapp2_ini_path: None,
+            winapp2_trim_installed: true,
             probalance_policy: broomie_monitor::ProBalancePolicy::default(),
             public_ip_trigger_opt_in: false,
             explainer_ai_opt_in: false,

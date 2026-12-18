@@ -12,9 +12,10 @@ use broomie_core::recovery::{
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::TriggerRuleRecord;
 use broomie_core::{
-    AutoStartMode, DatasetPackKind, DeletionMode, ElevationPreference, ExplainerKind, Language,
-    LlmNetworkPolicy, LlmProtocol, McpClientSelection, OnboardingPersona, OptimizationCategory,
-    OptimizationSeverity, PreMutationMode, ScanProfile, ThemeKind, UpdateChannel,
+    AutoStartMode, BackupDrillToolKind, DatasetPackKind, DeletionMode, ElevationPreference,
+    ExplainerKind, Language, LlmNetworkPolicy, LlmProtocol, McpClientSelection, OnboardingPersona,
+    OptimizationCategory, OptimizationSeverity, PreMutationMode, ScanProfile, ThemeKind,
+    UpdateChannel,
 };
 
 use super::agents::{AgentsSubView, McpSetupProfileChoice};
@@ -628,6 +629,15 @@ pub enum GuiAction {
     RequestDeleteRecoverySession(String),
     StepRecoveryHexSector(i64),
     SetRecoveryHexOffset(u64),
+    ToggleRecoveryTriageGuide,
+    SelectRecoveryTriageScenario(u8),
+    ToggleRecoveryHideNoiseAndCorrupt,
+    ToggleRecoveryWriteCustodyManifest,
+    ToggleRecoveryInlineUnlockDrawer,
+    InspectBadSectorHeatmapBin(usize),
+    SetRecoveryHexSearchQuery(String),
+    SetRecoveryHexSearchMode(bool),
+    RunRecoveryHexSearch,
 
     // v0.6.0: F12 Install Trace
     SetInstallTraceAppName(String),
@@ -930,6 +940,7 @@ pub enum GuiAction {
         format: ScriptFormat,
     },
     ToggleWinapp2Panel(bool),
+    ToggleWinapp2TrimInstalled,
     SetWinapp2IniDraft(String),
     SetWinapp2Sha256Draft(String),
     RequestImportWinapp2Ini {
@@ -1141,6 +1152,38 @@ pub enum GuiAction {
     RunFleetStatus,
     RunFleetProposals,
     SetFleetTagFilter(String),
+    ToggleFleetDiskMute {
+        host_id: String,
+        device_id: String,
+    },
+    ToggleFleetDiskArchive {
+        host_id: String,
+        device_id: String,
+    },
+
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    SetSnapshotHistoryPattern(String),
+    ToggleSnapshotHistoryRegex(bool),
+    SearchSnapshotHistory,
+    SetUnifiedDiffBase(String),
+    SetUnifiedDiffTarget(String),
+    DiffUnifiedSnapshots,
+    RestoreSnapshotHistoryItem {
+        snapshot_id: String,
+        rel_path: PathBuf,
+    },
+    RunBackupDrillDryRun {
+        tool: BackupDrillToolKind,
+        repo: String,
+    },
+    RefreshBackupCoverageAndDrills,
+    QuerySmartHistory {
+        device_id: Option<String>,
+    },
+    SetSurfaceScanSourceDraft(String),
+    RunSmartSurfaceScan {
+        source_path: PathBuf,
+    },
 
     // Track E UI Polish (M5 Wave 5A)
     SetUiFontScale(f32),

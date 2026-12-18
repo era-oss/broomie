@@ -13,7 +13,9 @@ use std::time::Duration as StdDuration;
 use broomie_platform::Sha256;
 use broomie_platform::cmd::{BoundedCommandError, run_command_bounded_os};
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::model::{
     ConflictPolicy, RecoveryError, RecoveryExportItemResult, RecoveryExportSummary,
@@ -4358,6 +4360,565 @@ fn create_windows_restore_point_native(description: &str) -> Result<i64, Recover
     Ok(seq)
 }
 
+const MAX_HISTORY_WALK_ENTRIES_PER_SNAPSHOT: usize = 50_000;
+const MAX_HISTORY_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIFF_HASH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DIFF_WALK_ENTRIES: usize = 50_000;
+
+/// Query parameters for unified cross-provider snapshot file-history search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHistoryQuery {
+    /// Glob pattern (e.g. `*.rs`, `src/**/config.*`) or regular expression when `is_regex == true`.
+    pub pattern: String,
+    /// When `true`, `pattern` is compiled as a regular expression; otherwise as a path glob.
+    pub is_regex: bool,
+    /// Optional provider filter (`Snapper`, `Zfs`, `ApfsTimeMachine`, `Vss`, `Timeshift`).
+    pub provider_filter: Option<SnapshotProvider>,
+    /// Maximum matched versions returned across all snapshots.
+    pub max_results: usize,
+    /// Maximum directory traversal depth inside each snapshot root.
+    pub max_depth: usize,
+}
+
+impl Default for SnapshotHistoryQuery {
+    fn default() -> Self {
+        Self {
+            pattern: "*".to_string(),
+            is_regex: false,
+            provider_filter: None,
+            max_results: 200,
+            max_depth: 12,
+        }
+    }
+}
+
+/// Single point-in-time version of a file discovered inside a read-only OS/CoW snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFileVersion {
+    /// Snapshot identifier (`SnapshotInfo::id`).
+    pub snapshot_id: String,
+    /// Human-readable snapshot name.
+    pub snapshot_name: String,
+    /// Snapshot provider (`Snapper`, `Zfs`, `ApfsTimeMachine`, `Vss`, `Timeshift`).
+    pub provider: SnapshotProvider,
+    /// Source volume or dataset label.
+    pub volume: String,
+    /// Snapshot creation timestamp, if known.
+    pub created_at: Option<DateTime<Utc>>,
+    /// Relative path of the file inside the snapshot root.
+    pub rel_path: PathBuf,
+    /// File payload size in bytes.
+    pub size_bytes: u64,
+    /// File mtime inside the snapshot, if reported.
+    pub modified_at: Option<DateTime<Utc>>,
+    /// BLAKE3 hex digest (computed read-only for files `<= 16 MiB`).
+    pub blake3_hex: Option<String>,
+}
+
+/// Aggregated result of a unified snapshot file-history search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHistoryReport {
+    /// Search pattern evaluated.
+    pub pattern: String,
+    /// Whether regex matching was active.
+    pub is_regex: bool,
+    /// Number of snapshots scanned.
+    pub snapshots_searched: usize,
+    /// Discovered file versions ordered newest-snapshot-first.
+    pub versions: Vec<SnapshotFileVersion>,
+    /// `true` if `max_results` capped the output.
+    pub truncated: bool,
+}
+
+/// Single difference entry produced by [`diff_unified_snapshots`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedSnapshotDiffEntry {
+    /// Change classification (`Created`, `Deleted`, `Modified`, `PermissionsChanged`, `TypeChanged`).
+    pub kind: SnapperChangeKind,
+    /// Relative path within the snapshot trees.
+    pub rel_path: PathBuf,
+    /// Size in base snapshot (if regular file existed).
+    pub size_before: Option<u64>,
+    /// Size in target snapshot (if regular file exists).
+    pub size_after: Option<u64>,
+}
+
+/// Cross-provider snapshot comparison summary and bounded entry list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedSnapshotDiffReport {
+    /// Base (older) snapshot ID.
+    pub base_snapshot_id: String,
+    /// Target (newer) snapshot ID.
+    pub target_snapshot_id: String,
+    /// Base snapshot provider.
+    pub base_provider: SnapshotProvider,
+    /// Target snapshot provider.
+    pub target_provider: SnapshotProvider,
+    /// Count of created paths.
+    pub created_count: usize,
+    /// Count of deleted paths.
+    pub deleted_count: usize,
+    /// Count of modified files.
+    pub modified_count: usize,
+    /// `true` when `entries` was capped at `max_entries`.
+    pub truncated: bool,
+    /// Bounded diff entries.
+    pub entries: Vec<UnifiedSnapshotDiffEntry>,
+}
+
+fn compile_snapshot_pattern(pattern: &str, is_regex: bool) -> Result<Regex, RecoveryError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(RecoveryError::InvalidFormat(
+            "snapshot history pattern must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > 512 {
+        return Err(RecoveryError::InvalidFormat(
+            "snapshot history pattern exceeds 512-byte limit".to_string(),
+        ));
+    }
+    if is_regex {
+        return Regex::new(trimmed).map_err(|err| {
+            RecoveryError::InvalidFormat(format!("invalid snapshot history regex: {err}"))
+        });
+    }
+
+    // Convert glob syntax (`**`, `*`, `?`) into an anchored regex matching either the leaf
+    // filename (when the pattern has no `/`) or the normalized relative path.
+    let has_slash = trimmed.contains('/') || trimmed.contains('\\');
+    let mut rx = String::with_capacity(trimmed.len() * 2 + 16);
+    if has_slash {
+        rx.push('^');
+    } else {
+        rx.push_str("(?:^|/)");
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '*' && chars.get(i + 1) == Some(&'*') {
+            if chars.get(i + 2) == Some(&'/') || chars.get(i + 2) == Some(&'\\') {
+                rx.push_str("(?:.*/)?");
+                i += 3;
+            } else {
+                rx.push_str(".*");
+                i += 2;
+            }
+            continue;
+        }
+        match ch {
+            '*' => rx.push_str("[^/]*"),
+            '?' => rx.push_str("[^/]"),
+            '\\' => rx.push('/'),
+            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' => {
+                rx.push('\\');
+                rx.push(ch);
+            }
+            other => rx.push(other),
+        }
+        i += 1;
+    }
+    rx.push('$');
+    Regex::new(&rx).map_err(|err| {
+        RecoveryError::InvalidFormat(format!("invalid snapshot history glob pattern: {err}"))
+    })
+}
+
+fn blake3_snapshot_file_opt(path: &Path, size_bytes: u64, max_bytes: u64) -> Option<String> {
+    if size_bytes > max_bytes {
+        return None;
+    }
+    let mut file = open_readonly_nofollow(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+fn collect_matching_snapshot_files(
+    root: &Path,
+    snap: &SnapshotInfo,
+    matcher: &Regex,
+    max_depth: usize,
+    remaining: usize,
+    cancel: &CancellationToken,
+    out: &mut Vec<SnapshotFileVersion>,
+) -> Result<bool, RecoveryError> {
+    if remaining == 0 {
+        return Ok(true);
+    }
+    let (canon_root, _is_vss) = resolve_snapshot_root(root)?;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(canon_root, PathBuf::new(), 0)];
+    let mut visited = 0usize;
+    let mut hit_cap = false;
+
+    while let Some((abs_dir, rel_dir, depth)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(RecoveryError::Cancelled);
+        }
+        if out.len() >= remaining || visited >= MAX_HISTORY_WALK_ENTRIES_PER_SNAPSHOT {
+            hit_cap = true;
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if cancel.is_cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            visited += 1;
+            if visited > MAX_HISTORY_WALK_ENTRIES_PER_SNAPSHOT {
+                hit_cap = true;
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
+            } else {
+                rel_dir.join(entry.file_name())
+            };
+            if meta.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, rel, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&rel_posix) {
+                let size_bytes = meta.len();
+                let modified_at = meta.modified().ok().map(DateTime::<Utc>::from);
+                let blake3_hex =
+                    blake3_snapshot_file_opt(&path, size_bytes, MAX_HISTORY_HASH_FILE_BYTES);
+                out.push(SnapshotFileVersion {
+                    snapshot_id: snap.id.clone(),
+                    snapshot_name: snap.name.clone(),
+                    provider: snap.provider,
+                    volume: snap.volume.clone(),
+                    created_at: snap.created_at,
+                    rel_path: rel,
+                    size_bytes,
+                    modified_at,
+                    blake3_hex,
+                });
+                if out.len() >= remaining {
+                    hit_cap = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hit_cap)
+}
+
+/// Searches point-in-time file versions matching `query` across all provided read-only snapshots
+/// (`Snapper`, `ZFS`, `APFS`, `VSS`, `Timeshift`).
+pub fn search_snapshot_file_history(
+    snapshots: &[SnapshotInfo],
+    query: &SnapshotHistoryQuery,
+    cancel: &CancellationToken,
+) -> Result<SnapshotHistoryReport, RecoveryError> {
+    if cancel.is_cancelled() {
+        return Err(RecoveryError::Cancelled);
+    }
+    let matcher = compile_snapshot_pattern(&query.pattern, query.is_regex)?;
+    let max_results = query.max_results.clamp(1, 5_000);
+    let max_depth = query.max_depth.clamp(1, 64);
+
+    let mut versions = Vec::new();
+    let mut snapshots_searched = 0usize;
+    let mut truncated = false;
+
+    for snap in snapshots {
+        if cancel.is_cancelled() {
+            return Err(RecoveryError::Cancelled);
+        }
+        if let Some(filter) = query.provider_filter
+            && snap.provider != filter
+        {
+            continue;
+        }
+        snapshots_searched += 1;
+        let remaining = max_results.saturating_sub(versions.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let mut snap_matches = Vec::new();
+        let res = with_discovered_snapshot_root(snap, |root| {
+            collect_matching_snapshot_files(
+                root,
+                snap,
+                &matcher,
+                max_depth,
+                remaining,
+                cancel,
+                &mut snap_matches,
+            )
+        });
+        match res {
+            Ok(hit_cap) => {
+                versions.extend(snap_matches);
+                if hit_cap || versions.len() >= max_results {
+                    truncated = true;
+                    if versions.len() >= max_results {
+                        break;
+                    }
+                }
+            }
+            Err(RecoveryError::Cancelled) => return Err(RecoveryError::Cancelled),
+            Err(err) => {
+                tracing::debug!(
+                    snapshot_id = %snap.id,
+                    error = %err,
+                    "skipping unreadable snapshot during history search"
+                );
+            }
+        }
+    }
+
+    versions.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+            .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
+    });
+
+    Ok(SnapshotHistoryReport {
+        pattern: query.pattern.clone(),
+        is_regex: query.is_regex,
+        snapshots_searched,
+        versions,
+        truncated,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct UnifiedTreeEntry {
+    is_dir: bool,
+    size: u64,
+    modified_ns: Option<i64>,
+    blake3: Option<String>,
+}
+
+fn collect_unified_diff_tree(
+    root: &Path,
+    max_depth: usize,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<PathBuf, UnifiedTreeEntry>, RecoveryError> {
+    let (canon_root, _is_vss) = resolve_snapshot_root(root)?;
+    let mut out = BTreeMap::new();
+    let mut stack = vec![(canon_root, PathBuf::new(), 0usize)];
+    let mut visited = 0usize;
+
+    while let Some((abs_dir, rel_dir, depth)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(RecoveryError::Cancelled);
+        }
+        if visited >= MAX_DIFF_WALK_ENTRIES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if cancel.is_cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            visited += 1;
+            if visited > MAX_DIFF_WALK_ENTRIES {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
+            } else {
+                rel_dir.join(entry.file_name())
+            };
+            if meta.is_dir() {
+                out.insert(
+                    rel.clone(),
+                    UnifiedTreeEntry {
+                        is_dir: true,
+                        size: 0,
+                        modified_ns: None,
+                        blake3: None,
+                    },
+                );
+                if depth < max_depth {
+                    stack.push((path, rel, depth + 1));
+                }
+            } else if meta.is_file() {
+                let size = meta.len();
+                let modified_ns = meta
+                    .modified()
+                    .ok()
+                    .map(|st| DateTime::<Utc>::from(st).timestamp_nanos_opt().unwrap_or(0));
+                let blake3 = blake3_snapshot_file_opt(&path, size, MAX_DIFF_HASH_FILE_BYTES);
+                out.insert(
+                    rel,
+                    UnifiedTreeEntry {
+                        is_dir: false,
+                        size,
+                        modified_ns,
+                        blake3,
+                    },
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Computes a cross-provider read-only diff summary between `base` and `target` snapshots
+/// (supporting Snapper, ZFS, APFS, VSS, and Timeshift uniformly).
+pub fn diff_unified_snapshots(
+    base: &SnapshotInfo,
+    target: &SnapshotInfo,
+    max_entries: usize,
+    max_depth: usize,
+    cancel: &CancellationToken,
+) -> Result<UnifiedSnapshotDiffReport, RecoveryError> {
+    if cancel.is_cancelled() {
+        return Err(RecoveryError::Cancelled);
+    }
+    let max_depth = max_depth.clamp(1, 64);
+    let max_entries = max_entries.clamp(1, 10_000);
+
+    let tree_a = with_discovered_snapshot_root(base, |root| {
+        collect_unified_diff_tree(root, max_depth, cancel)
+    })?;
+    let tree_b = with_discovered_snapshot_root(target, |root| {
+        collect_unified_diff_tree(root, max_depth, cancel)
+    })?;
+
+    let mut all_paths: BTreeMap<&PathBuf, ()> = BTreeMap::new();
+    for k in tree_a.keys().chain(tree_b.keys()) {
+        all_paths.insert(k, ());
+    }
+
+    let mut created_count = 0usize;
+    let mut deleted_count = 0usize;
+    let mut modified_count = 0usize;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    for rel in all_paths.keys() {
+        let entry_opt = match (tree_a.get(*rel), tree_b.get(*rel)) {
+            (None, Some(b)) => {
+                created_count += 1;
+                Some(UnifiedSnapshotDiffEntry {
+                    kind: SnapperChangeKind::Created,
+                    rel_path: (*rel).clone(),
+                    size_before: None,
+                    size_after: (!b.is_dir).then_some(b.size),
+                })
+            }
+            (Some(a), None) => {
+                deleted_count += 1;
+                Some(UnifiedSnapshotDiffEntry {
+                    kind: SnapperChangeKind::Deleted,
+                    rel_path: (*rel).clone(),
+                    size_before: (!a.is_dir).then_some(a.size),
+                    size_after: None,
+                })
+            }
+            (Some(a), Some(b)) => {
+                if a.is_dir != b.is_dir {
+                    Some(UnifiedSnapshotDiffEntry {
+                        kind: SnapperChangeKind::TypeChanged,
+                        rel_path: (*rel).clone(),
+                        size_before: (!a.is_dir).then_some(a.size),
+                        size_after: (!b.is_dir).then_some(b.size),
+                    })
+                } else if !a.is_dir
+                    && (a.size != b.size
+                        || match (&a.blake3, &b.blake3) {
+                            (Some(ha), Some(hb)) => ha != hb,
+                            _ => a.modified_ns != b.modified_ns,
+                        })
+                {
+                    modified_count += 1;
+                    Some(UnifiedSnapshotDiffEntry {
+                        kind: SnapperChangeKind::Modified,
+                        rel_path: (*rel).clone(),
+                        size_before: Some(a.size),
+                        size_after: Some(b.size),
+                    })
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        };
+        if let Some(item) = entry_opt {
+            if entries.len() < max_entries {
+                entries.push(item);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    Ok(UnifiedSnapshotDiffReport {
+        base_snapshot_id: base.id.clone(),
+        target_snapshot_id: target.id.clone(),
+        base_provider: base.provider,
+        target_provider: target.provider,
+        created_count,
+        deleted_count,
+        modified_count,
+        truncated,
+        entries,
+    })
+}
+
+/// 1-click safe single-file restore from any discovered snapshot version.
+pub fn restore_snapshot_file_version(
+    snapshot: &SnapshotInfo,
+    rel_path: &Path,
+    dest_dir: &Path,
+    conflict_policy: ConflictPolicy,
+    dry_run: bool,
+    forbidden_prefixes: &[PathBuf],
+) -> Result<RecoveryExportSummary, RecoveryError> {
+    restore_discovered_snapshot_items(
+        snapshot,
+        &[rel_path.to_path_buf()],
+        dest_dir,
+        conflict_policy,
+        dry_run,
+        forbidden_prefixes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4542,5 +5103,94 @@ com.apple.TimeMachine.2026-12-03-140000.local
         let err = browse_discovered_snapshot(&snap, Path::new(""))
             .expect_err("APFS browse on non-macOS must fail cleanly");
         assert!(matches!(err, RecoveryError::Platform(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn unified_snapshot_history_glob_regex_diff_and_single_file_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let snapper_root = tmp.path().join("snapper/1/snapshot");
+        let zfs_root = tmp.path().join("zfs/.zfs/snapshot/daily-2");
+        let restore_dir = tmp.path().join("restore");
+        fs::create_dir_all(snapper_root.join("src"))?;
+        fs::create_dir_all(zfs_root.join("src"))?;
+        fs::create_dir_all(&restore_dir)?;
+
+        fs::write(snapper_root.join("src/config.toml"), b"port = 8080\n")?;
+        fs::write(snapper_root.join("src/old.rs"), b"fn old() {}\n")?;
+        fs::write(zfs_root.join("src/config.toml"), b"port = 9090\n")?;
+        fs::write(zfs_root.join("src/new.rs"), b"fn new() {}\n")?;
+
+        let now = Utc::now();
+        let snap_a = SnapshotInfo {
+            id: "snapper:1".to_string(),
+            provider: SnapshotProvider::Snapper,
+            name: "Snapper #1".to_string(),
+            created_at: Some(now - Duration::hours(6)),
+            root_path: snapper_root,
+            volume: "/".to_string(),
+            description: Some("pre".to_string()),
+            is_read_only: true,
+        };
+        let snap_b = SnapshotInfo {
+            id: "zfs:tank@daily-2".to_string(),
+            provider: SnapshotProvider::Zfs,
+            name: "daily-2".to_string(),
+            created_at: Some(now - Duration::hours(1)),
+            root_path: zfs_root,
+            volume: "tank".to_string(),
+            description: None,
+            is_read_only: true,
+        };
+
+        let cancel = CancellationToken::new();
+        let hist_glob = search_snapshot_file_history(
+            &[snap_a.clone(), snap_b.clone()],
+            &SnapshotHistoryQuery {
+                pattern: "*.toml".to_string(),
+                is_regex: false,
+                ..SnapshotHistoryQuery::default()
+            },
+            &cancel,
+        )?;
+        assert_eq!(hist_glob.snapshots_searched, 2);
+        assert_eq!(hist_glob.versions.len(), 2);
+        assert_eq!(hist_glob.versions[0].snapshot_id, "zfs:tank@daily-2");
+        assert_eq!(hist_glob.versions[1].snapshot_id, "snapper:1");
+        assert_ne!(
+            hist_glob.versions[0].blake3_hex,
+            hist_glob.versions[1].blake3_hex
+        );
+
+        let hist_regex = search_snapshot_file_history(
+            &[snap_a.clone(), snap_b.clone()],
+            &SnapshotHistoryQuery {
+                pattern: r"^src/.*\.rs$".to_string(),
+                is_regex: true,
+                provider_filter: Some(SnapshotProvider::Zfs),
+                ..SnapshotHistoryQuery::default()
+            },
+            &cancel,
+        )?;
+        assert_eq!(hist_regex.snapshots_searched, 1);
+        assert_eq!(hist_regex.versions.len(), 1);
+        assert_eq!(hist_regex.versions[0].rel_path, PathBuf::from("src/new.rs"));
+
+        let diff = diff_unified_snapshots(&snap_a, &snap_b, 100, 12, &cancel)?;
+        assert_eq!(diff.created_count, 1);
+        assert_eq!(diff.deleted_count, 1);
+        assert_eq!(diff.modified_count, 1);
+
+        let restored = restore_snapshot_file_version(
+            &snap_a,
+            Path::new("src/config.toml"),
+            &restore_dir,
+            ConflictPolicy::Rename,
+            false,
+            &[],
+        )?;
+        assert_eq!(restored.succeeded, 1);
+        assert_eq!(fs::read(restore_dir.join("config.toml"))?, b"port = 8080\n");
+        Ok(())
     }
 }

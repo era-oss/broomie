@@ -7182,3 +7182,88 @@ gui_m.ai.vram_kv_quant_label	KV 量子化
 gui_m.ai.vram_parallel_label	並列スロット
 gui_m.ai.wired_headroom_pill	Unified Wired 空き容量: {bytes}
 gui_m.triggers.metric_idle_llm_vram	アイドル LLM VRAM 負荷 (%)
+datasets.winapp2_trim_installed_label	Winapp2.ini をインストール済みアプリに自動トリミング
+datasets.winapp2_trim_installed_hint	DetectFile または対象パスがこのマシンに存在しない Winapp2.ini セクションをスキップします。
+cli.rules.winapp2_trimmed	トリミング済み（ホスト未インストール）: {count}
+
+cli.backups.drill_prompt	{tool} を使って {repo} 上でサンドボックス復元ドリルを実行しますか（ソースへの書き込み 0）？ [y/N]: 
+cli.backups.drill_aborted	バックアップ復元ドリルを中止しました
+cli.backups.drill_header	バックアップ復元ドリル{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, 検証={verified}, blake3={blake3})
+cli.backups.key_ready	復号キー準備完了
+cli.backups.key_not_ready	復号キー未準備
+cli.backups.coverage_header	3-2-1 カバレッジ監査: {status} · コピー={copies} · メディア種別={media} · オフサイト={offsite} · ギャップ={gaps}
+cli.backups.compliant	準拠
+cli.backups.non_compliant	非準拠
+cli.smart.history_header	S.M.A.R.T. 時系列履歴: {drives} 台のドライブで {samples} サンプル · {extended} 拡張レポート
+cli.smart.surface_header	O_RDONLY 表面遅延 [{source}]: {scanned}/{total} · 正常={healthy} · 中程度={moderate} · 低速={slow} · 重大={critical} · 最大={max_ms}ms · サーマル停止={pauses}
+cli.recover.snapshot_history_header	統合スナップショット履歴 "{pattern}": {snapshots} 個のスナップショットから {versions} 件
+recovery.snapshots.history_title	統合ファイル履歴・クロススナップショット差分
+recovery.snapshots.history_placeholder	グロブまたは正規表現フィルター（例: *.rs, .ssh/*）...
+recovery.snapshots.history_regex	正規表現
+recovery.snapshots.history_search_btn	履歴を検索
+recovery.snapshots.history_empty	Snapper、ZFS、APFS、VSS、Timeshift スナップショットを横断検索するパターンを入力してください。
+recovery.snapshots.diff_base_placeholder	ベーススナップショット ID
+recovery.snapshots.diff_target_placeholder	ターゲットスナップショット ID
+recovery.snapshots.unified_diff_btn	統合差分
+recovery.snapshots.restore_one_btn	復元
+gui_m.backup.coverage_btn	3-2-1 監査
+gui_m.backup.drill_dry_btn	復元ドリル（ドライラン）
+gui_m.backup.drill_repo_placeholder	バックアップリポジトリ / データセットパス...
+gui_m.backup.compliant	3-2-1 準拠（{copies} コピー、{media} 媒体、{offsite} オフサイト）
+gui_m.backup.non_compliant	3-2-1 ギャップ（{copies} コピー、{media} 媒体、{offsite} オフサイト）
+gui_m.backup.drill_summary	最新ドリル [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	SMART 履歴・ログ
+monitor.smart.surface_scan_btn	O_RDONLY 表面スキャン
+monitor.smart.surface_placeholder	O_RDONLY 遅延スキャン用のデバイスまたは .img パス...
+monitor.smart.velocity_label	摩耗速度・推定寿命
+monitor.smart.velocity_fmt	{samples} サンプル ({days}日) · {wear_rate}%/30日 · 推定残り {eta}
+monitor.smart.extended_label	NVMe 2.0 / セルフテスト
+monitor.smart.extended_fmt	エラー: {errors} · セルフテスト: {tests}
+monitor.smart.usb_bridge_hint	USB UASP ブリッジ検出: {flag} で再試行してください
+monitor.smart.surface_title	O_RDONLY 表面読み取り遅延ヒートマップ
+monitor.smart.surface_summary	{scanned} / {total} · 最大 {max_ms}ms · p95 {p95_ms}ms · サーマル一時停止 {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	ストレージ & プールマトリックス
+gui_m.fleet.disk_mute	ミュート
+gui_m.fleet.disk_unmute	ミュート解除
+gui_m.fleet.disk_archive	アーカイブ
+gui_m.fleet.disk_unarchive	復元
+gui_m.fleet.drill_ready	ドリル {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	何が起きましたか？
+recovery.triage.subtitle	データ損失の状況を選択すると、最も安全な読み取り専用 (O_RDONLY) ワークフローへ移動します。
+recovery.triage.deleted_title	誤ってファイルを削除した
+recovery.triage.deleted_desc	ゴミ箱、1クリック元に戻す、CoW ボールト、または未使用領域からの復元を確認します。
+recovery.triage.formatted_title	フォーマット済み / パーティション消失
+recovery.triage.formatted_desc	ディスクを変更せずに失われた GPT/MBR やスーパーブロックを検索します。
+recovery.triage.failing_title	故障中 / 動作が遅いドライブ
+recovery.triage.failing_desc	スキャン前に耐障害性の高い 4 フェーズ ddrescue .img クローンを作成します。
+recovery.triage.corrupted_title	破損した動画・DB・仮想ディスク
+recovery.triage.corrupted_desc	MP4/MOV 修復、SQLite/Git 救出、VHD/VHDX/QCOW2/VMDK/DMG/E01 のスキャンを行います。
+recovery.triage.toggle_hide	ガイドを隠す
+recovery.triage.toggle_show	何が起きましたか？
+recovery.filter.hide_noise_corrupt	OS/NSRL ノイズと破損率 >50% を非表示
+recovery.export.custody_manifest	証跡マニフェスト recovery_manifest.json を出力 (BLAKE3・エクステント・O_RDONLY)
+recovery.export.manifest_written	証跡マニフェストを出力しました: {path}
+recovery.preview.live_badge	ライブプレビュー
+recovery.unlock.inline_drawer_title	暗号化ボリュームを RAM 内でロック解除 (ディスク書き込みゼロ)
+recovery.unlock.inline_drawer_btn	RAM 内でロック解除
+recovery.heatmap.click_hint	セクタビンをクリックすると影響を受けるファイルを表示します
+recovery.heatmap.bin_selected	ビン #{bin} (0x{start}..0x{end}): 不良 {bad} — 影響ファイル {count} 件
+recovery.heatmap.no_affected	このセクタビンに交差する復元候補はありません。
+recovery.hex.search_placeholder	Hex (50 4B 03 04) または ASCII を検索...
+recovery.hex.search_btn	検索
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	エントロピー:
+recovery.hex.overlays_title	構造オーバーレイ解析
+recovery.hex.no_overlays	このオフセットには MBR・GPT・NTFS MFT・ext4・ZIP・MP4・SQLite ヘッダがありません。
+recovery.hex.hits_label	検索ヒット ({count}):
+cli.recover.raid_solve_header	自動ブラインド RAID ソルバー [読み取り専用]: ディスク={disks} | 評価={evaluated} | 上位={shown}
+cli.recover.raid_solve_empty	ランク付けできる RAID ジオメトリ候補がありませんでした。
+cli.recover.raid_solve_row	  #{rank} [{conf}%] レベル={level} レイアウト={layout} チャンク={chunk} 順序={order} パリティ={parity}% 連続性={cont}% fs={fs}
+cli.recover.raid_solve_cmd	      実行: {cmd}
+cli.recover.bscan_exported	ポータブル .bscan をエクスポートしました [0o600]: {path} | 候補={count} | 再開位置={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  注意: RAM 内の復号鍵・ロック解除トークンはポータブル .bscan から除外されました。
+cli.recover.bscan_imported	ポータブル .bscan を検証しました [BLAKE3 OK]: セッション={session} | fs={fs} | 候補={count} | スキャン={scanned}/{total} | 再開位置={offset}
+cli.recover.remote_scan_header	リモート SSH NAS スキャン [読み取り専用]: uri={uri} | fs={fs} | サイズ={size} | 候補={count}
+cli.recover.remote_export_done	リモート SSH ローカル抽出: 成功={ok} スキップ={skip} 失敗={fail} バイト={bytes} -> {dest}

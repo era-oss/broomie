@@ -10,16 +10,19 @@ use broomie_cleaners::{
 };
 use broomie_monitor::{
     AgentQuotaReport, AlertSeverity, DeepSensorsSnapshot, LiveLocalLlmSnapshot, LlmUnloadOutcome,
-    LocalLlmRuntimeKind, audit_backups, evaluate_agent_quotas, inspect_live_local_llms,
-    sample_deep_sensors, unload_local_llm_model,
+    LocalLlmRuntimeKind, audit_backup_coverage, audit_backups, evaluate_agent_quotas,
+    inspect_live_local_llms, sample_deep_sensors, unload_local_llm_model,
 };
 use broomie_platform::{KeychainBackend, OsKeychainBackend};
 use broomie_recovery::SnapshotRef;
-use broomie_storage::AuditRecord;
+use broomie_storage::{AuditRecord, BackupDrillRunRecord};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup_drill::{
+    BackupDrillRequest, SystemBackupDrillRunner, run_backup_drill_with_runner,
+};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::error::BroomieError;
 use crate::events::{AiModelsVramReport, CoreEvent};
@@ -422,6 +425,76 @@ impl RealCoreBackend {
             .await
             .map_err(|e| BroomieError::Other(format!("backup audit join error: {e}")))?;
         Self::emit(&events, CoreEvent::BackupsAudited(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_backup_drill(
+        &self,
+        request: BackupDrillRequest,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !request.dry_run {
+            return Err(BroomieError::ReadOnly(
+                "cannot execute live backup restore drill in read-only mode".to_string(),
+            ));
+        }
+        let storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let read_only = self.read_only;
+
+        let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let db = if read_only {
+                super::open_storage_ro_graceful(&db_path, Some(&blocked))?.map(std::sync::Arc::new)
+            } else {
+                storage
+            };
+            run_backup_drill_with_runner(
+                &request,
+                &SystemBackupDrillRunner,
+                if read_only { None } else { db.as_deref() },
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("backup drill join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::BackupDrillCompleted(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_list_backup_drill_runs(
+        &self,
+        tool_kind: Option<String>,
+        limit: usize,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let runs = tokio::task::spawn_blocking(
+            move || -> Result<Vec<BackupDrillRunRecord>, BroomieError> {
+                let Some(db) = super::open_storage_or_read_only(storage, &db_path, &blocked)?
+                else {
+                    return Ok(Vec::new());
+                };
+                Ok(db.list_backup_drill_runs(tool_kind.as_deref(), limit)?)
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("list backup drills join error: {e}")))??;
+        Self::emit(&events, CoreEvent::BackupDrillRunsListed(runs)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_audit_backup_coverage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let paths = self.paths.clone();
+        let report = tokio::task::spawn_blocking(move || audit_backup_coverage(&paths))
+            .await
+            .map_err(|e| BroomieError::Other(format!("backup coverage audit join error: {e}")))?;
+        Self::emit(&events, CoreEvent::BackupCoverageAudited(Box::new(report))).await;
         Ok(())
     }
 

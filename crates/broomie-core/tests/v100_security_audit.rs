@@ -1169,6 +1169,7 @@ async fn read_only_backend_rejects_all_mutating_and_decrypting_commands_with_zer
                     "[App *]\nLangSecRef=3021\nFileKey1=%LocalAppData%\\App\\Cache|*.tmp\n".into(),
                 expected_sha256: None,
                 dry_run: true,
+                trim_installed: false,
             },
         ),
         (

@@ -13,6 +13,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent_ingest::StuckLoopAlert;
 use crate::config::BroomieConfig;
 use crate::daemon::protocol::{
     BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonPushEvent,
@@ -194,6 +195,7 @@ fn client_frame_label(frame: &ClientFrame) -> &'static str {
         ClientFrame::DaemonShutdown { .. } => "Daemon -> DaemonShutdown",
         ClientFrame::SubscribeEvents { .. } => "Daemon -> SubscribeEvents",
         ClientFrame::UnsubscribeEvents { .. } => "Daemon -> UnsubscribeEvents",
+        ClientFrame::PublishStuckLoopAlerts { .. } => "Daemon -> PublishStuckLoopAlerts",
     }
 }
 
@@ -1986,6 +1988,38 @@ impl DaemonSessionManager {
         }
     }
 
+    async fn publish_stuck_loop_alerts(
+        self: &Arc<Self>,
+        alerts: Vec<StuckLoopAlert>,
+    ) -> Result<usize, BroomieError> {
+        if alerts.is_empty() {
+            return Ok(0);
+        }
+        let cancel = CancellationToken::new();
+        let conn = match self.ensure_connected(None, false, &cancel).await? {
+            ConnectionAction::Connected(conn) => conn,
+            ConnectionAction::LocalFallback => {
+                return Err(self.local_fallback_error("daemon alert forwarding unavailable"));
+            }
+        };
+        let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let res = Self::single_rpc_on_conn(
+            &conn,
+            ClientFrame::PublishStuckLoopAlerts { req_id, alerts },
+            req_id,
+            &dispatched,
+        )
+        .await;
+        match res {
+            Ok(ServerFrame::AlertsPublished { published, .. }) => Ok(published),
+            Ok(other) => Err(BroomieError::Other(format!(
+                "unexpected response to PublishStuckLoopAlerts: {other:?}"
+            ))),
+            Err(err) => Err(BroomieError::from(err)),
+        }
+    }
+
     fn daemon_pid(&self) -> Option<u32> {
         self.current_connected().map(|c| c.daemon_pid)
     }
@@ -2492,6 +2526,14 @@ impl DaemonCoreBackend {
         self.session.unsubscribe_events(topics).await
     }
 
+    /// Forwards newly detected stuck-agent loop alerts to the connected daemon's Pub/Sub bus.
+    pub async fn publish_stuck_loop_alerts(
+        &self,
+        alerts: Vec<StuckLoopAlert>,
+    ) -> Result<usize, BroomieError> {
+        self.session.publish_stuck_loop_alerts(alerts).await
+    }
+
     #[doc(hidden)]
     pub fn set_recovery_timings_for_test(&self, timings: RecoveryTimings) {
         self.session.set_recovery_timings_for_test(timings);
@@ -2950,6 +2992,13 @@ async fn dispatch_server_frame(
                 pending.lock().await.remove(&req_id).map(|e| e.kind)
             {
                 drop(tx.send(Ok(ServerFrame::SubscriptionAck { req_id, topics })));
+            }
+        }
+        ServerFrame::AlertsPublished { req_id, published } => {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
+                drop(tx.send(Ok(ServerFrame::AlertsPublished { req_id, published })));
             }
         }
         ServerFrame::PushEvent {
@@ -3529,6 +3578,41 @@ pub async fn connect_existing(
             Err(err)
         }
     }
+}
+
+/// Best-effort lightweight forwarding of stuck-agent loop alerts to an already-running daemon
+/// socket/pipe without auto-spawning. Returns `Ok(0)` if no daemon is listening.
+pub async fn forward_stuck_loop_alerts_to_daemon(
+    endpoint: &DaemonEndpoint,
+    alerts: &[StuckLoopAlert],
+) -> Result<usize, BroomieError> {
+    if alerts.is_empty() {
+        return Ok(0);
+    }
+    let connect_res = tokio::time::timeout(
+        Duration::from_millis(500),
+        connect_existing(endpoint, ClientKind::Cli),
+    )
+    .await;
+    let Some(client) = (match connect_res {
+        Ok(Ok(opt)) => opt,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(BroomieError::Other(
+                "timed out connecting to daemon for stuck-loop alert forwarding".to_string(),
+            ));
+        }
+    }) else {
+        return Ok(0);
+    };
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        client.publish_stuck_loop_alerts(alerts.to_vec()),
+    )
+    .await
+    .map_err(|_| {
+        BroomieError::Other("timed out forwarding stuck-loop alerts to daemon".to_string())
+    })?
 }
 
 fn daemon_cli_binary_name() -> &'static str {

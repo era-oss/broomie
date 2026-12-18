@@ -16,7 +16,7 @@ use std::path::Path;
 /// copy fallback was used. Rejects symlinks, non-regular source files, and already-existing
 /// destinations (`create_new(true)`).
 pub fn try_cow_clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    try_cow_clone_file_impl(src, dst, true)
+    try_cow_clone_file_impl(src, dst, true, true)
 }
 
 /// Batch-friendly variant of [`try_cow_clone_file`] that omits the per-file `sync_all()`
@@ -27,23 +27,35 @@ pub fn try_cow_clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
 /// Preserves all safety checks (`O_NOFOLLOW`, regular-file verification, `create_new(true)`,
 /// `0o600` permissions on Unix, and partial-file cleanup on failure).
 pub fn try_cow_clone_file_nosync(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    try_cow_clone_file_impl(src, dst, false)
+    try_cow_clone_file_impl(src, dst, false, true)
 }
 
-fn try_cow_clone_file_impl(src: &Path, dst: &Path, sync_file: bool) -> std::io::Result<bool> {
+/// Attempts an OS-native zero-copy copy-on-write clone WITHOUT falling back to a regular
+/// byte-for-byte copy. Returns `Ok(true)` if zero-copy CoW succeeded, or `Ok(false)` (leaving
+/// `dst` absent) when the underlying filesystem does not support CoW cloning.
+pub fn try_cow_reflink_only(src: &Path, dst: &Path, sync_file: bool) -> std::io::Result<bool> {
+    try_cow_clone_file_impl(src, dst, sync_file, false)
+}
+
+fn try_cow_clone_file_impl(
+    src: &Path,
+    dst: &Path,
+    sync_file: bool,
+    allow_copy_fallback: bool,
+) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        linux_cow_clone_or_copy(src, dst, sync_file)
+        linux_cow_clone_or_copy(src, dst, sync_file, allow_copy_fallback)
     }
 
     #[cfg(target_os = "macos")]
     {
-        macos_cow_clone_or_copy(src, dst, sync_file)
+        macos_cow_clone_or_copy(src, dst, sync_file, allow_copy_fallback)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows_cow_clone_or_copy(src, dst, sync_file)
+        windows_cow_clone_or_copy(src, dst, sync_file, allow_copy_fallback)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -60,6 +72,9 @@ fn try_cow_clone_file_impl(src: &Path, dst: &Path, sync_file: bool) -> std::io::
                 ErrorKind::InvalidInput,
                 format!("source {} is not a regular file", src.display()),
             ));
+        }
+        if !allow_copy_fallback {
+            return Ok(false);
         }
         regular_copy_create_new(src, dst, sync_file)?;
         Ok(false)
@@ -160,7 +175,12 @@ fn regular_copy_create_new(src: &Path, dst: &Path, sync_file: bool) -> std::io::
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::Result<bool> {
+fn linux_cow_clone_or_copy(
+    src: &Path,
+    dst: &Path,
+    sync_file: bool,
+    allow_copy_fallback: bool,
+) -> std::io::Result<bool> {
     use std::ffi::{c_int, c_ulong};
     use std::os::fd::AsRawFd;
 
@@ -210,6 +230,13 @@ fn linux_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::
         }
         return Err(err);
     }
+    if !allow_copy_fallback {
+        drop(dst_file);
+        if let Err(rm_err) = fs::remove_file(dst) {
+            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing non-CoW probe target");
+        }
+        return Ok(false);
+    }
 
     if let Err(copy_err) = regular_copy_from_open_file(&mut src_file, &mut dst_file, sync_file) {
         drop(dst_file);
@@ -222,7 +249,12 @@ fn linux_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::
 }
 
 #[cfg(target_os = "macos")]
-fn macos_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::Result<bool> {
+fn macos_cow_clone_or_copy(
+    src: &Path,
+    dst: &Path,
+    sync_file: bool,
+    allow_copy_fallback: bool,
+) -> std::io::Result<bool> {
     use std::ffi::{CString, c_char, c_int};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -291,6 +323,9 @@ fn macos_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::
     if !unsupported {
         return Err(err);
     }
+    if !allow_copy_fallback {
+        return Ok(false);
+    }
 
     regular_copy_create_new_from_file(&mut src_file, dst, sync_file)?;
     Ok(false)
@@ -354,7 +389,12 @@ fn plan_refs_duplicate_extents(
 }
 
 #[cfg(target_os = "windows")]
-fn windows_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io::Result<bool> {
+fn windows_cow_clone_or_copy(
+    src: &Path,
+    dst: &Path,
+    sync_file: bool,
+    allow_copy_fallback: bool,
+) -> std::io::Result<bool> {
     use std::io::{Seek, SeekFrom};
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
@@ -424,6 +464,14 @@ fn windows_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io
         )
     };
     let supports_cow = vol_ok != 0 && (fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0;
+
+    if !supports_cow && !allow_copy_fallback {
+        drop(dst_file);
+        if let Err(rm_err) = fs::remove_file(dst) {
+            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing non-CoW Windows probe target");
+        }
+        return Ok(false);
+    }
 
     if supports_cow {
         if src_len == 0 {
@@ -545,6 +593,14 @@ fn windows_cow_clone_or_copy(src: &Path, dst: &Path, sync_file: bool) -> std::io
                 return Err(err);
             }
         }
+    }
+
+    if !allow_copy_fallback {
+        drop(dst_file);
+        if let Err(rm_err) = fs::remove_file(dst) {
+            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing non-CoW Windows probe target");
+        }
+        return Ok(false);
     }
 
     src_file.seek(SeekFrom::Start(0))?;

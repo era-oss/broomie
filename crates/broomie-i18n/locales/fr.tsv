@@ -7183,3 +7183,88 @@ gui_m.ai.vram_kv_quant_label	Quant KV
 gui_m.ai.vram_parallel_label	Slots parallèles
 gui_m.ai.wired_headroom_pill	Marge Unified Wired : {bytes}
 gui_m.triggers.metric_idle_llm_vram	Pression VRAM LLM inactif (%)
+datasets.winapp2_trim_installed_label	Filtrer automatiquement Winapp2.ini selon les applications installées
+datasets.winapp2_trim_installed_hint	Ignorer les sections Winapp2.ini dont DetectFile ou les chemins cibles sont absents sur cette machine.
+cli.rules.winapp2_trimmed	filtrées (non installées sur l'hôte) : {count}
+
+cli.backups.drill_prompt	Exécuter un exercice de restauration isolé via {tool} sur {repo} (0 écriture sur la source) ? [y/N]: 
+cli.backups.drill_aborted	Exercice de restauration annulé
+cli.backups.drill_header	Exercice de restauration{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, vérifiés={verified}, blake3={blake3})
+cli.backups.key_ready	Clé de déchiffrement prête
+cli.backups.key_not_ready	Clé de déchiffrement NON prête
+cli.backups.coverage_header	Audit 3-2-1 : {status} · copies={copies} · médias={media} · hors-site={offsite} · lacunes={gaps}
+cli.backups.compliant	CONFORME
+cli.backups.non_compliant	NON CONFORME
+cli.smart.history_header	Historique S.M.A.R.T. : échantillons={samples}, disques={drives}, étendus={extended}
+cli.smart.surface_header	Latence de surface O_RDONLY [{source}] : {scanned}/{total} · sains={healthy} · modérés={moderate} · lents={slow} · critiques={critical} · max={max_ms}ms · pauses thermiques={pauses}
+cli.recover.snapshot_history_header	Historique unifié des instantanés "{pattern}" : versions={versions}, instantanés={snapshots}
+recovery.snapshots.history_title	Historique unifié & Diff inter-instantanés
+recovery.snapshots.history_placeholder	Filtre glob ou regex (ex. *.rs, .ssh/*)...
+recovery.snapshots.history_regex	Regex
+recovery.snapshots.history_search_btn	Rechercher l'historique
+recovery.snapshots.history_empty	Saisissez un motif glob ou regex pour rechercher dans Snapper, ZFS, APFS, VSS et Timeshift.
+recovery.snapshots.diff_base_placeholder	ID instantané de base
+recovery.snapshots.diff_target_placeholder	ID instantané cible
+recovery.snapshots.unified_diff_btn	Diff unifié
+recovery.snapshots.restore_one_btn	Restaurer
+gui_m.backup.coverage_btn	Audit 3-2-1
+gui_m.backup.drill_dry_btn	Test restauration (simulation)
+gui_m.backup.drill_repo_placeholder	Chemin du dépôt / dataset de sauvegarde...
+gui_m.backup.compliant	Conforme 3-2-1 ({copies} copies, {media} médias, {offsite} hors-site)
+gui_m.backup.non_compliant	Lacune 3-2-1 ({copies} copies, {media} médias, {offsite} hors-site)
+gui_m.backup.drill_summary	Dernier exercice [{tool}] : {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	Historique & Journaux SMART
+monitor.smart.surface_scan_btn	Analyse surface O_RDONLY
+monitor.smart.surface_placeholder	Périphérique ou chemin .img pour analyse de latence O_RDONLY...
+monitor.smart.velocity_label	Vélocité d'usure & ETA
+monitor.smart.velocity_fmt	{samples} échantillons ({days}j) · {wear_rate}%/30j · ETA {eta}
+monitor.smart.extended_label	NVMe 2.0 / Auto-tests
+monitor.smart.extended_fmt	Erreurs : {errors} · Auto-tests : {tests}
+monitor.smart.usb_bridge_hint	Pont USB UASP détecté : réessayer avec {flag}
+monitor.smart.surface_title	Carte thermique de latence de lecture O_RDONLY
+monitor.smart.surface_summary	{scanned} / {total} · max {max_ms}ms · p95 {p95_ms}ms · pauses thermiques {pauses}
+monitor.smart.surface_buckets	<50ms : {healthy} · 50-200ms : {moderate} · 200ms-1s : {slow} · >1s/EIO : {critical}
+gui_m.fleet.storage_matrix	Matrice de stockage & pools
+gui_m.fleet.disk_mute	Couper l'alerte
+gui_m.fleet.disk_unmute	Réactiver
+gui_m.fleet.disk_archive	Archiver
+gui_m.fleet.disk_unarchive	Restaurer
+gui_m.fleet.drill_ready	Exercice {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	Que s'est-il passé ?
+recovery.triage.subtitle	Choisissez votre scénario pour accéder directement au flux en lecture seule (O_RDONLY) le plus sûr.
+recovery.triage.deleted_title	Fichiers supprimés par erreur
+recovery.triage.deleted_desc	Vérifier la Corbeille, Annuler en 1 clic, Coffre CoW ou récupérer l'espace libre.
+recovery.triage.formatted_title	Partition formatée / disparue
+recovery.triage.formatted_desc	Rechercher les tables GPT/MBR et superblocs perdus sans écrire sur le disque.
+recovery.triage.failing_title	Disque défaillant / lent
+recovery.triage.failing_desc	Créer une image .img ddrescue en 4 phases résiliente avant l'analyse.
+recovery.triage.corrupted_title	Vidéo, BD ou disque virtuel corrompu
+recovery.triage.corrupted_desc	Réparer MP4/MOV, sauver SQLite/Git ou analyser VHD/VHDX/QCOW2/VMDK/DMG/E01.
+recovery.triage.toggle_hide	Masquer le guide
+recovery.triage.toggle_show	Que s'est-il passé ?
+recovery.filter.hide_noise_corrupt	Masquer le bruit OS/NSRL & <50% intacts
+recovery.export.custody_manifest	Exporter le manifeste de traçabilité recovery_manifest.json (BLAKE3, extents, O_RDONLY)
+recovery.export.manifest_written	Manifeste de traçabilité écrit : {path}
+recovery.preview.live_badge	Aperçu en direct
+recovery.unlock.inline_drawer_title	Déverrouiller le volume chiffré en RAM (Zéro écriture disque)
+recovery.unlock.inline_drawer_btn	Déverrouiller en RAM
+recovery.heatmap.click_hint	Cliquez sur un bloc de secteurs pour afficher les fichiers affectés
+recovery.heatmap.bin_selected	Bloc #{bin} (0x{start}..0x{end}) : {bad} défectueux — {count} fichiers affectés
+recovery.heatmap.no_affected	Aucun candidat analysé ne croise ce bloc de secteurs.
+recovery.hex.search_placeholder	Rechercher hex (50 4B 03 04) ou ASCII...
+recovery.hex.search_btn	Rechercher
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	Entropie :
+recovery.hex.overlays_title	Structures binaires décodées
+recovery.hex.no_overlays	Aucun en-tête MBR, GPT, NTFS MFT, ext4, ZIP, MP4 ou SQLite à cet offset.
+recovery.hex.hits_label	Résultats ({count}) :
+cli.recover.raid_solve_header	Solveur RAID aveugle [LECTURE SEULE] : disques={disks} | évalués={evaluated} | meilleurs={shown}
+cli.recover.raid_solve_empty	Aucune géométrie RAID candidate n'a pu être classée.
+cli.recover.raid_solve_row	  #{rank} [{conf}%] niveau={level} disposition={layout} bloc={chunk} ordre={order} parité={parity}% continuité={cont}% fs={fs}
+cli.recover.raid_solve_cmd	      commande : {cmd}
+cli.recover.bscan_exported	Archive .bscan portable exportée [0o600] : {path} | candidats={count} | reprise={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  Remarque : les clés de déchiffrement en RAM ont été exclues du paquet .bscan portable.
+cli.recover.bscan_imported	Archive .bscan portable vérifiée [BLAKE3 OK] : session={session} | fs={fs} | candidats={count} | analysé={scanned}/{total} | reprise={offset}
+cli.recover.remote_scan_header	Analyse NAS SSH distante [LECTURE SEULE] : uri={uri} | fs={fs} | taille={size} | candidats={count}
+cli.recover.remote_export_done	Extraction locale SSH distante : exportés={ok} ignorés={skip} échecs={fail} octets={bytes} -> {dest}

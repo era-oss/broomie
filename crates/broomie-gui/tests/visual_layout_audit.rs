@@ -5667,3 +5667,189 @@ fn font_scale_115_narrow_dev_ai_live_llm_and_vram_panel() {
         }
     });
 }
+
+#[test]
+fn font_scale_115_narrow_recovery_triage_hex_heatmap_unlock_en_vi() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::recovery::{
+            BadSectorHeatmap, DdrescuePhase, DdrescueSummary, DriveEntry, EncryptionStatus, Extent,
+            HeatmapBin, HexSearchHit, MediaCategory, PartitionScheme, PreviewKind, PreviewPayload,
+            Recoverability, RecoveryCandidate, RecoveryTier, RecoveryTimestamps, ValidationLevel,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{RecoveryInspectorTarget, RecoveryViewMode};
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+
+        for lang in [Language::En, Language::Vi] {
+            // 1. Deep Scan with Triage strip + inline encrypted unlock drawer + Hide noise filter + Live Preview + custody manifest
+            let mut ds = base.clone();
+            apply_scene_preset(&mut ds, "recovery");
+            ds.ui_mode = GuiUiMode::Power;
+            ds.recovery.sub_tab = RecoverySubTab::DeepScan;
+            ds.recovery.view_mode = RecoveryViewMode::TypeList;
+            ds.recovery.triage_guide_open = true;
+            ds.recovery.scanning = true;
+            ds.recovery.hide_noise_and_corrupt = true;
+            ds.recovery.write_custody_manifest = true;
+            ds.recovery.inline_unlock_drawer_open = true;
+            ds.recovery.selected_source_path = Some(PathBuf::from("/dev/nvme0n1p3"));
+            ds.recovery.drives.push(DriveEntry {
+                id: "nvme0n1p3".into(),
+                name: "Encrypted Data".into(),
+                device_path: PathBuf::from("/dev/nvme0n1p3"),
+                mount_points: Vec::new(),
+                total_bytes: 512 * 1024 * 1024 * 1024,
+                sector_size: 4096,
+                filesystem: None,
+                removable: false,
+                is_ssd: Some(true),
+                is_system_volume: false,
+                encryption: EncryptionStatus::Luks { version: 2 },
+                scheme: PartitionScheme::Gpt,
+            });
+            ds.recovery.set_candidates(vec![RecoveryCandidate {
+                id: 501,
+                tier: RecoveryTier::RawCarving,
+                kind: "SQLite".into(),
+                category: MediaCategory::Database,
+                extension: "sqlite".into(),
+                original_name: Some("ledger.sqlite".into()),
+                virtual_path: Some("<Carved>/ledger.sqlite".into()),
+                offset: 4096,
+                extents: vec![Extent {
+                    offset: 4096,
+                    length: 8192,
+                }],
+                size_bytes: 8192,
+                validation: ValidationLevel::Validated,
+                recoverability: Recoverability::High,
+                timestamps: RecoveryTimestamps::default(),
+                resident_data: None,
+            }]);
+            ds.recovery.focused_candidate_id = Some(501);
+            ds.selected_recovery_inspector_target =
+                Some(RecoveryInspectorTarget::DeepScanCandidate(501));
+            ds.recovery.preview = Some(PreviewPayload {
+                candidate_id: 501,
+                kind: PreviewKind::TextSnippet,
+                data: b"Table: accounts".to_vec(),
+                text: Some("SQLite 3 Database\nTable: accounts\n  rowid=1: alice".into()),
+                width: None,
+                height: None,
+                truncated: false,
+                note: Some("SQLite 3 (page 4096B, 2 pages, UTF-8)".into()),
+            });
+            ds.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-deepscan-{lang:?}"),
+                ds.clone(),
+                lang,
+            );
+
+            // 1b. Live Preview inspector pane open at narrow 960x620 (Standard mode so toolbar badge fits)
+            ds.ui_mode = GuiUiMode::Standard;
+            ds.widgets.inspector_pane.set_open(true);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-live-preview-inspector-{lang:?}"),
+                ds,
+                lang,
+            );
+
+            // 2. Imaging with clickable Bad-Sector Heatmap + impact list + Interactive Hex/Structure Inspector
+            let mut img = base.clone();
+            apply_scene_preset(&mut img, "recovery");
+            img.ui_mode = GuiUiMode::Power;
+            img.recovery.sub_tab = RecoverySubTab::Imaging;
+            img.recovery.triage_guide_open = true;
+            img.recovery.selected_source_path = Some(PathBuf::from("/tmp/evidence.vhd"));
+            img.recovery.set_candidates(vec![RecoveryCandidate {
+                id: 701,
+                tier: RecoveryTier::FilesystemMetadata,
+                kind: "PDF".into(),
+                category: MediaCategory::Document,
+                extension: "pdf".into(),
+                original_name: Some("contract.pdf".into()),
+                virtual_path: Some("/Docs/contract.pdf".into()),
+                offset: 0,
+                extents: vec![Extent {
+                    offset: 0,
+                    length: 4096,
+                }],
+                size_bytes: 4096,
+                validation: ValidationLevel::Validated,
+                recoverability: Recoverability::Partial { intact_pct: 60 },
+                timestamps: RecoveryTimestamps::default(),
+                resident_data: None,
+            }]);
+            img.recovery.ddrescue_summary = Some(DdrescueSummary {
+                source_path: PathBuf::from("/dev/sdb"),
+                image_path: PathBuf::from("/mnt/backup/sdb.img"),
+                mapfile_path: PathBuf::from("/mnt/backup/sdb.mapfile"),
+                total_bytes: 65536,
+                bytes_rescued: 61440,
+                bytes_bad: 4096,
+                bytes_non_trimmed: 0,
+                bytes_non_scraped: 0,
+                bytes_non_tried: 0,
+                phases_completed: vec![DdrescuePhase::Copy, DdrescuePhase::Finished],
+                retries_performed: 2,
+                bad_ranges: vec![Extent {
+                    offset: 0,
+                    length: 4096,
+                }],
+                heatmap: BadSectorHeatmap {
+                    total_bytes: 65536,
+                    bins: vec![
+                        HeatmapBin {
+                            index: 0,
+                            start_offset: 0,
+                            length: 32768,
+                            good_bytes: 28672,
+                            bad_bytes: 4096,
+                            non_trimmed_bytes: 0,
+                            non_scraped_bytes: 0,
+                            untried_bytes: 0,
+                        },
+                        HeatmapBin {
+                            index: 1,
+                            start_offset: 32768,
+                            length: 32768,
+                            good_bytes: 32768,
+                            bad_bytes: 0,
+                            non_trimmed_bytes: 0,
+                            non_scraped_bytes: 0,
+                            untried_bytes: 0,
+                        },
+                    ],
+                },
+                completed: true,
+                cancelled: false,
+            });
+            img.recovery.selected_heatmap_bin = Some(0);
+            img.recovery.compute_local_bad_sector_impact();
+
+            let mut hex_bytes = vec![0u8; 512];
+            hex_bytes[0..16].copy_from_slice(b"SQLite format 3\0");
+            hex_bytes[16..18].copy_from_slice(&4096u16.to_be_bytes());
+            hex_bytes[28..32].copy_from_slice(&4u32.to_be_bytes());
+            img.recovery.sector_hex_offset = 0;
+            img.recovery.sector_hex_bytes = hex_bytes;
+            img.recovery.refresh_hex_overlays_from_bytes();
+            img.recovery.hex_search_hits = vec![HexSearchHit {
+                offset: 0,
+                length: 16,
+                preview: "SQLite format 3.".into(),
+            }];
+            img.widgets.inspector_pane.set_open(false);
+
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-imaging-hex-heatmap-{lang:?}"),
+                img,
+                lang,
+            );
+        }
+    });
+}

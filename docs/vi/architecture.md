@@ -9,7 +9,7 @@
 ```mermaid
 flowchart BT
     PLAT["broomie-platform (Layer 0: Paths, Elevation, Process, CoW, Keychain, Sha256)"]
-    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V14)"]
+    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V15)"]
     HLP["broomie-helper (Layer 0.5: Dịch vụ tối giản quyền tùy chọn, Kiểm tra eBPF + Dự phòng /proc)"]
     CLN["broomie-cleaners (Layer 1: Bộ dọn dẹp lai, Winapp2.ini Linter, Worktrees, Wipe Free)"]
     MON["broomie-monitor (Layer 1: Telemetry, DriveDx SMART/RMA PDF, Prometheus, ECMP, Năng lượng, BT)"]
@@ -44,10 +44,10 @@ flowchart BT
   - Bộ kiểm tra khóa tệp không gian người dùng File Locksmith (`locks.rs`), Hunter Mode (`window_pick.rs`), phân loại nhóm ứng dụng theo Cgroup/Bundle, tín hiệu tạm dừng có hoàn tác (`SigStop`/`SigCont`), hạ mức ưu tiên không cần quyền root (`lower_process_priority_unprivileged`), và hàm băm FIPS 180-4 (`Sha256`, `sha256_bytes`, `sha256_file_hex`).
   - Các trait `ProcessInspector` và `ProcessSignaler` (cùng `MockProcessBackend`).
 
-- **`broomie-storage` (`SCHEMA_V14`)**:
-  - Đóng gói SQLite (`rusqlite` bundled) với di trú phiên bản đơn điệu **`LATEST_SCHEMA_VERSION = 14`** (`SCHEMA_V14`, `PRAGMA user_version = 14`, `PRAGMA foreign_keys = ON`).
-  - Hỗ trợ WAL writer + nhóm kết nối đọc đồng thời (`ReaderPool`), và `open_read_only` (`query_only = ON`) có cơ chế tương thích lùi với cơ sở dữ liệu V5–V13 khi mở chỉ đọc.
-  - Quản lý các bảng: nhật ký dọn dẹp (`audit_logs`), ảnh chụp tăng trưởng thư mục, telemetry ghi đĩa theo tiến trình, bộ đệm băm cảm nhận `media_hashes` (gồm `is_lossless` & `idx_media_hashes_updated_at`), lịch sử sự kiện Sentinel, phiên khôi phục `recovery_sessions` (lưu `last_scanned_offset` để tiếp tục quét) & `recovery_candidates` (`ON DELETE CASCADE`, chỉ mục FTS5 `recovery_candidates_fts`, tự động dọn phiên đã hoàn tất sau 30 ngày trong khi giữ nguyên phiên `Running`/`Paused`), `disk_snapshots` (nén zlib `flate2`), `smart_samples`, `privacy_rollback_entries`, `install_traces`, `vault_entries`, `agent_usage_offsets` (đọc tăng dần JSONL của `ccusage`), `mcp_baselines` (ghim schema/entrypoint BLAKE3, không bao giờ tự hết hạn), `agent_flight_sessions` (giới hạn 256 KiB & nén zlib), `agent_ingest_sessions` / `agent_ingest_spans` (`ON DELETE CASCADE`, dọn theo `telemetry_days`), `signed_cleanup_proposals`, `network_flow_rollups` (nén phân tầng 60s 24h → 3600s 30d → 86400s 365d cho Network Time Machine), `trigger_rules`, `app_sleep_state` / `app_sleep_units` (lưu trạng thái dịch vụ OS qua khởi động lại), và `quarantine_entries` (không bao giờ tự xóa khi đang hoạt động).
+- **`broomie-storage` (`SCHEMA_V15`)**:
+  - Đóng gói SQLite (`rusqlite` bundled) với di trú phiên bản đơn điệu **`LATEST_SCHEMA_VERSION = 15`** (`SCHEMA_V15`, `PRAGMA user_version = 15`, `PRAGMA foreign_keys = ON`).
+  - Hỗ trợ WAL writer + nhóm kết nối đọc đồng thời (`ReaderPool`), và `open_read_only` (`query_only = ON`) có cơ chế tương thích lùi với cơ sở dữ liệu V5–V14 khi mở chỉ đọc.
+  - Quản lý các bảng: nhật ký dọn dẹp (`audit_logs`), ảnh chụp tăng trưởng thư mục, telemetry ghi đĩa theo tiến trình, bộ đệm băm cảm nhận `media_hashes` (gồm `is_lossless` & `idx_media_hashes_updated_at`), lịch sử sự kiện Sentinel, phiên khôi phục `recovery_sessions` (lưu `last_scanned_offset` để tiếp tục quét) & `recovery_candidates` (`ON DELETE CASCADE`, chỉ mục FTS5 `recovery_candidates_fts`, tự động dọn phiên đã hoàn tất sau 30 ngày trong khi giữ nguyên phiên `Running`/`Paused`), `disk_snapshots` (nén zlib `flate2`), `smart_samples`, `smart_history_samples` (chuỗi thời gian S.M.A.R.T. phục vụ tốc độ hao mòn & ước lượng tuổi thọ còn lại), `backup_drill_runs` (kết quả diễn tập khôi phục hộp cát, RTO & BLAKE3), `privacy_rollback_entries`, `install_traces`, `vault_entries`, `agent_usage_offsets` (đọc tăng dần JSONL của `ccusage`), `mcp_baselines` (ghim schema/entrypoint BLAKE3, không bao giờ tự hết hạn), `agent_flight_sessions` (giới hạn 256 KiB & nén zlib), `agent_ingest_sessions` / `agent_ingest_spans` (`ON DELETE CASCADE`, dọn theo `telemetry_days`), `signed_cleanup_proposals`, `network_flow_rollups` (nén phân tầng 60s 24h → 3600s 30d → 86400s 365d cho Network Time Machine), `trigger_rules`, `app_sleep_state` / `app_sleep_units` (lưu trạng thái dịch vụ OS qua khởi động lại), và `quarantine_entries` (không bao giờ tự xóa khi đang hoạt động).
 
 ### Tầng 0.5 (`broomie-helper`) — Dịch vụ Tối giản Quyền Tùy chọn 100%
 

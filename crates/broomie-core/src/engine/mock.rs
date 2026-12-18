@@ -39,8 +39,9 @@ use broomie_cleaners::{
     DomainStorageEntry, GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, HostMemoryBudget,
     ProjectActivityStatus, RiskLevel, ScanFilter, ToolchainInventory, ToolchainStoreEntry,
     ToolchainStoreKind, VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    WipeFreeSpaceReport, XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory,
-    import_cleanerml_xml, transpile_winapp2_ini, validate_community_rule_toml,
+    Winapp2ImportOptions, WipeFreeSpaceReport, XcodeArtifactEntry, XcodeArtifactKind,
+    XcodeInventory, import_cleanerml_xml, transpile_winapp2_ini_with_options,
+    validate_community_rule_toml,
 };
 use broomie_monitor::{
     AgentNode, AgentQuotaReport, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport,
@@ -1441,6 +1442,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         CoreCommand::ListVaultEntries { .. }
         | CoreCommand::RestoreVaultEntry { .. }
         | CoreCommand::PruneVaultExpired
+        | CoreCommand::PreviewVaultThinning { .. }
         | CoreCommand::RepairMp4WithReference { .. }
         | CoreCommand::GetSpaceReclaimedAnalytics { .. }
         | CoreCommand::EvaluateSmartCareContext { .. }
@@ -1480,6 +1482,8 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListSnapshots
         | CoreCommand::BrowseSnapshotDir { .. }
         | CoreCommand::RestoreSnapshotItems { .. }
+        | CoreCommand::SearchSnapshotHistory { .. }
+        | CoreCommand::DiffUnifiedSnapshots { .. }
         | CoreCommand::ListRecoveryDrives
         | CoreCommand::InspectRecoverySource { .. }
         | CoreCommand::ReadRecoverySourceHex { .. }
@@ -1553,6 +1557,11 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListLlmModels { .. }
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
+        | CoreCommand::RunBackupDrill(_)
+        | CoreCommand::ListBackupDrillRuns { .. }
+        | CoreCommand::AuditBackupCoverage
+        | CoreCommand::QuerySmartHistory { .. }
+        | CoreCommand::RunSmartSurfaceScan { .. }
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
         | CoreCommand::InspectLiveLocalLlms
@@ -5147,6 +5156,7 @@ impl MockCoreBackend {
                     expires_at: now + ChronoDuration::days(14),
                     watched_root: resolved_root.clone(),
                     used_cow_clone: true,
+                    used_hardlink: false,
                 };
                 if let Ok(mut entries) = self.vault_entries.write() {
                     entries.insert(
@@ -5249,6 +5259,40 @@ impl MockCoreBackend {
                         removed_count,
                         freed_bytes,
                     }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::PreviewVaultThinning { incoming_bytes } => {
+                let entries: Vec<broomie_recovery::VaultSnapshotItem> = self
+                    .vault_entries
+                    .read()
+                    .map(|v| {
+                        v.iter()
+                            .map(|rec| broomie_recovery::VaultSnapshotItem {
+                                id: rec.id.clone(),
+                                original_path: PathBuf::from(&rec.original_path),
+                                vault_path: PathBuf::from(&rec.vault_path),
+                                size_bytes: rec.size_bytes,
+                                content_hash: rec.blake3_hex.clone(),
+                                created_at: rec.created_at,
+                                expires_at: rec.expires_at,
+                                watched_root: PathBuf::from(&rec.watched_root),
+                                used_cow_clone: rec.used_cow_clone,
+                                used_hardlink: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let preview = broomie_recovery::vault_preview_thinning(
+                    &entries,
+                    Utc::now(),
+                    self.config().vault_config.max_total_bytes,
+                    incoming_bytes,
+                );
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::VaultThinningPreviewReady(Box::new(preview)),
                 )
                 .await;
                 Ok(())
@@ -6133,6 +6177,8 @@ impl MockCoreBackend {
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::SearchSnapshotHistory { .. }
+            | CoreCommand::DiffUnifiedSnapshots { .. }
             | CoreCommand::ListRecoveryDrives
             | CoreCommand::InspectRecoverySource { .. }
             | CoreCommand::ReadRecoverySourceHex { .. }
@@ -6381,9 +6427,16 @@ impl MockCoreBackend {
             CoreCommand::ImportWinapp2Ini {
                 source_label,
                 ini_content,
+                trim_installed,
                 ..
             } => {
-                let report = transpile_winapp2_ini(&source_label, &ini_content);
+                let opts = Winapp2ImportOptions { trim_installed };
+                let report = transpile_winapp2_ini_with_options(
+                    &source_label,
+                    &ini_content,
+                    Some(&self.paths),
+                    &opts,
+                );
                 RealCoreBackend::emit(&events, CoreEvent::Winapp2ImportReady(Box::new(report)))
                     .await;
                 Ok(())
@@ -7030,8 +7083,184 @@ impl MockCoreBackend {
                     oversized_caches: Vec::new(),
                     readiness_score: 96,
                     pre_clean_warning: None,
+                    coverage_audit: Some(mock_backup_coverage_report(&self.paths.home)),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::BackupsAudited(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::RunBackupDrill(req) => {
+                if self.read_only && !req.dry_run {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot run live backup drill in read-only mode".to_string(),
+                    ));
+                }
+                let report = crate::backup_drill::BackupDrillReport {
+                    drill_id: "drill-mock-1".to_string(),
+                    tool: req.tool,
+                    repo_label: req.repo_or_volume,
+                    snapshot_id: req.snapshot_id.or_else(|| Some("latest".to_string())),
+                    started_at: Utc::now(),
+                    duration_ms: 42,
+                    rto_ms: 38,
+                    status: if req.dry_run {
+                        "dry_run".to_string()
+                    } else {
+                        "passed".to_string()
+                    },
+                    decryption_ready: true,
+                    decryption_detail: "0 bytes written to source repository; key verified"
+                        .to_string(),
+                    samples_selected: crate::backup_drill::BackupDrillSampleSelection {
+                        large_file: Some("backups/archive.tar.zst".to_string()),
+                        dotfile: Some(".zshrc".to_string()),
+                        deep_nested_file: Some("src/core/engine/mod.rs".to_string()),
+                    },
+                    files_verified: 3,
+                    blake3_matched: 3,
+                    sandbox_cleaned: true,
+                    dry_run: req.dry_run,
+                    gaps: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BackupDrillCompleted(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                let mut rows = vec![broomie_storage::BackupDrillRunRecord {
+                    drill_id: "drill-mock-1".to_string(),
+                    tool_kind: "restic".to_string(),
+                    repo_label: "/mnt/backups/restic".to_string(),
+                    started_at_ms: Utc::now().timestamp_millis() - 3_600_000,
+                    duration_ms: 42,
+                    status: "passed".to_string(),
+                    files_verified: 3,
+                    blake3_matched: 3,
+                    decryption_ready: true,
+                    rto_ms: 38,
+                    gaps_json: "[]".to_string(),
+                }];
+                if let Some(ref tk) = tool_kind {
+                    rows.retain(|r| r.tool_kind == *tk);
+                }
+                rows.truncate(limit);
+                RealCoreBackend::emit(&events, CoreEvent::BackupDrillRunsListed(rows)).await;
+                Ok(())
+            }
+            CoreCommand::AuditBackupCoverage => {
+                let report = mock_backup_coverage_report(&self.paths.home);
+                RealCoreBackend::emit(&events, CoreEvent::BackupCoverageAudited(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::QuerySmartHistory { device_id, limit } => {
+                let now_ms = Utc::now().timestamp_millis();
+                let target_dev = device_id.unwrap_or_else(|| "/dev/nvme0n1".to_string());
+                let mut samples = vec![
+                    broomie_storage::SmartHistorySampleRecord {
+                        id: Some(1),
+                        device_id: target_dev.clone(),
+                        model: "Samsung SSD 990 PRO 2TB".to_string(),
+                        serial: "S6Z2NJ0T123456".to_string(),
+                        sampled_at_ms: now_ms - 30 * 86_400_000,
+                        temp_c: Some(39),
+                        wear_pct: Some(4),
+                        tbw_bytes: Some(28_000_000_000_000),
+                        reallocated_sectors: Some(0),
+                        pending_sectors: Some(0),
+                        health_grade: "Healthy".to_string(),
+                        metrics_json: "{}".to_string(),
+                    },
+                    broomie_storage::SmartHistorySampleRecord {
+                        id: Some(2),
+                        device_id: target_dev.clone(),
+                        model: "Samsung SSD 990 PRO 2TB".to_string(),
+                        serial: "S6Z2NJ0T123456".to_string(),
+                        sampled_at_ms: now_ms,
+                        temp_c: Some(42),
+                        wear_pct: Some(6),
+                        tbw_bytes: Some(32_000_000_000_000),
+                        reallocated_sectors: Some(0),
+                        pending_sectors: Some(0),
+                        health_grade: "Healthy".to_string(),
+                        metrics_json: "{}".to_string(),
+                    },
+                ];
+                samples.truncate(limit.max(1));
+                let velocities = broomie_monitor::compute_smart_degradation_velocity(&samples)
+                    .into_iter()
+                    .collect();
+                let extended = vec![broomie_monitor::SmartExtendedDiagnostics {
+                    device_id: target_dev,
+                    serial: "S6Z2NJ0T123456".to_string(),
+                    nvme_version: Some("2.0".to_string()),
+                    smartctl_version: Some("7.5".to_string()),
+                    error_log: broomie_monitor::SmartErrorLogSummary {
+                        total_errors: 0,
+                        recent_entries: Vec::new(),
+                    },
+                    self_test_log: vec![broomie_monitor::SmartSelfTestRecord {
+                        test_type: "Short offline".to_string(),
+                        status: "Completed without error".to_string(),
+                        passed: Some(true),
+                        lifetime_hours: Some(1_240),
+                        failing_lba: None,
+                    }],
+                    usb_bridge: None,
+                    report: None,
+                }];
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartHistoryReady {
+                        samples,
+                        velocities,
+                        extended,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RunSmartSurfaceScan {
+                source_path,
+                options: _,
+            } => {
+                let report = broomie_recovery::SurfaceScanReport {
+                    source_label: source_path.display().to_string(),
+                    source_bytes: 64 * 1024 * 1024,
+                    scanned_bytes: 64 * 1024 * 1024,
+                    healthy_bins: 15,
+                    moderate_bins: 1,
+                    slow_weak_bins: 0,
+                    critical_bins: 0,
+                    max_latency_ms: 68.4,
+                    avg_latency_ms: 14.2,
+                    p95_latency_ms: 42.0,
+                    thermal_pauses: 0,
+                    peak_temp_c: Some(43.0),
+                    cancelled: false,
+                    read_only_attested: true,
+                    bins: vec![
+                        broomie_recovery::SurfaceScanBin {
+                            bin_index: 0,
+                            offset: 0,
+                            length: 4 * 1024 * 1024,
+                            avg_latency_ms: 11.2,
+                            max_latency_ms: 18.0,
+                            error_count: 0,
+                            bucket: broomie_recovery::SurfaceLatencyBucket::Healthy,
+                        },
+                        broomie_recovery::SurfaceScanBin {
+                            bin_index: 1,
+                            offset: 4 * 1024 * 1024,
+                            length: 4 * 1024 * 1024,
+                            avg_latency_ms: 58.0,
+                            max_latency_ms: 68.4,
+                            error_count: 0,
+                            bucket: broomie_recovery::SurfaceLatencyBucket::Moderate,
+                        },
+                    ],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::SmartSurfaceScanReady(Box::new(report)))
+                    .await;
                 Ok(())
             }
             CoreCommand::AssessAiModelsVramFit => {
@@ -7283,12 +7512,76 @@ impl MockCoreBackend {
             CoreCommand::RunFleetStatus { .. } => {
                 let report = broomie_analyzer::FleetStatusReport {
                     generated_at: Utc::now(),
-                    total_hosts: 0,
-                    reachable_hosts: 0,
-                    structured_json_hosts: 0,
+                    total_hosts: 1,
+                    reachable_hosts: 1,
+                    structured_json_hosts: 1,
                     agentless_fallback_hosts: 0,
                     unreachable_hosts: 0,
-                    nodes: Vec::new(),
+                    nodes: vec![broomie_analyzer::FleetNodeStatus {
+                        host_id: "nas-box".to_string(),
+                        ssh_target: "ops@nas-box.local".to_string(),
+                        tags: vec!["storage".to_string(), "zfs".to_string()],
+                        reachable: true,
+                        transport_mode: broomie_analyzer::FleetTransportMode::StructuredJson,
+                        health_score: Some(92),
+                        smart_zfs: Some(broomie_analyzer::FleetSmartZfsSummary {
+                            smart_healthy_disks: 2,
+                            smart_failing_disks: 0,
+                            zfs_pools_online: 1,
+                            zfs_pools_degraded: 0,
+                            btrfs_pools_online: 1,
+                            btrfs_pools_degraded: 0,
+                            disks: vec![
+                                broomie_analyzer::FleetRemoteDiskSummary {
+                                    device_id: "/dev/nvme0n1".to_string(),
+                                    model: "Samsung 990 PRO 2TB".to_string(),
+                                    temp_c: Some(41),
+                                    wear_pct: Some(5),
+                                    grade: "Healthy".to_string(),
+                                },
+                                broomie_analyzer::FleetRemoteDiskSummary {
+                                    device_id: "/dev/sda".to_string(),
+                                    model: "WD Red Pro 8TB".to_string(),
+                                    temp_c: Some(36),
+                                    wear_pct: None,
+                                    grade: "Healthy".to_string(),
+                                },
+                            ],
+                            pools: vec![
+                                broomie_analyzer::FleetStoragePoolSummary {
+                                    name: "tank".to_string(),
+                                    kind: "zfs".to_string(),
+                                    state: "ONLINE".to_string(),
+                                    capacity_pct: Some(58),
+                                    scrub_age_days: Some(6),
+                                },
+                                broomie_analyzer::FleetStoragePoolSummary {
+                                    name: "media-btrfs".to_string(),
+                                    kind: "btrfs".to_string(),
+                                    state: "OK".to_string(),
+                                    capacity_pct: Some(44),
+                                    scrub_age_days: Some(11),
+                                },
+                            ],
+                            summary_text: Some("2 disks Healthy · tank ONLINE (58%)".to_string()),
+                        }),
+                        backup_freshness: Some(broomie_analyzer::FleetBackupFreshnessSummary {
+                            last_backup_age_hours: Some(3.0),
+                            is_stale: false,
+                            provider: Some("restic".to_string()),
+                            last_drill: Some(broomie_analyzer::FleetBackupDrillSummary {
+                                last_status: "passed".to_string(),
+                                rto_ms: Some(48),
+                                blake3_matched: 3,
+                                decryption_ready: true,
+                            }),
+                        }),
+                        disk_etas: Vec::new(),
+                        proposals: Vec::new(),
+                        remote_scan: None,
+                        error: None,
+                        duration_ms: 85,
+                    }],
                     proposals: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::FleetStatusReady(Box::new(report))).await;
@@ -7964,6 +8257,34 @@ impl MockCoreBackend {
             }
             _ => unreachable!("mock slice 8 received unexpected command"),
         }
+    }
+}
+
+fn mock_backup_coverage_report(home: &Path) -> broomie_monitor::BackupCoverageAuditReport {
+    broomie_monitor::BackupCoverageAuditReport {
+        audited_at: Utc::now(),
+        three_two_one: broomie_monitor::ThreeTwoOneSummary {
+            total_copies: 2,
+            distinct_media_types: 2,
+            offsite_copies: 1,
+            has_three_copies: false,
+            has_two_media_types: true,
+            has_one_offsite: true,
+            compliant: false,
+        },
+        discovered_crown_jewels: 3,
+        unprotected_count: 1,
+        exclude_rules_checked: 2,
+        gaps: vec![broomie_monitor::BackupCoverageGap {
+            kind: broomie_monitor::CrownJewelAssetKind::SshKeys,
+            asset_path: home.join(".ssh"),
+            severity: broomie_monitor::BackupGapSeverity::Critical,
+            excluded_by: vec!["restic".to_string()],
+            reason: "Critical SSH identity directory is matched by a backup exclude pattern"
+                .to_string(),
+            remediation: "Remove `.ssh` from exclude patterns or add encrypted offsite key backup"
+                .to_string(),
+        }],
     }
 }
 

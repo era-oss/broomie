@@ -1,12 +1,13 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::Arc;
 
 use broomie_core::platform::{
     ProcessSignaler, SandboxBackend, SandboxBackendPreference, SandboxExecutionPlan, SandboxOs,
-    SandboxPolicy, SandboxPolicyRequest, SandboxSpawnOptions, SandboxedChild, SignalKind,
-    StandardPaths, SysProcessBackend, build_sandbox_execution_plan, spawn_sandboxed_command,
+    SandboxPolicy, SandboxPolicyRequest, SandboxSpawnOptions, SandboxStdio, SandboxedChild,
+    SignalKind, StandardPaths, SysProcessBackend, build_sandbox_execution_plan,
+    spawn_sandboxed_command,
 };
 use broomie_core::{SecretRedactor, capture_pre_session_flight_checkpoint, copy_redacted_stream};
 use miette::{IntoDiagnostic, miette};
@@ -134,9 +135,9 @@ pub fn run_sandbox_run(
                 &args.command,
                 SandboxSpawnOptions {
                     extra_env: Vec::new(),
-                    stdin: Stdio::inherit(),
-                    stdout: Stdio::inherit(),
-                    stderr: Stdio::inherit(),
+                    stdin: SandboxStdio::Inherit,
+                    stdout: SandboxStdio::Inherit,
+                    stderr: SandboxStdio::Inherit,
                     backend_preference: SandboxBackendPreference::Auto,
                 },
             )
@@ -261,27 +262,39 @@ pub(crate) fn run_sandboxed_child_with_signals_and_redactor(
             )
         };
 
+        let signaler = SysProcessBackend::new();
         let mut child = spawn_fn()?;
         let child_pid = child.id();
-        let stdout_pump = redactor.as_ref().and_then(|red| {
-            child.take_stdout_reader().map(|stdout| {
-                let red = Arc::clone(red);
-                tokio::task::spawn_blocking(move || {
-                    copy_redacted_stream(&red, stdout, std::io::stdout())
-                })
-            })
-        });
-        let stderr_pump = redactor.as_ref().and_then(|red| {
-            child.take_stderr_reader().map(|stderr| {
-                let red = Arc::clone(red);
-                tokio::task::spawn_blocking(move || {
-                    copy_redacted_stream(&red, stderr, std::io::stderr())
-                })
-            })
-        });
+        let (stdout_pump, stderr_pump) = if let Some(red) = redactor.as_ref() {
+            let Some(stdout) = child.take_stdout_reader() else {
+                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+                return Err(miette!(
+                    "sandbox backend '{}' did not provide a piped stdout reader for --redact-output; refusing to leak unredacted output",
+                    child.backend()
+                ));
+            };
+            let Some(stderr) = child.take_stderr_reader() else {
+                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+                return Err(miette!(
+                    "sandbox backend '{}' did not provide a piped stderr reader for --redact-output; refusing to leak unredacted output",
+                    child.backend()
+                ));
+            };
+            let red_out = Arc::clone(red);
+            let red_err = Arc::clone(red);
+            (
+                Some(tokio::task::spawn_blocking(move || {
+                    copy_redacted_stream(&red_out, stdout, std::io::stdout())
+                })),
+                Some(tokio::task::spawn_blocking(move || {
+                    copy_redacted_stream(&red_err, stderr, std::io::stderr())
+                })),
+            )
+        } else {
+            (None, None)
+        };
 
         let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
-        let signaler = SysProcessBackend::new();
 
         #[cfg(unix)]
         let status = loop {

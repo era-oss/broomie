@@ -81,7 +81,7 @@ Quản lý các hồ sơ tự động vệ sinh định kỳ (`daily-safe`, `wee
 Nhập định nghĩa CleanerML XML, gói TOML cộng đồng hoặc gói `Winapp2.ini`.
 - `broomie rules import-cleanerml <XML_FILE>` — Chỉ phân tích tĩnh + xem trước kiểm lỗi an toàn.
 - `broomie rules install <TOML_FILE> [--dry-run] [-y]` — Kiểm tra & cài đặt gói quy tắc TOML cộng đồng.
-- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [-y]` — Chuyển đổi & kiểm lỗi nghiêm ngặt `Winapp2.ini` (chặn mẫu glob thư mục người dùng quá rộng, đường dẫn UNC, `CurDir`, và trình dọn registry `RegKey#`).
+- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [--trim-installed] [-y]` — Chuyển đổi & kiểm lỗi nghiêm ngặt `Winapp2.ini` (chặn mẫu glob thư mục người dùng quá rộng, đường dẫn UNC, `CurDir`, và trình dọn registry `RegKey#`; `--trim-installed` tự động lọc các mục theo ứng dụng đã cài trên máy).
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
@@ -260,6 +260,9 @@ Trình quét điểm nóng PUP/adware cục bộ và kho cách ly mã hóa ChaCh
 - `broomie smart trim-bench [--device <DEVICE>] [--benchmark-dir <DIR>]` — Thăm dò TRIM/discard + benchmark tuần tự chỉ chạy trên ổ khỏe mạnh.
 - `broomie smart rma-bundle <OUT_PATH> [--device <DEVICE>]` — Xuất gói chẩn đoán RMA (`.zip`, `.pdf` 1.4, `.md`, hoặc `.json`).
 - `broomie smart evacuate --source <DIR> --dest <DIR> [--device <DEVICE>] [--allow-unknown-dest] [--include-disk-image-fallback] [--dry-run] [-y]` — Di tản nguồn tuyệt đối `O_RDONLY` sang một ổ đĩa riêng biệt.
+- `broomie smart history [--device <DEVICE>] [--limit 90]` — Truy vấn lịch sử chuỗi thời gian S.M.A.R.T., tốc độ hao mòn, ước lượng tuổi thọ còn lại (ngày), nhật ký `smartctl -l error` / `-l selftest` chỉ đọc (NVMe 2.0 / smartmontools 7.5) và chẩn đoán cầu nối USB UASP (`-d sat`).
+- `broomie smart surface-scan <SOURCE> [--chunk-bytes 1048576] [--bins 64] [--max-bytes <B>] [--start-offset 0]` — Đo độ trễ đọc tuần tự bề mặt tuyệt đối `O_RDONLY` (`<50ms` tốt, `50-200ms` trung bình, `200ms-1s` chậm/yếu, `>1s`/EIO nguy cấp) kèm tạm dừng nhiệt bắt buộc (`>55°C` dừng / `<=48°C` tiếp tục).
+- `broomie backups status` *(bí danh `broomie backup`)* / `broomie backup drill --tool <...> --repo <...> [--dry-run] [-y]` / `broomie backup audit` — Kiểm toán sao lưu đa nền tảng, diễn tập khôi phục hộp cát BLAKE3 và kiểm toán độ phủ 3-2-1.
 
 ### `broomie vault`
 - `broomie vault protect <PATH> [--watched-root <DIR>]`
@@ -272,7 +275,8 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 
 | Lệnh con | Mục đích & Cờ Chính |
 | :--- | :--- |
-| `undo` | `[--session <ID>] [--dry-run] [-y]` — Hoàn tác 1-click một phiên kiểm toán Thùng rác của Broomie. |
+| `snapshots` | `{list \| browse <ID> [REL] \| restore <ID> <PATHS...> --dest <DIR>}` — Duyệt & khôi phục ảnh chụp chỉ đọc (Snapper, Timeshift, ZFS, APFS, VSS). |
+| `snapshot-history` | `[PATTERN] [--regex] [--provider snapper\|timeshift\|zfs\|apfs\|vss] [--limit 100] [--diff-base <ID> --diff-target <ID>]` — Tìm lịch sử tệp hợp nhất & so sánh chéo ảnh chụp. |
 | `trash` | `[--search <Q>] [--empty] [--restore <ID,...>] [--dest <DIR>] [--conflict rename\|skip] [--dry-run] [-y]` |
 | `snapshots list` | Liệt kê các bản chụp Btrfs/Snapper/Timeshift, ZFS, APFS (`tmutil`), và VSS. |
 | `snapshots browse` | `<SNAPSHOT_ID> [REL_PATH]` |
@@ -294,6 +298,9 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 | `reload-rules` | `[--path <FILE>]` — Nạp lại quy tắc chữ ký khắc thô tùy chỉnh bên ngoài. |
 | `acr-stitch` | `<SOURCE> --out <DIR> [--include-lrv] [--allow-unknown-dest] [--max-gap-bytes 16M] [--fps 30] [--unlocked-session <ID>] [--dry-run] [-y]` |
 | `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>]` *(`--level` chấp nhận bí danh `0\|1\|5\|6\|10`; `--disk` nhận `none`/`-` cho khe đĩa thiếu)* |
+| `raid-solve` | `--disk <PATH>... [--chunk-sizes 16K,64K,...] [--data-offset 0] [--max-permutations 720] [--top 5] [--sector-size 512]` — Tự động xếp hạng cấu trúc RAID ứng viên (mức, bố cục xoay chẵn lẻ, kích thước khối, thứ tự đĩa) khi siêu khối `mdadm`/LVM đã bị xóa. |
+| `session` | `{export <SESSION_OR_JSON> --out <FILE.bscan> \| import <FILE.bscan> [--out-json <FILE>] [--limit 50]}` — Xuất/nhập gói phiên quét di động `.bscan` có xác thực BLAKE3 (tuyệt đối loại trừ mọi khóa giải mã trong RAM). |
+| `remote-scan` | `<SSH_URI> [--mode unused\|full] [--types ...] [--identity <KEY_FILE>] [--chunk-size 1M] [--connect-timeout 15] [--max-candidates <N>] [--export-to <LOCAL_DIR>] [--save-bscan <FILE.bscan>] [--dry-run] [-y]` — Quét luồng khối NAS từ xa chỉ đọc qua `ssh://` đã tăng cường (`StrictHostKeyChecking=yes`, chỉ cho phép xuất cục bộ). |
 
 ---
 

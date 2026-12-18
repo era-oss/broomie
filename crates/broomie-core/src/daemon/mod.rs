@@ -15,8 +15,9 @@ pub use client::{
     RecoveryTimings, check_daemon_busy_for_self_update, connect_existing, connect_gui_or_fallback,
     connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped,
     evaluate_gui_daemon_teardown_policy, force_stop_running_daemon,
-    is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_spawn_exe,
-    resolve_daemon_spawn_exe_with, shutdown_gui_managed_daemon_on_quit,
+    forward_stuck_loop_alerts_to_daemon, is_idempotent_retryable_command,
+    prepare_daemon_for_self_update, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    shutdown_gui_managed_daemon_on_quit,
 };
 pub use protocol::{
     AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BackgroundJobInfo, BackgroundJobState,

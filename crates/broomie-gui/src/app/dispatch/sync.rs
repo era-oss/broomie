@@ -2048,6 +2048,108 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 gui.widgets.recovery_hex_offset_edit.text = off.to_string();
             }
         }
+        GuiAction::ToggleRecoveryTriageGuide => {
+            gui.recovery.triage_guide_open = !gui.recovery.triage_guide_open;
+        }
+        GuiAction::SelectRecoveryTriageScenario(scenario) => {
+            match scenario {
+                0 => {
+                    // Accidentally deleted files -> Tier 1 Trash & Undo (safe default)
+                    gui.recovery.sub_tab = RecoverySubTab::TrashUndo;
+                }
+                1 => {
+                    // Formatted / missing partition -> Power mode + Drive Check & Lost Partitions
+                    gui.ui_mode = crate::GuiUiMode::Power;
+                    gui.recovery.sub_tab = RecoverySubTab::Imaging;
+                }
+                2 => {
+                    // Failing / slow drive -> Power mode + Resilient 4-phase ddrescue Imaging
+                    gui.ui_mode = crate::GuiUiMode::Power;
+                    gui.recovery.sub_tab = RecoverySubTab::Imaging;
+                    gui.recovery.ddrescue_mode = true;
+                }
+                _ => {
+                    // Corrupted video, DB, or virtual disk -> Power mode + Deep Scan & Repair tools
+                    gui.ui_mode = crate::GuiUiMode::Power;
+                    gui.recovery.sub_tab = RecoverySubTab::DeepScan;
+                }
+            }
+        }
+        GuiAction::ToggleRecoveryHideNoiseAndCorrupt => {
+            gui.recovery.hide_noise_and_corrupt = !gui.recovery.hide_noise_and_corrupt;
+            if gui.recovery.hide_noise_and_corrupt {
+                gui.recovery.nsrl_skip_known_good = true;
+            }
+            gui.recovery.cached_filtered_candidate_indices.invalidate();
+        }
+        GuiAction::ToggleRecoveryWriteCustodyManifest => {
+            gui.recovery.write_custody_manifest = !gui.recovery.write_custody_manifest;
+        }
+        GuiAction::ToggleRecoveryInlineUnlockDrawer => {
+            gui.recovery.inline_unlock_drawer_open = !gui.recovery.inline_unlock_drawer_open;
+        }
+        GuiAction::InspectBadSectorHeatmapBin(bin_idx) => {
+            gui.recovery.selected_heatmap_bin = Some(*bin_idx);
+            if gui.recovery.bad_sector_impact_reports.is_empty() {
+                gui.recovery.compute_local_bad_sector_impact();
+            }
+        }
+        GuiAction::SetRecoveryHexSearchQuery(q) => {
+            gui.recovery.hex_search_query = q.clone();
+        }
+        GuiAction::SetRecoveryHexSearchMode(is_hex) => {
+            gui.recovery.hex_search_is_hex = *is_hex;
+        }
+        GuiAction::RunRecoveryHexSearch => {
+            let query_str = gui.recovery.hex_search_query.trim().to_string();
+            if query_str.is_empty() {
+                gui.recovery.hex_search_hits.clear();
+            } else {
+                let query_res = if gui.recovery.hex_search_is_hex {
+                    broomie_core::recovery::parse_hex_pattern(&query_str)
+                        .map(broomie_core::recovery::HexSearchQuery::HexBytes)
+                } else {
+                    Ok(broomie_core::recovery::HexSearchQuery::Ascii {
+                        text: query_str,
+                        case_insensitive: true,
+                    })
+                };
+                if let Ok(query) = query_res {
+                    let hits = if let Some(ref src) = gui.recovery.selected_source_path
+                        && let Ok(sf) = broomie_core::recovery::SourceFile::open(src)
+                    {
+                        broomie_core::recovery::search_hex_or_ascii(
+                            &sf,
+                            &query,
+                            gui.recovery.sector_hex_offset,
+                            16 * 1024 * 1024,
+                            32,
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        let mem = broomie_core::recovery::MemorySource::new(
+                            gui.recovery.sector_hex_bytes.clone(),
+                        );
+                        broomie_core::recovery::search_hex_or_ascii(&mem, &query, 0, 64 * 1024, 32)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|mut h| {
+                                h.offset = h.offset.saturating_add(gui.recovery.sector_hex_offset);
+                                h
+                            })
+                            .collect()
+                    };
+                    if let Some(first) = hits.first() {
+                        gui.recovery.sector_hex_offset = first.offset;
+                        #[cfg(feature = "rune-ui")]
+                        {
+                            gui.widgets.recovery_hex_offset_edit.text = first.offset.to_string();
+                        }
+                    }
+                    gui.recovery.hex_search_hits = hits;
+                }
+            }
+        }
         GuiAction::InspectCleanerItem(item_id) => {
             gui.selected_cleaner_item_id = Some(item_id.clone());
             gui.selected_browser_domain = None;

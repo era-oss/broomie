@@ -4,7 +4,7 @@ use std::sync::Arc;
 use broomie_core::capture_pre_session_flight_checkpoint;
 use broomie_core::platform::{
     KeychainBackend, OsKeychainBackend, ProcessSignaler, SandboxBackendPreference, SandboxOs,
-    SandboxPolicy, SandboxSpawnOptions, SignalKind, StandardPaths, SysProcessBackend,
+    SandboxPolicy, SandboxSpawnOptions, SandboxStdio, SignalKind, StandardPaths, SysProcessBackend,
     spawn_sandboxed_command, validate_keychain_identifier,
 };
 use broomie_core::{SecretRedactor, copy_redacted_stream};
@@ -85,9 +85,9 @@ pub fn run_secret_run_with_backend(
             .redact_output
             .then(|| Arc::new(SecretRedactor::from_secrets([&secret])));
         let (out_cfg, err_cfg) = if args.redact_output {
-            (Stdio::piped(), Stdio::piped())
+            (SandboxStdio::Piped, SandboxStdio::Piped)
         } else {
-            (Stdio::inherit(), Stdio::inherit())
+            (SandboxStdio::Inherit, SandboxStdio::Inherit)
         };
         return run_sandboxed_child_with_signals_and_redactor(
             move || {
@@ -96,7 +96,7 @@ pub fn run_secret_run_with_backend(
                     &args.command,
                     SandboxSpawnOptions {
                         extra_env: vec![(env_var, secret)],
-                        stdin: Stdio::inherit(),
+                        stdin: SandboxStdio::Inherit,
                         stdout: out_cfg,
                         stderr: err_cfg,
                         backend_preference: SandboxBackendPreference::Auto,
@@ -148,6 +148,17 @@ pub fn run_secret_run_with_backend(
         .into_diagnostic()?;
 
     rt.block_on(async move {
+        // Register SIGTERM/SIGINT handlers BEFORE spawning the child so an early signal
+        // arriving right after child startup cannot terminate `secret-run` and orphan the child.
+        #[cfg(unix)]
+        let signals = {
+            use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
+            (
+                signal(TokioSignalKind::terminate()).into_diagnostic()?,
+                signal(TokioSignalKind::interrupt()).into_diagnostic()?,
+            )
+        };
+
         let redact_output = args.redact_output;
         let (out_cfg, err_cfg) = if redact_output {
             (Stdio::piped(), Stdio::piped())
@@ -177,6 +188,9 @@ pub fn run_secret_run_with_backend(
                 })
             })
         });
+        #[cfg(unix)]
+        let status = wait_child_with_signals(child, signals).await?;
+        #[cfg(not(unix))]
         let status = wait_child_with_signals(child).await?;
         if let Some(pump) = stdout_pump {
             drop(pump.await);
@@ -188,62 +202,63 @@ pub fn run_secret_run_with_backend(
     })
 }
 
+#[cfg(unix)]
+async fn wait_child_with_signals(
+    mut child: std::process::Child,
+    (mut sigterm, mut sigint): (tokio::signal::unix::Signal, tokio::signal::unix::Signal),
+) -> miette::Result<ExitStatus> {
+    let child_pid = child.id();
+    let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
+    let signaler = SysProcessBackend::new();
+
+    loop {
+        tokio::select! {
+            join_res = &mut wait_handle => {
+                return join_res
+                    .map_err(|e| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.secret_run.wait_panicked",
+                                &[("error", &e.to_string())],
+                            )
+                        )
+                    })?
+                    .into_diagnostic();
+            }
+            _ = sigterm.recv() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+            }
+            _ = sigint.recv() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigInt));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
 async fn wait_child_with_signals(mut child: std::process::Child) -> miette::Result<ExitStatus> {
     let child_pid = child.id();
     let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
     let signaler = SysProcessBackend::new();
 
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
-
-        let mut sigterm = signal(TokioSignalKind::terminate()).into_diagnostic()?;
-        let mut sigint = signal(TokioSignalKind::interrupt()).into_diagnostic()?;
-
-        loop {
-            tokio::select! {
-                join_res = &mut wait_handle => {
-                    return join_res
-                        .map_err(|e| {
-                            miette!(
-                                "{}",
-                                cli_tr_fmt(
-                                    "cli.secret_run.wait_panicked",
-                                    &[("error", &e.to_string())],
-                                )
+    loop {
+        tokio::select! {
+            join_res = &mut wait_handle => {
+                return join_res
+                    .map_err(|e| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.secret_run.wait_panicked",
+                                &[("error", &e.to_string())],
                             )
-                        })?
-                        .into_diagnostic();
-                }
-                _ = sigterm.recv() => {
-                    drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
-                }
-                _ = sigint.recv() => {
-                    drop(signaler.send_signal(child_pid, SignalKind::SigInt));
-                }
+                        )
+                    })?
+                    .into_diagnostic();
             }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        loop {
-            tokio::select! {
-                join_res = &mut wait_handle => {
-                    return join_res
-                        .map_err(|e| {
-                            miette!(
-                                "{}",
-                                cli_tr_fmt(
-                                    "cli.secret_run.wait_panicked",
-                                    &[("error", &e.to_string())],
-                                )
-                            )
-                        })?
-                        .into_diagnostic();
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    drop(signaler.send_signal(child_pid, SignalKind::SigInt));
-                }
+            _ = tokio::signal::ctrl_c() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigInt));
             }
         }
     }

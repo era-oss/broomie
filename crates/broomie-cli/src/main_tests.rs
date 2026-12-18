@@ -14501,3 +14501,111 @@ async fn cli_agents_ingest_rejects_non_loopback_and_sessions_lists_report() {
     assert_eq!(val["sessions"][0]["harness_id"], "claude");
     assert_eq!(val["stuck_loop_alerts"][0]["tool_name"], "cargo test");
 }
+
+#[tokio::test]
+async fn m4_resilience_smart_cli_commands_parse_and_execute() {
+    let backend = mock_backend();
+
+    // 1. `broomie backup drill --tool restic --repo /mnt/repo --dry-run --json` (using `backup` alias)
+    let cli_drill = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "backup",
+        "drill",
+        "--tool",
+        "restic",
+        "--repo",
+        "/mnt/repo",
+        "--dry-run",
+    ])
+    .expect("parse backup drill");
+    let mut drill_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_drill,
+        Arc::clone(&backend),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut drill_out,
+    )
+    .await
+    .expect("execute backup drill");
+    let drill_val: serde_json::Value = serde_json::from_slice(&drill_out).expect("drill json");
+    assert_eq!(drill_val["tool"], "restic");
+    assert_eq!(drill_val["dry_run"], true);
+    assert_eq!(drill_val["sandbox_cleaned"], true);
+
+    // 2. `broomie backups audit --json`
+    let cli_audit = Cli::try_parse_from(["broomie", "--json", "backups", "audit"])
+        .expect("parse backups audit");
+    let mut audit_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_audit,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut audit_out,
+    )
+    .await
+    .expect("execute backups audit");
+    let audit_val: serde_json::Value = serde_json::from_slice(&audit_out).expect("audit json");
+    assert!(audit_val["three_two_one"]["total_copies"].is_u64());
+
+    // 3. `broomie smart history --json` & `broomie smart surface-scan`
+    let cli_hist = Cli::try_parse_from(["broomie", "--json", "smart", "history"])
+        .expect("parse smart history");
+    let mut hist_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_hist,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut hist_out,
+    )
+    .await
+    .expect("execute smart history");
+    let hist_val: serde_json::Value = serde_json::from_slice(&hist_out).expect("history json");
+    assert!(!hist_val["samples"].as_array().unwrap().is_empty());
+
+    let cli_surf = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "smart",
+        "surface-scan",
+        "/tmp/mock.img",
+    ])
+    .expect("parse smart surface-scan");
+    let mut surf_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_surf,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut surf_out,
+    )
+    .await
+    .expect("execute smart surface-scan");
+    let surf_val: serde_json::Value = serde_json::from_slice(&surf_out).expect("surface json");
+    assert_eq!(surf_val["read_only_attested"], true);
+
+    // 4. `broomie recover snapshot-history "*.txt" --diff-base snapper:41 --diff-target snapper:42 --json`
+    let cli_snap_hist = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "recover",
+        "snapshot-history",
+        "*.txt",
+        "--diff-base",
+        "snapper:41",
+        "--diff-target",
+        "snapper:42",
+    ])
+    .expect("parse snapshot-history");
+    let mut snap_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_snap_hist,
+        Arc::clone(&backend),
+        &ConfirmPolicy::AlwaysYes,
+        &mut snap_out,
+    )
+    .await
+    .expect("execute snapshot-history");
+    let snap_val: serde_json::Value = serde_json::from_slice(&snap_out).expect("snap history json");
+    assert!(snap_val["history"]["versions"].is_array());
+    assert!(snap_val["diff"]["modified_count"].is_u64());
+}

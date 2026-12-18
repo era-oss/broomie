@@ -955,7 +955,7 @@ async fn execute_cli_with_policies_inner(
             Box::pin(vault::run_vault(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Backups(args)) => {
-            Box::pin(backups::run_backups(args, json, &backend, out)).await
+            Box::pin(backups::run_backups(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Skill(args)) => Box::pin(skill::run_skill(args, json, &backend, out)).await,
         Some(Commands::Integrations(args)) => {

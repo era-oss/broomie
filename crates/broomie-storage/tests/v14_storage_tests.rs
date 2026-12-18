@@ -263,8 +263,8 @@ fn v13_to_v14_migration_is_lossless_preserves_audit_chain_and_v15_fails_closed()
         assert!(ro_v13.list_app_sleep_units(None, false)?.is_empty());
     }
 
-    // 3. Open RW to upgrade v13 -> v14; rows and BLAKE3 chain stay intact.
-    assert_eq!(LATEST_SCHEMA_VERSION, 14);
+    // 3. Open RW to upgrade v13 -> latest; rows and BLAKE3 chain stay intact.
+    assert_eq!(LATEST_SCHEMA_VERSION, 15);
     {
         let rw = StorageDb::open(&db_path)?;
         let chain = rw.verify_audit_log_chain()?;
@@ -302,17 +302,18 @@ fn v13_to_v14_migration_is_lossless_preserves_audit_chain_and_v15_fails_closed()
             raw.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })?;
-        assert_eq!(uv, 14);
-        assert_eq!(max_mig, 14);
+        assert_eq!(uv, LATEST_SCHEMA_VERSION);
+        assert_eq!(max_mig, LATEST_SCHEMA_VERSION);
     }
 
-    // 5. Future v15 schema fails closed on both RW and RO opens without mutating the DB.
+    // 5. Future (> LATEST_SCHEMA_VERSION) schema fails closed on both RW and RO opens without mutating the DB.
+    let future_ver = LATEST_SCHEMA_VERSION + 1;
     {
         let raw = Connection::open(&db_path)?;
-        raw.pragma_update(None, "user_version", 15)?;
+        raw.pragma_update(None, "user_version", future_ver)?;
         raw.execute(
-            "INSERT OR REPLACE INTO schema_migrations (version) VALUES (15)",
-            [],
+            "INSERT OR REPLACE INTO schema_migrations (version) VALUES (?1)",
+            [future_ver],
         )?;
     }
     let rw_v15_err = StorageDb::open(&db_path)

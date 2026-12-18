@@ -812,6 +812,7 @@ pub(super) fn vault_record_to_item_local(rec: &VaultEntryRecord) -> VaultSnapsho
         expires_at: rec.expires_at,
         watched_root: PathBuf::from(&rec.watched_root),
         used_cow_clone: rec.used_cow_clone,
+        used_hardlink: false,
     }
 }
 

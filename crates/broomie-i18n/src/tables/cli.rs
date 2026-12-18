@@ -923,6 +923,10 @@ crate::i18n_table! {
         en: "Winapp2.ini Import ({source}){mode_tag}: rules={rules}, skipped_regkeys={skipped}, warnings={warnings}, rejected={rejected}",
         vi: "Winapp2.ini Import ({source}){mode_tag}: quy tắc={rules}, khóa reg bỏ qua={skipped}, cảnh báo={warnings}, bị từ chối={rejected}"
     },
+    "cli.rules.winapp2_trimmed" => {
+        en: "trimmed (not installed on host): {count}",
+        vi: "đã lọc bỏ (không cài trên máy): {count}"
+    },
     "cli.rules.cleanerml_header" => {
         en: "CleanerML Import ({source}): parsed={parsed}, warnings={warnings}, rejected={rejected}",
         vi: "CleanerML Import ({source}): đã phân tích={parsed}, cảnh báo={warnings}, bị từ chối={rejected}"
@@ -4903,6 +4907,42 @@ crate::i18n_table! {
         en: "  Missing slots: {slots}",
         vi: "  Khe thiếu: {slots}"
     },
+    "cli.recover.raid_solve_header" => {
+        en: "Blind RAID Solver [READ-ONLY]: disks={disks} | evaluated={evaluated} | top={shown}",
+        vi: "Giải mã RAID mù [CHỈ ĐỌC]: ổ đĩa={disks} | đã thử={evaluated} | hàng đầu={shown}"
+    },
+    "cli.recover.raid_solve_empty" => {
+        en: "No candidate RAID geometries could be ranked.",
+        vi: "Không xếp hạng được cấu trúc RAID ứng viên nào."
+    },
+    "cli.recover.raid_solve_row" => {
+        en: "  #{rank} [{conf}%] level={level} layout={layout} chunk={chunk} order={order} parity={parity}% continuity={cont}% fs={fs}",
+        vi: "  #{rank} [{conf}%] mức={level} bố cục={layout} khối={chunk} thứ tự={order} chẵn lẻ={parity}% liên tục={cont}% fs={fs}"
+    },
+    "cli.recover.raid_solve_cmd" => {
+        en: "      run: {cmd}",
+        vi: "      chạy: {cmd}"
+    },
+    "cli.recover.bscan_exported" => {
+        en: "Portable .bscan exported [0o600]: {path} | candidates={count} | resume_offset={offset} | blake3={blake3}",
+        vi: "Đã xuất tệp .bscan di động [0o600]: {path} | ứng viên={count} | vị trí tiếp tục={offset} | blake3={blake3}"
+    },
+    "cli.recover.bscan_redacted" => {
+        en: "  Notice: sensitive in-RAM unlock/key fields were excluded from the portable .bscan bundle.",
+        vi: "  Lưu ý: các trường khóa/mở khóa nhạy cảm trong RAM đã được loại bỏ khỏi gói .bscan di động."
+    },
+    "cli.recover.bscan_imported" => {
+        en: "Portable .bscan verified [BLAKE3 OK]: session={session} | fs={fs} | candidates={count} | scanned={scanned}/{total} | resume_offset={offset}",
+        vi: "Đã xác minh .bscan di động [BLAKE3 OK]: phiên={session} | fs={fs} | ứng viên={count} | đã quét={scanned}/{total} | vị trí tiếp tục={offset}"
+    },
+    "cli.recover.remote_scan_header" => {
+        en: "Remote SSH NAS Scan [READ-ONLY]: uri={uri} | fs={fs} | size={size} | candidates={count}",
+        vi: "Quét NAS SSH từ xa [CHỈ ĐỌC]: uri={uri} | fs={fs} | kích thước={size} | ứng viên={count}"
+    },
+    "cli.recover.remote_export_done" => {
+        en: "Remote SSH Local Extraction: exported={ok} skipped={skip} failed={fail} bytes={bytes} -> {dest}",
+        vi: "Xuất cục bộ từ SSH từ xa: thành công={ok} bỏ qua={skip} thất bại={fail} dung lượng={bytes} -> {dest}"
+    },
     "cli.recover.mp4_header" => {
         en: "MP4 Repair{mode_tag}: {broken} -> {out}",
         vi: "Sửa MP4{mode_tag}: {broken} -> {out}"
@@ -5104,6 +5144,44 @@ crate::i18n_table! {
     "cli.backups.stale_locks_header" => {
         en: "Stale Backup Locks ({count}):",
         vi: "Các tệp khóa sao lưu bị kẹt ({count}):"
+    },
+    "cli.backups.drill_prompt" => {
+        en: "Run sandboxed restore drill via {tool} on {repo} (0 writes to source)? [y/N]: ",
+        vi: "Chạy diễn tập khôi phục hộp cát qua {tool} trên {repo} (0 ghi vào nguồn)? [y/N]: "
+    },
+    "cli.backups.drill_aborted" => {
+        en: "backup restore drill aborted",
+        vi: "đã hủy diễn tập khôi phục sao lưu"
+    },
+    "cli.backups.drill_header" => {
+        en: "Backup Restore Drill{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, verified={verified}, blake3={blake3})",
+        vi: "Diễn tập khôi phục sao lưu{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, đã xác minh={verified}, blake3={blake3})"
+    },
+    "cli.backups.key_ready" => {
+        en: "Decryption key ready",
+        vi: "Khóa giải mã đã sẵn sàng"
+    },
+    "cli.backups.key_not_ready" => {
+        en: "Decryption key NOT ready",
+        vi: "Khóa giải mã CHƯA sẵn sàng"
+    },
+    "cli.backups.coverage_header" => {
+        en: "3-2-1 Coverage Audit: {status} · copies={copies} · media_types={media} · offsite={offsite} · gaps={gaps}",
+        vi: "Kiểm toán độ phủ 3-2-1: {status} · bản sao={copies} · loại lưu trữ={media} · ngoài vị trí={offsite} · lỗ hổng={gaps}"
+    },
+    "cli.backups.compliant" => { en: "COMPLIANT", vi: "TUÂN THỦ" },
+    "cli.backups.non_compliant" => { en: "NON-COMPLIANT", vi: "CHƯA TUÂN THỦ" },
+    "cli.smart.history_header" => {
+        en: "S.M.A.R.T. Time-Series History: samples={samples}, drives={drives}, extended={extended}",
+        vi: "Lịch sử chuỗi thời gian S.M.A.R.T.: mẫu={samples}, ổ đĩa={drives}, mở rộng={extended}"
+    },
+    "cli.smart.surface_header" => {
+        en: "O_RDONLY Surface Latency [{source}]: {scanned}/{total} · healthy={healthy} · moderate={moderate} · slow={slow} · critical={critical} · max={max_ms}ms · thermal_pauses={pauses}",
+        vi: "Độ trễ bề mặt O_RDONLY [{source}]: {scanned}/{total} · tốt={healthy} · trung bình={moderate} · chậm={slow} · nguy cấp={critical} · tối đa={max_ms}ms · tạm dừng nhiệt={pauses}"
+    },
+    "cli.recover.snapshot_history_header" => {
+        en: "Unified Snapshot History \"{pattern}\": versions={versions}, snapshots={snapshots}",
+        vi: "Lịch sử ảnh chụp hợp nhất \"{pattern}\": phiên bản={versions}, ảnh chụp={snapshots}"
     },
 
     // ── M3 History Chain Verification ──

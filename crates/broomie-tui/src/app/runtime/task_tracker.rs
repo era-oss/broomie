@@ -243,6 +243,14 @@ pub enum TaskKind {
     SampleSocketInspection,
     SampleBootProfileDeltas,
     ExportBootProfileCsv,
+    RunBackupDrill,
+    ListBackupDrillRuns,
+    AuditBackupCoverage,
+    QuerySmartHistory,
+    RunSmartSurfaceScan,
+    SearchSnapshotHistory,
+    DiffUnifiedSnapshots,
+    PreviewVaultThinning,
 }
 
 impl TaskKind {
@@ -502,6 +510,14 @@ impl TaskKind {
             CoreCommand::SampleSocketInspection => Self::SampleSocketInspection,
             CoreCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
             CoreCommand::ExportBootProfileCsv { .. } => Self::ExportBootProfileCsv,
+            CoreCommand::RunBackupDrill(_) => Self::RunBackupDrill,
+            CoreCommand::ListBackupDrillRuns { .. } => Self::ListBackupDrillRuns,
+            CoreCommand::AuditBackupCoverage => Self::AuditBackupCoverage,
+            CoreCommand::QuerySmartHistory { .. } => Self::QuerySmartHistory,
+            CoreCommand::RunSmartSurfaceScan { .. } => Self::RunSmartSurfaceScan,
+            CoreCommand::SearchSnapshotHistory { .. } => Self::SearchSnapshotHistory,
+            CoreCommand::DiffUnifiedSnapshots { .. } => Self::DiffUnifiedSnapshots,
+            CoreCommand::PreviewVaultThinning { .. } => Self::PreviewVaultThinning,
         }
     }
 
@@ -634,6 +650,13 @@ impl TaskKind {
                 | Self::ListLlmModels
                 | Self::VerifyAuditChain
                 | Self::AuditBackups
+                | Self::ListBackupDrillRuns
+                | Self::AuditBackupCoverage
+                | Self::QuerySmartHistory
+                | Self::RunSmartSurfaceScan
+                | Self::SearchSnapshotHistory
+                | Self::DiffUnifiedSnapshots
+                | Self::PreviewVaultThinning
                 | Self::AssessAiModelsVramFit
                 | Self::EvaluateAgentQuotas
                 | Self::ListAgentIngestSessions
@@ -846,6 +869,14 @@ impl TaskKind {
             | Self::ListLlmModels
             | Self::VerifyAuditChain
             | Self::AuditBackups
+            | Self::RunBackupDrill
+            | Self::ListBackupDrillRuns
+            | Self::AuditBackupCoverage
+            | Self::QuerySmartHistory
+            | Self::RunSmartSurfaceScan
+            | Self::SearchSnapshotHistory
+            | Self::DiffUnifiedSnapshots
+            | Self::PreviewVaultThinning
             | Self::AssessAiModelsVramFit
             | Self::DedupeAiModelWeights
             | Self::EvaluateAgentQuotas

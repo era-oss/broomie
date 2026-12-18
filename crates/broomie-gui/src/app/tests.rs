@@ -2624,6 +2624,7 @@ fn v0_6_0_f18_f19_recovery_vault_and_mp4_repair_render() {
         expires_at: chrono::Utc::now() + chrono::Duration::days(14),
         watched_root: PathBuf::from("/tmp/watched"),
         used_cow_clone: true,
+        used_hardlink: false,
     };
     state.apply_event(CoreEvent::VaultProtected(Box::new(VaultProtectOutcome {
         entry: item,

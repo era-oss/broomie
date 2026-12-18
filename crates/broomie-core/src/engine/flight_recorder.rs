@@ -42,6 +42,7 @@ pub(crate) fn build_flight_vault_config(paths: &StandardPaths, cwd: &Path) -> Va
         max_total_bytes: FLIGHT_VAULT_MAX_BYTES,
         retention_days,
         vault_root: flight_vault_root(paths),
+        allow_hardlink_mode: false,
     }
 }
 
@@ -173,6 +174,7 @@ fn collect_flight_vault_state(storage: Option<&StorageDb>, vault_root: &Path) ->
             expires_at: modified_dt,
             watched_root: vault_root.to_path_buf(),
             used_cow_clone: false,
+            used_hardlink: false,
         });
     }
 
@@ -2038,6 +2040,7 @@ mod tests {
                 expires_at: now + ChronoDuration::days(1),
                 watched_root: outside_dir.clone(),
                 used_cow_clone: false,
+                used_hardlink: false,
             },
             VaultSnapshotItem {
                 id: "2".to_string(),
@@ -2049,6 +2052,7 @@ mod tests {
                 expires_at: now + ChronoDuration::days(1),
                 watched_root: outside_dir.clone(),
                 used_cow_clone: false,
+                used_hardlink: false,
             },
         ];
         #[cfg(unix)]
@@ -2062,6 +2066,7 @@ mod tests {
             expires_at: now + ChronoDuration::days(1),
             watched_root: outside_dir,
             used_cow_clone: false,
+            used_hardlink: false,
         });
 
         discard_orphaned_flight_blobs(&items, &vault_root);
@@ -2221,6 +2226,7 @@ mod tests {
             expires_at: now + ChronoDuration::days(1),
             watched_root: tmp.path().to_path_buf(),
             used_cow_clone: false,
+            used_hardlink: false,
         };
 
         let stamp = FileStamp::from_path_nofollow(&file_path).expect("stamp");

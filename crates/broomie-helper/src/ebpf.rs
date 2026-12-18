@@ -98,6 +98,7 @@ pub const BPF_STX_MEM_DW: u8 = 0x7b;
 pub const BPF_PSEUDO_MAP_FD: u8 = 1;
 
 /// Read-only BPF helper IDs (`uapi/linux/bpf.h`).
+pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 pub const BPF_FUNC_KTIME_GET_NS: i32 = 5;
 pub const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 pub const BPF_FUNC_GET_CURRENT_COMM: i32 = 16;
@@ -107,6 +108,13 @@ pub const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
 pub const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 pub const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 pub const BPF_FUNC_RINGBUF_DISCARD: i32 = 133;
+
+/// Sentinel key (`0`) in the bounded `BPF_MAP_TYPE_HASH` PID allowlist map indicating whether
+/// in-kernel PID filtering is currently active (`1` = active, absent = emit all PIDs).
+pub const BPF_PID_FILTER_SENTINEL_KEY: u32 = 0;
+
+/// Maximum watched PIDs stored in the bounded `BPF_MAP_TYPE_HASH` PID allowlist map.
+pub const MAX_EBPF_WATCHED_PIDS: u32 = 256;
 
 /// Maximum instructions permitted in a helper CO-RE tracepoint program.
 pub const MAX_VERIFIED_BPF_INSNS: usize = 4096;
@@ -514,10 +522,66 @@ pub fn build_core_ringbuf_program(
     ringbuf_map_fd: i32,
     offsets: &TracepointFieldOffsets,
 ) -> Vec<BpfInsn> {
-    let mut insns = Vec::with_capacity(48);
+    build_core_ringbuf_program_with_pid_filter(hook, ringbuf_map_fd, None, offsets)
+}
+
+/// Builds a verifier-safe CO-RE eBPF tracepoint program with an optional bounded
+/// `BPF_MAP_TYPE_HASH` PID allowlist map (`pid_filter_map_fd`).
+///
+/// When `pid_filter_map_fd` is `Some(fd)` for `SysEnterOpenat`, the BPF program checks whether
+/// sentinel key `0` exists in the map; if active, only processes whose TGID is present in the
+/// map reserve ringbuf space, preventing host-wide `openat()` churn from saturating the ringbuf.
+pub fn build_core_ringbuf_program_with_pid_filter(
+    hook: EbpfHookKind,
+    ringbuf_map_fd: i32,
+    pid_filter_map_fd: Option<i32>,
+    offsets: &TracepointFieldOffsets,
+) -> Vec<BpfInsn> {
+    let mut insns = Vec::with_capacity(72);
 
     // Save tracepoint ctx pointer in callee-saved R6.
     insns.push(BpfInsn::mov64_reg(6, 1));
+
+    let mut early_exit_jmps: Vec<usize> = Vec::new();
+    let mut skip_pid_filter_jmp: Option<usize> = None;
+
+    if hook == EbpfHookKind::SysEnterOpenat
+        && let Some(pid_map_fd) = pid_filter_map_fd
+    {
+        // Check sentinel key 0 on stack (`*(u32 *)(r10 - 4) = 0`) to see if PID allowlist is active.
+        insns.push(BpfInsn::mov64_imm(0, BPF_PID_FILTER_SENTINEL_KEY as i32));
+        insns.push(BpfInsn::stx_mem(BPF_STX_MEM_W, 10, 0, -4));
+        let [m0, m1] = BpfInsn::ld_imm64_map_fd(1, pid_map_fd);
+        insns.push(m0);
+        insns.push(m1);
+        insns.push(BpfInsn::mov64_reg(2, 10));
+        insns.push(BpfInsn::add64_imm(2, -4));
+        insns.push(BpfInsn::call(BPF_FUNC_MAP_LOOKUP_ELEM));
+
+        // If sentinel key is absent (r0 == NULL), PID allowlist is inactive; proceed to ringbuf reserve.
+        skip_pid_filter_jmp = Some(insns.len());
+        insns.push(BpfInsn::jmp_jeq_imm(0, 0, 0));
+
+        // Sentinel present: look up current TGID (`bpf_get_current_pid_tgid() >> 32`) in allowlist map.
+        insns.push(BpfInsn::call(BPF_FUNC_GET_CURRENT_PID_TGID));
+        insns.push(BpfInsn::rsh64_imm(0, 32));
+        insns.push(BpfInsn::stx_mem(BPF_STX_MEM_W, 10, 0, -4));
+        let [p0, p1] = BpfInsn::ld_imm64_map_fd(1, pid_map_fd);
+        insns.push(p0);
+        insns.push(p1);
+        insns.push(BpfInsn::mov64_reg(2, 10));
+        insns.push(BpfInsn::add64_imm(2, -4));
+        insns.push(BpfInsn::call(BPF_FUNC_MAP_LOOKUP_ELEM));
+
+        // If current PID is not in allowlist (r0 == NULL), exit immediately without reserving ringbuf.
+        early_exit_jmps.push(insns.len());
+        insns.push(BpfInsn::jmp_jeq_imm(0, 0, 0));
+    }
+
+    let reserve_idx = insns.len();
+    if let Some(jmp_idx) = skip_pid_filter_jmp {
+        insns[jmp_idx].off = (reserve_idx - jmp_idx - 1) as i16;
+    }
 
     // r0 = bpf_ringbuf_reserve(ringbuf_map_fd, EBPF_RINGBUF_RECORD_SIZE, 0)
     let [ld0, ld1] = BpfInsn::ld_imm64_map_fd(1, ringbuf_map_fd);
@@ -528,7 +592,7 @@ pub fn build_core_ringbuf_program(
     insns.push(BpfInsn::call(BPF_FUNC_RINGBUF_RESERVE));
 
     // If reservation returned NULL, jump directly to `r0 = 0; exit`.
-    let null_jmp_idx = insns.len();
+    early_exit_jmps.push(insns.len());
     insns.push(BpfInsn::jmp_jeq_imm(0, 0, 0));
 
     // Save ringbuf record pointer in callee-saved R7.
@@ -618,10 +682,12 @@ pub fn build_core_ringbuf_program(
     insns.push(BpfInsn::mov64_imm(2, 0));
     insns.push(BpfInsn::call(BPF_FUNC_RINGBUF_SUBMIT));
 
-    // Patch NULL-check jump target to land on `r0 = 0; exit`.
+    // Patch all early-exit jump targets (PID filter miss + NULL reserve) to land on `r0 = 0; exit`.
     let exit_idx = insns.len();
-    let jump_delta = (exit_idx - null_jmp_idx - 1) as i16;
-    insns[null_jmp_idx].off = jump_delta;
+    for jmp_idx in early_exit_jmps {
+        let jump_delta = (exit_idx - jmp_idx - 1) as i16;
+        insns[jmp_idx].off = jump_delta;
+    }
 
     insns.push(BpfInsn::mov64_imm(0, 0));
     insns.push(BpfInsn::exit());
@@ -685,7 +751,8 @@ impl EbpfBytecodeVerifier {
     pub const fn is_allowed_readonly_helper(func_id: i32) -> bool {
         matches!(
             func_id,
-            BPF_FUNC_KTIME_GET_NS
+            BPF_FUNC_MAP_LOOKUP_ELEM
+                | BPF_FUNC_KTIME_GET_NS
                 | BPF_FUNC_GET_CURRENT_PID_TGID
                 | BPF_FUNC_GET_CURRENT_COMM
                 | BPF_FUNC_PROBE_READ_KERNEL
@@ -1047,6 +1114,98 @@ pub fn matches_ebpf_filter(event: &EbpfRuntimeEvent, filter: &EbpfEventFilter) -
     let pid_ok = filter.pids.is_empty() || filter.pids.contains(&event.pid);
     let kind_ok = filter.kinds.is_empty() || filter.kinds.contains(&event.kind);
     pid_ok && kind_ok
+}
+
+/// Returns `true` when a decoded ringbuf event should be retained for `StreamEbpfEvents`:
+/// matches `filter` AND suppresses non-sensitive `FileOpen` noise (`is_sensitive_telemetry_path`)
+/// so host-wide `openat()` churn never crowds out credential accesses or hits the batch cap.
+pub fn should_retain_ringbuf_event(event: &EbpfRuntimeEvent, filter: &EbpfEventFilter) -> bool {
+    if !matches_ebpf_filter(event, filter) {
+        return false;
+    }
+    if event.kind == EbpfEventKind::FileOpen {
+        return is_sensitive_telemetry_path(&event.detail);
+    }
+    true
+}
+
+/// Consumes framed kernel ringbuf records while applying [`should_retain_ringbuf_event`] BEFORE
+/// hitting `max_events`, ensuring non-sensitive `FileOpen` noise is discarded during drain without
+/// saturating the output batch.
+pub fn consume_ringbuf_bytes_filtered(
+    double_mapped_data: &[u8],
+    ring_size: usize,
+    cons_pos: &mut usize,
+    prod_pos: usize,
+    boot_epoch_ms: u64,
+    filter: &EbpfEventFilter,
+    max_events: usize,
+) -> Vec<EbpfRuntimeEvent> {
+    if ring_size == 0
+        || !ring_size.is_power_of_two()
+        || double_mapped_data.len() < ring_size.saturating_mul(2)
+        || max_events == 0
+    {
+        return Vec::new();
+    }
+
+    let mask = ring_size - 1;
+    let mut out = Vec::new();
+    let max_frames_scanned = (ring_size / BPF_RINGBUF_HDR_SZ).max(MAX_EBPF_EVENTS_PER_CALL);
+    let mut scanned = 0usize;
+
+    while *cons_pos < prod_pos && out.len() < max_events && scanned < max_frames_scanned {
+        let avail = prod_pos.saturating_sub(*cons_pos);
+        if avail < BPF_RINGBUF_HDR_SZ {
+            break;
+        }
+        let off = *cons_pos & mask;
+        let hdr_end = off + BPF_RINGBUF_HDR_SZ;
+        if hdr_end > double_mapped_data.len() {
+            break;
+        }
+        let raw_len = u32::from_le_bytes([
+            double_mapped_data[off],
+            double_mapped_data[off + 1],
+            double_mapped_data[off + 2],
+            double_mapped_data[off + 3],
+        ]);
+
+        if (raw_len & BPF_RINGBUF_BUSY_BIT) != 0 {
+            break;
+        }
+
+        let payload_len = (raw_len & BPF_RINGBUF_LEN_MASK) as usize;
+        let total_unaligned = match BPF_RINGBUF_HDR_SZ.checked_add(payload_len) {
+            Some(v) => v,
+            None => {
+                *cons_pos = prod_pos;
+                break;
+            }
+        };
+        let step = (total_unaligned.saturating_add(7)) & !7;
+        if step == 0 || step > ring_size || step > avail {
+            *cons_pos = prod_pos;
+            break;
+        }
+
+        let is_discard = (raw_len & BPF_RINGBUF_DISCARD_BIT) != 0;
+        let payload_start = off + BPF_RINGBUF_HDR_SZ;
+        let payload_end = payload_start + payload_len;
+        if !is_discard && payload_end <= double_mapped_data.len() {
+            let payload = &double_mapped_data[payload_start..payload_end];
+            if let Some(ev) = decode_ebpf_ringbuf_record(payload, boot_epoch_ms)
+                && should_retain_ringbuf_event(&ev, filter)
+            {
+                out.push(ev);
+            }
+        }
+
+        *cons_pos = cons_pos.saturating_add(step);
+        scanned += 1;
+    }
+
+    out
 }
 
 /// Checks whether a file path observed by eBPF/ETW targets a sensitive credential location
@@ -1581,9 +1740,13 @@ mod linux_bpf {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const BPF_MAP_CREATE: libc::c_long = 0;
+    const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+    const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_LINK_CREATE: libc::c_long = 28;
+    const BPF_MAP_TYPE_HASH: u32 = 1;
     const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+    const BPF_ANY: u64 = 0;
     const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
     const BPF_PERF_EVENT_ATTACH_TYPE: u32 = 41;
     const PERF_TYPE_TRACEPOINT: u32 = 2;
@@ -1640,6 +1803,16 @@ mod linux_bpf {
         core_relos: u64,
         core_relo_rec_size: u32,
         log_true_size: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrMapElem {
+        map_fd: u32,
+        _pad: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
     }
 
     #[repr(C)]
@@ -1735,6 +1908,89 @@ mod linux_bpf {
         i32::try_from(rc).map_err(|_| "bpf(BPF_MAP_CREATE) returned invalid fd".to_string())
     }
 
+    pub fn bpf_map_create_pid_filter_hash() -> Result<i32, String> {
+        let mut map_name = [0u8; 16];
+        let name = b"broomie_pids";
+        map_name[..name.len()].copy_from_slice(name);
+
+        let mut attr = BpfAttrMapCreate {
+            map_type: BPF_MAP_TYPE_HASH,
+            key_size: std::mem::size_of::<u32>() as u32,
+            value_size: std::mem::size_of::<u8>() as u32,
+            max_entries: MAX_EBPF_WATCHED_PIDS.saturating_add(4),
+            map_flags: 0,
+            inner_map_fd: 0,
+            numa_node: 0,
+            map_name,
+            map_ifindex: 0,
+            btf_fd: 0,
+            btf_key_type_id: 0,
+            btf_value_type_id: 0,
+            btf_vmlinux_value_type_id: 0,
+            map_extra: 0,
+        };
+
+        // SAFETY: `attr` is a `#[repr(C)]` `bpf_attr` payload for `BPF_MAP_CREATE`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_MAP_CREATE,
+                (&raw mut attr).cast::<libc::c_void>(),
+                std::mem::size_of::<BpfAttrMapCreate>(),
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("BPF_MAP_CREATE(HASH pid filter) failed ({err})"));
+        }
+        i32::try_from(rc).map_err(|_| "bpf(BPF_MAP_CREATE) returned invalid fd".to_string())
+    }
+
+    fn bpf_map_update_pid(map_fd: i32, key: u32, value: u8) -> Result<(), String> {
+        let mut attr = BpfAttrMapElem {
+            map_fd: map_fd as u32,
+            _pad: 0,
+            key: (&raw const key) as usize as u64,
+            value: (&raw const value) as usize as u64,
+            flags: BPF_ANY,
+        };
+        // SAFETY: `attr` points to stack-owned `key` and `value` alive for the syscall duration.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_MAP_UPDATE_ELEM,
+                (&raw mut attr).cast::<libc::c_void>(),
+                std::mem::size_of::<BpfAttrMapElem>(),
+            )
+        };
+        if rc < 0 {
+            return Err(format!(
+                "BPF_MAP_UPDATE_ELEM failed ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn bpf_map_delete_pid(map_fd: i32, key: u32) {
+        let mut attr = BpfAttrMapElem {
+            map_fd: map_fd as u32,
+            _pad: 0,
+            key: (&raw const key) as usize as u64,
+            value: 0,
+            flags: 0,
+        };
+        // SAFETY: `attr` points to stack-owned `key` alive for the syscall duration.
+        unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_MAP_DELETE_ELEM,
+                (&raw mut attr).cast::<libc::c_void>(),
+                std::mem::size_of::<BpfAttrMapElem>(),
+            );
+        }
+    }
+
     pub fn bpf_prog_load_tracepoint(prog_name: &str, insns: &[BpfInsn]) -> Result<i32, String> {
         EbpfBytecodeVerifier::verify_instructions(insns)?;
 
@@ -1818,6 +2074,7 @@ mod linux_bpf {
     fn attach_tracepoint(
         hook: EbpfHookKind,
         ringbuf_fd: i32,
+        pid_filter_fd: Option<i32>,
     ) -> Result<AttachedTracepoint, String> {
         let (cat, name) = hook.tracefs_parts();
         let id_raw = read_tracefs_file(cat, name, "id")
@@ -1829,7 +2086,8 @@ mod linux_bpf {
             .map(|fmt| resolve_tracepoint_offsets(hook, &parse_tracefs_event_format(&fmt)))
             .unwrap_or_else(|| TracepointFieldOffsets::default_for(hook));
 
-        let insns = build_core_ringbuf_program(hook, ringbuf_fd, &offsets);
+        let insns =
+            build_core_ringbuf_program_with_pid_filter(hook, ringbuf_fd, pid_filter_fd, &offsets);
         let prog_fd = OwnedFd(bpf_prog_load_tracepoint(hook.prog_name(), &insns)?);
 
         // SAFETY: `PerfEventAttr` is a plain C POD struct initialized to zero.
@@ -1923,10 +2181,12 @@ mod linux_bpf {
         }
     }
 
-    /// Active Linux CO-RE eBPF ringbuf session owning the ringbuf map, mmap'd pages,
-    /// and attached tracepoint links/perf FDs (cleanly torn down on drop).
+    /// Active Linux CO-RE eBPF ringbuf session owning the ringbuf map, bounded PID filter map,
+    /// mmap'd pages, and attached tracepoint links/perf FDs (cleanly torn down on drop).
     pub struct LinuxEbpfRingbufSession {
         ringbuf_fd: OwnedFd,
+        pid_filter_fd: OwnedFd,
+        active_pid_filter: Vec<u32>,
         _attached: Vec<AttachedTracepoint>,
         consumer_ptr: *mut libc::c_void,
         producer_ptr: *mut libc::c_void,
@@ -1963,6 +2223,7 @@ mod linux_bpf {
                 .max(page_size)
                 .next_power_of_two();
             let ringbuf_fd = OwnedFd(bpf_map_create_ringbuf(ring_size)?);
+            let pid_filter_fd = OwnedFd(bpf_map_create_pid_filter_hash()?);
 
             let mut attached = Vec::new();
             let mut last_err = None;
@@ -1971,7 +2232,9 @@ mod linux_bpf {
                 EbpfHookKind::SysEnterOpenat,
                 EbpfHookKind::InetSockSetState,
             ] {
-                match attach_tracepoint(hook, ringbuf_fd.0) {
+                let hook_pid_map =
+                    (hook == EbpfHookKind::SysEnterOpenat).then_some(pid_filter_fd.0);
+                match attach_tracepoint(hook, ringbuf_fd.0, hook_pid_map) {
                     Ok(tp) => attached.push(tp),
                     Err(err) => {
                         tracing::debug!(hook = hook.tracepoint_name(), error = %err, "tracepoint attach skipped");
@@ -2025,6 +2288,8 @@ mod linux_bpf {
 
             Ok(Self {
                 ringbuf_fd,
+                pid_filter_fd,
+                active_pid_filter: Vec::new(),
                 _attached: attached,
                 consumer_ptr,
                 producer_ptr,
@@ -2034,12 +2299,48 @@ mod linux_bpf {
             })
         }
 
+        fn sync_pid_filter_map(&mut self, requested_pids: &[u32]) {
+            let mut normalized: Vec<u32> = requested_pids
+                .iter()
+                .copied()
+                .filter(|&pid| pid != BPF_PID_FILTER_SENTINEL_KEY)
+                .take(MAX_EBPF_WATCHED_PIDS as usize)
+                .collect();
+            normalized.sort_unstable();
+            normalized.dedup();
+            if normalized == self.active_pid_filter {
+                return;
+            }
+            // Remove stale PIDs no longer watched.
+            for &old_pid in &self.active_pid_filter {
+                if !normalized.contains(&old_pid) {
+                    bpf_map_delete_pid(self.pid_filter_fd.0, old_pid);
+                }
+            }
+            if normalized.is_empty() {
+                bpf_map_delete_pid(self.pid_filter_fd.0, BPF_PID_FILTER_SENTINEL_KEY);
+            } else {
+                for &pid in &normalized {
+                    if let Err(err) = bpf_map_update_pid(self.pid_filter_fd.0, pid, 1) {
+                        tracing::debug!(pid, error = %err, "failed to update eBPF PID filter map");
+                    }
+                }
+                if let Err(err) =
+                    bpf_map_update_pid(self.pid_filter_fd.0, BPF_PID_FILTER_SENTINEL_KEY, 1)
+                {
+                    tracing::debug!(error = %err, "failed to activate eBPF PID filter sentinel");
+                }
+            }
+            self.active_pid_filter = normalized;
+        }
+
         pub fn poll_events(
             &mut self,
             filter: &EbpfEventFilter,
             max_events: usize,
             deadline: Instant,
         ) -> Vec<EbpfRuntimeEvent> {
+            self.sync_pid_filter_map(&filter.pids);
             let mut collected = Vec::new();
             loop {
                 let remaining = max_events.saturating_sub(collected.len());
@@ -2102,13 +2403,14 @@ mod linux_bpf {
                 )
             };
 
-            let batch = consume_ringbuf_bytes(
+            let batch = consume_ringbuf_bytes_filtered(
                 data_slice,
                 self.ring_size,
                 &mut cons_pos,
                 prod_pos,
                 self.boot_epoch_ms,
-                limit.saturating_mul(4).min(MAX_EBPF_EVENTS_PER_CALL),
+                filter,
+                limit,
             );
             cons_atomic.store(cons_pos, Ordering::Release);
 
@@ -2121,9 +2423,7 @@ mod linux_bpf {
                 {
                     ev.detail = exe.display().to_string();
                 }
-                if matches_ebpf_filter(&ev, filter) {
-                    out.push(ev);
-                }
+                out.push(ev);
             }
         }
     }
@@ -2307,20 +2607,33 @@ fn linux_kernel_release() -> Option<String> {
     Some(cstr.to_string_lossy().into_owned())
 }
 
-/// Verifies CO-RE eBPF map creation (`BPF_MAP_TYPE_RINGBUF`) and `bpf(BPF_PROG_LOAD)` of all
-/// 3 real ringbuf tracepoint programs, immediately closing their temporary FDs.
+/// Verifies CO-RE eBPF map creation (`BPF_MAP_TYPE_RINGBUF` + bounded `BPF_MAP_TYPE_HASH` PID
+/// allowlist) and `bpf(BPF_PROG_LOAD)` of all 3 real ringbuf tracepoint programs, immediately
+/// closing their temporary FDs.
 #[cfg(target_os = "linux")]
 pub fn try_load_core_ebpf_hooks() -> Result<(), String> {
     let map_fd = linux_bpf::bpf_map_create_ringbuf(DEFAULT_EBPF_RINGBUF_BYTES)?;
+    let pid_map_fd = match linux_bpf::bpf_map_create_pid_filter_hash() {
+        Ok(fd) => fd,
+        Err(err) => {
+            // SAFETY: `map_fd` was returned by `bpf_map_create_ringbuf`.
+            unsafe {
+                libc::close(map_fd);
+            }
+            return Err(err);
+        }
+    };
     let res = (|| {
         for hook in [
             EbpfHookKind::SchedProcessExec,
             EbpfHookKind::SysEnterOpenat,
             EbpfHookKind::InetSockSetState,
         ] {
-            let insns = build_core_ringbuf_program(
+            let hook_pid_map = (hook == EbpfHookKind::SysEnterOpenat).then_some(pid_map_fd);
+            let insns = build_core_ringbuf_program_with_pid_filter(
                 hook,
                 map_fd,
+                hook_pid_map,
                 &TracepointFieldOffsets::default_for(hook),
             );
             EbpfBytecodeVerifier::verify_instructions(&insns)?;
@@ -2332,8 +2645,9 @@ pub fn try_load_core_ebpf_hooks() -> Result<(), String> {
         }
         Ok(())
     })();
-    // SAFETY: `map_fd` is an open file descriptor returned by `bpf(BPF_MAP_CREATE)`.
+    // SAFETY: `pid_map_fd` and `map_fd` are open file descriptors returned by `bpf(BPF_MAP_CREATE)`.
     unsafe {
+        libc::close(pid_map_fd);
         libc::close(map_fd);
     }
     res
@@ -3551,5 +3865,99 @@ format:
         assert_eq!(out[2].pid, 42);
         assert_eq!(out[3].detail, "listen 0.0.0.0:9090");
         assert_eq!(out[3].pid, 43);
+    }
+
+    #[test]
+    fn f03_openat_pid_filter_bytecode_and_ringbuf_drain_filter_non_sensitive_noise() {
+        // 1. Verify openat program with bounded BPF_MAP_TYPE_HASH PID allowlist map passes static verifier.
+        let pid_filtered_prog = build_core_ringbuf_program_with_pid_filter(
+            EbpfHookKind::SysEnterOpenat,
+            3,
+            Some(4),
+            &TracepointFieldOffsets::default_for(EbpfHookKind::SysEnterOpenat),
+        );
+        EbpfBytecodeVerifier::verify_instructions(&pid_filtered_prog)
+            .expect("PID-filtered openat program must pass static verifier");
+        let lookup_calls = pid_filtered_prog
+            .iter()
+            .filter(|i| i.code == BPF_CALL && i.imm == BPF_FUNC_MAP_LOOKUP_ELEM)
+            .count();
+        assert_eq!(
+            lookup_calls, 2,
+            "openat PID filter must check sentinel key 0 and current TGID in BPF_MAP_TYPE_HASH"
+        );
+
+        // 2. Verify `consume_ringbuf_bytes_filtered` discards benign FileOpen noise BEFORE hitting `max_events`.
+        let ring_size = 8192usize;
+        let mut ring = vec![0u8; ring_size * 2];
+        let mut prod_pos = 0usize;
+        let mut cons_pos = 0usize;
+
+        let mut comm = [0u8; EBPF_RINGBUF_COMM_LEN];
+        comm[..5].copy_from_slice(b"cargo");
+
+        // Enqueue 30 benign FileOpen records (exceeding `max_events = 2`).
+        for i in 0..30u32 {
+            let mut detail = [0u8; EBPF_RINGBUF_DETAIL_LEN];
+            let path = format!("/usr/lib/libfoo_{i}.so");
+            detail[..path.len()].copy_from_slice(path.as_bytes());
+            let rec = EbpfRingbufRecord {
+                timestamp_ns: u64::from(i + 1) * 1_000_000,
+                pid: 7000,
+                kind: EBPF_RINGBUF_KIND_FILE_OPEN,
+                comm,
+                detail,
+            };
+            write_ringbuf_frame(&mut ring, ring_size, &mut prod_pos, 0, &rec.to_bytes());
+        }
+
+        // Enqueue 1 sensitive FileOpen record behind the noise.
+        let mut ssh_detail = [0u8; EBPF_RINGBUF_DETAIL_LEN];
+        let ssh_path = b"/home/alice/.ssh/id_ed25519";
+        ssh_detail[..ssh_path.len()].copy_from_slice(ssh_path);
+        let ssh_rec = EbpfRingbufRecord {
+            timestamp_ns: 40_000_000,
+            pid: 7000,
+            kind: EBPF_RINGBUF_KIND_FILE_OPEN,
+            comm,
+            detail: ssh_detail,
+        };
+        write_ringbuf_frame(&mut ring, ring_size, &mut prod_pos, 0, &ssh_rec.to_bytes());
+
+        // Enqueue 1 ProcessExec record behind that.
+        let mut exec_detail = [0u8; EBPF_RINGBUF_DETAIL_LEN];
+        exec_detail[0..4].copy_from_slice(&6999u32.to_le_bytes());
+        exec_detail[4..13].copy_from_slice(b"/bin/curl");
+        let exec_rec = EbpfRingbufRecord {
+            timestamp_ns: 41_000_000,
+            pid: 7000,
+            kind: EBPF_RINGBUF_KIND_EXEC,
+            comm,
+            detail: exec_detail,
+        };
+        write_ringbuf_frame(&mut ring, ring_size, &mut prod_pos, 0, &exec_rec.to_bytes());
+
+        let filter = EbpfEventFilter {
+            pids: vec![7000],
+            kinds: vec![],
+        };
+        let drained = consume_ringbuf_bytes_filtered(
+            &ring,
+            ring_size,
+            &mut cons_pos,
+            prod_pos,
+            0,
+            &filter,
+            2,
+        );
+        assert_eq!(
+            drained.len(),
+            2,
+            "benign FileOpen noise must be filtered before batch cap so sensitive open + exec survive"
+        );
+        assert_eq!(drained[0].kind, EbpfEventKind::FileOpen);
+        assert_eq!(drained[0].detail, "/home/alice/.ssh/id_ed25519");
+        assert_eq!(drained[1].kind, EbpfEventKind::ProcessExec);
+        assert_eq!(cons_pos, prod_pos);
     }
 }

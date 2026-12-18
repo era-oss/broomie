@@ -218,6 +218,7 @@ fn m3_track_ab_dashboard_audit_recovery_ai_vram_and_agents_quota_surfaces() {
         oversized_caches: Vec::new(),
         readiness_score: 42,
         pre_clean_warning: Some("Time Machine snapshot is stale (200h old)".into()),
+        coverage_audit: None,
     })));
     state.apply_event(CoreEvent::AuditChainVerified(
         AuditChainVerificationReport {

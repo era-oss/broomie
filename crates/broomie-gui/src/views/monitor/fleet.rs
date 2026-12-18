@@ -442,14 +442,143 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
                     theme,
                     tr(lang, "gui_m.fleet.smart_zfs"),
                     format!(
-                        "SMART {}/{} · ZFS {}/{}",
+                        "SMART {}/{} · ZFS {}/{} · Btrfs {}/{}",
                         sz.smart_healthy_disks,
                         sz.smart_healthy_disks + sz.smart_failing_disks,
                         sz.zfs_pools_online,
                         sz.zfs_pools_online + sz.zfs_pools_degraded,
+                        sz.btrfs_pools_online,
+                        sz.btrfs_pools_online + sz.btrfs_pools_degraded,
                     ),
                     true,
                 ));
+                if !sz.disks.is_empty() || !sz.pools.is_empty() {
+                    let mut matrix = col()
+                        .key(format!("fleet-storage-matrix-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(tr(lang, "gui_m.fleet.storage_matrix"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                    for (didx, disk) in sz.disks.iter().enumerate() {
+                        let key = format!("{}::{}", node.host_id, disk.device_id);
+                        let is_muted = state.fleet_muted_disks.contains(&key);
+                        let is_archived = state.fleet_archived_disks.contains(&key);
+                        let host_m = node.host_id.clone();
+                        let dev_m = disk.device_id.clone();
+                        let host_a = node.host_id.clone();
+                        let dev_a = disk.device_id.clone();
+                        let temp_s = disk
+                            .temp_c
+                            .map(|t| format!("{t}°C"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let wear_s = disk
+                            .wear_pct
+                            .map(|w| format!("{w}%"))
+                            .unwrap_or_else(|| "—".to_string());
+                        matrix = matrix.child(
+                            row()
+                                .key(format!("fleet-disk-{idx}-{didx}"))
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .center_y()
+                                .child(
+                                    text(format!(
+                                        "{} ({}) · {} · {temp_s} · wear {wear_s}",
+                                        disk.device_id, disk.model, disk.grade
+                                    ))
+                                    .font(k.ty.small)
+                                    .color(if is_muted || is_archived {
+                                        k.c.text_muted
+                                    } else {
+                                        k.c.text_base
+                                    })
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                                )
+                                .child(
+                                    Button::new(tr(
+                                        lang,
+                                        if is_muted {
+                                            "gui_m.fleet.disk_unmute"
+                                        } else {
+                                            "gui_m.fleet.disk_mute"
+                                        },
+                                    ))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ToggleFleetDiskMute {
+                                                host_id: host_m.clone(),
+                                                device_id: dev_m.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("fleet-disk-mute-{idx}-{didx}")),
+                                )
+                                .child(
+                                    Button::new(tr(
+                                        lang,
+                                        if is_archived {
+                                            "gui_m.fleet.disk_unarchive"
+                                        } else {
+                                            "gui_m.fleet.disk_archive"
+                                        },
+                                    ))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ToggleFleetDiskArchive {
+                                                host_id: host_a.clone(),
+                                                device_id: dev_a.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("fleet-disk-archive-{idx}-{didx}")),
+                                ),
+                        );
+                    }
+                    for pool in &sz.pools {
+                        let cap = pool
+                            .capacity_pct
+                            .map(|c| format!("{c}%"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let scrub = pool
+                            .scrub_age_days
+                            .map(|d| format!("scrub {d}d"))
+                            .unwrap_or_else(|| "—".to_string());
+                        matrix = matrix.child(
+                            text(format!(
+                                "[{}] {} · {} · {cap} · {scrub}",
+                                pool.kind, pool.name, pool.state
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                        );
+                    }
+                    node_col = node_col.child(matrix);
+                }
             }
             if let Some(bk) = &node.backup_freshness {
                 let age = bk
@@ -467,6 +596,30 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
                     format!("{state_lbl}{age}"),
                     true,
                 ));
+                if let Some(ref drill) = bk.last_drill {
+                    node_col = node_col.child(
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.fleet.drill_ready",
+                            &[
+                                ("status", &drill.last_status),
+                                (
+                                    "rto",
+                                    &drill
+                                        .rto_ms
+                                        .map(|m| m.to_string())
+                                        .unwrap_or_else(|| "-".to_string()),
+                                ),
+                                ("blake3", &drill.blake3_matched.to_string()),
+                            ],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                    );
+                }
             }
             if !node.proposals.is_empty() {
                 node_col = node_col.child(kv_row(

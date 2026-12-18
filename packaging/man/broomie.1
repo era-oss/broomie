@@ -167,6 +167,9 @@ Optional expected 64\-hex SHA\-256 digest to pin and verify
 \fB\-\-dry\-run\fR
 Transpile and lint rules without installing to Broomie's data directory
 .TP
+\fB\-\-trim\-installed\fR
+Auto\-trim Winapp2.ini sections to applications detected on this host
+.TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when installing
 .RE
@@ -1590,6 +1593,37 @@ Preview evacuation plan without copying files
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
 .RE
+.TP
+\fBbroomie smart history\fR
+Query Scrutiny\-class S.M.A.R.T. time\-series history, velocity, NVMe 2.0 logs, and USB bridge diagnostics
+.RS
+.TP
+\fB\-\-device\fR \fIDEVICE\fR
+Optional device ID filter (e.g. /dev/nvme0n1)
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum number of history samples to retrieve
+.RE
+.TP
+\fBbroomie smart surface\-scan\fR
+Strictly read\-only (O_RDONLY) sequential surface read\-latency profiler with thermal pause
+.RS
+.TP
+\fISOURCE\fR
+Block device or disk image path (strictly O_RDONLY, zero writes)
+.TP
+\fB\-\-chunk\-bytes\fR \fIBYTES\fR
+Read chunk size in bytes (4 KiB .. 16 MiB)
+.TP
+\fB\-\-bins\fR \fIBINS\fR
+Target heatmap resolution bins (1 .. 512)
+.TP
+\fB\-\-max\-bytes\fR \fIBYTES\fR
+Optional maximum byte span to sample
+.TP
+\fB\-\-start\-offset\fR \fIBYTES\fR
+Starting byte offset
+.RE
 .RE
 .TP
 \fBbroomie cloud\fR
@@ -2033,6 +2067,9 @@ Explicitly allow export when backing physical drive relationship is Unknown (Sam
 .TP
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
+.TP
+\fB\-\-manifest\fR
+Write chain\-of\-custody recovery_manifest.json (BLAKE3 digests, offsets, O_RDONLY attestation) alongside exported files
 .TP
 \fB\-\-dry\-run\fR
 Preview export without writing files
@@ -2484,6 +2521,87 @@ Optional partition byte offset for inline encrypted volume unlock
 Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
+\fBbroomie recover hex\-inspect\fR
+Interactive read\-only hex/structure inspector with entropy sparkline, MBR/GPT/MFT/ext4/ZIP/MP4/SQLite overlays, and bounded hex/ASCII search
+.RS
+.TP
+\fISOURCE\fR
+Read\-only source file, block device, disk image, or virtual disk (VHD/VHDX/QCOW2/VMDK/DMG/E01)
+.TP
+\fB\-\-offset\fR \fIOFFSET\fR
+Byte offset to inspect (supports human sizes like 512, 4K, 1M)
+.TP
+\fB\-\-length\fR \fILENGTH\fR
+Window length in bytes (16..=65536)
+.TP
+\fB\-\-search\-hex\fR \fIHEX\fR
+Optional hex byte pattern to search for (e.g., "50 4B 03 04")
+.TP
+\fB\-\-search\-ascii\fR \fITEXT\fR
+Optional ASCII/UTF\-8 substring to search for
+.TP
+\fB\-i\fR, \fB\-\-ignore\-case\fR
+Case\-insensitive matching for \-\-search\-ascii
+.TP
+\fB\-\-entropy\-bins\fR \fIENTROPY_BINS\fR
+Number of byte\-entropy sparkline bins across the source (1..=64)
+.TP
+\fB\-\-max\-scan\-bytes\fR \fIBYTES\fR
+Maximum byte span to scan during search (default: 16M, max: 64M)
+.RE
+.TP
+\fBbroomie recover sqlite\fR
+Pure\-Rust O_RDONLY SQLite forensic salvage (B\-tree, freelist, companion \-wal/\-shm \-> new .sqlite or .sql on another drive)
+.RS
+.TP
+\fISOURCE\fR
+Source SQLite database path (opened strictly O_RDONLY; companion \-wal/\-shm inspected read\-only)
+.TP
+\fB\-\-out\fR \fIFILE\fR
+Output .sqlite or .sql file path (must reside on a separate physical drive)
+.TP
+\fB\-\-format\fR \fIFORMAT\fR
+Explicit output format (auto\-inferred from \-\-out extension if omitted)
+.TP
+\fB\-\-conflict\fR \fICONFLICT\fR
+File collision policy when destination already exists
+.TP
+\fB\-\-allow\-unknown\-dest\fR
+Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+.TP
+\fB\-\-dry\-run\fR
+Preview salvaged tables/rows without writing output file
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie recover git\-salvage\fR
+Pure\-Rust O_RDONLY Git loose object & .pack stream forensic salvage onto a separate drive
+.RS
+.TP
+\fISOURCE\fR
+Source deleted/damaged .git directory, raw disk image, or virtual disk (opened strictly O_RDONLY)
+.TP
+\fB\-\-out\fR \fIDIR\fR
+Destination directory on a separate physical drive for salvaged Git objects & reconstructed trees
+.TP
+\fB\-\-conflict\fR \fICONFLICT\fR
+File collision policy when destination files already exist
+.TP
+\fB\-\-allow\-unknown\-dest\fR
+Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+.TP
+\fB\-\-max\-scan\-bytes\fR \fIBYTES\fR
+Maximum byte span to scan when SOURCE is a raw disk image (default: 256M)
+.TP
+\fB\-\-dry\-run\fR
+Preview salvaged Git objects without writing output files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
 \fBbroomie recover check\-dest\fR
 Check whether a destination directory resides on a physically separate drive from SOURCE
 .RS
@@ -2594,6 +2712,97 @@ Inspect RAID geometry and parity health only without scanning filesystems
 Optional explicit in\-RAM RAID session ID
 .RE
 .TP
+\fBbroomie recover raid\-solve\fR
+Automatically rank candidate RAID geometries when mdadm/LVM superblocks are wiped
+.RS
+.TP
+\fB\-\-disk\fR \fIPATH\fR
+Member disk or image paths to analyze read\-only (repeatable, at least 2)
+.TP
+\fB\-\-chunk\-sizes\fR \fIBYTES\fR
+Candidate stripe chunk sizes to probe (comma\-separated, e.g. 16K,64K,128K; default: 16K..1M)
+.TP
+\fB\-\-data\-offset\fR \fIBYTES\fR
+Candidate member data start offset in bytes (repeatable, default: 0)
+.TP
+\fB\-\-max\-permutations\fR \fIN\fR
+Maximum disk\-ordering permutations to evaluate (capped at 720)
+.TP
+\fB\-\-top\fR \fIN\fR
+Number of top ranked candidate geometries to report
+.TP
+\fB\-\-sector\-size\fR \fIBYTES\fR
+Logical sector size in bytes
+.RE
+.TP
+\fBbroomie recover session\fR
+Export or import deterministic, BLAKE3\-verified portable .bscan scan sessions
+.RS
+.TP
+\fBbroomie recover session export\fR
+Export a recovery session (or @summary.json) into a deterministic, BLAKE3\-verified .bscan bundle
+.RS
+.TP
+\fISESSION_OR_JSON\fR
+Saved recovery session ID or `@FILE` path to a JSON scan summary
+.TP
+\fB\-\-out\fR \fIFILE\fR
+Output path for the portable .bscan bundle (written atomically with 0o600 permissions)
+.RE
+.TP
+\fBbroomie recover session import\fR
+Verify BLAKE3 integrity and inspect/import a portable .bscan session bundle
+.RS
+.TP
+\fIFILE\fR
+Path to the portable .bscan file
+.TP
+\fB\-\-out\-json\fR \fIFILE\fR
+Optional path to write the verified decoded JSON bundle (0o600 no\-clobber)
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum candidate rows displayed in table output
+.RE
+.RE
+.TP
+\fBbroomie recover remote\-scan\fR
+Scan and optionally extract locally from a remote NAS disk/image over hardened read\-only SSH
+.RS
+.TP
+\fISSH_URI\fR
+Remote SSH NAS source URI (`ssh://[user@]host[:port]/abs/path`)
+.TP
+\fB\-\-mode\fR \fIMODE\fR
+Scan mode (unused\-space metadata + carving, or full raw carving)
+.TP
+\fB\-\-types\fR \fITYPES\fR
+Comma\-separated media categories to include
+.TP
+\fB\-\-identity\fR \fIKEY_FILE\fR
+Optional SSH private key identity file (`\-i`)
+.TP
+\fB\-\-chunk\-size\fR \fIBYTES\fR
+Bounded SSH block read window size (e.g. 64K, 1M; max 4M)
+.TP
+\fB\-\-connect\-timeout\fR \fISECS\fR
+SSH connection timeout in seconds
+.TP
+\fB\-\-max\-candidates\fR \fIN\fR
+Optional cap on total recovery candidates collected
+.TP
+\fB\-\-export\-to\fR \fILOCAL_DIR\fR
+Optional local directory to extract recovered candidates (remote destinations are blocked)
+.TP
+\fB\-\-save\-bscan\fR \fIFILE\fR
+Optional path to save scan results as a portable .bscan bundle
+.TP
+\fB\-\-dry\-run\fR
+Simulate local extraction without writing recovered files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt when extracting files locally
+.RE
+.TP
 \fBbroomie recover rollback\-snapshot\fR
 Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or \-)
 .RS
@@ -2603,6 +2812,29 @@ SnapshotRef JSON payload, `@FILE` / path to a JSON file, or `\-` for stdin
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie recover snapshot\-history\fR
+Search unified point\-in\-time file history across Snapper/ZFS/APFS/VSS/Timeshift or diff two snapshots
+.RS
+.TP
+\fIPATTERN\fR
+Glob or regex pattern matching file paths across snapshots (default `*`)
+.TP
+\fB\-\-regex\fR
+Treat PATTERN as a regular expression instead of a glob
+.TP
+\fB\-\-provider\fR \fIPROVIDER\fR
+Filter snapshots by provider
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum file versions to return
+.TP
+\fB\-\-diff\-base\fR \fIBASE_ID\fR
+Base snapshot ID for unified cross\-snapshot diff
+.TP
+\fB\-\-diff\-target\fR \fITARGET_ID\fR
+Target snapshot ID for unified cross\-snapshot diff
 .RE
 .RE
 .TP
@@ -3303,11 +3535,34 @@ Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
 .RE
 .TP
 \fBbroomie backups\fR
-Inspect local backup freshness, stale locks, and restore readiness (read\-only)
+Inspect local backup freshness, run opt\-in restore drills, and audit 3\-2\-1 coverage
 .RS
 .TP
 \fBbroomie backups status\fR
 Audit local backup freshness, stale repository locks, and restore readiness (read\-only)
+.TP
+\fBbroomie backups drill\fR
+Execute an opt\-in sandboxed restore drill (3 sample files, BLAKE3 verified, auto\-cleaned)
+.RS
+.TP
+\fB\-\-tool\fR \fITOOL\fR
+Backup tool to drill
+.TP
+\fB\-\-repo\fR \fIREPO_OR_VOLUME\fR
+Repository URL/path or local snapshot root/dataset
+.TP
+\fB\-\-snapshot\fR \fIID\fR
+Optional explicit snapshot identifier (defaults to latest)
+.TP
+\fB\-\-dry\-run\fR
+Preview sample selection and key readiness without executing a restore
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie backups audit\fR
+Audit 3\-2\-1 backup posture and check exclude rules against developer crown jewels (read\-only)
 .RE
 .TP
 \fBbroomie skill\fR

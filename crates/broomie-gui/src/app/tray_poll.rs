@@ -4,9 +4,9 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use broomie_core::{
-    BackendMode, BroomieError, CoreBackend, CoreCommand, DaemonEvent, DaemonTopic, DiagnosticLevel,
-    DiagnosticLogStore, Language, RealCoreBackend, ScanProfile, global_diagnostics,
-    write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, DaemonEvent, DaemonPushEvent, DaemonTopic,
+    DiagnosticLevel, DiagnosticLogStore, Language, RealCoreBackend, ScanProfile,
+    global_diagnostics, write_clean_report_ledger,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
@@ -39,6 +39,92 @@ pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const MIN_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DAEMON_PUBSUB_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+const DAEMON_PUBSUB_RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+/// Drives the GUI/Tray Daemon Pub/Sub subscription with bounded exponential-backoff reconnection
+/// (`initial_backoff -> 2x -> ... -> max_backoff`) so daemon restarts automatically restore push
+/// telemetry instead of permanently stranding the tray on 60s fallback polling.
+pub(super) async fn run_daemon_pubsub_reconnect_loop<
+    SubFn,
+    SubFut,
+    ActiveFn,
+    EventFn,
+    WaitFn,
+    WaitFut,
+>(
+    cancel: CancellationToken,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut subscribe: SubFn,
+    mut on_active: ActiveFn,
+    mut on_event: EventFn,
+    mut wait_backoff: WaitFn,
+) where
+    SubFn: FnMut() -> SubFut,
+    SubFut: std::future::Future<
+            Output = Result<tokio::sync::broadcast::Receiver<DaemonPushEvent>, BroomieError>,
+        >,
+    ActiveFn: FnMut(bool),
+    EventFn: FnMut(DaemonEvent),
+    WaitFn: FnMut(Duration, CancellationToken) -> WaitFut,
+    WaitFut: std::future::Future<Output = ()>,
+{
+    let base = initial_backoff.max(Duration::from_millis(1));
+    let cap = max_backoff.max(base);
+    let mut backoff = base;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let sub_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            res = subscribe() => res,
+        };
+        match sub_res {
+            Ok(mut rx) => {
+                backoff = base;
+                on_active(true);
+                let mut cancelled = false;
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            cancelled = true;
+                            break;
+                        }
+                        recv = rx.recv() => recv,
+                    };
+                    match next {
+                        Ok(push) => on_event(push.event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                on_active(false);
+                if cancelled || cancel.is_cancelled() {
+                    break;
+                }
+                tracing::debug!(
+                    backoff_ms = backoff.as_millis() as u64,
+                    "daemon Pub/Sub stream closed; scheduling reconnect"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "daemon Pub/Sub subscribe unavailable; scheduling reconnect"
+                );
+            }
+        }
+
+        wait_backoff(backoff, cancel.clone()).await;
+        backoff = backoff.saturating_mul(2).min(cap);
+    }
+}
 
 pub(super) const WAKE_LIVE_POLL: WakeKey = WakeKey::new(1);
 pub(crate) const WAKE_TOAST_PRUNE: WakeKey = WakeKey::new(2);
@@ -412,8 +498,8 @@ impl RuneAppState {
     }
 
     /// Subscribes the Ambient Tray Popover & Floating Mini-Widget to the Daemon Pub/Sub push
-    /// stream when running in Daemon mode, falling back seamlessly to standalone polling if the
-    /// backend is standalone or the stream closes.
+    /// stream when running in Daemon mode, automatically reconnecting with bounded exponential
+    /// backoff (1s -> 2s -> 4s -> ... -> 30s) whenever the daemon restarts or the stream closes.
     pub(super) fn start_daemon_pubsub_subscription(&mut self) {
         self.stop_daemon_pubsub_subscription();
         let Some(ctrl) = self.backend.daemon_control() else {
@@ -423,41 +509,36 @@ impl RuneAppState {
         self.tray_overlays.daemon_pubsub_cancel = Some(cancel.clone());
         let app_handle = self.app_handle.clone();
         self.rt_handle.spawn(async move {
-            let mut rx = match ctrl.subscribe_events(DaemonTopic::ALL.to_vec()).await {
-                Ok(rx) => rx,
-                Err(err) => {
-                    tracing::debug!(
-                        %err,
-                        "daemon Pub/Sub subscribe unavailable; keeping standalone tray polling"
-                    );
-                    return;
-                }
-            };
-            app_handle.update(|s: &mut RuneAppState, tx: &mut Tx| {
-                s.tray_overlays.daemon_pubsub_active = true;
-                sync_live_or_tray_wakes(s, tx, Instant::now());
-            });
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    recv = rx.recv() => recv,
-                };
-                match next {
-                    Ok(push) => {
-                        let ev = push.event;
-                        app_handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                            apply_daemon_push_to_app(s, tx, ev);
-                        });
+            let active_handle = app_handle.clone();
+            let event_handle = app_handle.clone();
+            run_daemon_pubsub_reconnect_loop(
+                cancel,
+                DAEMON_PUBSUB_RECONNECT_INITIAL,
+                DAEMON_PUBSUB_RECONNECT_MAX,
+                move || {
+                    let ctrl = Arc::clone(&ctrl);
+                    async move { ctrl.subscribe_events(DaemonTopic::ALL.to_vec()).await }
+                },
+                move |active| {
+                    active_handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                        s.tray_overlays.daemon_pubsub_active = active;
+                        sync_live_or_tray_wakes(s, tx, Instant::now());
+                    });
+                },
+                move |ev| {
+                    event_handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                        apply_daemon_push_to_app(s, tx, ev);
+                    });
+                },
+                |delay, token| async move {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => {}
+                        () = tokio::time::sleep(delay) => {}
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            app_handle.update(|s: &mut RuneAppState, tx: &mut Tx| {
-                s.tray_overlays.daemon_pubsub_active = false;
-                sync_live_or_tray_wakes(s, tx, Instant::now());
-            });
+                },
+            )
+            .await;
         });
     }
 
@@ -2224,5 +2305,153 @@ mod tests {
         assert!((res.cpu_total_percent - 33.5).abs() < 0.01);
         assert_eq!(gui.cpu_history.back().copied(), Some(33.5));
         assert_eq!(gui.net_rx_history.back().copied(), Some(2048.0));
+    }
+
+    #[tokio::test]
+    async fn f06_daemon_pubsub_reconnects_with_bounded_exponential_backoff_and_clean_cancel() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use broomie_core::{BroomieError, DaemonEvent, DaemonPushEvent};
+        use tokio::sync::{Notify, broadcast, mpsc};
+        use tokio_util::sync::CancellationToken;
+
+        use super::run_daemon_pubsub_reconnect_loop;
+
+        let cancel = CancellationToken::new();
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_states = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let recorded_delays = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<DaemonEvent>();
+        let (tx1, rx1) = broadcast::channel::<DaemonPushEvent>(8);
+        let (tx2, rx2) = broadcast::channel::<DaemonPushEvent>(8);
+        let rx_slots = Arc::new(Mutex::new(vec![Some(rx1), Some(rx2)]));
+
+        let delay_gate = Arc::new(Notify::new());
+        let delay_observed = Arc::new(Notify::new());
+
+        let attempt_c = Arc::clone(&attempt);
+        let rx_slots_c = Arc::clone(&rx_slots);
+        let active_c = Arc::clone(&active_states);
+        let delays_c = Arc::clone(&recorded_delays);
+        let gate_c = Arc::clone(&delay_gate);
+        let obs_c = Arc::clone(&delay_observed);
+        let cancel_c = cancel.clone();
+
+        let task = tokio::spawn(async move {
+            run_daemon_pubsub_reconnect_loop(
+                cancel_c,
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                move || {
+                    let n = attempt_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let rx_slots = Arc::clone(&rx_slots_c);
+                    async move {
+                        match n {
+                            // Initial connection succeeds.
+                            0 => Ok(rx_slots.lock().expect("lock")[0].take().expect("rx1")),
+                            // Next 6 attempts fail to exercise exponential backoff + 30s cap.
+                            1..=6 => Err(BroomieError::Other("daemon restarting".to_string())),
+                            // 7th attempt reconnects cleanly.
+                            _ => Ok(rx_slots.lock().expect("lock")[1].take().expect("rx2")),
+                        }
+                    }
+                },
+                move |active| {
+                    active_c.lock().expect("lock").push(active);
+                },
+                move |ev| {
+                    drop(ev_tx.send(ev));
+                },
+                move |delay, token| {
+                    let delays = Arc::clone(&delays_c);
+                    let gate = Arc::clone(&gate_c);
+                    let obs = Arc::clone(&obs_c);
+                    async move {
+                        delays.lock().expect("lock").push(delay);
+                        obs.notify_one();
+                        tokio::select! {
+                            biased;
+                            () = token.cancelled() => {}
+                            () = gate.notified() => {}
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+
+        // 1. Deliver initial event on first stream, then drop sender to simulate daemon restart.
+        tx1.send(DaemonPushEvent {
+            seq: 1,
+            dropped: 0,
+            event: DaemonEvent::TriggerAlert {
+                rule_id: "r1".to_string(),
+                title: "before-restart".to_string(),
+                detail: "d1".to_string(),
+                triggered_at_ms: 1,
+            },
+        })
+        .expect("send tx1");
+        let first = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("first timeout")
+            .expect("first ev");
+        assert!(matches!(first, DaemonEvent::TriggerAlert { rule_id, .. } if rule_id == "r1"));
+        drop(tx1);
+
+        // 2. Step through 7 backoff waits (1s after drop + 2s, 4s, 8s, 16s, 30s, 30s after 6 errors).
+        for _ in 0..7 {
+            tokio::time::timeout(Duration::from_secs(2), delay_observed.notified())
+                .await
+                .expect("wait backoff notification");
+            delay_gate.notify_one();
+        }
+
+        // 3. Deliver post-reconnect event on second stream.
+        tx2.send(DaemonPushEvent {
+            seq: 2,
+            dropped: 0,
+            event: DaemonEvent::TriggerAlert {
+                rule_id: "r2".to_string(),
+                title: "after-reconnect".to_string(),
+                detail: "d2".to_string(),
+                triggered_at_ms: 2,
+            },
+        })
+        .expect("send tx2");
+        let second = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("second timeout")
+            .expect("second ev");
+        assert!(matches!(second, DaemonEvent::TriggerAlert { rule_id, .. } if rule_id == "r2"));
+
+        // 4. Verify bounded exponential backoff schedule & active transitions.
+        let delays = recorded_delays.lock().expect("lock").clone();
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+        let states = active_states.lock().expect("lock").clone();
+        assert_eq!(states, vec![true, false, true]);
+
+        // 5. Cancel cleanly while active; task exits promptly and marks inactive.
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel exit timeout")
+            .expect("task join");
+        assert_eq!(
+            active_states.lock().expect("lock").last().copied(),
+            Some(false)
+        );
     }
 }

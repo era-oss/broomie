@@ -1874,6 +1874,12 @@ pub fn export_candidates(
                 actual_written = inline.len() as u64;
                 return Ok(());
             }
+            if let Some(streamed) =
+                crate::fs_meta::btrfs_meta::try_stream_btrfs_candidate_to_writer(reader, cand, out)?
+            {
+                actual_written = streamed;
+                return Ok(());
+            }
             actual_written = stream_extents_to_writer(reader, &cand.extents, cand.size_bytes, out)?;
             Ok(())
         });

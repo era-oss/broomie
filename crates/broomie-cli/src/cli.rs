@@ -5,11 +5,11 @@ use broomie_core::cleaners::{GitRepoOptimizePreset, KvCacheQuant};
 use broomie_core::monitor::LocalLlmRuntimeKind;
 use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
-    VirtualRaidLayout, VirtualRaidLevel,
+    SnapshotProvider, VirtualRaidLayout, VirtualRaidLevel,
 };
 use broomie_core::{
-    AutoStartMode, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol, ScanProfile,
-    UpdateChannel,
+    AutoStartMode, BackupDrillToolKind, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol,
+    ScanProfile, UpdateChannel,
 };
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -225,7 +225,8 @@ pub enum Commands {
     CiClean(CiCleanArgs),
     /// Inspect zero-port SSH homelab fleet status, cleanup proposals, and import targets
     Fleet(FleetArgs),
-    /// Inspect local backup freshness, stale locks, and restore readiness (read-only)
+    /// Inspect local backup freshness, run opt-in restore drills, and audit 3-2-1 coverage
+    #[command(alias = "backup")]
     Backups(BackupsArgs),
     /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
     Skill(SkillArgs),
@@ -298,6 +299,9 @@ pub enum RulesSubcommand {
         /// Transpile and lint rules without installing to Broomie's data directory
         #[arg(long)]
         dry_run: bool,
+        /// Auto-trim Winapp2.ini sections to applications detected on this host
+        #[arg(long)]
+        trim_installed: bool,
         /// Skip interactive confirmation prompt when installing
         #[arg(short = 'y', long)]
         yes: bool,
@@ -1692,6 +1696,34 @@ pub enum SmartSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Query Scrutiny-class S.M.A.R.T. time-series history, velocity, NVMe 2.0 logs, and USB bridge diagnostics
+    History {
+        /// Optional device ID filter (e.g. /dev/nvme0n1)
+        #[arg(long, value_name = "DEVICE")]
+        device: Option<String>,
+        /// Maximum number of history samples to retrieve
+        #[arg(long, default_value_t = 90, value_name = "N")]
+        limit: usize,
+    },
+    /// Strictly read-only (O_RDONLY) sequential surface read-latency profiler with thermal pause
+    #[command(name = "surface-scan")]
+    SurfaceScan {
+        /// Block device or disk image path (strictly O_RDONLY, zero writes)
+        #[arg(value_name = "SOURCE")]
+        source: PathBuf,
+        /// Read chunk size in bytes (4 KiB .. 16 MiB)
+        #[arg(long, default_value_t = 1_048_576, value_name = "BYTES")]
+        chunk_bytes: usize,
+        /// Target heatmap resolution bins (1 .. 512)
+        #[arg(long, default_value_t = 64, value_name = "BINS")]
+        bins: usize,
+        /// Optional maximum byte span to sample
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// Starting byte offset
+        #[arg(long, default_value_t = 0, value_name = "BYTES")]
+        start_offset: u64,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -2289,6 +2321,15 @@ pub enum RecoverSubcommand {
     },
     /// Read bounded read-only hex bytes from a recovery source device, disk image, or unlocked:// URI
     Hex(RecoverHexArgs),
+    /// Interactive read-only hex/structure inspector with entropy sparkline, MBR/GPT/MFT/ext4/ZIP/MP4/SQLite overlays, and bounded hex/ASCII search
+    #[command(name = "hex-inspect")]
+    HexInspect(RecoverHexInspectArgs),
+    /// Pure-Rust O_RDONLY SQLite forensic salvage (B-tree, freelist, companion -wal/-shm -> new .sqlite or .sql on another drive)
+    #[command(name = "sqlite")]
+    Sqlite(RecoverSqliteArgs),
+    /// Pure-Rust O_RDONLY Git loose object & .pack stream forensic salvage onto a separate drive
+    #[command(name = "git-salvage")]
+    GitSalvage(RecoverGitSalvageArgs),
     /// Check whether a destination directory resides on a physically separate drive from SOURCE
     #[command(name = "check-dest")]
     CheckDest(RecoverCheckDestArgs),
@@ -2305,6 +2346,15 @@ pub enum RecoverSubcommand {
     /// Assemble and scan a strictly read-only Virtual Software RAID / NAS array
     #[command(name = "raid-scan")]
     RaidScan(RecoverRaidScanArgs),
+    /// Automatically rank candidate RAID geometries when mdadm/LVM superblocks are wiped
+    #[command(name = "raid-solve")]
+    RaidSolve(RecoverRaidSolveArgs),
+    /// Export or import deterministic, BLAKE3-verified portable .bscan scan sessions
+    #[command(name = "session")]
+    Session(RecoverPortableSessionArgs),
+    /// Scan and optionally extract locally from a remote NAS disk/image over hardened read-only SSH
+    #[command(name = "remote-scan")]
+    RemoteScan(RecoverRemoteScanArgs),
     /// Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or -)
     #[command(name = "rollback-snapshot")]
     RollbackSnapshot {
@@ -2315,6 +2365,9 @@ pub enum RecoverSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Search unified point-in-time file history across Snapper/ZFS/APFS/VSS/Timeshift or diff two snapshots
+    #[command(name = "snapshot-history")]
+    SnapshotHistory(RecoverSnapshotHistoryArgs),
 }
 
 impl RecoverSubcommand {
@@ -2560,6 +2613,90 @@ pub struct RecoverHexArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RecoverHexInspectArgs {
+    /// Read-only source file, block device, disk image, or virtual disk (VHD/VHDX/QCOW2/VMDK/DMG/E01)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Byte offset to inspect (supports human sizes like 512, 4K, 1M)
+    #[arg(long, default_value_t = 0, value_parser = parse_human_size)]
+    pub offset: u64,
+    /// Window length in bytes (16..=65536)
+    #[arg(long, default_value_t = 512)]
+    pub length: usize,
+    /// Optional hex byte pattern to search for (e.g., "50 4B 03 04")
+    #[arg(long = "search-hex", value_name = "HEX")]
+    pub search_hex: Option<String>,
+    /// Optional ASCII/UTF-8 substring to search for
+    #[arg(long = "search-ascii", value_name = "TEXT")]
+    pub search_ascii: Option<String>,
+    /// Case-insensitive matching for --search-ascii
+    #[arg(long, short = 'i')]
+    pub ignore_case: bool,
+    /// Number of byte-entropy sparkline bins across the source (1..=64)
+    #[arg(long, default_value_t = 32)]
+    pub entropy_bins: usize,
+    /// Maximum byte span to scan during search (default: 16M, max: 64M)
+    #[arg(long, default_value = "16M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub max_scan_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SqliteSalvageFormatArg {
+    Sqlite,
+    Sql,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSqliteArgs {
+    /// Source SQLite database path (opened strictly O_RDONLY; companion -wal/-shm inspected read-only)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Output .sqlite or .sql file path (must reside on a separate physical drive)
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Explicit output format (auto-inferred from --out extension if omitted)
+    #[arg(long, value_enum)]
+    pub format: Option<SqliteSalvageFormatArg>,
+    /// File collision policy when destination already exists
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Preview salvaged tables/rows without writing output file
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverGitSalvageArgs {
+    /// Source deleted/damaged .git directory, raw disk image, or virtual disk (opened strictly O_RDONLY)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Destination directory on a separate physical drive for salvaged Git objects & reconstructed trees
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// File collision policy when destination files already exist
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Maximum byte span to scan when SOURCE is a raw disk image (default: 256M)
+    #[arg(long, default_value = "256M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub max_scan_bytes: u64,
+    /// Preview salvaged Git objects without writing output files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RecoverCheckDestArgs {
     /// Read-only source block device, disk image, or unlocked:// URI
     #[arg(value_name = "SOURCE")]
@@ -2699,6 +2836,96 @@ pub struct RecoverRaidScanArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RecoverRaidSolveArgs {
+    /// Member disk or image paths to analyze read-only (repeatable, at least 2)
+    #[arg(long = "disk", required = true, num_args = 1.., value_name = "PATH")]
+    pub disks: Vec<PathBuf>,
+    /// Candidate stripe chunk sizes to probe (comma-separated, e.g. 16K,64K,128K; default: 16K..1M)
+    #[arg(long = "chunk-sizes", value_delimiter = ',', value_parser = parse_human_size, value_name = "BYTES")]
+    pub chunk_sizes: Vec<u64>,
+    /// Candidate member data start offset in bytes (repeatable, default: 0)
+    #[arg(long = "data-offset", value_parser = parse_human_size, value_name = "BYTES")]
+    pub data_offsets: Vec<u64>,
+    /// Maximum disk-ordering permutations to evaluate (capped at 720)
+    #[arg(long, default_value_t = 720, value_name = "N")]
+    pub max_permutations: usize,
+    /// Number of top ranked candidate geometries to report
+    #[arg(long, default_value_t = 5, value_name = "N")]
+    pub top: usize,
+    /// Logical sector size in bytes
+    #[arg(long, default_value_t = 512, value_name = "BYTES")]
+    pub sector_size: u32,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverPortableSessionArgs {
+    #[command(subcommand)]
+    pub command: RecoverPortableSessionSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoverPortableSessionSubcommand {
+    /// Export a recovery session (or @summary.json) into a deterministic, BLAKE3-verified .bscan bundle
+    Export {
+        /// Saved recovery session ID or `@FILE` path to a JSON scan summary
+        #[arg(value_name = "SESSION_OR_JSON")]
+        source: String,
+        /// Output path for the portable .bscan bundle (written atomically with 0o600 permissions)
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Verify BLAKE3 integrity and inspect/import a portable .bscan session bundle
+    Import {
+        /// Path to the portable .bscan file
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Optional path to write the verified decoded JSON bundle (0o600 no-clobber)
+        #[arg(long, value_name = "FILE")]
+        out_json: Option<PathBuf>,
+        /// Maximum candidate rows displayed in table output
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverRemoteScanArgs {
+    /// Remote SSH NAS source URI (`ssh://[user@]host[:port]/abs/path`)
+    #[arg(value_name = "SSH_URI")]
+    pub uri: String,
+    /// Scan mode (unused-space metadata + carving, or full raw carving)
+    #[arg(long, value_enum, default_value_t = ScanModeArg::Unused)]
+    pub mode: ScanModeArg,
+    /// Comma-separated media categories to include
+    #[arg(long, value_delimiter = ',')]
+    pub types: Vec<MediaCategoryArg>,
+    /// Optional SSH private key identity file (`-i`)
+    #[arg(long, value_name = "KEY_FILE")]
+    pub identity: Option<PathBuf>,
+    /// Bounded SSH block read window size (e.g. 64K, 1M; max 4M)
+    #[arg(long, default_value = "1M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub chunk_size: u64,
+    /// SSH connection timeout in seconds
+    #[arg(long, default_value_t = 15, value_name = "SECS")]
+    pub connect_timeout: u16,
+    /// Optional cap on total recovery candidates collected
+    #[arg(long, value_name = "N")]
+    pub max_candidates: Option<usize>,
+    /// Optional local directory to extract recovered candidates (remote destinations are blocked)
+    #[arg(long, value_name = "LOCAL_DIR")]
+    pub export_to: Option<PathBuf>,
+    /// Optional path to save scan results as a portable .bscan bundle
+    #[arg(long, value_name = "FILE")]
+    pub save_bscan: Option<PathBuf>,
+    /// Simulate local extraction without writing recovered files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when extracting files locally
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RecoverUndoArgs {
     /// Specific Broomie clean session ID to undo (defaults to most recent)
     #[arg(long)]
@@ -2734,6 +2961,51 @@ pub struct RecoverTrashArgs {
     /// Skip interactive confirmation prompt when restoring
     #[arg(short = 'y', long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapshotProviderArg {
+    Snapper,
+    Timeshift,
+    Zfs,
+    #[value(name = "apfs")]
+    ApfsTimeMachine,
+    #[value(name = "vss")]
+    WindowsVss,
+}
+
+impl From<SnapshotProviderArg> for SnapshotProvider {
+    fn from(value: SnapshotProviderArg) -> Self {
+        match value {
+            SnapshotProviderArg::Snapper => Self::Snapper,
+            SnapshotProviderArg::Timeshift => Self::Timeshift,
+            SnapshotProviderArg::Zfs => Self::Zfs,
+            SnapshotProviderArg::ApfsTimeMachine => Self::ApfsTimeMachine,
+            SnapshotProviderArg::WindowsVss => Self::WindowsVss,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSnapshotHistoryArgs {
+    /// Glob or regex pattern matching file paths across snapshots (default `*`)
+    #[arg(default_value = "*", value_name = "PATTERN")]
+    pub pattern: String,
+    /// Treat PATTERN as a regular expression instead of a glob
+    #[arg(long)]
+    pub regex: bool,
+    /// Filter snapshots by provider
+    #[arg(long, value_enum)]
+    pub provider: Option<SnapshotProviderArg>,
+    /// Maximum file versions to return
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub limit: usize,
+    /// Base snapshot ID for unified cross-snapshot diff
+    #[arg(long, value_name = "BASE_ID", requires = "diff_target")]
+    pub diff_base: Option<String>,
+    /// Target snapshot ID for unified cross-snapshot diff
+    #[arg(long, value_name = "TARGET_ID", requires = "diff_base")]
+    pub diff_target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2835,6 +3107,9 @@ pub struct RecoverExportArgs {
     /// Optional in-RAM unlocked/RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
+    /// Write chain-of-custody recovery_manifest.json (BLAKE3 digests, offsets, O_RDONLY attestation) alongside exported files
+    #[arg(long)]
+    pub manifest: bool,
     /// Preview export without writing files
     #[arg(long)]
     pub dry_run: bool,
@@ -3392,10 +3667,54 @@ pub struct BackupsArgs {
     pub command: BackupsSubcommand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BackupDrillToolArg {
+    Restic,
+    Borg,
+    Kopia,
+    #[value(name = "time-machine")]
+    TimeMachine,
+    Snapper,
+    Zfs,
+}
+
+impl From<BackupDrillToolArg> for BackupDrillToolKind {
+    fn from(value: BackupDrillToolArg) -> Self {
+        match value {
+            BackupDrillToolArg::Restic => Self::Restic,
+            BackupDrillToolArg::Borg => Self::Borg,
+            BackupDrillToolArg::Kopia => Self::Kopia,
+            BackupDrillToolArg::TimeMachine => Self::TimeMachine,
+            BackupDrillToolArg::Snapper => Self::Snapper,
+            BackupDrillToolArg::Zfs => Self::Zfs,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum BackupsSubcommand {
     /// Audit local backup freshness, stale repository locks, and restore readiness (read-only)
     Status,
+    /// Execute an opt-in sandboxed restore drill (3 sample files, BLAKE3 verified, auto-cleaned)
+    Drill {
+        /// Backup tool to drill
+        #[arg(long, value_enum)]
+        tool: BackupDrillToolArg,
+        /// Repository URL/path or local snapshot root/dataset
+        #[arg(long, value_name = "REPO_OR_VOLUME")]
+        repo: String,
+        /// Optional explicit snapshot identifier (defaults to latest)
+        #[arg(long, value_name = "ID")]
+        snapshot: Option<String>,
+        /// Preview sample selection and key readiness without executing a restore
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Audit 3-2-1 backup posture and check exclude rules against developer crown jewels (read-only)
+    Audit,
 }
 
 #[derive(Debug, Args)]

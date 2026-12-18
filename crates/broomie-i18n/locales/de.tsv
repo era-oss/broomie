@@ -7182,3 +7182,88 @@ gui_m.ai.vram_kv_quant_label	KV-Quant
 gui_m.ai.vram_parallel_label	Parallele Slots
 gui_m.ai.wired_headroom_pill	Unified Wired Headroom: {bytes}
 gui_m.triggers.metric_idle_llm_vram	Inaktiver LLM-VRAM-Druck (%)
+datasets.winapp2_trim_installed_label	Winapp2.ini automatisch auf installierte Apps zuschneiden
+datasets.winapp2_trim_installed_hint	Winapp2.ini-Abschnitte überspringen, deren DetectFile- oder Zielpfade auf diesem System fehlen.
+cli.rules.winapp2_trimmed	ausgefiltert (nicht auf dem Host installiert): {count}
+
+cli.backups.drill_prompt	Sandbox-Wiederherstellungstest über {tool} auf {repo} ausführen (0 Schreibzugriffe auf Quelle)? [y/N]: 
+cli.backups.drill_aborted	Backup-Wiederherstellungstest abgebrochen
+cli.backups.drill_header	Backup-Wiederherstellungstest{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, geprüft={verified}, blake3={blake3})
+cli.backups.key_ready	Entschlüsselungsschlüssel bereit
+cli.backups.key_not_ready	Entschlüsselungsschlüssel NICHT bereit
+cli.backups.coverage_header	3-2-1-Abdeckungsprüfung: {status} · Kopien={copies} · Medientypen={media} · Offsite={offsite} · Lücken={gaps}
+cli.backups.compliant	KONFORM
+cli.backups.non_compliant	NICHT KONFORM
+cli.smart.history_header	S.M.A.R.T.-Zeitreihenverlauf: Messwerte={samples}, Laufwerke={drives}, erweitert={extended}
+cli.smart.surface_header	O_RDONLY-Oberflächenlatenz [{source}]: {scanned}/{total} · gesund={healthy} · mäßig={moderate} · langsam={slow} · kritisch={critical} · max={max_ms}ms · Thermopausen={pauses}
+cli.recover.snapshot_history_header	Vereinheitlichter Snapshot-Verlauf "{pattern}": Versionen={versions}, Snapshots={snapshots}
+recovery.snapshots.history_title	Vereinheitlichter Dateiverlauf & Snapshot-Diff
+recovery.snapshots.history_placeholder	Glob- oder Regex-Pfadfilter (z. B. *.rs, .ssh/*)...
+recovery.snapshots.history_regex	Regex
+recovery.snapshots.history_search_btn	Verlauf suchen
+recovery.snapshots.history_empty	Glob- oder Regex-Muster eingeben, um Snapper, ZFS, APFS, VSS und Timeshift zu durchsuchen.
+recovery.snapshots.diff_base_placeholder	Basis-Snapshot-ID
+recovery.snapshots.diff_target_placeholder	Ziel-Snapshot-ID
+recovery.snapshots.unified_diff_btn	Vereinheitlichter Diff
+recovery.snapshots.restore_one_btn	Wiederherstellen
+gui_m.backup.coverage_btn	3-2-1-Prüfung
+gui_m.backup.drill_dry_btn	Wiederherstellungstest (Testlauf)
+gui_m.backup.drill_repo_placeholder	Backup-Repository / Dataset-Pfad...
+gui_m.backup.compliant	3-2-1-konform ({copies} Kopien, {media} Medien, {offsite} Offsite)
+gui_m.backup.non_compliant	3-2-1-Lücke ({copies} Kopien, {media} Medien, {offsite} Offsite)
+gui_m.backup.drill_summary	Letzter Test [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	SMART-Verlauf & Protokolle
+monitor.smart.surface_scan_btn	O_RDONLY-Oberflächenscan
+monitor.smart.surface_placeholder	Gerät oder .img-Pfad für O_RDONLY-Latenzscan...
+monitor.smart.velocity_label	Verschleißrate & Restlaufzeit
+monitor.smart.velocity_fmt	{samples} Messwerte ({days}T) · {wear_rate}%/30T · Rest {eta}
+monitor.smart.extended_label	NVMe 2.0 / Selbsttests
+monitor.smart.extended_fmt	Fehler: {errors} · Selbsttests: {tests}
+monitor.smart.usb_bridge_hint	USB-UASP-Brücke erkannt: erneut mit {flag} versuchen
+monitor.smart.surface_title	O_RDONLY-Leselatenz-Heatmap
+monitor.smart.surface_summary	{scanned} / {total} · max {max_ms}ms · p95 {p95_ms}ms · Thermopausen {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	Speicher- & Pool-Matrix
+gui_m.fleet.disk_mute	Stummschalten
+gui_m.fleet.disk_unmute	Aktivieren
+gui_m.fleet.disk_archive	Archivieren
+gui_m.fleet.disk_unarchive	Wiederherstellen
+gui_m.fleet.drill_ready	Test {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	Was ist passiert?
+recovery.triage.subtitle	Wählen Sie das passende Szenario für den sichersten Nur-Lese-Workflow (O_RDONLY).
+recovery.triage.deleted_title	Versehentlich gelöschte Dateien
+recovery.triage.deleted_desc	Papierkorb, 1-Klick-Rückgängig, CoW-Tresor oder Wiederherstellung aus freiem Speicher prüfen.
+recovery.triage.formatted_title	Formatiert / fehlende Partition
+recovery.triage.formatted_desc	Verlorene GPT/MBR-Tabellen & Dateisystem-Superblöcke ohne Schreibzugriff suchen.
+recovery.triage.failing_title	Defektes / langsames Laufwerk
+recovery.triage.failing_desc	Vor dem Scan ein fehlertolerantes 4-Phasen-ddrescue-.img-Abbild erstellen.
+recovery.triage.corrupted_title	Beschädigtes Video, DB oder virtuelle Festplatte
+recovery.triage.corrupted_desc	MP4/MOV reparieren, SQLite/Git retten oder VHD/VHDX/QCOW2/VMDK/DMG/E01 scannen.
+recovery.triage.toggle_hide	Leitfaden ausblenden
+recovery.triage.toggle_show	Was ist passiert?
+recovery.filter.hide_noise_corrupt	OS/NSRL-Rauschen & <50% intakte Dateien ausblenden
+recovery.export.custody_manifest	Beweisketten-Manifest recovery_manifest.json schreiben (BLAKE3, Extents, O_RDONLY)
+recovery.export.manifest_written	Beweisketten-Manifest geschrieben: {path}
+recovery.preview.live_badge	Live-Vorschau
+recovery.unlock.inline_drawer_title	Verschlüsseltes Volume im RAM entsperren (Keine Schreibzugriffe)
+recovery.unlock.inline_drawer_btn	Im RAM entsperren
+recovery.heatmap.click_hint	Auf einen Sektor-Balken klicken, um betroffene Dateien anzuzeigen
+recovery.heatmap.bin_selected	Abschnitt #{bin} (0x{start}..0x{end}): {bad} defekt — {count} betroffene Dateien
+recovery.heatmap.no_affected	Keine gescannten Kandidaten-Extents schneiden diesen Sektorbereich.
+recovery.hex.search_placeholder	Hex (50 4B 03 04) oder ASCII suchen...
+recovery.hex.search_btn	Suchen
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	Entropie:
+recovery.hex.overlays_title	Dekodierte Struktur-Overlays
+recovery.hex.no_overlays	Kein MBR-, GPT-, NTFS-MFT-, ext4-, ZIP-, MP4- oder SQLite-Header an diesem Offset.
+recovery.hex.hits_label	Suchtreffer ({count}):
+cli.recover.raid_solve_header	Blinder RAID-Solver [SCHREIBGESCHÜTZT]: Datenträger={disks} | geprüft={evaluated} | Top={shown}
+cli.recover.raid_solve_empty	Es konnten keine RAID-Geometrie-Kandidaten eingestuft werden.
+cli.recover.raid_solve_row	  #{rank} [{conf}%] Level={level} Layout={layout} Chunk={chunk} Reihenfolge={order} Parität={parity}% Kontinuität={cont}% FS={fs}
+cli.recover.raid_solve_cmd	      Ausführen: {cmd}
+cli.recover.bscan_exported	Portables .bscan exportiert [0o600]: {path} | Kandidaten={count} | Fortsetzungs-Offset={offset} | BLAKE3={blake3}
+cli.recover.bscan_redacted	  Hinweis: Sensible Entschlüsselungsschlüssel im Arbeitsspeicher wurden vom portablen .bscan-Paket ausgeschlossen.
+cli.recover.bscan_imported	Portables .bscan verifiziert [BLAKE3 OK]: Sitzung={session} | FS={fs} | Kandidaten={count} | gescannt={scanned}/{total} | Fortsetzungs-Offset={offset}
+cli.recover.remote_scan_header	Remote-SSH-NAS-Scan [SCHREIBGESCHÜTZT]: URI={uri} | FS={fs} | Größe={size} | Kandidaten={count}
+cli.recover.remote_export_done	Lokale SSH-Extraktion: exportiert={ok} übersprungen={skip} fehlgeschlagen={fail} Bytes={bytes} -> {dest}

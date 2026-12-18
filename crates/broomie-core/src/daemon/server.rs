@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadc
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::agent_ingest::{AgentIngestServerConfig, serve_agent_ingest, validate_loopback_bind};
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonEvent,
@@ -702,10 +703,15 @@ impl ServerState {
 }
 
 /// Multi-client IPC daemon server wrapping [`RealCoreBackend`] with warm telemetry,
-/// background job management, optional embedded Sentinel, and idle auto-exit.
+/// background job management, optional embedded Sentinel, optional opt-in loopback
+/// `AgentIngest` listener wired to Pub/Sub, and idle auto-exit.
 pub struct DaemonServer {
     listener: DaemonListener,
     state: Arc<ServerState>,
+    agent_ingest: Option<(
+        AgentIngestServerConfig,
+        Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+    )>,
 }
 
 impl DaemonServer {
@@ -757,7 +763,27 @@ impl DaemonServer {
             #[cfg(test)]
             panic_attach_req_id: AtomicU64::new(0),
         });
-        Ok(Self { listener, state })
+        Ok(Self {
+            listener,
+            state,
+            agent_ingest: None,
+        })
+    }
+
+    /// Enables an opt-in loopback (`127.0.0.1` / `::1`) OTLP/hook [`crate::agent_ingest`] server
+    /// hosted inside this daemon and wired directly to `self.event_bus()`, so detected Stuck-Agent
+    /// Loop alerts are pushed live over `DaemonTopic::TriggerAlert`.
+    ///
+    /// Strictly opt-in (off by default to preserve the zero-startup-network invariant) and fails
+    /// closed on non-loopback bind addresses.
+    pub fn with_agent_ingest(
+        mut self,
+        config: AgentIngestServerConfig,
+        ready_tx: Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+    ) -> Result<Self, BroomieError> {
+        validate_loopback_bind(config.bind_addr)?;
+        self.agent_ingest = Some((config, ready_tx));
+        Ok(self)
     }
 
     /// Overrides client, per-client in-flight request, and active background job limits for tests.
@@ -816,6 +842,7 @@ impl DaemonServer {
         let Self {
             mut listener,
             state,
+            agent_ingest,
         } = self;
         let mut clients = tokio::task::JoinSet::new();
         let reject_sem = Arc::new(Semaphore::new(8));
@@ -834,6 +861,8 @@ impl DaemonServer {
         let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
         let policy_envelope_task = spawn_m5_policy_envelope_loop(Arc::clone(&state));
         let prometheus_task = spawn_m4_prometheus_server(&state);
+        let agent_ingest_task = agent_ingest
+            .map(|(ingest_cfg, ready_tx)| spawn_opt_in_agent_ingest(&state, ingest_cfg, ready_tx));
         let otlp_task = spawn_m4_otlp_loop(Arc::clone(&state));
         let pubsub_telemetry_task = spawn_pubsub_telemetry_loop(Arc::clone(&state));
 
@@ -983,6 +1012,9 @@ impl DaemonServer {
         policy_envelope_task.abort();
         if let Some(handle) = prometheus_task {
             handle.abort();
+        }
+        if let Some(handle) = agent_ingest_task {
+            drop(tokio::time::timeout(Duration::from_secs(2), handle).await);
         }
         otlp_task.abort();
         pubsub_telemetry_task.abort();
@@ -1448,6 +1480,46 @@ fn spawn_m4_prometheus_server(state: &Arc<ServerState>) -> Option<tokio::task::J
             tracing::warn!(%err, "daemon Prometheus /metrics exporter exited with error");
         }
     }))
+}
+
+fn spawn_opt_in_agent_ingest(
+    state: &Arc<ServerState>,
+    ingest_cfg: AgentIngestServerConfig,
+    ready_tx: Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    let backend = Arc::clone(&state.backend);
+    let bus = Arc::clone(&state.event_bus);
+    tokio::spawn(async move {
+        let storage = match backend.storage_arc() {
+            Some(db) => db,
+            None => {
+                let db_path = backend.paths().data_dir.join("telemetry.db");
+                match broomie_storage::StorageDb::open(&db_path) {
+                    Ok(db) => Arc::new(db),
+                    Err(err) => {
+                        tracing::warn!(%err, "daemon opt-in agent ingest could not open telemetry.db");
+                        return;
+                    }
+                }
+            }
+        };
+        let pricing =
+            Arc::new(broomie_monitor::PricingCatalog::load(&backend.paths()).unwrap_or_default());
+        if let Err(err) = serve_agent_ingest(
+            ingest_cfg,
+            storage,
+            pricing,
+            Some(bus),
+            None,
+            ready_tx,
+            cancel,
+        )
+        .await
+        {
+            tracing::warn!(%err, "daemon opt-in agent ingest server exited with error");
+        }
+    })
 }
 
 fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
@@ -2251,6 +2323,18 @@ async fn handle_client_connection(
                         req_id,
                         topics: active_topics,
                     })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            ClientFrame::PublishStuckLoopAlerts { req_id, alerts } => {
+                const MAX_FORWARDED_ALERTS_PER_FRAME: usize = 64;
+                let bounded = &alerts[..alerts.len().min(MAX_FORWARDED_ALERTS_PER_FRAME)];
+                let published = state.event_bus.publish_stuck_loop_alerts(bounded);
+                if out_tx
+                    .send(ServerFrame::AlertsPublished { req_id, published })
                     .await
                     .is_err()
                 {

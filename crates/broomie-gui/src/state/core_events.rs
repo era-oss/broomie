@@ -1950,6 +1950,7 @@ impl GuiState {
                 self.recovery.selected_source_path = Some(source_path);
                 self.recovery.sector_hex_offset = offset;
                 self.recovery.sector_hex_bytes = bytes;
+                self.recovery.refresh_hex_overlays_from_bytes();
                 self.busy = false;
             }
             CoreEvent::RecoveryDestinationChecked {
@@ -2104,6 +2105,35 @@ impl GuiState {
             CoreEvent::RecoveryExportCompleted(summary) => {
                 let lang = self.active_lang();
                 self.recovery.exporting = false;
+                if self.recovery.write_custody_manifest
+                    && !summary.dry_run
+                    && summary.succeeded > 0
+                    && let (Some(src), Some(dest)) = (
+                        self.recovery.selected_source_path.as_deref(),
+                        self.recovery.export_dest_dir.as_deref(),
+                    )
+                    && let Ok((mpath, _)) = broomie_core::recovery::write_recovery_custody_manifest(
+                        src,
+                        None,
+                        dest,
+                        &self.recovery.candidates,
+                        &summary,
+                        &[],
+                    )
+                {
+                    self.recovery.last_custody_manifest_path = Some(mpath.clone());
+                    let msg = tr_fmt(
+                        lang,
+                        "recovery.export.manifest_written",
+                        &[("path", &mpath.display().to_string())],
+                    );
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "nav.section.recovery"),
+                        msg,
+                        None,
+                    );
+                }
                 let level = if summary.failed > 0 {
                     GuiToastLevel::Warn
                 } else {

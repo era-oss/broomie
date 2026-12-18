@@ -428,3 +428,136 @@ pub fn search_unallocated_keywords(
         cancelled,
     })
 }
+
+// ===========================================================================
+// Chain-of-Custody Export Manifest (`recovery_manifest.json`)
+// ===========================================================================
+
+/// Constant read-only forensic attestation embedded in every chain-of-custody manifest.
+pub const READ_ONLY_CUSTODY_ATTESTATION: &str =
+    "O_RDONLY (0 bytes written to source media; destination verified separate)";
+
+/// Single exported file entry in a [`RecoveryCustodyManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryCustodyEntry {
+    /// Candidate ID from the recovery scan.
+    pub candidate_id: Option<u64>,
+    /// Exported destination file path.
+    pub exported_path: std::path::PathBuf,
+    /// Original filename if recovered from filesystem metadata.
+    pub original_name: Option<String>,
+    /// Reconstructed virtual path if available.
+    pub virtual_path: Option<String>,
+    /// Exact exported byte length.
+    pub size_bytes: u64,
+    /// Streaming BLAKE3 hex digest of the exported file.
+    pub blake3_hex: String,
+    /// Primary starting byte offset on the source media.
+    pub primary_offset: u64,
+    /// Source byte extents composing this recovered file.
+    pub extents: Vec<Extent>,
+}
+
+/// Forensic chain-of-custody manifest (`recovery_manifest.json`) generated alongside recovered
+/// files.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryCustodyManifest {
+    /// Manifest schema version (`1`).
+    pub schema_version: u32,
+    /// UTC generation timestamp.
+    pub generated_at: DateTime<Utc>,
+    /// Attestation confirming strictly read-only source acquisition (`O_RDONLY`).
+    pub read_only_attestation: String,
+    /// Source device or disk image path.
+    pub source_path: std::path::PathBuf,
+    /// Optional source device serial number (when available from hardware/OS probe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device_serial: Option<String>,
+    /// Separate destination directory containing exported files.
+    pub destination_dir: std::path::PathBuf,
+    /// Number of exported files hashed into this manifest.
+    pub total_exported: usize,
+    /// Total exported bytes across all entries.
+    pub total_bytes: u64,
+    /// Per-file forensic entries with BLAKE3 digests and source offsets/extents.
+    pub entries: Vec<RecoveryCustodyEntry>,
+}
+
+/// Computes a streaming BLAKE3 hex digest of `path` using a bounded 64 KiB read buffer.
+pub fn blake3_file_hex(path: &std::path::Path) -> Result<String, RecoveryError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Builds and atomically writes `recovery_manifest.json` (`0o600` no-clobber) into `dest_dir`
+/// for all successfully exported candidates in `export_summary`.
+pub fn write_recovery_custody_manifest(
+    source_path: &std::path::Path,
+    source_device_serial: Option<String>,
+    dest_dir: &std::path::Path,
+    candidates: &[RecoveryCandidate],
+    export_summary: &crate::model::RecoveryExportSummary,
+    forbidden_prefixes: &[std::path::PathBuf],
+) -> Result<(std::path::PathBuf, RecoveryCustodyManifest), RecoveryError> {
+    use std::io::Write;
+    let safe_dest = crate::safety::validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
+    let by_id: std::collections::HashMap<u64, &RecoveryCandidate> =
+        candidates.iter().map(|c| (c.id, c)).collect();
+
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    for item in &export_summary.items {
+        if item.skipped || item.dry_run || item.error.is_some() {
+            continue;
+        }
+        let Some(ref dest_path) = item.destination else {
+            continue;
+        };
+        if !dest_path.is_file() {
+            continue;
+        }
+        let hash = blake3_file_hex(dest_path)?;
+        let cand = item.candidate_id.and_then(|id| by_id.get(&id).copied());
+        total_bytes = total_bytes.saturating_add(item.bytes_written);
+        entries.push(RecoveryCustodyEntry {
+            candidate_id: item.candidate_id,
+            exported_path: dest_path.clone(),
+            original_name: cand.and_then(|c| c.original_name.clone()),
+            virtual_path: cand.and_then(|c| c.virtual_path.clone()),
+            size_bytes: item.bytes_written,
+            blake3_hex: hash,
+            primary_offset: cand.map_or(0, |c| c.offset),
+            extents: cand.map_or_else(Vec::new, |c| c.extents.clone()),
+        });
+    }
+
+    let manifest = RecoveryCustodyManifest {
+        schema_version: 1,
+        generated_at: Utc::now(),
+        read_only_attestation: READ_ONLY_CUSTODY_ATTESTATION.to_string(),
+        source_path: source_path.to_path_buf(),
+        source_device_serial,
+        destination_dir: safe_dest.clone(),
+        total_exported: entries.len(),
+        total_bytes,
+        entries,
+    };
+
+    let json = serde_json::to_vec_pretty(&manifest)?;
+    let written =
+        crate::safety::write_atomic_noclobber(&safe_dest, "recovery_manifest.json", |f| {
+            f.write_all(&json)?;
+            Ok(())
+        })?;
+    Ok((written, manifest))
+}

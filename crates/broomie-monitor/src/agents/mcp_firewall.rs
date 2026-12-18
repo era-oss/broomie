@@ -1541,22 +1541,177 @@ fn collect_os_fd_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
     etw_obs
 }
 
+/// Maximum persistent/replacement worker threads ever kept alive simultaneously for Windows
+/// kernel handle inspection so wedged driver handles cannot leak unbounded threads across polls.
+pub const MAX_WINDOWS_HANDLE_WORKERS: usize = 2;
+
+/// Reusable single-worker, hard-capped thread pool for timeout-bounded blocking OS handle probes.
+///
+/// Reuses one persistent worker thread across polls (zero per-poll thread spawning). If a kernel
+/// handle hangs past `timeout`, the stalled worker is detached and a replacement is spawned ONLY
+/// while `live_workers < max_workers`, strictly preventing unbounded thread leaks across polls.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct BoundedHandleWorkerPool<Req: Send + 'static, Res: Send + 'static> {
+    max_workers: usize,
+    live_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    total_spawned: usize,
+    active: Option<(std::sync::mpsc::Sender<Req>, std::sync::mpsc::Receiver<Res>)>,
+    worker_fn: std::sync::Arc<dyn Fn(Req) -> Res + Send + Sync>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<Req: Send + 'static, Res: Send + 'static> BoundedHandleWorkerPool<Req, Res> {
+    pub(crate) fn new(
+        max_workers: usize,
+        worker_fn: impl Fn(Req) -> Res + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+            live_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            total_spawned: 0,
+            active: None,
+            worker_fn: std::sync::Arc::new(worker_fn),
+        }
+    }
+
+    pub(crate) fn live_workers(&self) -> usize {
+        self.live_workers.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_spawned(&self) -> usize {
+        self.total_spawned
+    }
+
+    fn ensure_worker(&mut self) -> bool {
+        if self.active.is_some() {
+            return true;
+        }
+        if self.live_workers() >= self.max_workers {
+            return false;
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Req>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<Res>();
+        let live = std::sync::Arc::clone(&self.live_workers);
+        let work = std::sync::Arc::clone(&self.worker_fn);
+        live.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(test)]
+        {
+            self.total_spawned = self.total_spawned.saturating_add(1);
+        }
+        std::thread::spawn(move || {
+            struct LiveWorkerDropGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for LiveWorkerDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+            let _guard = LiveWorkerDropGuard(live);
+            while let Ok(req) = req_rx.recv() {
+                let res = work(req);
+                if res_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        self.active = Some((req_tx, res_rx));
+        true
+    }
+
+    /// Executes `req` on the reusable worker within `timeout`.
+    /// Returns `Ok(res)` on completion, `Err(Some(req))` if the pool is at capacity and could not
+    /// accept `req` (caller retains ownership to clean up), or `Err(None)` if the request timed
+    /// out on a stalled worker (worker owns `req`).
+    pub(crate) fn query(
+        &mut self,
+        req: Req,
+        timeout: std::time::Duration,
+    ) -> Result<Res, Option<Req>> {
+        if !self.ensure_worker() {
+            return Err(Some(req));
+        }
+        let Some((req_tx, res_rx)) = self.active.as_ref() else {
+            return Err(Some(req));
+        };
+        if let Err(send_err) = req_tx.send(req) {
+            self.active = None;
+            return Err(Some(send_err.0));
+        }
+        match res_rx.recv_timeout(timeout) {
+            Ok(res) => Ok(res),
+            Err(_) => {
+                // Detach stalled worker without spawning unconditionally; `live_workers` cap bounds leaks.
+                self.active = None;
+                Err(None)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_handle_inspector_pool()
+-> &'static std::sync::Mutex<BoundedHandleWorkerPool<usize, Option<String>>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<BoundedHandleWorkerPool<usize, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        std::sync::Mutex::new(BoundedHandleWorkerPool::new(
+            MAX_WINDOWS_HANDLE_WORKERS,
+            inspect_duplicated_windows_handle,
+        ))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_duplicated_windows_handle(raw_h: usize) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+    };
+
+    let h = raw_h as HANDLE;
+    // SAFETY: `h` is an owned duplicated handle transferred to the bounded worker thread.
+    let ftype = unsafe { GetFileType(h) };
+    let resolved = if ftype == FILE_TYPE_DISK {
+        let mut path_buf = vec![0u16; 1024];
+        // SAFETY: `h` is a valid disk file handle and `path_buf` has 1024 u16 slots.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                h,
+                path_buf.as_mut_ptr(),
+                path_buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        if written > 0 && written < path_buf.len() {
+            Some(String::from_utf16_lossy(&path_buf[..written]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: Worker owns the duplicated handle and closes it immediately.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    resolved
+}
+
 #[cfg(target_os = "windows")]
 fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, HANDLE, HMODULE,
         INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
-        QueryDosDeviceW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
@@ -1751,43 +1906,11 @@ fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservatio
     let mut out = Vec::new();
     let mut inspected_total = 0usize;
 
-    // Query each duplicated disk handle on a bounded worker thread so a stalled driver/pipe
-    // handle can never deadlock `sample_mcp_firewall`.
-    let (req_tx, req_rx) = mpsc::channel::<usize>();
-    let (res_tx, res_rx) = mpsc::channel::<Option<String>>();
-    std::thread::spawn(move || {
-        let mut path_buf = vec![0u16; 1024];
-        while let Ok(raw_h) = req_rx.recv() {
-            let h = raw_h as HANDLE;
-            // SAFETY: `h` is an owned duplicated handle transferred to this worker thread.
-            let ftype = unsafe { GetFileType(h) };
-            let resolved = if ftype == FILE_TYPE_DISK {
-                // SAFETY: `h` is a valid disk file handle and `path_buf` has 1024 u16 slots.
-                let written = unsafe {
-                    GetFinalPathNameByHandleW(
-                        h,
-                        path_buf.as_mut_ptr(),
-                        path_buf.len() as u32,
-                        FILE_NAME_NORMALIZED,
-                    )
-                } as usize;
-                if written > 0 && written < path_buf.len() {
-                    Some(String::from_utf16_lossy(&path_buf[..written]))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            // SAFETY: Worker owns the duplicated handle and closes it immediately.
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            if res_tx.send(resolved).is_err() {
-                break;
-            }
-        }
-    });
+    // Reuse a persistent, hard-capped handle-inspector worker pool across polls so neither
+    // per-poll thread spawning nor stalled kernel handles can leak unbounded threads.
+    let Ok(mut pool) = windows_handle_inspector_pool().lock() else {
+        return out;
+    };
 
     let mut worker_stalled = false;
     for &pid in pids {
@@ -1834,19 +1957,20 @@ fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservatio
                 continue;
             }
             inspected_total += 1;
-            if req_tx.send(dup as usize).is_err() {
-                // SAFETY: Worker exited; close duplicated handle here.
-                unsafe {
-                    let _ = CloseHandle(dup);
-                }
-                worker_stalled = true;
-                break;
-            }
-            match res_rx.recv_timeout(PER_HANDLE_TIMEOUT) {
+            match pool.query(dup as usize, PER_HANDLE_TIMEOUT) {
                 Ok(Some(path_str)) => raw_paths.push(path_str),
                 Ok(None) => {}
-                Err(_) => {
-                    // Abandon stalled worker thread rather than blocking firewall scan.
+                Err(Some(returned_h)) => {
+                    // Pool at hard thread cap: close duplicated handle immediately without leaking.
+                    // SAFETY: `returned_h` is the duplicated handle created above.
+                    unsafe {
+                        let _ = CloseHandle(returned_h as HANDLE);
+                    }
+                    worker_stalled = true;
+                    break;
+                }
+                Err(None) => {
+                    // Handle stalled inside kernel driver; worker detached under hard cap.
                     worker_stalled = true;
                     break;
                 }
@@ -2319,5 +2443,63 @@ mod tests {
             }),
             "expected UnexpectedPublicOutboundSocket alert from Windows ETW network event"
         );
+    }
+
+    #[test]
+    fn f11_bounded_handle_worker_pool_reuses_worker_and_caps_stalled_threads() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        // 1. Normal reuse across many polls spawns strictly 1 worker thread.
+        let mut fast_pool = BoundedHandleWorkerPool::new(2, |x: usize| Some(format!("handle-{x}")));
+        for i in 0..20 {
+            let res = fast_pool
+                .query(i, Duration::from_secs(1))
+                .expect("fast query succeeds");
+            assert_eq!(res.as_deref(), Some(format!("handle-{i}")).as_deref());
+        }
+        assert_eq!(fast_pool.total_spawned(), 1);
+        assert_eq!(fast_pool.live_workers(), 1);
+
+        // 2. Stalled kernel handles cap live/spawned workers at `max_workers` (never unbounded).
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let mut stall_pool = BoundedHandleWorkerPool::new(2, move |h: usize| {
+            let (lock, cvar) = &*gate_worker;
+            let mut released = lock.lock().expect("lock gate");
+            while !*released {
+                released = cvar.wait(released).expect("wait gate");
+            }
+            Some(format!("late-{h}"))
+        });
+
+        // First two stalls detach 2 workers, reaching the hard cap.
+        assert!(matches!(
+            stall_pool.query(1, Duration::from_millis(10)),
+            Err(None)
+        ));
+        assert!(matches!(
+            stall_pool.query(2, Duration::from_millis(10)),
+            Err(None)
+        ));
+        assert_eq!(stall_pool.total_spawned(), 2);
+        assert_eq!(stall_pool.live_workers(), 2);
+
+        // Third poll MUST NOT spawn a 3rd thread and must return `Err(Some(3))` so caller closes handle.
+        assert_eq!(stall_pool.query(3, Duration::from_millis(10)), Err(Some(3)));
+        assert_eq!(stall_pool.total_spawned(), 2);
+        assert_eq!(stall_pool.live_workers(), 2);
+
+        // Release stalled workers so test threads exit cleanly.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().expect("lock gate") = true;
+            cvar.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stall_pool.live_workers() > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(stall_pool.live_workers(), 0);
     }
 }

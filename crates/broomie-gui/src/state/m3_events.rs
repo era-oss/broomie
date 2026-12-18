@@ -338,6 +338,46 @@ impl GuiState {
                 self.last_signed_policy_envelope = Some(signed.clone());
                 self.busy = false;
             }
+            CoreEvent::BackupDrillCompleted(report) => {
+                self.status_message = format!(
+                    "{}: {} ({}ms)",
+                    report.tool.display_name(),
+                    report.status,
+                    report.rto_ms
+                );
+                self.last_backup_drill = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::BackupDrillRunsListed(runs) => {
+                self.backup_drill_runs = runs.clone();
+                self.busy = false;
+            }
+            CoreEvent::BackupCoverageAudited(report) => {
+                self.backup_coverage_audit = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            } => {
+                self.smart_history_samples = samples.clone();
+                self.smart_degradation_velocities = velocities.clone();
+                self.smart_extended_diagnostics = extended.clone();
+                self.busy = false;
+            }
+            CoreEvent::SmartSurfaceScanReady(report) => {
+                self.smart_surface_scan_report = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::SnapshotHistoryReady(report) => {
+                self.recovery.snapshot_history_report = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::UnifiedSnapshotDiffReady(report) => {
+                self.recovery.unified_snapshot_diff = Some(report.clone());
+                self.busy = false;
+            }
             _ => {}
         }
     }

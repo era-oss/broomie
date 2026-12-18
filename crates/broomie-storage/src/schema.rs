@@ -1,11 +1,9 @@
-/// Consolidated baseline SQLite schema (v14, upgraded losslessly from v13 `BASELINE_SCHEMA_V13`)
+/// Consolidated baseline SQLite schema (v15, upgraded losslessly from v14 `BASELINE_SCHEMA_V14`)
 /// covering all Broomie storage tables, FTS5 recovery candidate index + triggers, and indexes.
 ///
-/// v14 adds compressed `agent_flight_sessions` checkpoint/timeline payload columns
-/// (`checkpoint_encoding`/`checkpoint_blob`, `timeline_encoding`/`timeline_blob`), the
-/// `agent_ingest_sessions`/`agent_ingest_spans` agent telemetry ingest tables, and
-/// `app_sleep_units` for slept OS service state that must survive restarts.
-pub(crate) const BASELINE_SCHEMA_V14: &str = r#"
+/// v15 adds Scrutiny-class `smart_history_samples` time-series telemetry and `backup_drill_runs`
+/// sandbox restore-drill persistence.
+pub(crate) const BASELINE_SCHEMA_V15: &str = r#"
 -- Migration metadata
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -448,15 +446,50 @@ CREATE TABLE IF NOT EXISTS app_sleep_units (
 );
 CREATE INDEX IF NOT EXISTS idx_app_sleep_units_app
     ON app_sleep_units (app_id, slept_at_ms DESC);
+
+-- Scrutiny-class SMART & NVMe 2.0 time-series history (v15)
+CREATE TABLE IF NOT EXISTS smart_history_samples (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id           TEXT NOT NULL,
+    model               TEXT NOT NULL DEFAULT '',
+    serial              TEXT NOT NULL DEFAULT '',
+    sampled_at_ms       INTEGER NOT NULL,
+    temp_c              INTEGER,
+    wear_pct            INTEGER,
+    tbw_bytes           INTEGER,
+    reallocated_sectors INTEGER,
+    pending_sectors     INTEGER,
+    health_grade        TEXT NOT NULL DEFAULT 'Unknown',
+    metrics_json        TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_smart_history_device_time
+    ON smart_history_samples (device_id, sampled_at_ms DESC, id DESC);
+
+-- Opt-in sandboxed backup restore-drill runs (v15)
+CREATE TABLE IF NOT EXISTS backup_drill_runs (
+    drill_id         TEXT PRIMARY KEY,
+    tool_kind        TEXT NOT NULL,
+    repo_label       TEXT NOT NULL,
+    started_at_ms    INTEGER NOT NULL,
+    duration_ms      INTEGER NOT NULL,
+    status           TEXT NOT NULL,
+    files_verified   INTEGER NOT NULL DEFAULT 0,
+    blake3_matched   INTEGER NOT NULL DEFAULT 0,
+    decryption_ready INTEGER NOT NULL DEFAULT 0,
+    rto_ms           INTEGER NOT NULL DEFAULT 0,
+    gaps_json        TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_backup_drill_runs_started
+    ON backup_drill_runs (started_at_ms DESC, drill_id DESC);
 "#;
 
 /// Current SQLite schema version supported by this build.
 ///
-/// Uses strictly monotonic numbering (`14`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`),
+/// Uses strictly monotonic numbering (`15`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`),
 /// `v0.9.0` (`1`), `v0.9.x` (`8`), `v0.11.0` (`9`), `v0.12.0` (`10`), `v1.0.0` (`11`),
-/// `v1.1.0` (`12`), and `v1.2.0`..`v1.7.x` (`13`), so older builds fail closed rather than re-applying
-/// legacy migrations onto a newer database.
-pub const LATEST_SCHEMA_VERSION: i64 = 14;
+/// `v1.1.0` (`12`), `v1.2.0`..`v1.7.x` (`13`), and `v1.8.0` (`14`), so older builds fail closed
+/// rather than re-applying legacy migrations onto a newer database.
+pub const LATEST_SCHEMA_VERSION: i64 = 15;
 
 /// Highest pre-squash incremental schema version (`v0.1.0`..`v0.8.0`) recognized during upgrades.
 pub const LEGACY_MAX_SCHEMA_VERSION: i64 = 7;
@@ -1640,6 +1673,108 @@ pub(crate) const BASELINE_TABLES: &[TableSpec] = &[
             },
         ],
     },
+    TableSpec {
+        name: "smart_history_samples",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "device_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "model",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "serial",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "sampled_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "temp_c",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "wear_pct",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "tbw_bytes",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "reallocated_sectors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "pending_sectors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "health_grade",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'Unknown'"),
+            },
+            ColumnSpec {
+                name: "metrics_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "backup_drill_runs",
+        columns: &[
+            ColumnSpec {
+                name: "drill_id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "tool_kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "repo_label",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "started_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "duration_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "status",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "files_verified",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "blake3_matched",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "decryption_ready",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "rto_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "gaps_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+        ],
+    },
 ];
 
 pub(crate) const BASELINE_INDEXES: &[&str] = &[
@@ -1672,6 +1807,8 @@ pub(crate) const BASELINE_INDEXES: &[&str] = &[
     "idx_agent_ingest_spans_session_started",
     "idx_agent_ingest_spans_started",
     "idx_app_sleep_units_app",
+    "idx_smart_history_device_time",
+    "idx_backup_drill_runs_started",
 ];
 
 pub(crate) const BASELINE_VIRTUAL_TABLES: &[&str] = &["recovery_candidates_fts"];

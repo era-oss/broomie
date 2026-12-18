@@ -157,6 +157,10 @@ pub struct VaultConfig {
     pub retention_days: u32,
     /// Directory where protected vault snapshot payloads are stored.
     pub vault_root: PathBuf,
+    /// Opt-in same-volume hardlink retention mode on non-CoW filesystems (ext4/NTFS).
+    /// Strictly refuses cross-volume fallback (`false` by default).
+    #[serde(default)]
+    pub allow_hardlink_mode: bool,
 }
 
 impl Default for VaultConfig {
@@ -170,6 +174,7 @@ impl Default for VaultConfig {
             max_total_bytes: DEFAULT_VAULT_QUOTA_BYTES,
             retention_days: DEFAULT_RETENTION_DAYS,
             vault_root,
+            allow_hardlink_mode: false,
         }
     }
 }
@@ -193,8 +198,11 @@ pub struct VaultSnapshotItem {
     pub expires_at: DateTime<Utc>,
     /// Opted-in watched root directory associated with `original_path`.
     pub watched_root: PathBuf,
-    /// `true` if OS-native zero-copy CoW clone succeeded; `false` if regular copy fallback ran.
+    /// `true` if OS-native zero-copy CoW clone succeeded; `false` if copy/hardlink fallback ran.
     pub used_cow_clone: bool,
+    /// `true` if opt-in same-volume hardlink retention was used on a non-CoW filesystem.
+    #[serde(default)]
+    pub used_hardlink: bool,
 }
 
 /// Outcome returned by [`vault_protect_file`].
@@ -237,6 +245,33 @@ pub struct VaultPruneSummary {
     pub removed_count: usize,
     /// Total bytes freed by removing those snapshots.
     pub freed_bytes: u64,
+}
+
+/// Dry-run quota & thinning preview for CoW / hardlink vault retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultThinningPreview {
+    /// Total existing entries evaluated.
+    pub total_entries: usize,
+    /// Sum of logical `size_bytes` across existing entries.
+    pub total_logical_bytes: u64,
+    /// Count of entries backed by same-volume hardlinks.
+    pub hardlink_entries: usize,
+    /// Logical bytes currently deduplicated via same-volume hardlinks.
+    pub hardlink_saved_bytes: u64,
+    /// Count of entries backed by zero-copy CoW clones.
+    pub cow_entries: usize,
+    /// IDs of entries eligible for removal due to retention expiry (`expires_at <= now`).
+    pub expired_ids: Vec<String>,
+    /// IDs of entries that would be evicted oldest-first to meet `max_total_bytes` after `incoming_bytes`.
+    pub quota_evicted_ids: Vec<String>,
+    /// IDs of entries that remain after thinning.
+    pub kept_ids: Vec<String>,
+    /// Total logical bytes that would be thinned (`expired + quota_evicted`).
+    pub bytes_to_free: u64,
+    /// Projected logical bytes remaining after thinning (excluding `incoming_bytes`).
+    pub projected_bytes_after: u64,
+    /// Projected entry count remaining after thinning.
+    pub projected_entries_after: usize,
 }
 
 /// Persisted metadata for a pre-mutation Auto-CoW-Vault backup batch.
@@ -778,6 +813,7 @@ pub fn vault_protect_paths_with_quota_and_cancel(
         max_total_bytes,
         retention_days,
         sync_per_file: false,
+        allow_hardlink_mode: false,
         #[cfg(unix)]
         vault_dev,
     };
@@ -1644,8 +1680,77 @@ struct BatchCopyContext {
     max_total_bytes: u64,
     retention_days: u32,
     sync_per_file: bool,
+    allow_hardlink_mode: bool,
     #[cfg(unix)]
     vault_dev: u64,
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        // ERROR_NOT_SAME_DEVICE
+        return true;
+    }
+    false
+}
+
+fn clone_or_hardlink_payload(
+    src: &Path,
+    staging_path: &Path,
+    sync_per_file: bool,
+    allow_hardlink_mode: bool,
+    vault_root: &Path,
+    size_bytes: u64,
+) -> Result<(bool, bool), RecoveryError> {
+    if allow_hardlink_mode {
+        let cow_ok = broomie_platform::cow::try_cow_reflink_only(src, staging_path, sync_per_file)
+            .map_err(|err| {
+                if is_disk_full_io_err(&err) {
+                    insufficient_disk_space_error(vault_root, size_bytes)
+                } else {
+                    with_vault_security_path(err.into(), src)
+                }
+            })?;
+        if cow_ok {
+            return Ok((true, false));
+        }
+        // Strictly refuse any cross-volume hardlink fallback; never silently copy across devices.
+        if let Err(err) = fs::hard_link(src, staging_path) {
+            if is_cross_device_error(&err) {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: vault_root.to_path_buf(),
+                    reason: format!(
+                        "hardlink mode refused cross-volume link from {} to {}",
+                        src.display(),
+                        vault_root.display()
+                    ),
+                });
+            }
+            return Err(with_vault_security_path(err.into(), src));
+        }
+        return Ok((false, true));
+    }
+
+    let clone_res = if sync_per_file {
+        try_cow_clone_file(src, staging_path)
+    } else {
+        broomie_platform::cow::try_cow_clone_file_nosync(src, staging_path)
+    };
+    let used_cow_clone = clone_res.map_err(|err| {
+        if is_disk_full_io_err(&err) {
+            insufficient_disk_space_error(vault_root, size_bytes)
+        } else {
+            with_vault_security_path(err.into(), src)
+        }
+    })?;
+    Ok((used_cow_clone, false))
 }
 
 fn copy_vault_item_in_batch(
@@ -1722,18 +1827,14 @@ fn copy_vault_item_in_batch(
     let staging_name = portable_name(&format!(".staging-{}-{seq}_{leaf}", now.timestamp_millis()));
     let staging_path = ctx.payload_dir.join(staging_name);
 
-    let clone_res = if ctx.sync_per_file {
-        try_cow_clone_file(src, &staging_path)
-    } else {
-        broomie_platform::cow::try_cow_clone_file_nosync(src, &staging_path)
-    };
-    let used_cow_clone = clone_res.map_err(|err| {
-        if is_disk_full_io_err(&err) {
-            insufficient_disk_space_error(&ctx.safe_vault_root, size_bytes)
-        } else {
-            with_vault_security_path(err.into(), src)
-        }
-    })?;
+    let (used_cow_clone, used_hardlink) = clone_or_hardlink_payload(
+        src,
+        &staging_path,
+        ctx.sync_per_file,
+        ctx.allow_hardlink_mode,
+        &ctx.safe_vault_root,
+        size_bytes,
+    )?;
 
     let content_hash = match blake3_file_hex_with_cancel(&staging_path, size_bytes, cancel) {
         Ok(h) => h,
@@ -1766,6 +1867,7 @@ fn copy_vault_item_in_batch(
         expires_at: now + Duration::days(i64::from(ctx.retention_days)),
         watched_root: watched_root.to_path_buf(),
         used_cow_clone,
+        used_hardlink,
     })
 }
 
@@ -1847,14 +1949,15 @@ fn copy_vault_item(
     let staging_name = portable_name(&format!(".staging-{}-{seq}_{leaf}", now.timestamp_millis()));
     let staging_path = config.vault_root.join(staging_name);
 
-    // Clone and sync BEFORE hashing or evicting any existing vault snapshots.
-    let used_cow_clone = try_cow_clone_file(src, &staging_path).map_err(|err| {
-        if is_disk_full_io_err(&err) {
-            insufficient_disk_space_error(&config.vault_root, size_bytes)
-        } else {
-            with_vault_security_path(err.into(), src)
-        }
-    })?;
+    // Clone/hardlink and sync BEFORE hashing or evicting any existing vault snapshots.
+    let (used_cow_clone, used_hardlink) = clone_or_hardlink_payload(
+        src,
+        &staging_path,
+        true,
+        config.allow_hardlink_mode,
+        &config.vault_root,
+        size_bytes,
+    )?;
 
     let content_hash = match blake3_file_hex(&staging_path, size_bytes) {
         Ok(h) => h,
@@ -1885,6 +1988,7 @@ fn copy_vault_item(
         expires_at: now + Duration::days(i64::from(config.retention_days)),
         watched_root: watched_root.to_path_buf(),
         used_cow_clone,
+        used_hardlink,
     })
 }
 
@@ -2030,6 +2134,72 @@ pub fn vault_prune_entries(
     }
 
     (kept, evicted)
+}
+
+/// Computes a non-mutating quota and thinning preview across `entries` before adding
+/// `incoming_bytes` or applying retention pruning.
+#[must_use]
+pub fn vault_preview_thinning(
+    entries: &[VaultSnapshotItem],
+    now: DateTime<Utc>,
+    max_total_bytes: u64,
+    incoming_bytes: u64,
+) -> VaultThinningPreview {
+    let total_entries = entries.len();
+    let total_logical_bytes = entries
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let hardlink_entries = entries.iter().filter(|item| item.used_hardlink).count();
+    let hardlink_saved_bytes = entries
+        .iter()
+        .filter(|item| item.used_hardlink)
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let cow_entries = entries.iter().filter(|item| item.used_cow_clone).count();
+
+    let budget = max_total_bytes.saturating_sub(incoming_bytes);
+    let mut unexpired = Vec::with_capacity(entries.len());
+    let mut expired_ids = Vec::new();
+    let mut bytes_to_free = 0u64;
+
+    for item in entries {
+        if item.expires_at <= now {
+            expired_ids.push(item.id.clone());
+            bytes_to_free = bytes_to_free.saturating_add(item.size_bytes);
+        } else {
+            unexpired.push(item);
+        }
+    }
+
+    unexpired.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let mut remaining_bytes = unexpired
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    let mut quota_evicted_ids = Vec::new();
+    let mut kept_ids = Vec::with_capacity(unexpired.len());
+    for item in unexpired {
+        if remaining_bytes > budget {
+            remaining_bytes = remaining_bytes.saturating_sub(item.size_bytes);
+            bytes_to_free = bytes_to_free.saturating_add(item.size_bytes);
+            quota_evicted_ids.push(item.id.clone());
+        } else {
+            kept_ids.push(item.id.clone());
+        }
+    }
+
+    VaultThinningPreview {
+        total_entries,
+        total_logical_bytes,
+        hardlink_entries,
+        hardlink_saved_bytes,
+        cow_entries,
+        expired_ids,
+        quota_evicted_ids,
+        projected_entries_after: kept_ids.len(),
+        kept_ids,
+        bytes_to_free,
+        projected_bytes_after: remaining_bytes,
+    }
 }
 
 fn ensure_vault_root_dir(vault_root: &Path) -> Result<PathBuf, RecoveryError> {
@@ -2359,6 +2529,7 @@ mod tests {
                 max_total_bytes: 8,
                 retention_days: 1,
                 vault_root: vault.clone(),
+                allow_hardlink_mode: false,
             };
             let mut staged = None;
             let result = commit_vault_batch(
@@ -2463,6 +2634,7 @@ mod tests {
             expires_at: Utc::now() + Duration::days(1),
             watched_root: root.clone(),
             used_cow_clone: false,
+            used_hardlink: false,
         };
         let restore_dest = tmp.path().join("restore/doc.txt");
         fs::create_dir_all(tmp.path().join("restore"))?;
@@ -2557,6 +2729,7 @@ mod tests {
             max_total_bytes: 1024,
             retention_days: 1,
             vault_root: vault.clone(),
+            allow_hardlink_mode: false,
         };
         let index_path = vault.join("pre_mutation_index.json");
         let index = PreMutationVaultIndex::default();
@@ -2674,6 +2847,7 @@ mod tests {
                 expires_at: now + Duration::days(7),
                 watched_root: target.clone(),
                 used_cow_clone: false,
+                used_hardlink: false,
             }],
         };
         write_state_file_atomic(
@@ -2941,6 +3115,7 @@ mod tests {
                 expires_at: now + Duration::days(7),
                 watched_root: tmp.path().to_path_buf(),
                 used_cow_clone: false,
+                used_hardlink: false,
             })
             .collect();
         let manifest = PreMutationVaultManifest {
@@ -3152,6 +3327,99 @@ mod tests {
             vault_root.join(VAULT_BATCHES_SUBDIR).is_dir(),
             "batches root must remain intact"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hardlink_mode_protects_same_volume_and_previews_thinning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let watched = tmp.path().join("watched");
+        let vault_root = tmp.path().join("vault");
+        fs::create_dir_all(&watched)?;
+        let src = watched.join("important.db");
+        fs::write(&src, b"sqlite-header-important-payload")?;
+
+        let cfg = VaultConfig {
+            enabled: true,
+            watched_dirs: vec![watched.clone()],
+            max_total_bytes: 128,
+            retention_days: 7,
+            vault_root: vault_root.clone(),
+            allow_hardlink_mode: true,
+        };
+        let protected = vault_protect_file(&src, &watched, &cfg, &[])?;
+        assert!(
+            protected.entry.used_cow_clone || protected.entry.used_hardlink,
+            "hardlink mode must use either native CoW clone or same-volume hardlink"
+        );
+        assert!(protected.entry.vault_path.is_file());
+
+        // Even after deleting original path, the vault hardlink/clone restores cleanly!
+        fs::remove_file(&src)?;
+        let restore_out =
+            vault_restore_entry(&protected.entry, None, ConflictPolicy::Rename, false, &[])?;
+        assert_eq!(
+            restore_out.bytes_written,
+            b"sqlite-header-important-payload".len() as u64
+        );
+        assert_eq!(fs::read(&src)?, b"sqlite-header-important-payload");
+
+        // Thinning preview: 1 expired, 1 quota-evicted, 1 kept.
+        let now = Utc::now();
+        let entries = vec![
+            VaultSnapshotItem {
+                id: "exp-1".into(),
+                original_path: watched.join("a.bin"),
+                vault_path: vault_root.join("a.bin"),
+                size_bytes: 30,
+                content_hash: "00".repeat(32),
+                created_at: now - Duration::days(10),
+                expires_at: now - Duration::days(1),
+                watched_root: watched.clone(),
+                used_cow_clone: false,
+                used_hardlink: true,
+            },
+            VaultSnapshotItem {
+                id: "old-1".into(),
+                original_path: watched.join("b.bin"),
+                vault_path: vault_root.join("b.bin"),
+                size_bytes: 60,
+                content_hash: "11".repeat(32),
+                created_at: now - Duration::days(2),
+                expires_at: now + Duration::days(5),
+                watched_root: watched.clone(),
+                used_cow_clone: false,
+                used_hardlink: true,
+            },
+            VaultSnapshotItem {
+                id: "new-1".into(),
+                original_path: watched.join("c.bin"),
+                vault_path: vault_root.join("c.bin"),
+                size_bytes: 50,
+                content_hash: "22".repeat(32),
+                created_at: now - Duration::hours(1),
+                expires_at: now + Duration::days(7),
+                watched_root: watched.clone(),
+                used_cow_clone: true,
+                used_hardlink: false,
+            },
+        ];
+        let preview = vault_preview_thinning(&entries, now, 100, 40);
+        assert_eq!(preview.total_entries, 3);
+        assert_eq!(preview.hardlink_entries, 2);
+        assert_eq!(preview.hardlink_saved_bytes, 90);
+        assert_eq!(preview.cow_entries, 1);
+        assert_eq!(preview.expired_ids, vec!["exp-1"]);
+        assert_eq!(preview.quota_evicted_ids, vec!["old-1"]);
+        assert_eq!(preview.kept_ids, vec!["new-1"]);
+        assert_eq!(preview.bytes_to_free, 90);
+        assert_eq!(preview.projected_bytes_after, 50);
+        assert_eq!(preview.projected_entries_after, 1);
+
+        // Cross-device error helper triggers UnsafeTargetPath rejection rather than silent copy.
+        let xdev = std::io::Error::from(ErrorKind::CrossesDevices);
+        assert!(is_cross_device_error(&xdev));
         Ok(())
     }
 }

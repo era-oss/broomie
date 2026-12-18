@@ -9,12 +9,15 @@
 //! Platform `#[cfg(...)]` blocks are restricted strictly to minimal kernel/OS FFI and process
 //! spawning:
 //! - **Linux**: Pure Landlock LSM syscalls (`landlock_create_ruleset`, `landlock_add_rule`,
-//!   `landlock_restrict_self` + `PR_SET_NO_NEW_PRIVS`) with automatic fallback to `bubblewrap`
-//!   (`bwrap`) when Landlock is unavailable.
+//!   `landlock_restrict_self` + `PR_SET_NO_NEW_PRIVS`, including ABI v4 `handled_access_net`)
+//!   with automatic preference for `bubblewrap` (`bwrap --unshare-net`) when `--deny-network`
+//!   is requested and fallback to `bwrap` when Landlock is unavailable.
 //! - **macOS**: Dynamic Seatbelt SBPL profile synthesis executed via `/usr/bin/sandbox-exec -p`.
-//! - **Windows**: `CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE | LUA_TOKEN`) + Job Object
-//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and `JOBOBJECT_BASIC_UI_RESTRICTIONS`) + restricted
-//!   child execution via `CreateProcessAsUserW`.
+//! - **Windows**: Primary AppContainer confinement (`CreateAppContainerProfile` /
+//!   `DeriveAppContainerSidFromAppContainerName` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` +
+//!   scoped path ACLs + Job Object + Win32 pipes) with fail-closed default when AppContainer is
+//!   unavailable, plus explicit opt-in `WindowsRestrictedJob` (`CreateRestrictedToken` +
+//!   Low Integrity mandatory label `S-1-16-4096` + Job Object + Win32 pipes).
 //!
 //! 100% unprivileged: zero `broomie-helper` dependency and zero kernel firewall drivers.
 
@@ -104,11 +107,13 @@ impl fmt::Display for SandboxOs {
 pub enum SandboxBackend {
     /// Linux kernel Landlock LSM (`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`).
     LinuxLandlock,
-    /// Linux `bubblewrap` (`bwrap`) mount-namespace fallback when Landlock is unsupported.
+    /// Linux `bubblewrap` (`bwrap`) mount/network namespace backend.
     LinuxBubblewrap,
     /// macOS Seatbelt dynamic SBPL profile executed via `/usr/bin/sandbox-exec -p`.
     MacosSeatbelt,
-    /// Windows `CreateRestrictedToken` + Job Object (`KILL_ON_JOB_CLOSE` + UI restrictions).
+    /// Windows AppContainer (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` + scoped path ACLs + Job Object).
+    WindowsAppContainer,
+    /// Windows `CreateRestrictedToken` + Low Integrity + Job Object (explicit degraded opt-in; no per-path FS isolation).
     WindowsRestrictedJob,
 }
 
@@ -120,6 +125,7 @@ impl SandboxBackend {
             Self::LinuxLandlock => "linux_landlock",
             Self::LinuxBubblewrap => "linux_bubblewrap",
             Self::MacosSeatbelt => "macos_seatbelt",
+            Self::WindowsAppContainer => "windows_appcontainer",
             Self::WindowsRestrictedJob => "windows_restricted_job",
         }
     }
@@ -131,21 +137,147 @@ impl fmt::Display for SandboxBackend {
     }
 }
 
-/// Optional backend override (primarily for deterministic testing and diagnostics).
+/// Optional backend override (primarily for deterministic testing, diagnostics, and explicit opt-in).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackendPreference {
     /// Automatically choose the strongest available unprivileged native backend for the host OS.
     #[default]
     Auto,
-    /// Require Linux Landlock LSM (fail if unavailable).
+    /// Require Linux Landlock LSM (fail if unavailable or if `--deny-network` needs ABI >= 4).
     LinuxLandlock,
-    /// Require Linux `bubblewrap` (`bwrap`) fallback.
+    /// Require Linux `bubblewrap` (`bwrap`).
     LinuxBubblewrap,
     /// Require macOS Seatbelt (`sandbox-exec`).
     MacosSeatbelt,
-    /// Require Windows Restricted Token + Job Object.
+    /// Require Windows AppContainer confinement (fail closed if unavailable).
+    WindowsAppContainer,
+    /// Explicit opt-in to Windows Restricted Token + Low Integrity + Job Object (no per-path FS isolation).
     WindowsRestrictedJob,
+}
+
+/// Scope of network isolation enforced by a selected sandbox backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkIsolationScope {
+    /// Backend does not enforce network isolation.
+    None,
+    /// Backend restricts TCP bind/connect (Linux Landlock ABI v4; UDP/raw sockets require `bwrap`).
+    TcpOnly,
+    /// Backend enforces kernel/namespace-level network isolation (Linux `bwrap --unshare-net`,
+    /// macOS Seatbelt `(deny network*)`, Windows AppContainer zero network capability SIDs).
+    FullNamespaceOrKernel,
+}
+
+/// Honest, machine-readable capability report for a selected sandbox backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCapabilityReport {
+    /// Target operating system.
+    pub target_os: SandboxOs,
+    /// Selected sandbox backend.
+    pub backend: SandboxBackend,
+    /// Whether the backend enforces kernel-level filesystem path confinement.
+    pub filesystem_isolation: bool,
+    /// Whether sensitive credential paths (`~/.ssh`, `~/.aws`, etc.) are blocked by the OS kernel.
+    pub credential_path_isolation: bool,
+    /// Whether `--deny-network` is enforced by this backend.
+    pub network_isolation_supported: bool,
+    /// Granularity of network isolation when `--deny-network` is enabled.
+    pub network_isolation_scope: NetworkIsolationScope,
+    /// Whether piped stdout/stderr capture (for `secret-run --redact-output`) is supported.
+    pub stdio_pipe_redaction_supported: bool,
+    /// Whether the OS terminates descendant processes automatically when the parent exits.
+    pub process_tree_kill_on_close: bool,
+    /// Non-empty warning whenever a degraded backend (such as `WindowsRestrictedJob`) is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_warning: Option<String>,
+}
+
+/// Cross-platform inspectable stdio mode for [`SandboxSpawnOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxStdio {
+    /// Inherit the parent's standard stream.
+    #[default]
+    Inherit,
+    /// Connect a private pipe so the parent can read stdout/stderr (e.g. for secret redaction).
+    Piped,
+    /// Redirect to the OS null device (`/dev/null` or `NUL`).
+    Null,
+}
+
+impl SandboxStdio {
+    /// Converts this cross-platform stdio mode into [`std::process::Stdio`].
+    #[must_use]
+    pub fn into_std(self) -> Stdio {
+        match self {
+            Self::Inherit => Stdio::inherit(),
+            Self::Piped => Stdio::piped(),
+            Self::Null => Stdio::null(),
+        }
+    }
+}
+
+impl From<SandboxStdio> for Stdio {
+    fn from(value: SandboxStdio) -> Self {
+        value.into_std()
+    }
+}
+
+/// Windows kernel confinement tier chosen for execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsConfinementMode {
+    /// Full AppContainer (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` + scoped path ACLs + Job Object).
+    AppContainer,
+    /// Degraded Restricted Token + Low Integrity + Job Object only (explicit opt-in; no FS isolation).
+    RestrictedJobOnly,
+}
+
+/// Inspectable Win32 stdio pipe wiring plan tested unconditionally on every OS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsPipeWiringPlan {
+    pub stdin_mode: SandboxStdio,
+    pub stdout_mode: SandboxStdio,
+    pub stderr_mode: SandboxStdio,
+    /// Whether `STARTF_USESTDHANDLES` must be set on `STARTUPINFOW`.
+    pub use_std_handles: bool,
+    /// Whether `bInheritHandles = TRUE` must be passed to `CreateProcess*`.
+    pub inherit_handles_flag: bool,
+    /// Whether parent's read handle for stdout must have `HANDLE_FLAG_INHERIT` cleared.
+    pub clear_parent_read_inherit_stdout: bool,
+    /// Whether parent's read handle for stderr must have `HANDLE_FLAG_INHERIT` cleared.
+    pub clear_parent_read_inherit_stderr: bool,
+    /// Whether parent's write handle for stdin must have `HANDLE_FLAG_INHERIT` cleared.
+    pub clear_parent_write_inherit_stdin: bool,
+    /// Whether `SandboxedChild::take_stdout_reader` will return `Some(...)`.
+    pub stdout_reader_available: bool,
+    /// Whether `SandboxedChild::take_stderr_reader` will return `Some(...)`.
+    pub stderr_reader_available: bool,
+}
+
+/// Builds a deterministic [`WindowsPipeWiringPlan`] from requested stdio modes.
+#[must_use]
+pub const fn build_windows_pipe_wiring_plan(
+    stdin: SandboxStdio,
+    stdout: SandboxStdio,
+    stderr: SandboxStdio,
+) -> WindowsPipeWiringPlan {
+    let stdout_piped = matches!(stdout, SandboxStdio::Piped);
+    let stderr_piped = matches!(stderr, SandboxStdio::Piped);
+    let stdin_piped = matches!(stdin, SandboxStdio::Piped);
+    WindowsPipeWiringPlan {
+        stdin_mode: stdin,
+        stdout_mode: stdout,
+        stderr_mode: stderr,
+        use_std_handles: true,
+        inherit_handles_flag: true,
+        clear_parent_read_inherit_stdout: stdout_piped,
+        clear_parent_read_inherit_stderr: stderr_piped,
+        clear_parent_write_inherit_stdin: stdin_piped,
+        stdout_reader_available: stdout_piped,
+        stderr_reader_available: stderr_piped,
+    }
 }
 
 /// Capability profile paths forwarded from an optional MCP declared capability profile.
@@ -220,9 +352,25 @@ pub struct SandboxPolicy {
     pub deny_network: bool,
 }
 
-/// Cross-platform Windows Restricted Token + Job Object execution plan (inspectable on all OSes).
+/// Cross-platform Windows AppContainer / Restricted Token + Job Object execution plan (inspectable on all OSes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsSandboxPlan {
+    /// Kernel confinement tier (`AppContainer` by default, or `RestrictedJobOnly` via explicit opt-in).
+    pub confinement_mode: WindowsConfinementMode,
+    /// Deterministic AppContainer profile name when `confinement_mode == AppContainer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appcontainer_profile_name: Option<String>,
+    /// Declared Win32 `SECURITY_CAPABILITIES` SID names (empty when `deny_network == true`).
+    #[serde(default)]
+    pub security_capabilities: Vec<String>,
+    /// Whether `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` + `STARTUPINFOEXW` is used.
+    pub use_extended_startup_info: bool,
+    /// Whether a Low Mandatory Integrity Level (`S-1-16-4096`) is applied to the child token.
+    pub low_integrity_label: bool,
+    /// Whether spawning fails closed if AppContainer cannot be initialized.
+    pub fail_closed_without_appcontainer: bool,
+    /// Whether Win32 inheritable stdio pipes (`CreatePipe` + `STARTF_USESTDHANDLES`) are supported.
+    pub stdio_pipes_supported: bool,
     /// `CreateRestrictedToken` with `DISABLE_MAX_PRIVILEGE`.
     pub disable_max_privilege: bool,
     /// `CreateRestrictedToken` with `LUA_TOKEN` (least-privilege user account token).
@@ -231,7 +379,7 @@ pub struct WindowsSandboxPlan {
     pub kill_on_job_close: bool,
     /// Job Object `JOBOBJECT_BASIC_UI_RESTRICTIONS` flags applied to the child tree.
     pub ui_restrictions: Vec<String>,
-    /// Working directory for `CreateProcessAsUserW`.
+    /// Working directory for process creation.
     pub cwd: PathBuf,
     /// Properly escaped Win32 command line string.
     pub command_line: String,
@@ -250,6 +398,8 @@ pub struct SandboxExecutionPlan {
     pub backend: SandboxBackend,
     /// Target OS.
     pub target_os: SandboxOs,
+    /// Honest isolation capabilities for the selected backend.
+    pub capabilities: SandboxCapabilityReport,
     /// Validated sandbox policy.
     pub policy: SandboxPolicy,
     /// Target command and arguments (never contains injected Keychain secrets).
@@ -260,7 +410,7 @@ pub struct SandboxExecutionPlan {
     /// Deterministic Seatbelt SBPL profile (populated when target OS is macOS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_seatbelt_profile: Option<String>,
-    /// Deterministic Windows Restricted Token + Job Object plan (populated when target OS is Windows).
+    /// Deterministic Windows AppContainer / Restricted Job plan (populated when target OS is Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_plan: Option<WindowsSandboxPlan>,
 }
@@ -271,11 +421,11 @@ pub struct SandboxSpawnOptions {
     /// (for example `broomie secret-run --sandbox`), stored in `Zeroizing<String>`.
     pub extra_env: Vec<(String, Zeroizing<String>)>,
     /// Child stdin configuration.
-    pub stdin: Stdio,
+    pub stdin: SandboxStdio,
     /// Child stdout configuration.
-    pub stdout: Stdio,
+    pub stdout: SandboxStdio,
     /// Child stderr configuration.
-    pub stderr: Stdio,
+    pub stderr: SandboxStdio,
     /// Optional backend selection override.
     pub backend_preference: SandboxBackendPreference,
 }
@@ -284,9 +434,9 @@ impl Default for SandboxSpawnOptions {
     fn default() -> Self {
         Self {
             extra_env: Vec::new(),
-            stdin: Stdio::inherit(),
-            stdout: Stdio::inherit(),
-            stderr: Stdio::inherit(),
+            stdin: SandboxStdio::Inherit,
+            stdout: SandboxStdio::Inherit,
+            stderr: SandboxStdio::Inherit,
             backend_preference: SandboxBackendPreference::Auto,
         }
     }
@@ -348,7 +498,7 @@ impl SandboxedChild {
                 .take()
                 .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
             #[cfg(target_os = "windows")]
-            SandboxedChildInner::Windows(_) => None,
+            SandboxedChildInner::Windows(child) => child.take_stdout_reader(),
         }
     }
 
@@ -361,7 +511,7 @@ impl SandboxedChild {
                 .take()
                 .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
             #[cfg(target_os = "windows")]
-            SandboxedChildInner::Windows(_) => None,
+            SandboxedChildInner::Windows(child) => child.take_stderr_reader(),
         }
     }
 
@@ -1279,7 +1429,75 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// Builds a deterministic [`WindowsSandboxPlan`] for `policy` and `command`.
+/// Deterministic Windows AppContainer profile name used for Broomie's unprivileged sandbox.
+pub const WINDOWS_APPCONTAINER_PROFILE_NAME: &str = "Broomie.Sandbox.Unprivileged";
+
+/// Landlock ABI v1-v3 filesystem access mask bits (unconditional so tests run on every OS).
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+/// Landlock ABI v4 network access mask bits (`LANDLOCK_ACCESS_NET_*`).
+pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+/// Minimum Landlock ABI version that supports `handled_access_net` TCP filtering.
+pub const LANDLOCK_MIN_NET_ABI: i32 = 4;
+
+const LANDLOCK_V1_ALL: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_READ_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | LANDLOCK_ACCESS_FS_MAKE_CHAR
+    | LANDLOCK_ACCESS_FS_MAKE_DIR
+    | LANDLOCK_ACCESS_FS_MAKE_REG
+    | LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+    | LANDLOCK_ACCESS_FS_MAKE_SYM;
+
+/// Computes `(handled_access_fs, handled_access_net, attr_byte_size)` for a Landlock kernel ABI.
+///
+/// Unconditional cross-platform helper so ABI v1-v4 ruleset sizing and network masks are tested
+/// on every OS.
+#[must_use]
+pub const fn landlock_ruleset_config_for_abi(abi: i32, deny_network: bool) -> (u64, u64, usize) {
+    let mut handled_fs = LANDLOCK_V1_ALL;
+    if abi >= 2 {
+        handled_fs |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    let handled_net = if abi >= LANDLOCK_MIN_NET_ABI && deny_network {
+        LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+    } else {
+        0
+    };
+    let attr_size = if abi >= LANDLOCK_MIN_NET_ABI {
+        std::mem::size_of::<u64>() * 2
+    } else {
+        std::mem::size_of::<u64>()
+    };
+    (handled_fs, handled_net, attr_size)
+}
+
+/// Builds a deterministic [`WindowsSandboxPlan`] for `policy` and `command` (defaulting to
+/// [`WindowsConfinementMode::AppContainer`]).
 ///
 /// Unconditional cross-platform function tested on every OS.
 #[must_use]
@@ -1287,12 +1505,39 @@ pub fn build_windows_sandbox_plan(
     policy: &SandboxPolicy,
     command: &[String],
 ) -> WindowsSandboxPlan {
+    build_windows_sandbox_plan_for_mode(policy, command, WindowsConfinementMode::AppContainer)
+}
+
+/// Builds a deterministic [`WindowsSandboxPlan`] for `policy`, `command`, and explicit `mode`.
+#[must_use]
+pub fn build_windows_sandbox_plan_for_mode(
+    policy: &SandboxPolicy,
+    command: &[String],
+    mode: WindowsConfinementMode,
+) -> WindowsSandboxPlan {
     let command_line = command
         .iter()
         .map(|a| quote_windows_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
+    let is_appcontainer = matches!(mode, WindowsConfinementMode::AppContainer);
+    let security_capabilities = if is_appcontainer && !policy.deny_network {
+        vec![
+            "internetClient".to_string(),
+            "privateNetworkClientServer".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
     WindowsSandboxPlan {
+        confinement_mode: mode,
+        appcontainer_profile_name: is_appcontainer
+            .then(|| WINDOWS_APPCONTAINER_PROFILE_NAME.to_string()),
+        security_capabilities,
+        use_extended_startup_info: is_appcontainer,
+        low_integrity_label: true,
+        fail_closed_without_appcontainer: is_appcontainer,
+        stdio_pipes_supported: true,
         disable_max_privilege: true,
         lua_token: true,
         kill_on_job_close: true,
@@ -1305,6 +1550,83 @@ pub fn build_windows_sandbox_plan(
         write_paths: policy.write_paths.clone(),
         read_paths: policy.read_paths.clone(),
         denied_paths: policy.denied_paths.clone(),
+    }
+}
+
+/// Builds an honest [`SandboxCapabilityReport`] describing the exact guarantees enforced by
+/// `backend` on `target_os` (including any degraded warning for `WindowsRestrictedJob`).
+#[must_use]
+pub fn build_sandbox_capability_report(
+    target_os: SandboxOs,
+    backend: SandboxBackend,
+    landlock_abi: Option<i32>,
+) -> SandboxCapabilityReport {
+    match backend {
+        SandboxBackend::LinuxLandlock => {
+            let net_ok = landlock_abi.is_some_and(|abi| abi >= LANDLOCK_MIN_NET_ABI);
+            SandboxCapabilityReport {
+                target_os,
+                backend,
+                filesystem_isolation: true,
+                credential_path_isolation: true,
+                network_isolation_supported: net_ok,
+                network_isolation_scope: if net_ok {
+                    NetworkIsolationScope::TcpOnly
+                } else {
+                    NetworkIsolationScope::None
+                },
+                stdio_pipe_redaction_supported: true,
+                process_tree_kill_on_close: false,
+                degraded_warning: None,
+            }
+        }
+        SandboxBackend::LinuxBubblewrap => SandboxCapabilityReport {
+            target_os,
+            backend,
+            filesystem_isolation: true,
+            credential_path_isolation: true,
+            network_isolation_supported: true,
+            network_isolation_scope: NetworkIsolationScope::FullNamespaceOrKernel,
+            stdio_pipe_redaction_supported: true,
+            process_tree_kill_on_close: true,
+            degraded_warning: None,
+        },
+        SandboxBackend::MacosSeatbelt => SandboxCapabilityReport {
+            target_os,
+            backend,
+            filesystem_isolation: true,
+            credential_path_isolation: true,
+            network_isolation_supported: true,
+            network_isolation_scope: NetworkIsolationScope::FullNamespaceOrKernel,
+            stdio_pipe_redaction_supported: true,
+            process_tree_kill_on_close: false,
+            degraded_warning: None,
+        },
+        SandboxBackend::WindowsAppContainer => SandboxCapabilityReport {
+            target_os,
+            backend,
+            filesystem_isolation: true,
+            credential_path_isolation: true,
+            network_isolation_supported: true,
+            network_isolation_scope: NetworkIsolationScope::FullNamespaceOrKernel,
+            stdio_pipe_redaction_supported: true,
+            process_tree_kill_on_close: true,
+            degraded_warning: None,
+        },
+        SandboxBackend::WindowsRestrictedJob => SandboxCapabilityReport {
+            target_os,
+            backend,
+            filesystem_isolation: false,
+            credential_path_isolation: false,
+            network_isolation_supported: false,
+            network_isolation_scope: NetworkIsolationScope::None,
+            stdio_pipe_redaction_supported: true,
+            process_tree_kill_on_close: true,
+            degraded_warning: Some(
+                "WindowsRestrictedJob applies LUA/Low-Integrity token and Job Object UI/lifetime limits only; it does NOT isolate user credential directories such as %USERPROFILE%\\.ssh or block network access. Use WindowsAppContainer for filesystem and network confinement."
+                    .to_string(),
+            ),
+        },
     }
 }
 
@@ -1327,16 +1649,50 @@ pub fn find_bwrap_executable() -> Option<PathBuf> {
     crate::cmd::find_executable_in_enriched_path("bwrap")
 }
 
-/// Selects the active [`SandboxBackend`] for `target_os` and `preference`.
+/// Probes whether Windows AppContainer APIs (`userenv.dll`) are available on the host.
+#[must_use]
+pub fn probe_windows_appcontainer_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_native::probe_appcontainer_available()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Selects the active [`SandboxBackend`] for `target_os`, `preference`, and policy requirements.
+///
+/// - On Linux with `deny_network == true` and `Auto`, prefers `LinuxBubblewrap` (`--unshare-net`,
+///   which blocks TCP, UDP, and raw sockets); falls back to `LinuxLandlock` only when
+///   `landlock_abi >= Some(4)` (TCP bind/connect), and fails closed if neither is available.
+/// - On Windows with `Auto`, requires `WindowsAppContainer` and fails closed when AppContainer
+///   cannot be initialized rather than silently degrading to `WindowsRestrictedJob`. Callers may
+///   explicitly opt into `SandboxBackendPreference::WindowsRestrictedJob` (only when
+///   `deny_network == false`).
 pub fn select_sandbox_backend_for_os(
     target_os: SandboxOs,
     preference: SandboxBackendPreference,
-    landlock_supported: bool,
+    landlock_abi: Option<i32>,
     bwrap_available: bool,
+    deny_network: bool,
+    windows_appcontainer_available: bool,
 ) -> Result<SandboxBackend, SandboxError> {
     match (target_os, preference) {
         (SandboxOs::Linux, SandboxBackendPreference::Auto) => {
-            if landlock_supported {
+            if deny_network {
+                if bwrap_available {
+                    Ok(SandboxBackend::LinuxBubblewrap)
+                } else if landlock_abi.is_some_and(|abi| abi >= LANDLOCK_MIN_NET_ABI) {
+                    Ok(SandboxBackend::LinuxLandlock)
+                } else {
+                    Err(SandboxError::UnsupportedBackend(
+                        "network isolation (--deny-network) on Linux requires `bwrap` (--unshare-net) or Linux kernel Landlock ABI >= 4; neither is available"
+                            .to_string(),
+                    ))
+                }
+            } else if landlock_abi.is_some() {
                 Ok(SandboxBackend::LinuxLandlock)
             } else if bwrap_available {
                 Ok(SandboxBackend::LinuxBubblewrap)
@@ -1348,13 +1704,17 @@ pub fn select_sandbox_backend_for_os(
             }
         }
         (SandboxOs::Linux, SandboxBackendPreference::LinuxLandlock) => {
-            if landlock_supported {
-                Ok(SandboxBackend::LinuxLandlock)
-            } else {
-                Err(SandboxError::UnsupportedBackend(
+            let Some(abi) = landlock_abi else {
+                return Err(SandboxError::UnsupportedBackend(
                     "Linux Landlock LSM is not supported by this kernel".to_string(),
-                ))
+                ));
+            };
+            if deny_network && abi < LANDLOCK_MIN_NET_ABI {
+                return Err(SandboxError::UnsupportedBackend(format!(
+                    "Linux Landlock ABI v{abi} does not support network isolation (--deny-network requires ABI >= {LANDLOCK_MIN_NET_ABI} or `bwrap`)"
+                )));
             }
+            Ok(SandboxBackend::LinuxLandlock)
         }
         (SandboxOs::Linux, SandboxBackendPreference::LinuxBubblewrap) => {
             if bwrap_available {
@@ -1371,8 +1731,26 @@ pub fn select_sandbox_backend_for_os(
         ) => Ok(SandboxBackend::MacosSeatbelt),
         (
             SandboxOs::Windows,
-            SandboxBackendPreference::Auto | SandboxBackendPreference::WindowsRestrictedJob,
-        ) => Ok(SandboxBackend::WindowsRestrictedJob),
+            SandboxBackendPreference::Auto | SandboxBackendPreference::WindowsAppContainer,
+        ) => {
+            if windows_appcontainer_available {
+                Ok(SandboxBackend::WindowsAppContainer)
+            } else {
+                Err(SandboxError::UnsupportedBackend(
+                    "Windows AppContainer filesystem isolation is unavailable in this environment; refusing to run without credential-path confinement (pass explicit WindowsRestrictedJob opt-in if token/job-only restrictions are acceptable)"
+                        .to_string(),
+                ))
+            }
+        }
+        (SandboxOs::Windows, SandboxBackendPreference::WindowsRestrictedJob) => {
+            if deny_network {
+                return Err(SandboxError::UnsupportedBackend(
+                    "WindowsRestrictedJob cannot enforce --deny-network; use WindowsAppContainer"
+                        .to_string(),
+                ));
+            }
+            Ok(SandboxBackend::WindowsRestrictedJob)
+        }
         (os, pref) => Err(SandboxError::UnsupportedBackend(format!(
             "sandbox backend preference {pref:?} is incompatible with target OS {os}"
         ))),
@@ -1389,27 +1767,46 @@ pub fn build_sandbox_execution_plan(
     validate_sandbox_command(command)?;
     let policy = SandboxPolicy::from_request(req, target_os)?;
 
-    let (landlock_ok, bwrap_ok) = if target_os == SandboxOs::current() {
+    let (landlock_abi, bwrap_ok, win_ac_ok) = if target_os == SandboxOs::current() {
         (
-            probe_linux_landlock_abi().is_some(),
+            probe_linux_landlock_abi(),
             find_bwrap_executable().is_some(),
+            probe_windows_appcontainer_available(),
         )
     } else {
         // Synthetic cross-OS planning assumes native primary backend availability.
-        (target_os == SandboxOs::Linux, target_os == SandboxOs::Linux)
+        (
+            (target_os == SandboxOs::Linux).then_some(LANDLOCK_MIN_NET_ABI),
+            target_os == SandboxOs::Linux,
+            target_os == SandboxOs::Windows,
+        )
     };
 
-    let backend = select_sandbox_backend_for_os(target_os, preference, landlock_ok, bwrap_ok)?;
+    let backend = select_sandbox_backend_for_os(
+        target_os,
+        preference,
+        landlock_abi,
+        bwrap_ok,
+        policy.deny_network,
+        win_ac_ok,
+    )?;
+    let capabilities = build_sandbox_capability_report(target_os, backend, landlock_abi);
     let linux_bwrap_args =
         (target_os == SandboxOs::Linux).then(|| build_linux_bwrap_args(&policy, command));
     let macos_seatbelt_profile =
         (target_os == SandboxOs::Macos).then(|| render_macos_seatbelt_profile(&policy));
-    let windows_plan =
-        (target_os == SandboxOs::Windows).then(|| build_windows_sandbox_plan(&policy, command));
+    let windows_plan = (target_os == SandboxOs::Windows).then(|| {
+        let mode = match backend {
+            SandboxBackend::WindowsRestrictedJob => WindowsConfinementMode::RestrictedJobOnly,
+            _ => WindowsConfinementMode::AppContainer,
+        };
+        build_windows_sandbox_plan_for_mode(&policy, command, mode)
+    });
 
     Ok(SandboxExecutionPlan {
         backend,
         target_os,
+        capabilities,
         policy,
         command: command.to_vec(),
         linux_bwrap_args,
@@ -1434,8 +1831,10 @@ pub fn spawn_sandboxed_command(
         let backend = select_sandbox_backend_for_os(
             SandboxOs::Linux,
             options.backend_preference,
-            landlock_abi.is_some(),
+            landlock_abi,
             bwrap_path.is_some(),
+            policy.deny_network,
+            false,
         )?;
         match backend {
             SandboxBackend::LinuxLandlock => {
@@ -1469,7 +1868,9 @@ pub fn spawn_sandboxed_command(
         let backend = select_sandbox_backend_for_os(
             SandboxOs::Macos,
             options.backend_preference,
+            None,
             false,
+            policy.deny_network,
             false,
         )?;
         let child = macos_native::spawn_with_seatbelt(policy, command, options)?;
@@ -1481,13 +1882,28 @@ pub fn spawn_sandboxed_command(
 
     #[cfg(target_os = "windows")]
     {
+        let appcontainer_ok = windows_native::probe_appcontainer_available();
         let backend = select_sandbox_backend_for_os(
             SandboxOs::Windows,
             options.backend_preference,
+            None,
             false,
-            false,
+            policy.deny_network,
+            appcontainer_ok,
         )?;
-        let child = windows_native::spawn_with_restricted_job(policy, command, options)?;
+        let child = match backend {
+            SandboxBackend::WindowsAppContainer => {
+                windows_native::spawn_with_appcontainer(policy, command, options)?
+            }
+            SandboxBackend::WindowsRestrictedJob => {
+                windows_native::spawn_with_restricted_job(policy, command, options)?
+            }
+            other => {
+                return Err(SandboxError::UnsupportedBackend(format!(
+                    "unsupported Windows backend {other}"
+                )));
+            }
+        };
         Ok(SandboxedChild {
             backend,
             inner: SandboxedChildInner::Windows(child),
@@ -1512,42 +1928,15 @@ mod linux_native {
     use std::process::{Child, Command};
 
     use super::{
+        LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE,
+        LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE, LANDLOCK_MIN_NET_ABI,
         SandboxBackend, SandboxError, SandboxOs, SandboxPolicy, SandboxSpawnOptions,
-        build_linux_bwrap_args, is_protected_sensitive_path, path_starts_with_os,
+        build_linux_bwrap_args, is_protected_sensitive_path, landlock_ruleset_config_for_abi,
+        path_starts_with_os,
     };
 
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-
-    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-    const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-    const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-    const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-    const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
-    const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
-    const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-    const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-    const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
-    const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
-
-    const LANDLOCK_V1_ALL: u64 = LANDLOCK_ACCESS_FS_EXECUTE
-        | LANDLOCK_ACCESS_FS_WRITE_FILE
-        | LANDLOCK_ACCESS_FS_READ_FILE
-        | LANDLOCK_ACCESS_FS_READ_DIR
-        | LANDLOCK_ACCESS_FS_REMOVE_DIR
-        | LANDLOCK_ACCESS_FS_REMOVE_FILE
-        | LANDLOCK_ACCESS_FS_MAKE_CHAR
-        | LANDLOCK_ACCESS_FS_MAKE_DIR
-        | LANDLOCK_ACCESS_FS_MAKE_REG
-        | LANDLOCK_ACCESS_FS_MAKE_SOCK
-        | LANDLOCK_ACCESS_FS_MAKE_FIFO
-        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-        | LANDLOCK_ACCESS_FS_MAKE_SYM;
 
     const LANDLOCK_DIR_READ_EXEC: u64 =
         LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
@@ -1558,6 +1947,7 @@ mod linux_native {
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
     }
 
     #[repr(C, packed)]
@@ -1602,17 +1992,6 @@ mod linux_native {
         } else {
             None
         }
-    }
-
-    fn handled_fs_for_abi(abi: i32) -> u64 {
-        let mut mask = LANDLOCK_V1_ALL;
-        if abi >= 2 {
-            mask |= LANDLOCK_ACCESS_FS_REFER;
-        }
-        if abi >= 3 {
-            mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-        }
-        mask
     }
 
     fn add_landlock_path_rule(
@@ -1709,17 +2088,25 @@ mod linux_native {
         let program = command.first().ok_or_else(|| {
             SandboxError::InvalidCommand("missing command executable".to_string())
         })?;
-        let handled_fs = handled_fs_for_abi(abi);
+        if policy.deny_network && abi < LANDLOCK_MIN_NET_ABI {
+            return Err(SandboxError::UnsupportedBackend(format!(
+                "Linux Landlock ABI v{abi} cannot enforce --deny-network (requires ABI >= {LANDLOCK_MIN_NET_ABI} or `bwrap`)"
+            )));
+        }
+        let (handled_fs, handled_net, attr_size) =
+            landlock_ruleset_config_for_abi(abi, policy.deny_network);
         let ruleset_attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
+            handled_access_net: handled_net,
         };
 
-        // SAFETY: `ruleset_attr` is an initialized `LandlockRulesetAttr` passed with its exact byte size.
+        // SAFETY: `ruleset_attr` is an initialized `LandlockRulesetAttr` whose first `attr_size`
+        // bytes (8 bytes for ABI v1-v3, 16 bytes for ABI v4+) match the kernel struct layout.
         let raw_ruleset_fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 std::ptr::addr_of!(ruleset_attr),
-                std::mem::size_of::<LandlockRulesetAttr>(),
+                attr_size,
                 0u32,
             )
         };
@@ -1745,9 +2132,9 @@ mod linux_native {
         let mut cmd = Command::new(program);
         cmd.args(&command[1..])
             .current_dir(&policy.cwd)
-            .stdin(options.stdin)
-            .stdout(options.stdout)
-            .stderr(options.stderr);
+            .stdin(options.stdin.into_std())
+            .stdout(options.stdout.into_std())
+            .stderr(options.stderr.into_std());
         for (k, v) in &options.extra_env {
             cmd.env(k, v.as_str());
         }
@@ -1792,9 +2179,9 @@ mod linux_native {
         let mut cmd = Command::new(bwrap_exe);
         cmd.args(&bwrap_args)
             .current_dir(&policy.cwd)
-            .stdin(options.stdin)
-            .stdout(options.stdout)
-            .stderr(options.stderr);
+            .stdin(options.stdin.into_std())
+            .stdout(options.stdout.into_std())
+            .stderr(options.stderr.into_std());
         for (k, v) in &options.extra_env {
             cmd.env(k, v.as_str());
         }
@@ -1835,9 +2222,9 @@ mod macos_native {
             .arg("--")
             .args(command)
             .current_dir(&policy.cwd)
-            .stdin(options.stdin)
-            .stdout(options.stdout)
-            .stderr(options.stderr);
+            .stdin(options.stdin.into_std())
+            .stdout(options.stdout.into_std())
+            .stderr(options.stderr.into_std());
         for (k, v) in &options.extra_env {
             cmd.env(k, v.as_str());
         }
@@ -1856,15 +2243,35 @@ mod macos_native {
 #[cfg(target_os = "windows")]
 mod windows_native {
     use std::collections::BTreeMap;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::ExitStatusExt;
+    use std::path::Path;
     use std::process::ExitStatus;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_BROKEN_PIPE, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        ACL, AllocateAndInitializeSid, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
+        DISABLE_MAX_PRIVILEGE, FreeSid, LUA_TOKEN, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1875,23 +2282,49 @@ mod windows_native {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
         JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
-        GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION, ResumeThread,
-        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROCESS_INFORMATION, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
     use zeroize::Zeroizing;
 
     use super::{
-        SandboxBackend, SandboxError, SandboxPolicy, SandboxSpawnOptions,
-        build_windows_sandbox_plan,
+        SandboxBackend, SandboxError, SandboxPolicy, SandboxSpawnOptions, SandboxStdio,
+        WINDOWS_APPCONTAINER_PROFILE_NAME, WindowsConfinementMode,
+        build_windows_sandbox_plan_for_mode,
     };
+
+    const SE_GROUP_ENABLED_FLAG: u32 = 0x0000_0004;
+    const SE_GROUP_INTEGRITY_FLAG: u32 = 0x0000_0020;
+    const SECURITY_MANDATORY_LOW_RID_VAL: u32 = 0x0000_1000;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL: usize = 0x0002_0009;
+    const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+
+    type CreateAppContainerProfileFn = unsafe extern "system" fn(
+        psz_app_container_name: *const u16,
+        psz_display_name: *const u16,
+        psz_description: *const u16,
+        p_capabilities: *const SID_AND_ATTRIBUTES,
+        dw_capability_count: u32,
+        pp_sid_app_container_sid: *mut PSID,
+    ) -> i32;
+
+    type DeriveAppContainerSidFn = unsafe extern "system" fn(
+        psz_app_container_name: *const u16,
+        pp_sid_app_container_sid: *mut PSID,
+    ) -> i32;
 
     struct OwnedHandle(HANDLE);
 
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
-            if !self.0.is_null() {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 // SAFETY: `self.0` is an open Win32 handle exclusively owned by `OwnedHandle`.
                 unsafe {
                     CloseHandle(self.0);
@@ -1901,19 +2334,94 @@ mod windows_native {
         }
     }
 
+    // SAFETY: Win32 anonymous pipe handles are OS-synchronized kernel objects safe to move across threads.
+    unsafe impl Send for OwnedHandle {}
+
+    struct OwnedAllocatedSid(PSID);
+
+    impl Drop for OwnedAllocatedSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `AllocateAndInitializeSid` or `CreateAppContainerProfile`/`DeriveAppContainerSidFromAppContainerName`.
+                unsafe {
+                    FreeSid(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct OwnedLocalSid(PSID);
+
+    impl Drop for OwnedLocalSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `ConvertStringSidToSidW` (`LocalAlloc`).
+                unsafe {
+                    LocalFree(self.0.cast());
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct WindowsPipeReader(OwnedHandle);
+
+    impl std::io::Read for WindowsPipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let mut bytes_read: u32 = 0;
+            // SAFETY: `self.0.0` is a valid pipe read handle and `buf` has at least `to_read` writable bytes.
+            let ok = unsafe {
+                ReadFile(
+                    self.0.0,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut bytes_read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            Ok(bytes_read as usize)
+        }
+    }
+
     pub(super) struct WindowsRestrictedChild {
         process_handle: HANDLE,
         pid: u32,
         job_handle: HANDLE,
+        stdout_reader: Option<WindowsPipeReader>,
+        stderr_reader: Option<WindowsPipeReader>,
     }
 
-    // SAFETY: Win32 process and job handles are kernel objects synchronized by the OS and safe to
-    // move across threads.
+    // SAFETY: Win32 process, job, and pipe handles are kernel objects synchronized by the OS and
+    // safe to move across threads.
     unsafe impl Send for WindowsRestrictedChild {}
 
     impl WindowsRestrictedChild {
         pub(super) fn id(&self) -> u32 {
             self.pid
+        }
+
+        pub(super) fn take_stdout_reader(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+            self.stdout_reader
+                .take()
+                .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>)
+        }
+
+        pub(super) fn take_stderr_reader(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+            self.stderr_reader
+                .take()
+                .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>)
         }
 
         pub(super) fn wait(&mut self) -> std::io::Result<ExitStatus> {
@@ -1933,6 +2441,8 @@ mod windows_native {
 
     impl Drop for WindowsRestrictedChild {
         fn drop(&mut self) {
+            self.stdout_reader = None;
+            self.stderr_reader = None;
             if !self.job_handle.is_null() {
                 // SAFETY: Closing `job_handle` triggers `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
                 unsafe {
@@ -1941,7 +2451,7 @@ mod windows_native {
                 self.job_handle = std::ptr::null_mut();
             }
             if !self.process_handle.is_null() {
-                // SAFETY: `self.process_handle` was returned by `CreateProcessAsUserW`.
+                // SAFETY: `self.process_handle` was returned by `CreateProcess*`.
                 unsafe {
                     CloseHandle(self.process_handle);
                 }
@@ -1952,6 +2462,434 @@ mod windows_native {
 
     fn to_wide_nul(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn open_nul_inheritable(for_write: bool) -> Result<OwnedHandle, SandboxError> {
+        let nul_wide = to_wide_nul(OsStr::new("NUL"));
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let access = if for_write {
+            GENERIC_WRITE
+        } else {
+            GENERIC_READ
+        };
+        // SAFETY: `nul_wide` is NUL-terminated and `sa` is initialized for handle inheritance.
+        let raw = unsafe {
+            CreateFileW(
+                nul_wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(OwnedHandle(raw))
+    }
+
+    fn create_inheritable_pipe(
+        child_gets_write_end: bool,
+    ) -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_raw: HANDLE = std::ptr::null_mut();
+        let mut write_raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: `sa` is initialized and `read_raw`/`write_raw` receive newly allocated pipe handles.
+        if unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) } == 0 {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        let read_h = OwnedHandle(read_raw);
+        let write_h = OwnedHandle(write_raw);
+        let (parent_end, child_end) = if child_gets_write_end {
+            (read_h, write_h)
+        } else {
+            (write_h, read_h)
+        };
+        // SAFETY: Clear `HANDLE_FLAG_INHERIT` on the parent's end so the child does not keep the
+        // opposite pipe end open (preventing EOF deadlock), and ensure child end is inheritable.
+        if unsafe { SetHandleInformation(parent_end.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: Explicitly confirm child handle is inheritable.
+        if unsafe { SetHandleInformation(child_end.0, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+            == 0
+        {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        Ok((parent_end, child_end))
+    }
+
+    struct PreparedStdio {
+        child_stdin: HANDLE,
+        child_stdout: HANDLE,
+        child_stderr: HANDLE,
+        _owned_child_handles: Vec<OwnedHandle>,
+        stdout_reader: Option<WindowsPipeReader>,
+        stderr_reader: Option<WindowsPipeReader>,
+    }
+
+    fn prepare_windows_stdio(
+        stdin_mode: SandboxStdio,
+        stdout_mode: SandboxStdio,
+        stderr_mode: SandboxStdio,
+    ) -> Result<PreparedStdio, SandboxError> {
+        let mut owned_child_handles: Vec<OwnedHandle> = Vec::new();
+
+        let child_stdin = match stdin_mode {
+            SandboxStdio::Inherit => {
+                // SAFETY: `GetStdHandle` queries the process's standard input handle.
+                let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+                if h == INVALID_HANDLE_VALUE || h.is_null() {
+                    let nul = open_nul_inheritable(false)?;
+                    let raw = nul.0;
+                    owned_child_handles.push(nul);
+                    raw
+                } else {
+                    h
+                }
+            }
+            SandboxStdio::Null => {
+                let nul = open_nul_inheritable(false)?;
+                let raw = nul.0;
+                owned_child_handles.push(nul);
+                raw
+            }
+            SandboxStdio::Piped => {
+                let (_parent_write, child_read) = create_inheritable_pipe(false)?;
+                let raw = child_read.0;
+                owned_child_handles.push(child_read);
+                raw
+            }
+        };
+
+        let mut stdout_reader = None;
+        let child_stdout = match stdout_mode {
+            SandboxStdio::Inherit => {
+                // SAFETY: `GetStdHandle` queries the process's standard output handle.
+                let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+                if h == INVALID_HANDLE_VALUE || h.is_null() {
+                    let nul = open_nul_inheritable(true)?;
+                    let raw = nul.0;
+                    owned_child_handles.push(nul);
+                    raw
+                } else {
+                    h
+                }
+            }
+            SandboxStdio::Null => {
+                let nul = open_nul_inheritable(true)?;
+                let raw = nul.0;
+                owned_child_handles.push(nul);
+                raw
+            }
+            SandboxStdio::Piped => {
+                let (parent_read, child_write) = create_inheritable_pipe(true)?;
+                let raw = child_write.0;
+                owned_child_handles.push(child_write);
+                stdout_reader = Some(WindowsPipeReader(parent_read));
+                raw
+            }
+        };
+
+        let mut stderr_reader = None;
+        let child_stderr = match stderr_mode {
+            SandboxStdio::Inherit => {
+                // SAFETY: `GetStdHandle` queries the process's standard error handle.
+                let h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+                if h == INVALID_HANDLE_VALUE || h.is_null() {
+                    let nul = open_nul_inheritable(true)?;
+                    let raw = nul.0;
+                    owned_child_handles.push(nul);
+                    raw
+                } else {
+                    h
+                }
+            }
+            SandboxStdio::Null => {
+                let nul = open_nul_inheritable(true)?;
+                let raw = nul.0;
+                owned_child_handles.push(nul);
+                raw
+            }
+            SandboxStdio::Piped => {
+                let (parent_read, child_write) = create_inheritable_pipe(true)?;
+                let raw = child_write.0;
+                owned_child_handles.push(child_write);
+                stderr_reader = Some(WindowsPipeReader(parent_read));
+                raw
+            }
+        };
+
+        Ok(PreparedStdio {
+            child_stdin,
+            child_stdout,
+            child_stderr,
+            _owned_child_handles: owned_child_handles,
+            stdout_reader,
+            stderr_reader,
+        })
+    }
+
+    pub(super) fn probe_appcontainer_available() -> bool {
+        let dll = to_wide_nul(OsStr::new("userenv.dll"));
+        // SAFETY: Loading the standard Windows `userenv.dll` system library to inspect exports.
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            return false;
+        }
+        // SAFETY: `module` is valid and both symbol names are NUL-terminated ASCII strings.
+        let has_create =
+            unsafe { GetProcAddress(module, c"CreateAppContainerProfile".as_ptr().cast()) }
+                .is_some();
+        // SAFETY: `module` is valid and symbol name is NUL-terminated ASCII.
+        let has_derive = unsafe {
+            GetProcAddress(
+                module,
+                c"DeriveAppContainerSidFromAppContainerName".as_ptr().cast(),
+            )
+        }
+        .is_some();
+        // SAFETY: Decrement refcount acquired by `LoadLibraryW`.
+        unsafe {
+            FreeLibrary(module);
+        }
+        has_create && has_derive
+    }
+
+    fn resolve_or_create_appcontainer_sid(
+        profile_name: &str,
+    ) -> Result<OwnedAllocatedSid, SandboxError> {
+        let dll = to_wide_nul(OsStr::new("userenv.dll"));
+        // SAFETY: Loading `userenv.dll` to invoke AppContainer profile APIs.
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            return Err(SandboxError::UnsupportedBackend(
+                "userenv.dll could not be loaded for Windows AppContainer".to_string(),
+            ));
+        }
+
+        // SAFETY: Lookup exported AppContainer entrypoints from valid module handle.
+        let create_ptr =
+            unsafe { GetProcAddress(module, c"CreateAppContainerProfile".as_ptr().cast()) };
+        // SAFETY: Lookup exported AppContainer entrypoint from valid module handle.
+        let derive_ptr = unsafe {
+            GetProcAddress(
+                module,
+                c"DeriveAppContainerSidFromAppContainerName".as_ptr().cast(),
+            )
+        };
+        let (Some(create_raw), Some(derive_raw)) = (create_ptr, derive_ptr) else {
+            // SAFETY: Release loaded module before returning error.
+            unsafe {
+                FreeLibrary(module);
+            }
+            return Err(SandboxError::UnsupportedBackend(
+                "Windows AppContainer APIs are unavailable on this OS build".to_string(),
+            ));
+        };
+
+        // SAFETY: `create_raw` and `derive_raw` match the documented Win32 `userenv.dll` signatures.
+        let create_fn: CreateAppContainerProfileFn = unsafe { std::mem::transmute(create_raw) };
+        // SAFETY: `derive_raw` matches the documented Win32 `userenv.dll` signature.
+        let derive_fn: DeriveAppContainerSidFn = unsafe { std::mem::transmute(derive_raw) };
+
+        let name_w = to_wide_nul(OsStr::new(profile_name));
+        let display_w = to_wide_nul(OsStr::new("Broomie Unprivileged Sandbox"));
+        let desc_w = to_wide_nul(OsStr::new("Broomie OS-native AppContainer sandbox profile"));
+        let mut sid: PSID = std::ptr::null_mut();
+
+        // SAFETY: All wide strings are NUL-terminated and `sid` receives the allocated AppContainer SID.
+        let hr = unsafe {
+            create_fn(
+                name_w.as_ptr(),
+                display_w.as_ptr(),
+                desc_w.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+
+        let final_hr = if hr == HRESULT_ALREADY_EXISTS {
+            // SAFETY: Profile already exists; derive its deterministic SID.
+            unsafe { derive_fn(name_w.as_ptr(), &mut sid) }
+        } else {
+            hr
+        };
+
+        // SAFETY: Release `userenv.dll` handle after calls complete.
+        unsafe {
+            FreeLibrary(module);
+        }
+
+        if final_hr < 0 || sid.is_null() {
+            return Err(SandboxError::UnsupportedBackend(format!(
+                "Windows AppContainer profile initialization failed (HRESULT=0x{:08X})",
+                final_hr as u32
+            )));
+        }
+
+        Ok(OwnedAllocatedSid(sid))
+    }
+
+    fn grant_appcontainer_path_acl(
+        path: &Path,
+        appcontainer_sid: PSID,
+        writable: bool,
+    ) -> Result<(), SandboxError> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let path_w = to_wide_nul(path.as_os_str());
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut sec_desc: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Query existing DACL for `path_w`; `sec_desc` is freed via `LocalFree`.
+        let get_rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sec_desc,
+            )
+        };
+        if get_rc != 0 {
+            return Err(SandboxError::SpawnFailed {
+                backend: SandboxBackend::WindowsAppContainer.as_str().to_string(),
+                program: path.display().to_string(),
+                reason: format!("GetNamedSecurityInfoW failed with Win32 error {get_rc}"),
+            });
+        }
+
+        let permissions = if writable {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE
+        } else {
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        };
+
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: permissions,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: appcontainer_sid.cast(),
+            },
+        };
+
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: Merge `ea` into `old_dacl`; `new_dacl` is freed via `LocalFree`.
+        let merge_rc = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if merge_rc != 0 {
+            // SAFETY: Free `sec_desc` returned by `GetNamedSecurityInfoW`.
+            unsafe {
+                LocalFree(sec_desc);
+            }
+            return Err(SandboxError::SpawnFailed {
+                backend: SandboxBackend::WindowsAppContainer.as_str().to_string(),
+                program: path.display().to_string(),
+                reason: format!("SetEntriesInAclW failed with Win32 error {merge_rc}"),
+            });
+        }
+
+        // SAFETY: Apply merged DACL onto `path_w` so the AppContainer SID can access only approved paths.
+        let set_rc = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: Free `new_dacl` and `sec_desc` allocated by Win32 security APIs.
+        unsafe {
+            LocalFree(new_dacl.cast());
+            LocalFree(sec_desc);
+        }
+        if set_rc != 0 {
+            return Err(SandboxError::SpawnFailed {
+                backend: SandboxBackend::WindowsAppContainer.as_str().to_string(),
+                program: path.display().to_string(),
+                reason: format!("SetNamedSecurityInfoW failed with Win32 error {set_rc}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_well_known_capability_sid(sddl: &str) -> Result<OwnedLocalSid, SandboxError> {
+        let sddl_w = to_wide_nul(OsStr::new(sddl));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: `sddl_w` is NUL-terminated; `sid` is freed via `LocalFree` in `OwnedLocalSid`.
+        if unsafe { ConvertStringSidToSidW(sddl_w.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(OwnedLocalSid(sid))
+    }
+
+    fn apply_low_integrity_label(token: HANDLE) -> Result<(), SandboxError> {
+        let authority = SID_IDENTIFIER_AUTHORITY {
+            Value: [0, 0, 0, 0, 0, 16],
+        };
+        let mut low_sid: PSID = std::ptr::null_mut();
+        // SAFETY: Allocates the standard Low Mandatory Integrity SID (`S-1-16-4096`).
+        if unsafe {
+            AllocateAndInitializeSid(
+                &authority,
+                1,
+                SECURITY_MANDATORY_LOW_RID_VAL,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut low_sid,
+            )
+        } == 0
+        {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        let _owned_sid = OwnedAllocatedSid(low_sid);
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low_sid,
+                Attributes: SE_GROUP_INTEGRITY_FLAG,
+            },
+        };
+        let len = u32::try_from(std::mem::size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(u32::MAX);
+        // SAFETY: `token` was opened with `TOKEN_ADJUST_DEFAULT` and `label` is initialized.
+        if unsafe {
+            SetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                std::ptr::addr_of!(label).cast(),
+                len,
+            )
+        } == 0
+        {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     fn build_unicode_env_block(extra_env: &[(String, Zeroizing<String>)]) -> Zeroizing<Vec<u16>> {
@@ -2031,13 +2969,223 @@ mod windows_native {
         Ok(job)
     }
 
+    fn attach_job_and_resume(
+        backend: SandboxBackend,
+        program: String,
+        mut job: OwnedHandle,
+        proc_info: PROCESS_INFORMATION,
+        stdout_reader: Option<WindowsPipeReader>,
+        stderr_reader: Option<WindowsPipeReader>,
+    ) -> Result<WindowsRestrictedChild, SandboxError> {
+        // SAFETY: `job.0` and `proc_info.hProcess` are valid handles.
+        if unsafe { AssignProcessToJobObject(job.0, proc_info.hProcess) } == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Terminate suspended child and close its handles on job-assignment failure.
+            unsafe {
+                TerminateProcess(proc_info.hProcess, 1);
+                TerminateJobObject(job.0, 1);
+                CloseHandle(proc_info.hThread);
+                CloseHandle(proc_info.hProcess);
+            }
+            return Err(SandboxError::SpawnFailed {
+                backend: backend.as_str().to_string(),
+                program,
+                reason: format!("AssignProcessToJobObject failed: {err}"),
+            });
+        }
+
+        // SAFETY: `proc_info.hThread` is the suspended primary thread of the newly assigned process.
+        let resume_rc = unsafe { ResumeThread(proc_info.hThread) };
+        // SAFETY: Thread handle is no longer needed once resumed.
+        unsafe {
+            CloseHandle(proc_info.hThread);
+        }
+        if resume_rc == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Terminate and clean up on resume failure.
+            unsafe {
+                TerminateProcess(proc_info.hProcess, 1);
+                CloseHandle(proc_info.hProcess);
+            }
+            return Err(SandboxError::SpawnFailed {
+                backend: backend.as_str().to_string(),
+                program,
+                reason: format!("ResumeThread failed: {err}"),
+            });
+        }
+
+        let job_raw = job.0;
+        job.0 = std::ptr::null_mut();
+
+        Ok(WindowsRestrictedChild {
+            process_handle: proc_info.hProcess,
+            pid: proc_info.dwProcessId,
+            job_handle: job_raw,
+            stdout_reader,
+            stderr_reader,
+        })
+    }
+
+    pub(super) fn spawn_with_appcontainer(
+        policy: &SandboxPolicy,
+        command: &[String],
+        options: SandboxSpawnOptions,
+    ) -> Result<WindowsRestrictedChild, SandboxError> {
+        let program = command.first().cloned().unwrap_or_default();
+        let plan = build_windows_sandbox_plan_for_mode(
+            policy,
+            command,
+            WindowsConfinementMode::AppContainer,
+        );
+        let appcontainer_sid =
+            resolve_or_create_appcontainer_sid(WINDOWS_APPCONTAINER_PROFILE_NAME)?;
+
+        // Grant strictly scoped ACLs ONLY for approved read/write paths; never touch home_dir or denied_paths.
+        for read_path in &policy.read_paths {
+            grant_appcontainer_path_acl(read_path, appcontainer_sid.0, false)?;
+        }
+        for write_path in &policy.write_paths {
+            grant_appcontainer_path_acl(write_path, appcontainer_sid.0, true)?;
+        }
+
+        // Network capability SIDs: empty when `deny_network == true` (kernel blocks all sockets).
+        let mut owned_cap_sids: Vec<OwnedLocalSid> = Vec::new();
+        if !policy.deny_network {
+            owned_cap_sids.push(parse_well_known_capability_sid("S-1-15-3-1")?); // internetClient
+            owned_cap_sids.push(parse_well_known_capability_sid("S-1-15-3-3")?); // privateNetworkClientServer
+        }
+        let mut cap_entries: Vec<SID_AND_ATTRIBUTES> = owned_cap_sids
+            .iter()
+            .map(|s| SID_AND_ATTRIBUTES {
+                Sid: s.0,
+                Attributes: SE_GROUP_ENABLED_FLAG,
+            })
+            .collect();
+
+        let mut sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: appcontainer_sid.0,
+            Capabilities: if cap_entries.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                cap_entries.as_mut_ptr()
+            },
+            CapabilityCount: u32::try_from(cap_entries.len()).unwrap_or(0),
+            Reserved: 0,
+        };
+
+        let mut attr_size: usize = 0;
+        // SAFETY: First call queries required buffer size for a 1-entry attribute list.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+        }
+        if attr_size == 0 {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
+        // SAFETY: `attr_buf` has size `attr_size` as requested by `InitializeProcThreadAttributeList`.
+        if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+            return Err(SandboxError::Io(std::io::Error::last_os_error()));
+        }
+
+        // SAFETY: `sec_caps` outlives `CreateProcessW` and `attr_list` was initialized above.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL,
+                std::ptr::addr_of_mut!(sec_caps).cast(),
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Destroy initialized attribute list before returning.
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+            }
+            return Err(SandboxError::Io(err));
+        }
+
+        let job = create_restricted_job()?;
+        let mut prepared_stdio =
+            prepare_windows_stdio(options.stdin, options.stdout, options.stderr)?;
+        let mut cmd_wide = to_wide_nul(OsStr::new(&plan.command_line));
+        let cwd_wide = to_wide_nul(policy.cwd.as_os_str());
+        let env_block = build_unicode_env_block(&options.extra_env);
+
+        // SAFETY: `STARTUPINFOEXW` and `PROCESS_INFORMATION` are C POD structs valid when zeroed.
+        let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup_ex.StartupInfo.cb =
+            u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).unwrap_or(u32::MAX);
+        startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup_ex.StartupInfo.hStdInput = prepared_stdio.child_stdin;
+        startup_ex.StartupInfo.hStdOutput = prepared_stdio.child_stdout;
+        startup_ex.StartupInfo.hStdError = prepared_stdio.child_stderr;
+        startup_ex.lpAttributeList = attr_list;
+
+        // SAFETY: `PROCESS_INFORMATION` is a C POD struct valid when zeroed.
+        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // SAFETY: All wide buffers, stdio handles, and `attr_list` remain live across `CreateProcessW`.
+        let created = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast(),
+                cwd_wide.as_ptr(),
+                &startup_ex.StartupInfo,
+                &mut proc_info,
+            )
+        };
+        // SAFETY: Delete attribute list now that `CreateProcessW` has returned.
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+        drop(env_block);
+        let stdout_reader = prepared_stdio.stdout_reader.take();
+        let stderr_reader = prepared_stdio.stderr_reader.take();
+        // Close parent's copies of child pipe write ends immediately so EOF propagates cleanly.
+        drop(prepared_stdio);
+
+        if created == 0 {
+            return Err(SandboxError::SpawnFailed {
+                backend: SandboxBackend::WindowsAppContainer.as_str().to_string(),
+                program,
+                reason: format!(
+                    "CreateProcessW (AppContainer) failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+
+        attach_job_and_resume(
+            SandboxBackend::WindowsAppContainer,
+            program,
+            job,
+            proc_info,
+            stdout_reader,
+            stderr_reader,
+        )
+    }
+
     pub(super) fn spawn_with_restricted_job(
         policy: &SandboxPolicy,
         command: &[String],
         options: SandboxSpawnOptions,
     ) -> Result<WindowsRestrictedChild, SandboxError> {
         let program = command.first().cloned().unwrap_or_default();
-        let plan = build_windows_sandbox_plan(policy, command);
+        let plan = build_windows_sandbox_plan_for_mode(
+            policy,
+            command,
+            WindowsConfinementMode::RestrictedJobOnly,
+        );
 
         let mut cur_token_raw: HANDLE = std::ptr::null_mut();
         // SAFETY: Opens current process token with minimal rights needed for `CreateRestrictedToken`.
@@ -2086,8 +3234,12 @@ mod windows_native {
             });
         }
         let restricted_token = OwnedHandle(restricted_token_raw);
+        // Apply Low Mandatory Integrity Level (`S-1-16-4096`) to harden restricted token writes.
+        apply_low_integrity_label(restricted_token.0)?;
 
-        let mut job = create_restricted_job()?;
+        let job = create_restricted_job()?;
+        let mut prepared_stdio =
+            prepare_windows_stdio(options.stdin, options.stdout, options.stderr)?;
         let mut cmd_wide = to_wide_nul(OsStr::new(&plan.command_line));
         let cwd_wide = to_wide_nul(policy.cwd.as_os_str());
         let env_block = build_unicode_env_block(&options.extra_env);
@@ -2095,12 +3247,16 @@ mod windows_native {
         // SAFETY: `STARTUPINFOW` and `PROCESS_INFORMATION` are C POD structs valid when zeroed.
         let mut startup_info: STARTUPINFOW = unsafe { std::mem::zeroed() };
         startup_info.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX);
+        startup_info.dwFlags = STARTF_USESTDHANDLES;
+        startup_info.hStdInput = prepared_stdio.child_stdin;
+        startup_info.hStdOutput = prepared_stdio.child_stdout;
+        startup_info.hStdError = prepared_stdio.child_stderr;
         // SAFETY: `PROCESS_INFORMATION` is a C POD struct valid when zeroed.
         let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-        // SAFETY: All wide buffers (`cmd_wide`, `cwd_wide`, `env_block`) are NUL-terminated and
-        // live across the `CreateProcessAsUserW` call; process starts `CREATE_SUSPENDED` so it is
-        // assigned to the Job Object before executing a single user instruction.
+        // SAFETY: All wide buffers (`cmd_wide`, `cwd_wide`, `env_block`) and stdio handles are live
+        // across `CreateProcessAsUserW`; process starts `CREATE_SUSPENDED` so it is assigned to the
+        // Job Object before executing a single user instruction.
         let created = unsafe {
             CreateProcessAsUserW(
                 restricted_token.0,
@@ -2117,6 +3273,10 @@ mod windows_native {
             )
         };
         drop(env_block);
+        let stdout_reader = prepared_stdio.stdout_reader.take();
+        let stderr_reader = prepared_stdio.stderr_reader.take();
+        // Close parent's copies of child pipe write ends immediately so EOF propagates cleanly.
+        drop(prepared_stdio);
 
         if created == 0 {
             return Err(SandboxError::SpawnFailed {
@@ -2129,51 +3289,14 @@ mod windows_native {
             });
         }
 
-        // SAFETY: `job.0` and `proc_info.hProcess` are valid handles.
-        if unsafe { AssignProcessToJobObject(job.0, proc_info.hProcess) } == 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: Terminate suspended child and close its handles on job-assignment failure.
-            unsafe {
-                TerminateProcess(proc_info.hProcess, 1);
-                TerminateJobObject(job.0, 1);
-                CloseHandle(proc_info.hThread);
-                CloseHandle(proc_info.hProcess);
-            }
-            return Err(SandboxError::SpawnFailed {
-                backend: SandboxBackend::WindowsRestrictedJob.as_str().to_string(),
-                program,
-                reason: format!("AssignProcessToJobObject failed: {err}"),
-            });
-        }
-
-        // SAFETY: `proc_info.hThread` is the suspended primary thread of the newly assigned process.
-        let resume_rc = unsafe { ResumeThread(proc_info.hThread) };
-        // SAFETY: Thread handle is no longer needed once resumed.
-        unsafe {
-            CloseHandle(proc_info.hThread);
-        }
-        if resume_rc == u32::MAX {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: Terminate and clean up on resume failure.
-            unsafe {
-                TerminateProcess(proc_info.hProcess, 1);
-                CloseHandle(proc_info.hProcess);
-            }
-            return Err(SandboxError::SpawnFailed {
-                backend: SandboxBackend::WindowsRestrictedJob.as_str().to_string(),
-                program,
-                reason: format!("ResumeThread failed: {err}"),
-            });
-        }
-
-        let job_raw = job.0;
-        job.0 = std::ptr::null_mut();
-
-        Ok(WindowsRestrictedChild {
-            process_handle: proc_info.hProcess,
-            pid: proc_info.dwProcessId,
-            job_handle: job_raw,
-        })
+        attach_job_and_resume(
+            SandboxBackend::WindowsRestrictedJob,
+            program,
+            job,
+            proc_info,
+            stdout_reader,
+            stderr_reader,
+        )
     }
 }
 
@@ -2322,8 +3445,26 @@ mod tests {
         )
         .expect("Windows plan builds on Linux");
 
-        assert_eq!(plan.backend, SandboxBackend::WindowsRestrictedJob);
+        assert_eq!(plan.backend, SandboxBackend::WindowsAppContainer);
+        assert!(plan.capabilities.filesystem_isolation);
+        assert!(plan.capabilities.credential_path_isolation);
+        assert!(plan.capabilities.network_isolation_supported);
+        assert!(plan.capabilities.stdio_pipe_redaction_supported);
+        assert!(plan.capabilities.degraded_warning.is_none());
         let win = plan.windows_plan.expect("windows plan present");
+        assert_eq!(win.confinement_mode, WindowsConfinementMode::AppContainer);
+        assert_eq!(
+            win.appcontainer_profile_name.as_deref(),
+            Some(WINDOWS_APPCONTAINER_PROFILE_NAME)
+        );
+        assert!(win.use_extended_startup_info);
+        assert!(win.low_integrity_label);
+        assert!(win.fail_closed_without_appcontainer);
+        assert!(win.stdio_pipes_supported);
+        assert!(
+            win.security_capabilities
+                .contains(&"internetClient".to_string())
+        );
         assert!(win.disable_max_privilege);
         assert!(win.lua_token);
         assert!(win.kill_on_job_close);
@@ -2338,6 +3479,59 @@ mod tests {
             Path::new(r"C:\Users\Alice\.ssh"),
             SandboxOs::Windows
         )));
+
+        // Windows AppContainer with deny_network clears network capability SIDs.
+        let mut deny_net_req = req.clone();
+        deny_net_req.deny_network = true;
+        let deny_plan = build_sandbox_execution_plan(
+            &deny_net_req,
+            &cmd,
+            SandboxOs::Windows,
+            SandboxBackendPreference::Auto,
+        )
+        .expect("Windows deny-network AppContainer plan builds");
+        assert!(
+            deny_plan
+                .windows_plan
+                .expect("windows plan")
+                .security_capabilities
+                .is_empty()
+        );
+
+        // Explicit WindowsRestrictedJob opt-in honestly reports lack of FS/credential isolation.
+        let degraded = build_sandbox_execution_plan(
+            &req,
+            &cmd,
+            SandboxOs::Windows,
+            SandboxBackendPreference::WindowsRestrictedJob,
+        )
+        .expect("explicit degraded opt-in builds");
+        assert_eq!(degraded.backend, SandboxBackend::WindowsRestrictedJob);
+        assert!(!degraded.capabilities.filesystem_isolation);
+        assert!(!degraded.capabilities.credential_path_isolation);
+        assert!(!degraded.capabilities.network_isolation_supported);
+        assert!(degraded.capabilities.stdio_pipe_redaction_supported);
+        assert!(degraded.capabilities.degraded_warning.is_some());
+        let deg_win = degraded.windows_plan.expect("degraded plan");
+        assert_eq!(
+            deg_win.confinement_mode,
+            WindowsConfinementMode::RestrictedJobOnly
+        );
+        assert!(!deg_win.fail_closed_without_appcontainer);
+
+        // Windows pipe wiring plan enables STARTF_USESTDHANDLES and clears parent inheritance for piped stdio.
+        let pipe_plan = build_windows_pipe_wiring_plan(
+            SandboxStdio::Inherit,
+            SandboxStdio::Piped,
+            SandboxStdio::Piped,
+        );
+        assert!(pipe_plan.use_std_handles);
+        assert!(pipe_plan.inherit_handles_flag);
+        assert!(pipe_plan.clear_parent_read_inherit_stdout);
+        assert!(pipe_plan.clear_parent_read_inherit_stderr);
+        assert!(!pipe_plan.clear_parent_write_inherit_stdin);
+        assert!(pipe_plan.stdout_reader_available);
+        assert!(pipe_plan.stderr_reader_available);
 
         // Long macOS-style path truncation preserves head and trailing leaf filename.
         let long_mac = "/private/var/folders/ab/cdefghijklmnop0123456789/T/broomie-sandbox-long-path-regression-test/home/.aws/credentials";
@@ -2421,23 +3615,28 @@ mod tests {
     }
 
     #[test]
-    fn backend_selection_falls_back_to_bwrap_when_landlock_unavailable() {
+    fn backend_selection_enforces_network_isolation_and_windows_fail_closed() {
+        // Without --deny-network, Linux Auto prefers Landlock and falls back to bwrap.
         assert_eq!(
             select_sandbox_backend_for_os(
                 SandboxOs::Linux,
                 SandboxBackendPreference::Auto,
+                Some(3),
                 true,
-                true
+                false,
+                false,
             )
-            .expect("landlock preferred"),
+            .expect("landlock preferred when network allowed"),
             SandboxBackend::LinuxLandlock
         );
         assert_eq!(
             select_sandbox_backend_for_os(
                 SandboxOs::Linux,
                 SandboxBackendPreference::Auto,
+                None,
+                true,
                 false,
-                true
+                false,
             )
             .expect("bwrap fallback"),
             SandboxBackend::LinuxBubblewrap
@@ -2446,10 +3645,131 @@ mod tests {
             select_sandbox_backend_for_os(
                 SandboxOs::Linux,
                 SandboxBackendPreference::Auto,
+                None,
                 false,
-                false
+                false,
+                false,
             )
             .is_err()
+        );
+
+        // F-02: With --deny-network, Linux Auto prefers bwrap (--unshare-net blocks UDP+TCP+raw),
+        // falls back to Landlock ABI >= 4 (TCP bind/connect), and fails closed if neither exists.
+        assert_eq!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Linux,
+                SandboxBackendPreference::Auto,
+                Some(4),
+                true,
+                true,
+                false,
+            )
+            .expect("bwrap preferred when deny_network is true"),
+            SandboxBackend::LinuxBubblewrap
+        );
+        assert_eq!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Linux,
+                SandboxBackendPreference::Auto,
+                Some(4),
+                false,
+                true,
+                false,
+            )
+            .expect("landlock ABI v4 fallback when bwrap absent"),
+            SandboxBackend::LinuxLandlock
+        );
+        assert!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Linux,
+                SandboxBackendPreference::Auto,
+                Some(3),
+                false,
+                true,
+                false,
+            )
+            .is_err(),
+            "Linux Auto with deny_network must fail closed on Landlock ABI v3 without bwrap"
+        );
+        assert!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Linux,
+                SandboxBackendPreference::LinuxLandlock,
+                Some(3),
+                true,
+                true,
+                false,
+            )
+            .is_err(),
+            "Explicit Landlock with deny_network must fail closed on ABI < 4"
+        );
+
+        // Landlock ABI ruleset layout sizing & network bitmask checks.
+        let (fs_v1, net_v1, sz_v1) = landlock_ruleset_config_for_abi(1, true);
+        assert_eq!(net_v1, 0);
+        assert_eq!(sz_v1, 8);
+        assert_eq!(fs_v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+
+        let (fs_v4, net_v4, sz_v4) = landlock_ruleset_config_for_abi(4, true);
+        assert_ne!(fs_v4 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(
+            net_v4,
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        );
+        assert_eq!(sz_v4, 16);
+
+        let (_, net_v4_off, sz_v4_off) = landlock_ruleset_config_for_abi(4, false);
+        assert_eq!(net_v4_off, 0);
+        assert_eq!(sz_v4_off, 16);
+
+        // F-01: Windows Auto selects AppContainer when available and FAILS CLOSED when unavailable.
+        assert_eq!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Windows,
+                SandboxBackendPreference::Auto,
+                None,
+                false,
+                true,
+                true,
+            )
+            .expect("Windows AppContainer selected"),
+            SandboxBackend::WindowsAppContainer
+        );
+        assert!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Windows,
+                SandboxBackendPreference::Auto,
+                None,
+                false,
+                false,
+                false,
+            )
+            .is_err(),
+            "Windows Auto must fail closed when AppContainer is unavailable"
+        );
+        assert_eq!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Windows,
+                SandboxBackendPreference::WindowsRestrictedJob,
+                None,
+                false,
+                false,
+                false,
+            )
+            .expect("explicit WindowsRestrictedJob opt-in allowed without deny_network"),
+            SandboxBackend::WindowsRestrictedJob
+        );
+        assert!(
+            select_sandbox_backend_for_os(
+                SandboxOs::Windows,
+                SandboxBackendPreference::WindowsRestrictedJob,
+                None,
+                false,
+                true,
+                false,
+            )
+            .is_err(),
+            "WindowsRestrictedJob must fail closed when deny_network is requested"
         );
     }
 
@@ -2499,9 +3819,9 @@ mod tests {
             &policy,
             &read_cred_cmd,
             SandboxSpawnOptions {
-                stdin: Stdio::null(),
-                stdout: Stdio::piped(),
-                stderr: Stdio::piped(),
+                stdin: SandboxStdio::Null,
+                stdout: SandboxStdio::Piped,
+                stderr: SandboxStdio::Piped,
                 ..SandboxSpawnOptions::default()
             },
         )
@@ -2527,9 +3847,9 @@ mod tests {
             &policy,
             &write_out_cmd,
             SandboxSpawnOptions {
-                stdin: Stdio::null(),
-                stdout: Stdio::piped(),
-                stderr: Stdio::piped(),
+                stdin: SandboxStdio::Null,
+                stdout: SandboxStdio::Piped,
+                stderr: SandboxStdio::Piped,
                 ..SandboxSpawnOptions::default()
             },
         )
@@ -2558,9 +3878,9 @@ mod tests {
             &policy,
             &write_in_cmd,
             SandboxSpawnOptions {
-                stdin: Stdio::null(),
-                stdout: Stdio::piped(),
-                stderr: Stdio::piped(),
+                stdin: SandboxStdio::Null,
+                stdout: SandboxStdio::Piped,
+                stderr: SandboxStdio::Piped,
                 ..SandboxSpawnOptions::default()
             },
         )
@@ -2589,9 +3909,9 @@ mod tests {
                 &policy,
                 &bwrap_cmd,
                 SandboxSpawnOptions {
-                    stdin: Stdio::null(),
-                    stdout: Stdio::piped(),
-                    stderr: Stdio::piped(),
+                    stdin: SandboxStdio::Null,
+                    stdout: SandboxStdio::Piped,
+                    stderr: SandboxStdio::Piped,
                     backend_preference: SandboxBackendPreference::LinuxBubblewrap,
                     ..SandboxSpawnOptions::default()
                 },
@@ -2603,9 +3923,9 @@ mod tests {
                         &policy,
                         &read_cred_cmd,
                         SandboxSpawnOptions {
-                            stdin: Stdio::null(),
-                            stdout: Stdio::piped(),
-                            stderr: Stdio::piped(),
+                            stdin: SandboxStdio::Null,
+                            stdout: SandboxStdio::Piped,
+                            stderr: SandboxStdio::Piped,
                             backend_preference: SandboxBackendPreference::LinuxBubblewrap,
                             ..SandboxSpawnOptions::default()
                         },

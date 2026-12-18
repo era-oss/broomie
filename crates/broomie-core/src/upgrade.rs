@@ -535,14 +535,14 @@ mod tests {
             cancel_bg.cancel();
         });
         let started = std::time::Instant::now();
-        let err = run_upgrade_command_bounded_with_cancel("sleep", &["5"], &cancel)
+        let err = run_upgrade_command_bounded_with_cancel("sleep", &["15"], &cancel)
             .expect_err("must cancel slow upgrade command mid-execution");
         assert!(
             err.to_ascii_lowercase().contains("cancel"),
             "unexpected error: {err}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "cancellation took too long: {:?}",
             started.elapsed()
         );

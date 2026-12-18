@@ -373,7 +373,12 @@ pub(super) fn run_recovery_scan_blocking(
             st.kept_raw_ids.insert(candidate.id);
             st.new_candidates_count = st.new_candidates_count.saturating_add(1);
             st.pending_candidates.push(candidate.clone());
-            if st.pending_candidates.len() >= CANDIDATE_BATCH_SIZE {
+            // Flush early batches promptly so Live On-the-Fly Preview can inspect newly discovered
+            // candidates over cursor-independent `ReadAt` handles while the scan is still running.
+            let should_live_flush = st.pending_candidates.len() >= CANDIDATE_BATCH_SIZE
+                || st.new_candidates_count <= 16
+                || st.last_offset_persist_at.elapsed() >= Duration::from_millis(250);
+            if should_live_flush {
                 let flush_res = {
                     let ScanFlushState {
                         nsrl_ctx,

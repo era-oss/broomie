@@ -3,17 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::recovery::{
-    AcrStitchOptions, AcrStitchReport, AuditUndoSession, BadSectorHeatmap, DdrescueOptions,
-    DdrescuePhase, DdrescueSummary, DestinationCheck, DiskImageSummary, DriveEntry,
-    EmptyTrashSummary, EncryptedContainerKind, EncryptionStatus, KeywordSearchReport,
-    KeywordSearchRequest, LostPartitionCandidate, LostPartitionReport, LostPartitionStatus,
-    MacbTimelineReport, MediaCategory, Mp4RepairReport, PartitionConfidence,
-    PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
-    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
-    ScanCategories, ScanMode, SecretRecoveryKey, SnapperChangeKind, SnapperDiffReport,
-    SnapperRollbackResult, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem,
-    TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo, VirtualRaidConfig,
-    VirtualRaidInspection, VirtualRaidMemberSpec, VirtualTreeNode, supported_carving_format_count,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, BadSectorHeatmap, BlindRaidSolverConfig,
+    BscanSessionBundle, ConflictPolicy, DdrescueOptions, DdrescuePhase, DdrescueSummary,
+    DestinationCheck, DiskImageSummary, DriveEntry, EmptyTrashSummary, EncryptedContainerKind,
+    EncryptionStatus, KeywordSearchReport, KeywordSearchRequest, LostPartitionCandidate,
+    LostPartitionReport, LostPartitionStatus, MacbTimelineReport, MediaCategory, Mp4RepairReport,
+    PartitionConfidence, PartitionDiscoverySource, PartitionScheme, ReadAt, Recoverability,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary,
+    RecoverySourceKind, ScanCategories, ScanMode, SecretRecoveryKey, SnapperChangeKind,
+    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotHistoryQuery,
+    SnapshotHistoryReport, SnapshotInfo, SnapshotProvider, SourceFile, SshBlockReader,
+    SshSourceSpec, TrashItem, TrashPermissionNotice, UnifiedSnapshotDiffReport, UnlockCredential,
+    UnlockVolumeInfo, VirtualRaidConfig, VirtualRaidInspection, VirtualRaidMemberSpec,
+    VirtualTreeNode, export_bscan_file, export_remote_candidates, import_bscan_file,
+    scan_source_reader, solve_blind_raid, supported_carving_format_count,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, RecoverySessionSummary};
 use broomie_i18n::format_datetime;
@@ -23,11 +26,13 @@ use zeroize::Zeroizing;
 
 use crate::cli::{
     EncryptedContainerKindArg, RecoverAcrStitchArgs, RecoverArgs, RecoverCheckDestArgs,
-    RecoverDrivesArgs, RecoverExportArgs, RecoverHexArgs, RecoverImageArgs,
-    RecoverInlineUnlockArgs, RecoverMacbArgs, RecoverPartitionsArgs, RecoverRaidScanArgs,
-    RecoverRepairMp4Args, RecoverScanArgs, RecoverSearchArgs, RecoverSessionsSubcommand,
-    RecoverSnapperSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand, RecoverTrashArgs,
-    RecoverUndoArgs, RecoverUnlockArgs,
+    RecoverDrivesArgs, RecoverExportArgs, RecoverGitSalvageArgs, RecoverHexArgs,
+    RecoverHexInspectArgs, RecoverImageArgs, RecoverInlineUnlockArgs, RecoverMacbArgs,
+    RecoverPartitionsArgs, RecoverPortableSessionArgs, RecoverPortableSessionSubcommand,
+    RecoverRaidScanArgs, RecoverRaidSolveArgs, RecoverRemoteScanArgs, RecoverRepairMp4Args,
+    RecoverScanArgs, RecoverSearchArgs, RecoverSessionsSubcommand, RecoverSnapperSubcommand,
+    RecoverSnapshotHistoryArgs, RecoverSnapshotsSubcommand, RecoverSqliteArgs, RecoverSubcommand,
+    RecoverTrashArgs, RecoverUndoArgs, RecoverUnlockArgs, SqliteSalvageFormatArg,
 };
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, PasswordPolicy, resolve_cwd_path, run_command};
@@ -650,13 +655,20 @@ pub async fn run_recover(
         RecoverSubcommand::Unlock(a) => run_unlock(a, json, backend, password, out).await,
         RecoverSubcommand::Lock { session_id } => run_lock(session_id, json, backend, out).await,
         RecoverSubcommand::Hex(a) => run_hex(a, json, backend, password, out).await,
+        RecoverSubcommand::HexInspect(a) => run_hex_inspect(a, json, out).await,
+        RecoverSubcommand::Sqlite(a) => run_sqlite_salvage(a, json, confirm, out).await,
+        RecoverSubcommand::GitSalvage(a) => run_git_salvage(a, json, confirm, out).await,
         RecoverSubcommand::CheckDest(a) => run_check_dest(a, json, backend, password, out).await,
         RecoverSubcommand::ReloadRules { path } => run_reload_rules(path, json, backend, out).await,
         RecoverSubcommand::AcrStitch(a) => run_acr_stitch(a, json, backend, confirm, out).await,
         RecoverSubcommand::RaidScan(a) => run_raid_scan(a, json, backend, out).await,
+        RecoverSubcommand::RaidSolve(a) => run_raid_solve(a, json, out),
+        RecoverSubcommand::Session(a) => run_portable_session(a, json, backend, out).await,
+        RecoverSubcommand::RemoteScan(a) => run_remote_scan(a, json, confirm, out),
         RecoverSubcommand::RollbackSnapshot { snapshot_ref, yes } => {
             run_rollback_snapshot(snapshot_ref, yes, json, backend, confirm, out).await
         }
+        RecoverSubcommand::SnapshotHistory(a) => run_snapshot_history(a, json, backend, out).await,
     }
 }
 
@@ -1192,6 +1204,129 @@ async fn run_snapshots_list(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverSnapshotHistoryOutput {
+    pub history: SnapshotHistoryReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<UnifiedSnapshotDiffReport>,
+}
+
+async fn run_snapshot_history(
+    args: RecoverSnapshotHistoryArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let query = SnapshotHistoryQuery {
+        pattern: args.pattern,
+        is_regex: args.regex,
+        provider_filter: args.provider.map(Into::into),
+        max_results: args.limit,
+        max_depth: 16,
+    };
+    let events = run_command(backend, CoreCommand::SearchSnapshotHistory { query }).await?;
+    let history: SnapshotHistoryReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SnapshotHistoryReady(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SnapshotHistoryReady")],
+                )
+            )
+        })?;
+
+    let diff = if let (Some(base_snapshot_id), Some(target_snapshot_id)) =
+        (args.diff_base, args.diff_target)
+    {
+        let diff_events = run_command(
+            backend,
+            CoreCommand::DiffUnifiedSnapshots {
+                base_snapshot_id,
+                target_snapshot_id,
+                max_entries: args.limit.max(100),
+            },
+        )
+        .await?;
+        let diff_rep = diff_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::UnifiedSnapshotDiffReady(rep) => Some(*rep),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "UnifiedSnapshotDiffReady")],
+                    )
+                )
+            })?;
+        Some(diff_rep)
+    } else {
+        None
+    };
+
+    if json {
+        if let Some(diff_rep) = diff {
+            return write_json(
+                out,
+                &RecoverSnapshotHistoryOutput {
+                    history,
+                    diff: Some(diff_rep),
+                },
+            );
+        }
+        return write_json(out, &history);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.recover.snapshot_history_header",
+            &[
+                ("pattern", &history.pattern),
+                ("snapshots", &format_number(history.snapshots_searched)),
+                ("versions", &format_number(history.versions.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    for ver in &history.versions {
+        writeln!(
+            out,
+            "  {} [{}] {} ({})",
+            ver.snapshot_id,
+            format_snapshot_provider(ver.provider),
+            ver.rel_path.display(),
+            format_bytes(ver.size_bytes),
+        )
+        .into_diagnostic()?;
+    }
+
+    if let Some(diff_rep) = diff {
+        writeln!(
+            out,
+            "Diff {} -> {}: +{} / ~{} / -{}",
+            diff_rep.base_snapshot_id,
+            diff_rep.target_snapshot_id,
+            diff_rep.created_count,
+            diff_rep.modified_count,
+            diff_rep.deleted_count,
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
 async fn run_snapshots_browse(
     snapshot_id: String,
     rel_path: Option<PathBuf>,
@@ -1684,6 +1819,10 @@ async fn run_export(
         }
     }
 
+    let session_id_for_manifest = args.session_id.clone();
+    let dest_for_manifest = dest_dir.clone();
+    let write_manifest = args.manifest && !args.dry_run;
+
     let events = run_command(
         backend,
         CoreCommand::ExportRecoveryCandidates {
@@ -1698,10 +1837,69 @@ async fn run_export(
     )
     .await?;
     let summary = extract_export_completed(events)?;
+    let mut manifest_path_written: Option<PathBuf> = None;
+    if write_manifest && summary.succeeded > 0 {
+        // Load session metadata + candidates to enrich chain-of-custody manifest with offsets/extents.
+        let mut session_src = PathBuf::from(&session_id_for_manifest);
+        let mut session_cands = Vec::new();
+        if let Ok(evs) = run_command(
+            backend,
+            CoreCommand::LoadRecoverySession {
+                session_id: session_id_for_manifest,
+                category: None,
+                recoverability: None,
+                search: None,
+                limit: 10_000,
+                offset: 0,
+            },
+        )
+        .await
+        {
+            for ev in evs {
+                if let CoreEvent::RecoverySessionLoaded {
+                    session,
+                    candidates,
+                    ..
+                } = ev
+                {
+                    session_src = PathBuf::from(session.source_path);
+                    session_cands = candidates;
+                }
+            }
+        }
+        let sum_clone = summary.clone();
+        if let Ok((mpath, _)) = tokio::task::spawn_blocking(move || {
+            broomie_core::recovery::write_recovery_custody_manifest(
+                &session_src,
+                None,
+                &dest_for_manifest,
+                &session_cands,
+                &sum_clone,
+                &[],
+            )
+        })
+        .await
+        .into_diagnostic()?
+        {
+            manifest_path_written = Some(mpath);
+        }
+    }
     if json {
         return write_json(out, &summary);
     }
-    write_export_summary_human(out, &summary, cli_tr("cli.recover.title_export"))
+    write_export_summary_human(out, &summary, cli_tr("cli.recover.title_export"))?;
+    if let Some(mpath) = manifest_path_written {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "recovery.export.manifest_written",
+                &[("path", &mpath.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
 }
 
 async fn run_image(
@@ -3678,6 +3876,265 @@ async fn run_hex(
     write_hex_human(out, &payload)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoverHexInspectOutput {
+    source_path: PathBuf,
+    virtual_disk_format: Option<String>,
+    window: broomie_core::recovery::HexWindow,
+    source_entropy_sparkline: String,
+    source_entropy_bins: Vec<broomie_core::recovery::EntropyBin>,
+    search_hits: Vec<broomie_core::recovery::HexSearchHit>,
+}
+
+async fn run_hex_inspect(
+    args: RecoverHexInspectArgs,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_recovery_source_path(args.source)?;
+    let offset = args.offset;
+    let length = args.length;
+    let search_hex = args.search_hex;
+    let search_ascii = args.search_ascii;
+    let ignore_case = args.ignore_case;
+    let entropy_bins = args.entropy_bins;
+    let max_scan_bytes = args.max_scan_bytes;
+
+    let output =
+        tokio::task::spawn_blocking(move || -> Result<RecoverHexInspectOutput, miette::Report> {
+            use broomie_core::recovery::{
+                HexSearchQuery, ReadAt, SourceFile, compute_entropy_sparkline,
+                format_entropy_sparkline, inspect_hex_window, parse_hex_pattern,
+                search_hex_or_ascii,
+            };
+            let sf = SourceFile::open(&source_path).into_diagnostic()?;
+            let vdisk_fmt = sf.virtual_disk_format().map(|f| f.to_string());
+            let total = sf.len().into_diagnostic()?;
+            let window = inspect_hex_window(&sf, offset, length).into_diagnostic()?;
+            let source_entropy_bins =
+                compute_entropy_sparkline(&sf, 0, total, entropy_bins).into_diagnostic()?;
+            let source_entropy_sparkline = format_entropy_sparkline(&source_entropy_bins);
+            let search_hits = if let Some(ref hx) = search_hex {
+                let pat = parse_hex_pattern(hx).into_diagnostic()?;
+                search_hex_or_ascii(
+                    &sf,
+                    &HexSearchQuery::HexBytes(pat),
+                    offset,
+                    max_scan_bytes,
+                    64,
+                )
+                .into_diagnostic()?
+            } else if let Some(ref txt) = search_ascii {
+                search_hex_or_ascii(
+                    &sf,
+                    &HexSearchQuery::Ascii {
+                        text: txt.clone(),
+                        case_insensitive: ignore_case,
+                    },
+                    offset,
+                    max_scan_bytes,
+                    64,
+                )
+                .into_diagnostic()?
+            } else {
+                Vec::new()
+            };
+            Ok(RecoverHexInspectOutput {
+                source_path,
+                virtual_disk_format: vdisk_fmt,
+                window,
+                source_entropy_sparkline,
+                source_entropy_bins,
+                search_hits,
+            })
+        })
+        .await
+        .into_diagnostic()??;
+
+    if json {
+        return write_json(out, &output);
+    }
+    writeln!(
+        out,
+        "Hex Inspector (O_RDONLY): {} (len={} B{})",
+        output.source_path.display(),
+        output.window.source_len,
+        output
+            .virtual_disk_format
+            .as_deref()
+            .map(|f| format!(", container={f}"))
+            .unwrap_or_default()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "Entropy Sparkline: {} (window: {})",
+        output.source_entropy_sparkline, output.window.entropy_sparkline
+    )
+    .into_diagnostic()?;
+    if !output.window.overlays.is_empty() {
+        writeln!(out, "Decoded Structure Overlays:").into_diagnostic()?;
+        for ov in &output.window.overlays {
+            writeln!(out, "  [0x{:x}] {} — {}", ov.offset, ov.format, ov.summary)
+                .into_diagnostic()?;
+            for f in &ov.fields {
+                writeln!(
+                    out,
+                    "    - {} (@0x{:x}, {}B): {}",
+                    f.name, f.offset, f.length, f.value
+                )
+                .into_diagnostic()?;
+            }
+        }
+    }
+    if !output.search_hits.is_empty() {
+        writeln!(out, "Search Hits ({}):", output.search_hits.len()).into_diagnostic()?;
+        for h in &output.search_hits {
+            writeln!(out, "  0x{:08x} ({}B): {}", h.offset, h.length, h.preview)
+                .into_diagnostic()?;
+        }
+    }
+    writeln!(out, "{}", output.window.formatted_dump).into_diagnostic()?;
+    Ok(())
+}
+
+async fn run_sqlite_salvage(
+    args: RecoverSqliteArgs,
+    json: bool,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source)?;
+    let out_path = resolve_cwd_path(args.out)?;
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Salvage SQLite database '{}' (O_RDONLY) into '{}'?",
+            source_path.display(),
+            out_path.display()
+        );
+        if !confirm.confirm_action(&prompt, "sqlite forensic salvage")? {
+            return Err(CliExitError::cancelled(cli_tr("cli.recover.export_aborted")).into());
+        }
+    }
+    let opts = broomie_core::recovery::SqliteSalvageOptions {
+        format: args.format.map(|f| match f {
+            SqliteSalvageFormatArg::Sqlite => {
+                broomie_core::recovery::SqliteSalvageOutputFormat::Sqlite
+            }
+            SqliteSalvageFormatArg::Sql => broomie_core::recovery::SqliteSalvageOutputFormat::Sql,
+        }),
+        conflict_policy: args.conflict.into(),
+        allow_unknown_destination: args.allow_unknown_dest,
+        dry_run: args.dry_run,
+        forbidden_prefixes: Vec::new(),
+    };
+    let report = tokio::task::spawn_blocking(move || {
+        broomie_core::recovery::salvage_sqlite_to_path(&source_path, &out_path, &opts)
+    })
+    .await
+    .into_diagnostic()?
+    .into_diagnostic()?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    writeln!(
+        out,
+        "SQLite Forensic Salvage (O_RDONLY): {} -> {}",
+        report.source_path.display(),
+        report
+            .output_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(dry-run)".to_string())
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Pages: {} × {}B (header_valid={}) | WAL frames: {} | Freelist pages: {}",
+        report.total_pages,
+        report.page_size,
+        report.header_valid,
+        report.wal_frames_parsed,
+        report.freelist_pages_scanned
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Recovered rows: live={} wal={} freelist={} orphan={} across {} tables",
+        report.live_rows,
+        report.wal_rows,
+        report.freelist_rows,
+        report.orphan_rows,
+        report.tables.len()
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+async fn run_git_salvage(
+    args: RecoverGitSalvageArgs,
+    json: bool,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source)?;
+    let out_dir = resolve_cwd_path(args.out)?;
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Salvage Git objects & packfiles from '{}' (O_RDONLY) into '{}'?",
+            source_path.display(),
+            out_dir.display()
+        );
+        if !confirm.confirm_action(&prompt, "git forensic salvage")? {
+            return Err(CliExitError::cancelled(cli_tr("cli.recover.export_aborted")).into());
+        }
+    }
+    let opts = broomie_core::recovery::GitSalvageOptions {
+        conflict_policy: args.conflict.into(),
+        allow_unknown_destination: args.allow_unknown_dest,
+        dry_run: args.dry_run,
+        max_scan_bytes: args.max_scan_bytes,
+        forbidden_prefixes: Vec::new(),
+    };
+    let report = tokio::task::spawn_blocking(move || {
+        broomie_core::recovery::salvage_git_from_path(&source_path, &out_dir, &opts)
+    })
+    .await
+    .into_diagnostic()?
+    .into_diagnostic()?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    writeln!(
+        out,
+        "Git Forensic Salvage (O_RDONLY): {} -> {}",
+        report.source_path.display(),
+        report
+            .output_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(dry-run)".to_string())
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Objects: {} unique (loose={}, packs={} -> {} packed) | commits={} trees={} blobs={} tags={} | reconstructed files={}",
+        report.total_unique_objects,
+        report.loose_objects,
+        report.packfiles_parsed,
+        report.pack_objects,
+        report.commits_found,
+        report.trees_found,
+        report.blobs_found,
+        report.tags_found,
+        report.reconstructed_files
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
 fn write_hex_human(out: &mut dyn Write, payload: &RecoverHexOutput) -> miette::Result<()> {
     let bytes_str = cli_tr_plural_fmt(
         "cli.unit.bytes",
@@ -4143,6 +4600,424 @@ async fn run_raid_scan(
     Ok(())
 }
 
+fn run_raid_solve(
+    args: RecoverRaidSolveArgs,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let mut readers: Vec<Arc<dyn ReadAt>> = Vec::with_capacity(args.disks.len());
+    let mut labels: Vec<Option<PathBuf>> = Vec::with_capacity(args.disks.len());
+    for raw_disk in args.disks {
+        let resolved = resolve_cwd_path(raw_disk)?;
+        let src = SourceFile::open(&resolved).into_diagnostic()?;
+        readers.push(Arc::new(src));
+        labels.push(Some(resolved));
+    }
+
+    let mut cfg = BlindRaidSolverConfig {
+        max_permutations: args.max_permutations,
+        top_k: args.top.max(1),
+        sector_size: args.sector_size,
+        ..BlindRaidSolverConfig::default()
+    };
+    if !args.chunk_sizes.is_empty() {
+        cfg.chunk_sizes = args.chunk_sizes;
+    }
+    if !args.data_offsets.is_empty() {
+        cfg.data_offsets = args.data_offsets;
+    }
+
+    let report = solve_blind_raid(&readers, &labels, &cfg).into_diagnostic()?;
+    if json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.recover.raid_solve_header",
+            &[
+                ("disks", &format_number(report.disk_count)),
+                ("evaluated", &format_number(report.candidates_evaluated)),
+                ("shown", &format_number(report.candidates.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    if report.candidates.is_empty() {
+        writeln!(out, "{}", cli_tr("cli.recover.raid_solve_empty")).into_diagnostic()?;
+        return Ok(());
+    }
+    for cand in &report.candidates {
+        let conf = format!("{:.1}", cand.confidence * 100.0);
+        let parity = format!("{:.1}", cand.parity_score * 100.0);
+        let cont = format!("{:.1}", cand.entropy_continuity_score * 100.0);
+        let fs = cand.detected_filesystem.as_deref().unwrap_or("-");
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.recover.raid_solve_row",
+                &[
+                    ("rank", &cand.rank.to_string()),
+                    ("conf", &conf),
+                    ("level", &format!("{:?}", cand.level)),
+                    ("layout", &format!("{:?}", cand.layout)),
+                    ("chunk", &format_bytes(cand.chunk_size_bytes)),
+                    ("order", &format!("{:?}", cand.disk_order)),
+                    ("parity", &parity),
+                    ("cont", &cont),
+                    ("fs", fs),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.recover.raid_solve_cmd",
+                &[("cmd", &cand.raid_scan_command)]
+            )
+        )
+        .into_diagnostic()?;
+    }
+    for w in &report.warnings {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.recover.warning_indent", &[("msg", w)])
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_portable_session(
+    args: RecoverPortableSessionArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        RecoverPortableSessionSubcommand::Export {
+            source,
+            out: out_path,
+        } => {
+            let resolved_out = resolve_cwd_path(out_path)?;
+            let bundle = if let Some(json_path_str) = source.strip_prefix('@') {
+                let p = resolve_cwd_path(PathBuf::from(json_path_str))?;
+                let raw = std::fs::read_to_string(&p).into_diagnostic()?;
+                parse_summary_json_to_bscan(&raw, p.display().to_string())?
+            } else {
+                let events = run_command(
+                    backend,
+                    CoreCommand::LoadRecoverySession {
+                        session_id: source.clone(),
+                        category: None,
+                        recoverability: None,
+                        search: None,
+                        limit: 100_000,
+                        offset: 0,
+                    },
+                )
+                .await?;
+                let (session, candidates, virtual_tree) = events
+                    .into_iter()
+                    .find_map(|ev| match ev {
+                        CoreEvent::RecoverySessionLoaded {
+                            session,
+                            candidates,
+                            virtual_tree,
+                        } => Some((*session, candidates, virtual_tree)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.common.missing_backend_event",
+                                &[("event", "RecoverySessionLoaded")],
+                            )
+                        )
+                    })?;
+
+                let scan_mode = if session.scan_mode.eq_ignore_ascii_case("fullraw")
+                    || session.scan_mode.eq_ignore_ascii_case("full")
+                {
+                    ScanMode::FullRaw
+                } else {
+                    ScanMode::UnusedOnly
+                };
+                let summary = RecoveryScanSummary {
+                    source_path: PathBuf::from(&session.source_path),
+                    source_kind: RecoverySourceKind::Image,
+                    filesystem: session.filesystem.clone(),
+                    mode: scan_mode,
+                    total_bytes: session.total_bytes,
+                    bytes_scanned: session.scanned_bytes,
+                    candidates,
+                    virtual_tree: virtual_tree.into_iter().next(),
+                    bad_ranges: Vec::new(),
+                    warnings: Vec::new(),
+                    cancelled: false,
+                };
+                BscanSessionBundle::from_scan_summary_now(session.id, &summary, None)
+            };
+
+            let receipt = export_bscan_file(&bundle, &resolved_out).into_diagnostic()?;
+            if json {
+                return write_json(out, &receipt);
+            }
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.recover.bscan_exported",
+                    &[
+                        ("path", &receipt.path.display().to_string()),
+                        ("count", &format_number(receipt.candidate_count)),
+                        ("offset", &format_bytes(receipt.resume_offset)),
+                        ("blake3", &receipt.blake3_hex),
+                    ],
+                )
+            )
+            .into_diagnostic()?;
+            if receipt.sensitive_fields_redacted {
+                writeln!(out, "{}", cli_tr("cli.recover.bscan_redacted")).into_diagnostic()?;
+            }
+            Ok(())
+        }
+        RecoverPortableSessionSubcommand::Import {
+            file,
+            out_json,
+            limit,
+        } => {
+            let resolved = resolve_cwd_path(file)?;
+            let report = import_bscan_file(&resolved).into_diagnostic()?;
+
+            if let Some(json_dest) = out_json {
+                let resolved_json = resolve_cwd_path(json_dest)?;
+                let dest_dir = resolved_json.parent().unwrap_or_else(|| Path::new("."));
+                let leaf = resolved_json
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("session.json");
+                let pretty = serde_json::to_vec_pretty(&report).into_diagnostic()?;
+                broomie_core::recovery::write_atomic_noclobber(dest_dir, leaf, |f| {
+                    f.write_all(&pretty)?;
+                    Ok(())
+                })
+                .into_diagnostic()?;
+            }
+
+            if json {
+                return write_json(out, &report);
+            }
+
+            let b = &report.bundle;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.recover.bscan_imported",
+                    &[
+                        ("session", &b.session_id),
+                        ("fs", &b.filesystem),
+                        ("count", &format_number(b.candidates.len())),
+                        ("scanned", &format_bytes(b.bytes_scanned)),
+                        ("total", &format_bytes(b.total_bytes)),
+                        ("offset", &format_bytes(b.resume_offset)),
+                    ],
+                )
+            )
+            .into_diagnostic()?;
+            for c in b.candidates.iter().take(limit) {
+                let name = c
+                    .original_name
+                    .as_deref()
+                    .or(c.virtual_path.as_deref())
+                    .unwrap_or(&c.kind);
+                writeln!(
+                    out,
+                    "  #{:<5} {} {} {:>10} {}",
+                    c.id,
+                    pad_display(name, 24),
+                    pad_display(&c.kind, 18),
+                    format_bytes(c.size_bytes),
+                    format_recoverability(c.recoverability),
+                )
+                .into_diagnostic()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_summary_json_to_bscan(
+    raw: &str,
+    fallback_id: String,
+) -> miette::Result<BscanSessionBundle> {
+    if let Ok(output) = serde_json::from_str::<RecoverScanOutput>(raw) {
+        return Ok(BscanSessionBundle::from_scan_summary_now(
+            output.session_id,
+            &output.summary,
+            None,
+        ));
+    }
+    if let Ok(summary) = serde_json::from_str::<RecoveryScanSummary>(raw) {
+        return Ok(BscanSessionBundle::from_scan_summary_now(
+            fallback_id,
+            &summary,
+            None,
+        ));
+    }
+    Err(miette!(
+        "input JSON must be a RecoveryScanSummary or RecoverScanOutput payload"
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct RecoverRemoteScanOutput {
+    uri: String,
+    summary: RecoveryScanSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_summary: Option<RecoveryExportSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bscan_path: Option<PathBuf>,
+}
+
+fn run_remote_scan(
+    args: RecoverRemoteScanArgs,
+    json: bool,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let mut spec = SshSourceSpec::parse(&args.uri)
+        .into_diagnostic()?
+        .with_chunk_size(args.chunk_size as usize)
+        .with_connect_timeout(args.connect_timeout);
+    if let Some(id_file) = args.identity {
+        let resolved = resolve_cwd_path(id_file)?;
+        spec = spec.with_identity_file(resolved).into_diagnostic()?;
+    }
+
+    let reader = SshBlockReader::connect(spec.clone()).into_diagnostic()?;
+    let categories = if args.types.is_empty() {
+        ScanCategories::all()
+    } else {
+        let mut mask = ScanCategories::default();
+        for t in args.types {
+            let cat: MediaCategory = t.into();
+            mask.insert(cat);
+        }
+        mask
+    };
+    let scan_cfg = RecoveryScanConfig {
+        source_path: PathBuf::from(spec.display_uri()),
+        source_kind: RecoverySourceKind::Image,
+        mode: args.mode.into(),
+        categories,
+        max_candidates: args.max_candidates,
+        max_file_size: None,
+        include_resident_data: true,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let summary =
+        scan_source_reader(&reader, 512, &scan_cfg, &cancel, |_| {}, |_| {}).into_diagnostic()?;
+
+    let mut bscan_path = None;
+    if let Some(bscan_dest) = args.save_bscan {
+        let resolved = resolve_cwd_path(bscan_dest)?;
+        let bundle = BscanSessionBundle::from_scan_summary_now(
+            format!("remote-{}", spec.host),
+            &summary,
+            None,
+        );
+        let receipt = export_bscan_file(&bundle, &resolved).into_diagnostic()?;
+        bscan_path = Some(receipt.path);
+    }
+
+    let mut export_summary = None;
+    if let Some(local_dest) = args.export_to {
+        let resolved_dest = resolve_cwd_path(local_dest)?;
+        if !args.dry_run
+            && !args.yes
+            && !confirm.confirm_action(
+                &format!(
+                    "Extract {} candidate(s) from {} to local directory {}?",
+                    summary.candidates.len(),
+                    spec.display_uri(),
+                    resolved_dest.display()
+                ),
+                "remote SSH local extraction",
+            )?
+        {
+            return Ok(());
+        }
+        let exp = export_remote_candidates(
+            &reader,
+            &summary.candidates,
+            &resolved_dest,
+            ConflictPolicy::Rename,
+            args.dry_run,
+            &[],
+        )
+        .into_diagnostic()?;
+        export_summary = Some(exp);
+    }
+
+    let payload = RecoverRemoteScanOutput {
+        uri: spec.display_uri(),
+        summary,
+        export_summary,
+        bscan_path,
+    };
+    if json {
+        return write_json(out, &payload);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.recover.remote_scan_header",
+            &[
+                ("uri", &payload.uri),
+                ("fs", &payload.summary.filesystem),
+                ("size", &format_bytes(payload.summary.total_bytes)),
+                ("count", &format_number(payload.summary.candidates.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    if let Some(ref exp) = payload.export_summary {
+        let dest_str = exp
+            .items
+            .first()
+            .and_then(|i| i.destination.as_ref())
+            .and_then(|p| p.parent())
+            .map_or_else(|| "-".to_string(), |p| p.display().to_string());
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.recover.remote_export_done",
+                &[
+                    ("ok", &format_number(exp.succeeded)),
+                    ("skip", &format_number(exp.skipped)),
+                    ("fail", &format_number(exp.failed)),
+                    ("bytes", &format_bytes(exp.bytes_written)),
+                    ("dest", &dest_str),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
 fn write_mp4_repair_human(out: &mut dyn Write, report: &Mp4RepairReport) -> miette::Result<()> {
     let mode_tag = if report.dry_run {
         cli_tr("cli.common.dry_run_tag")
@@ -4593,6 +5468,7 @@ mod tests {
                 conflict: ConflictPolicyArg::Rename,
                 allow_unknown_dest: false,
                 unlocked_session: None,
+                manifest: false,
                 dry_run: false,
                 yes: true,
             },
@@ -4634,6 +5510,7 @@ mod tests {
                 conflict: ConflictPolicyArg::Rename,
                 allow_unknown_dest: false,
                 unlocked_session: None,
+                manifest: false,
                 dry_run: true,
                 yes: false,
             },

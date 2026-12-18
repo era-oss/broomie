@@ -527,3 +527,204 @@ async fn pubsub_backpressure_drop_oldest_never_stalls_daemon_or_fast_client() {
         .expect("server join")
         .expect("server ok");
 }
+
+async fn post_http_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: &serde_json::Value,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = serde_json::to_vec(body).expect("serialize body");
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect loopback ingest");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    stream.write_all(&payload).await.expect("write body");
+    stream.flush().await.expect("flush");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read resp");
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+#[tokio::test]
+async fn f04_agent_ingest_hosted_and_standalone_forward_stuck_loop_to_daemon_pubsub() {
+    use broomie_core::{
+        AgentIngestServerConfig, StuckLoopDetectorConfig, serve_agent_ingest_on_listener,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend = test_backend(&tmp);
+    let endpoint = test_endpoint(&tmp, "f04-ingest-pubsub");
+    let shutdown = CancellationToken::new();
+    let (ingest_ready_tx, ingest_ready_rx) = tokio::sync::oneshot::channel();
+
+    let ingest_cfg = AgentIngestServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+        loop_detector: StuckLoopDetectorConfig {
+            min_repeated_failures: 3,
+            min_loop_tokens: 100,
+            min_loop_duration_ms: 1,
+            window_ms: 600_000,
+        },
+        ..AgentIngestServerConfig::default()
+    };
+
+    let server = DaemonServer::bind_with_options(
+        DaemonServerConfig {
+            endpoint: endpoint.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+            headless: true,
+        },
+        Arc::clone(&backend),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .expect("bind daemon")
+    .with_agent_ingest(ingest_cfg, Some(ingest_ready_tx))
+    .expect("enable opt-in loopback agent ingest");
+
+    let srv_task = tokio::spawn(server.serve());
+    let hosted_addr = tokio::time::timeout(Duration::from_secs(5), ingest_ready_rx)
+        .await
+        .expect("hosted ingest ready timeout")
+        .expect("hosted ingest ready addr");
+
+    // Subscribe to DaemonTopic::TriggerAlert via DaemonClient.
+    let client = connect_existing(&endpoint, ClientKind::Gui)
+        .await
+        .expect("connect daemon")
+        .expect("daemon listening");
+    let mut rx = client
+        .subscribe_events(vec![DaemonTopic::TriggerAlert])
+        .await
+        .expect("subscribe TriggerAlert");
+
+    // 1. Trigger a stuck loop against the daemon-hosted AgentIngest server.
+    for i in 0..3u64 {
+        let body = serde_json::json!({
+            "session_id": "sess-hosted-loop",
+            "harness_id": "claude-code",
+            "event": "tool_result",
+            "tool_name": "bash",
+            "status": "error",
+            "tokens_in": 400,
+            "tokens_out": 200,
+            "duration_ms": 500,
+            "timestamp_ms": 1_700_000_000_000u64 + i * 2_000,
+            "error": "cargo test failed"
+        });
+        let resp = post_http_json(hosted_addr, "/v1/hooks", &body).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected resp: {resp}"
+        );
+    }
+
+    let hosted_push = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("hosted TriggerAlert push timeout")
+        .expect("hosted TriggerAlert recv");
+    match hosted_push.event {
+        DaemonEvent::TriggerAlert {
+            rule_id,
+            title,
+            detail,
+            ..
+        } => {
+            assert_eq!(rule_id, "agent_ingest.stuck_loop:sess-hosted-loop");
+            assert!(title.contains("claude"), "unexpected title: {title}");
+            assert!(title.contains("bash"));
+            assert!(!detail.is_empty());
+        }
+        other => panic!("expected DaemonEvent::TriggerAlert from hosted ingest, got {other:?}"),
+    }
+
+    // 2. Trigger a stuck loop against a standalone AgentIngest listener forwarding to `endpoint`.
+    let standalone_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind standalone ingest");
+    let standalone_addr = standalone_listener.local_addr().expect("standalone addr");
+    let standalone_cancel = CancellationToken::new();
+    let standalone_db = Arc::new(
+        broomie_storage::StorageDb::open(&tmp.path().join("standalone_ingest.db"))
+            .expect("open standalone db"),
+    );
+    let standalone_pricing = Arc::new(broomie_monitor::PricingCatalog::default());
+    let standalone_cfg = AgentIngestServerConfig {
+        bind_addr: standalone_addr,
+        loop_detector: StuckLoopDetectorConfig {
+            min_repeated_failures: 3,
+            min_loop_tokens: 100,
+            min_loop_duration_ms: 1,
+            window_ms: 600_000,
+        },
+        daemon_endpoint: Some(endpoint.clone()),
+        ..AgentIngestServerConfig::default()
+    };
+    let standalone_task = tokio::spawn(serve_agent_ingest_on_listener(
+        standalone_listener,
+        standalone_cfg,
+        standalone_db,
+        standalone_pricing,
+        None,
+        None,
+        None,
+        standalone_cancel.clone(),
+    ));
+
+    for i in 0..3u64 {
+        let body = serde_json::json!({
+            "session_id": "sess-standalone-loop",
+            "harness_id": "codex",
+            "event": "tool_result",
+            "tool_name": "pytest",
+            "status": "error",
+            "tokens_in": 500,
+            "tokens_out": 250,
+            "duration_ms": 500,
+            "timestamp_ms": 1_700_000_100_000u64 + i * 2_000,
+            "error": "assertion failed"
+        });
+        let resp = post_http_json(standalone_addr, "/v1/hooks", &body).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected resp: {resp}"
+        );
+    }
+
+    let fwd_push = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("forwarded TriggerAlert push timeout")
+        .expect("forwarded TriggerAlert recv");
+    match fwd_push.event {
+        DaemonEvent::TriggerAlert { rule_id, title, .. } => {
+            assert_eq!(rule_id, "agent_ingest.stuck_loop:sess-standalone-loop");
+            assert!(title.contains("codex"));
+            assert!(title.contains("pytest"));
+        }
+        other => {
+            panic!("expected DaemonEvent::TriggerAlert from standalone forwarding, got {other:?}")
+        }
+    }
+
+    standalone_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), standalone_task)
+        .await
+        .expect("standalone join timeout")
+        .expect("standalone join")
+        .expect("standalone ok");
+
+    shutdown.cancel();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server join")
+        .expect("server ok");
+}

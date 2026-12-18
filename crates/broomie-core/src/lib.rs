@@ -3,6 +3,7 @@
 pub mod agent_ingest;
 pub mod agents_catalog;
 pub mod autostart;
+pub mod backup_drill;
 pub mod ci_clean;
 pub mod config;
 pub mod daemon;
@@ -64,6 +65,11 @@ pub use autostart::{
     autostart_status_for_os, build_linux_xdg_desktop_entry, build_macos_launch_agent_plist,
     build_windows_run_command, parse_linux_xdg_desktop_entry, parse_macos_launch_agent_plist,
     parse_windows_run_command, resolve_autostart_command, set_autostart, set_autostart_for_os,
+};
+pub use backup_drill::{
+    BackupDrillCommandRunner, BackupDrillReport, BackupDrillRequest, BackupDrillSampleSelection,
+    BackupDrillToolKind, SystemBackupDrillRunner, run_backup_drill_with_runner,
+    select_drill_samples,
 };
 pub use broomie_analyzer as analyzer;
 pub use broomie_cleaners as cleaners;

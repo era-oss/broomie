@@ -994,8 +994,63 @@ impl FleetTransport for SshStdioFleetTransport {
     }
 }
 
-/// SMART and ZFS pool health summary reported by a fleet node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-disk S.M.A.R.T. wear and thermal summary reported by a fleet node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRemoteDiskSummary {
+    /// Device path or identifier on the remote host (e.g. `/dev/nvme0n1`).
+    pub device_id: String,
+    /// Reported drive model string.
+    #[serde(default)]
+    pub model: String,
+    /// Drive temperature in degrees Celsius, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<i32>,
+    /// Rated SSD wear percentage consumed (`0..=100+`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear_pct: Option<u8>,
+    /// Predictive health grade (`Healthy`, `Warning`, `Failing`, `Unknown`).
+    #[serde(default)]
+    pub grade: String,
+}
+
+/// Storage pool (ZFS / Btrfs) summary reported by a fleet node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetStoragePoolSummary {
+    /// Pool or filesystem mount/label name.
+    pub name: String,
+    /// Pool backend kind (`"zfs"` or `"btrfs"`).
+    #[serde(default)]
+    pub kind: String,
+    /// Pool state (`"ONLINE"`, `"DEGRADED"`, `"FAULTED"`, `"OK"`).
+    #[serde(default)]
+    pub state: String,
+    /// Used capacity percentage (`0..=100`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_pct: Option<u8>,
+    /// Days since last scrub/balance, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_age_days: Option<u64>,
+}
+
+/// Backup restore-drill readiness summary reported by a fleet node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetBackupDrillSummary {
+    /// Outcome status (`"passed"`, `"partial"`, `"failed"`, `"never"`).
+    #[serde(default)]
+    pub last_status: String,
+    /// Measured Recovery Time Objective in milliseconds, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rto_ms: Option<u64>,
+    /// Number of sample files verified via BLAKE3 in the last drill.
+    #[serde(default)]
+    pub blake3_matched: u64,
+    /// Whether decryption credentials were verified non-interactively.
+    #[serde(default)]
+    pub decryption_ready: bool,
+}
+
+/// SMART and ZFS/Btrfs pool health summary reported by a fleet node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetSmartZfsSummary {
     /// Count of healthy SMART disks.
     #[serde(default)]
@@ -1009,13 +1064,25 @@ pub struct FleetSmartZfsSummary {
     /// Count of `DEGRADED`/`FAULTED` ZFS pools.
     #[serde(default)]
     pub zfs_pools_degraded: u32,
+    /// Count of healthy Btrfs pools.
+    #[serde(default)]
+    pub btrfs_pools_online: u32,
+    /// Count of degraded/unbalanced Btrfs pools.
+    #[serde(default)]
+    pub btrfs_pools_degraded: u32,
+    /// Per-disk remote SMART wear/temp entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<FleetRemoteDiskSummary>,
+    /// Per-pool ZFS/Btrfs summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<FleetStoragePoolSummary>,
     /// Optional human-readable summary string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
 }
 
-/// Backup freshness summary reported by a fleet node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Backup freshness & restore-drill summary reported by a fleet node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FleetBackupFreshnessSummary {
     /// Age of most recent verified backup in hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1026,6 +1093,9 @@ pub struct FleetBackupFreshnessSummary {
     /// Backup provider name (e.g. `restic`, `borg`, `timemachine`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Latest backup restore-drill readiness summary, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drill: Option<FleetBackupDrillSummary>,
 }
 
 /// Disk-full ETA summary for a single volume on a fleet node.

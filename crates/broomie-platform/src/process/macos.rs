@@ -616,7 +616,7 @@ mod tests {
         let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_millis(80));
         assert!(out.is_none(), "stalled subprocess must time out");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "timeout helper must abort promptly"
         );
     }

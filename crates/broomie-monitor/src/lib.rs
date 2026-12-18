@@ -65,10 +65,12 @@ pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
 };
 pub use backups::{
-    BackupAuditPolicy, BackupAuditRoots, BackupHealthReport, BackupOversizedCache,
-    BackupProviderKind, BackupProviderStatus, BackupStaleLock,
+    BackupAuditPolicy, BackupAuditRoots, BackupCoverageAuditReport, BackupCoverageGap,
+    BackupGapSeverity, BackupHealthReport, BackupOversizedCache, BackupProviderKind,
+    BackupProviderStatus, BackupStaleLock, CrownJewelAssetKind,
     DEFAULT_BACKUP_OVERSIZED_CACHE_BYTES, DEFAULT_BACKUP_STALE_HOURS,
-    DEFAULT_BACKUP_STALE_LOCK_HOURS, audit_backups, audit_backups_with, parse_tmutil_timestamps,
+    DEFAULT_BACKUP_STALE_LOCK_HOURS, ThreeTwoOneSummary, audit_backup_coverage,
+    audit_backup_coverage_with, audit_backups, audit_backups_with, parse_tmutil_timestamps,
 };
 pub use boot_profile::{
     BootPhaseKind, BootPhaseSpan, BootProfileReport, BootServiceDelta, compute_boot_service_deltas,
@@ -104,19 +106,23 @@ pub use forecast::{
 };
 pub use hardware::{
     BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, HardwareHealthSnapshot,
-    SleepBlockerEntry, SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, apply_smart_trend_to_report,
-    build_smart_story_report, compute_smart_trend, enrich_linux_battery_metrics,
+    SleepBlockerEntry, SmartAttributeStory, SmartDegradationVelocity, SmartErrorLogSummary,
+    SmartExtendedDiagnostics, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartSelfTestRecord, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
+    UsbBridgeDiagnostic, apply_smart_trend_to_report, build_smart_story_report,
+    compute_smart_degradation_velocity, compute_smart_trend, enrich_linux_battery_metrics,
     export_rma_diagnostic_bundle, grade_smart_report, parse_linux_battery_values,
     parse_linux_sysfs_bluetooth_batteries, parse_linux_systemd_inhibit,
     parse_linux_trim_sysfs_bytes, parse_linux_upower_bluetooth_batteries, parse_lsblk_discard_json,
     parse_macos_bluetooth_batteries_json, parse_macos_ioreg_battery,
     parse_macos_ioreg_bluetooth_batteries, parse_macos_pmset_assertions, parse_macos_trim_output,
-    parse_nvme_smart_json, parse_smartctl_json, parse_smartctl_predictive_json,
-    parse_windows_bluetooth_batteries_json, parse_windows_fsutil_trim,
-    parse_windows_powercfg_requests, probe_ssd_trim_and_benchmark, render_rma_markdown,
-    render_rma_pdf_bytes, sample_hardware_health, sample_sleep_blockers,
-    sample_smart_predictive_reports,
+    parse_nvme_smart_json, parse_smartctl_extended_json, parse_smartctl_json,
+    parse_smartctl_predictive_json, parse_windows_bluetooth_batteries_json,
+    parse_windows_fsutil_trim, parse_windows_powercfg_requests,
+    predictive_report_to_history_record, probe_smart_extended_diagnostics,
+    probe_ssd_trim_and_benchmark, render_rma_markdown, render_rma_pdf_bytes,
+    sample_hardware_health, sample_sleep_blockers, sample_smart_predictive_reports,
+    smartctl_extended_readonly_args,
 };
 pub use health::{
     BackupReadiness, HealthFactor, HealthGrade, SystemHealthScore, apply_backup_health_report,

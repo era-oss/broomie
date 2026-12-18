@@ -208,6 +208,9 @@ impl CoreCommand {
             | Self::BuildRecoveryMacbTimeline { .. }
             | Self::SearchUnallocatedKeywords { .. }
             | Self::DiffSnapperSnapshots { .. }
+            | Self::SearchSnapshotHistory { .. }
+            | Self::DiffUnifiedSnapshots { .. }
+            | Self::PreviewVaultThinning { .. }
             | Self::ReloadExternalCarvingRules { .. }
             | Self::PlanEmergencyEvacuation { .. }
             | Self::ListQuarantineEntries { .. } => {
@@ -283,8 +286,19 @@ impl CoreCommand {
             | Self::TestLlmProfile { .. }
             | Self::ListLlmModels { .. } => CommandPolicy::credentialed(CommandDomain::System),
             Self::AuditBackups
+            | Self::ListBackupDrillRuns { .. }
+            | Self::AuditBackupCoverage
+            | Self::QuerySmartHistory { .. }
+            | Self::RunSmartSurfaceScan { .. }
             | Self::ForecastDiskExhaustion { .. }
             | Self::InspectStoragePools => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::RunBackupDrill(req) => {
+                if req.dry_run {
+                    CommandPolicy::read_only(CommandDomain::Monitor)
+                } else {
+                    CommandPolicy::mutating(CommandDomain::Monitor)
+                }
+            }
             Self::AssessAiModelsVramFit
             | Self::AssessAiModelsVramFitWithOptions { .. }
             | Self::InspectNixGcRoots => CommandPolicy::read_only(CommandDomain::Disk),
@@ -1476,6 +1490,38 @@ impl CoreCommand {
             Self::ExportBootProfileCsv { .. } => (
                 "broomie_monitor::boot_profile",
                 "Monitor -> ExportBootProfileCsv",
+            ),
+            Self::RunBackupDrill(_) => (
+                "broomie_core::backup_drill",
+                "Monitor / Backups -> RunBackupDrill",
+            ),
+            Self::ListBackupDrillRuns { .. } => (
+                "broomie_storage::backup_drills",
+                "Monitor / Backups -> ListBackupDrillRuns",
+            ),
+            Self::AuditBackupCoverage => (
+                "broomie_monitor::backups",
+                "Monitor / Backups -> AuditBackupCoverage",
+            ),
+            Self::QuerySmartHistory { .. } => (
+                "broomie_monitor::hardware",
+                "Monitor / SMART -> QuerySmartHistory",
+            ),
+            Self::RunSmartSurfaceScan { .. } => (
+                "broomie_recovery::surface_scan",
+                "Monitor / SMART -> RunSmartSurfaceScan",
+            ),
+            Self::SearchSnapshotHistory { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> SearchSnapshotHistory",
+            ),
+            Self::DiffUnifiedSnapshots { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> DiffUnifiedSnapshots",
+            ),
+            Self::PreviewVaultThinning { .. } => (
+                "broomie_recovery::vault",
+                "Recovery / Vault -> PreviewVaultThinning",
             ),
         }
     }

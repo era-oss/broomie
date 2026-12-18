@@ -7183,3 +7183,88 @@ gui_m.ai.vram_kv_quant_label	KV 量化
 gui_m.ai.vram_parallel_label	并发槽位
 gui_m.ai.wired_headroom_pill	统一内存 Wired 余量：{bytes}
 gui_m.triggers.metric_idle_llm_vram	空闲 LLM 显存压力 (%)
+datasets.winapp2_trim_installed_label	自动按本机已安装应用精简 Winapp2.ini
+datasets.winapp2_trim_installed_hint	跳过本机不存在 DetectFile 或目标路径的 Winapp2.ini 规则段。
+cli.rules.winapp2_trimmed	已精简（本机未安装）：{count}
+
+cli.backups.drill_prompt	使用 {tool} 在 {repo} 上运行沙盒恢复演练（对源仓库零写入）？ [y/N]: 
+cli.backups.drill_aborted	已中止备份恢复演练
+cli.backups.drill_header	备份恢复演练{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, 已校验={verified}, blake3={blake3})
+cli.backups.key_ready	解密密钥已就绪
+cli.backups.key_not_ready	解密密钥未就绪
+cli.backups.coverage_header	3-2-1 覆盖率审计: {status} · 副本={copies} · 介质类型={media} · 异地={offsite} · 缺口={gaps}
+cli.backups.compliant	合规
+cli.backups.non_compliant	不合规
+cli.smart.history_header	S.M.A.R.T. 时序历史: {drives} 块硬盘共 {samples} 条样本 · {extended} 份扩展报告
+cli.smart.surface_header	O_RDONLY 表面延迟 [{source}]: {scanned}/{total} · 健康={healthy} · 中等={moderate} · 较慢={slow} · 严重={critical} · 最大={max_ms}ms · 温控暂停={pauses}
+cli.recover.snapshot_history_header	统一快照历史 "{pattern}": {snapshots} 个快照中共 {versions} 个版本
+recovery.snapshots.history_title	统一文件历史与跨快照对比
+recovery.snapshots.history_placeholder	通配符或正则表达式路径过滤（如 *.rs, .ssh/*）...
+recovery.snapshots.history_regex	正则
+recovery.snapshots.history_search_btn	搜索历史
+recovery.snapshots.history_empty	输入通配符或正则表达式以跨 Snapper、ZFS、APFS、VSS 与 Timeshift 快照搜索。
+recovery.snapshots.diff_base_placeholder	基准快照 ID
+recovery.snapshots.diff_target_placeholder	目标快照 ID
+recovery.snapshots.unified_diff_btn	统一对比
+recovery.snapshots.restore_one_btn	恢复
+gui_m.backup.coverage_btn	3-2-1 审计
+gui_m.backup.drill_dry_btn	恢复演练（试运行）
+gui_m.backup.drill_repo_placeholder	备份仓库 / 数据集路径...
+gui_m.backup.compliant	符合 3-2-1（{copies} 副本，{media} 介质，{offsite} 异地）
+gui_m.backup.non_compliant	3-2-1 缺口（{copies} 副本，{media} 介质，{offsite} 异地）
+gui_m.backup.drill_summary	最近演练 [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	SMART 历史与日志
+monitor.smart.surface_scan_btn	O_RDONLY 表面扫描
+monitor.smart.surface_placeholder	用于 O_RDONLY 延迟扫描的设备或 .img 路径...
+monitor.smart.velocity_label	损耗速率与预计寿命
+monitor.smart.velocity_fmt	{samples} 样本 ({days}天) · {wear_rate}%/30天 · 预计剩余 {eta}
+monitor.smart.extended_label	NVMe 2.0 / 自检日志
+monitor.smart.extended_fmt	错误: {errors} · 自检: {tests}
+monitor.smart.usb_bridge_hint	检测到 USB UASP 桥接限制: 请使用 {flag} 重试
+monitor.smart.surface_title	O_RDONLY 表面读取延迟热力图
+monitor.smart.surface_summary	{scanned} / {total} · 最大 {max_ms}ms · p95 {p95_ms}ms · 温控暂停 {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	存储与池矩阵
+gui_m.fleet.disk_mute	静音
+gui_m.fleet.disk_unmute	取消静音
+gui_m.fleet.disk_archive	归档
+gui_m.fleet.disk_unarchive	还原
+gui_m.fleet.drill_ready	演练 {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	发生了什么？
+recovery.triage.subtitle	选择与您的数据丢失相符的场景，直接进入最安全的只读 (O_RDONLY) 恢复流程。
+recovery.triage.deleted_title	误删文件
+recovery.triage.deleted_desc	检查系统回收站、一键撤销、CoW 保险库或从未分配空间恢复文件。
+recovery.triage.formatted_title	已格式化 / 分区丢失
+recovery.triage.formatted_desc	在不修改磁盘的前提下搜索丢失的 GPT/MBR 和文件系统超级块。
+recovery.triage.failing_title	故障 / 缓慢驱动器
+recovery.triage.failing_desc	在深度扫描前先创建高容错 4 阶段 ddrescue .img 镜像克隆。
+recovery.triage.corrupted_title	损坏的视频、数据库或虚拟磁盘
+recovery.triage.corrupted_desc	修复 MP4/MOV、抢救 SQLite/Git 或扫描 VHD/VHDX/QCOW2/VMDK/DMG/E01。
+recovery.triage.toggle_hide	隐藏向导
+recovery.triage.toggle_show	发生了什么？
+recovery.filter.hide_noise_corrupt	隐藏 OS/NSRL 噪声与 <50% 完好文件
+recovery.export.custody_manifest	导出证据链清单 recovery_manifest.json (BLAKE3、区段、O_RDONLY)
+recovery.export.manifest_written	已写入证据链清单：{path}
+recovery.preview.live_badge	实时预览
+recovery.unlock.inline_drawer_title	在内存中解锁加密卷（零磁盘写入）
+recovery.unlock.inline_drawer_btn	内存中解锁
+recovery.heatmap.click_hint	点击任意扇区柱状块以查看受影响文件
+recovery.heatmap.bin_selected	区块 #{bin} (0x{start}..0x{end})：坏扇区 {bad} — {count} 个受影响文件
+recovery.heatmap.no_affected	没有扫描候选文件与该扇区区间重叠。
+recovery.hex.search_placeholder	搜索十六进制 (50 4B 03 04) 或 ASCII...
+recovery.hex.search_btn	搜索
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	字节熵：
+recovery.hex.overlays_title	结构解码叠加层
+recovery.hex.no_overlays	该偏移处未检测到 MBR、GPT、NTFS MFT、ext4、ZIP、MP4 或 SQLite 头。
+recovery.hex.hits_label	搜索命中 ({count})：
+cli.recover.raid_solve_header	自动盲测 RAID 求解器 [只读]：磁盘={disks} | 已评估={evaluated} | 前列={shown}
+cli.recover.raid_solve_empty	未能对任何候选 RAID 几何结构进行排序。
+cli.recover.raid_solve_row	  #{rank} [{conf}%] 级别={level} 布局={layout} 条带={chunk} 顺序={order} 校验={parity}% 连续性={cont}% 文件系统={fs}
+cli.recover.raid_solve_cmd	      运行：{cmd}
+cli.recover.bscan_exported	已导出便携 .bscan 会话包 [0o600]：{path} | 候选={count} | 断点偏移={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  提示：内存中的解密密钥/解锁令牌已从便携 .bscan 包中排除。
+cli.recover.bscan_imported	已校验便携 .bscan 会话包 [BLAKE3 正常]：会话={session} | 文件系统={fs} | 候选={count} | 已扫描={scanned}/{total} | 断点偏移={offset}
+cli.recover.remote_scan_header	远程 SSH NAS 扫描 [只读]：uri={uri} | 文件系统={fs} | 大小={size} | 候选={count}
+cli.recover.remote_export_done	远程 SSH 本地提取：成功={ok} 跳过={skip} 失败={fail} 字节={bytes} -> {dest}

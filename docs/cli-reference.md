@@ -82,7 +82,7 @@ Manage scheduled auto-hygiene profiles (`daily-safe`, `weekly-dev`, `dev-cache-s
 Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 - `broomie rules import-cleanerml <XML_FILE>` — Static parse + safety lint preview only.
 - `broomie rules install <TOML_FILE> [--dry-run] [-y]` — Validate & install community TOML pack.
-- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [-y]` — Transpile & strictly lint `Winapp2.ini` (blocks broad user-folder globs, UNC paths, `CurDir`, and `RegKey#` registry cleaners).
+- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [--trim-installed] [-y]` — Transpile & strictly lint `Winapp2.ini` (blocks broad user-folder globs, UNC paths, `CurDir`, and `RegKey#` registry cleaners; `--trim-installed` auto-trims sections to applications detected on this host).
 - `broomie rules repo sync <SOURCE> [--pubkey <HEX>] [--dry-run]` — Manual opt-in sync of signed community rule pack repositories (verifies SHA-256 + Ed25519/Minisign signature fail-closed and hard-caps every imported rule at `Caution`).
 
 ### `broomie policy`, `broomie envelope` & `broomie ci-clean`
@@ -256,7 +256,9 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 ## Apps, Upgrades, Bundles & System Utilities
 
 - `broomie doctor`
-- `broomie backups status` — Read-only audit of Time Machine, Restic, Borg, Kopia, Snapper, Sanoid, and Proxmox Backup Server freshness, stale locks, and restore readiness.
+- `broomie backups status` *(alias `broomie backup`)* — Read-only audit of Time Machine, Restic, Borg, Kopia, Snapper, Sanoid, Proxmox Backup Server, Timeshift, Carbon Copy Cloner, Duplicacy, Duplicati, Windows File History, and Backblaze freshness, stale locks, and restore readiness.
+- `broomie backup drill --tool <restic|borg|kopia|time-machine|snapper|zfs> --repo <REPO_OR_VOLUME> [--snapshot <ID>] [--dry-run] [-y]` — Opt-in sandboxed restore drill restoring 3 representative samples (large file, dotfile, deep nested path) into an ephemeral `0o700` sandbox with BLAKE3 verification, decryption-key readiness check, RTO timing, zero writes to the source repository, and automatic sandbox cleanup (`backup_drill_runs` in `SCHEMA_V15`).
+- `broomie backup audit` — Read-only 3-2-1 coverage gap audit cross-checking backup excludes against dev crown jewels (`~/.ssh`, `~/.gnupg`, dirty Git repos, SQLite DBs, Docker volumes).
 - `broomie history [--limit 30] [--verify-chain]` *(with `--verify-chain`, verifies the BLAKE3 hash-chained audit ledger and exits non-zero on tamper)*
 - `broomie optimize` / `broomie optimize apply <ID> [--dry-run] [--elevate] [--password-stdin] [-y] [--snapshot | --no-snapshot]` / `broomie optimize wsl-compact [--prune-docker] [--distro <NAME>...] [-y]`
 - `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y] [--snapshot | --no-snapshot]`
@@ -284,6 +286,8 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie smart trim-bench [--device <DEVICE>] [--benchmark-dir <DIR>]` — TRIM/discard probe + healthy-only sequential benchmark.
 - `broomie smart rma-bundle <OUT_PATH> [--device <DEVICE>]` — Export RMA diagnostic bundle (`.zip`, `.pdf` 1.4, `.md`, or `.json`).
 - `broomie smart evacuate --source <DIR> --dest <DIR> [--device <DEVICE>] [--allow-unknown-dest] [--include-disk-image-fallback] [--dry-run] [-y]` — Strictly `O_RDONLY` source evacuation to a separate drive.
+- `broomie smart history [--device <DEVICE>] [--limit 90]` — Query persisted Scrutiny-class S.M.A.R.T. time-series velocity, estimated remaining lifetime (days), read-only `smartctl -l error` / `smartctl -l selftest` (NVMe 2.0 / smartmontools 7.5), and USB UASP `-d sat` bridge diagnostics.
+- `broomie smart surface-scan <SOURCE> [--chunk-bytes 1048576] [--bins 64] [--max-bytes <B>] [--start-offset 0]` — Strictly `O_RDONLY` sequential sector read-latency profiler (`<50ms` healthy, `50-200ms` moderate, `200ms-1s` slow/weak, `>1s`/EIO critical) with mandatory thermal pause (`>55°C` pause / `<=48°C` resume).
 
 ### `broomie vault`
 - `broomie vault protect <PATH> [--watched-root <DIR>]`
@@ -301,6 +305,7 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 | `snapshots list` | List Btrfs/Snapper/Timeshift, ZFS, APFS (`tmutil`), and VSS snapshots. |
 | `snapshots browse` | `<SNAPSHOT_ID> [REL_PATH]` |
 | `snapshots restore` | `<SNAPSHOT_ID> <REL_PATHS...> --dest <DIR> [--conflict rename\|skip] [--dry-run] [-y]` |
+| `snapshot-history` | `[PATTERN] [--regex] [--provider snapper\|timeshift\|zfs\|apfs\|vss] [--limit 100] [--diff-base <ID> --diff-target <ID>]` — Unified point-in-time file-history search and cross-snapshot diff across Snapper, ZFS, APFS, VSS, and Timeshift. |
 | `drives` | `[--inspect <PATH>] [--unlocked-session <ID>] [--unlock-passphrase-stdin \| --unlock-recovery-key-stdin \| --unlock-key-file <FILE>] [--unlock-kind ...] [--unlock-offset <B>] [--unlock-length <B>]` |
 | `scan` | `<SOURCE> [--mode unused\|full] [--types image,doc,archive,audio,video,db,other] [--resume <ID>] [--allow-failing-drive] [--nsrl-bloom] [--unlocked-session <ID>] [--unlock-*] [--detach]` *(aliases: `document`, `database`)* |
 | `export` | `<SESSION_ID> --dest <DIR> [--ids <ID,...>] [--conflict rename\|skip] [--allow-unknown-dest] [--unlocked-session <ID>] [--dry-run] [-y]` |
@@ -318,6 +323,9 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 | `reload-rules` | `[--path <FILE>]` — Reload external custom carving signature rules. |
 | `acr-stitch` | `<SOURCE> --out <DIR> [--include-lrv] [--allow-unknown-dest] [--max-gap-bytes 16M] [--fps 30] [--unlocked-session <ID>] [--dry-run] [-y]` |
 | `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>]` *(`--level` aliases `0\|1\|5\|6\|10`; `--disk` accepts `none`/`-` for missing slots)* |
+| `raid-solve` | `--disk <PATH>... [--chunk-sizes 16K,64K,...] [--data-offset 0] [--max-permutations 720] [--top 5] [--sector-size 512]` — Blind RAID geometry solver ranking candidate levels, layouts, chunk sizes, and disk orders when `mdadm`/LVM superblocks are wiped. |
+| `session` | `{export <SESSION_OR_JSON> --out <FILE.bscan> \| import <FILE.bscan> [--out-json <FILE>] [--limit 50]}` — Export/import deterministic BLAKE3-verified `.bscan` portable scan sessions (strictly excluding in-RAM decryption keys). |
+| `remote-scan` | `<SSH_URI> [--mode unused\|full] [--types ...] [--identity <KEY_FILE>] [--chunk-size 1M] [--connect-timeout 15] [--max-candidates <N>] [--export-to <LOCAL_DIR>] [--save-bscan <FILE.bscan>] [--dry-run] [-y]` — Read-only remote NAS block-stream scanning over hardened `ssh://` (`StrictHostKeyChecking=yes`, local-only extraction). |
 | `rollback-snapshot` | `<REF> [-y]` — Roll back or restore files from a `PreMutationGuard` `SnapshotRef` (inline JSON, `@FILE`/path, or `-` for stdin). |
 
 ---

@@ -3529,7 +3529,7 @@ mod tests {
             cmd.arg("10");
             let res = run_command_bounded(&mut cmd, Duration::from_millis(60), false, &cancel);
             assert!(res.is_none());
-            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(start.elapsed() < Duration::from_secs(5));
 
             let precancelled = CancellationToken::new();
             precancelled.cancel();

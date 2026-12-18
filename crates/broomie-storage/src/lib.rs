@@ -24,6 +24,7 @@ pub mod analytics;
 pub mod app_sleep;
 pub mod app_sleep_units;
 pub mod audit;
+pub mod backup_drills;
 pub mod cleanup_proposals;
 mod connection;
 pub mod disk_snapshots;
@@ -39,6 +40,7 @@ pub mod recovery;
 pub mod retention;
 mod schema;
 pub mod sentinel;
+pub mod smart_history;
 pub mod smart_samples;
 pub mod snapshots;
 pub mod trigger_rules;
@@ -64,6 +66,7 @@ pub use audit::{
 };
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
+pub use backup_drills::BackupDrillRunRecord;
 pub use cleanup_proposals::SignedCleanupProposalRecord;
 pub use connection::StorageDb;
 pub use disk_snapshots::{DiskSnapshotEncoding, DiskSnapshotRecord, DiskSnapshotSummary};
@@ -77,13 +80,15 @@ pub use quarantine::QuarantineEntryRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use retention::{
     DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS, DEFAULT_AUDIT_LOG_RETENTION_DAYS,
-    DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS, DEFAULT_INSTALL_TRACE_RETENTION_DAYS,
-    DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS, DEFAULT_SENTINEL_EVENT_RETENTION_DAYS,
+    DEFAULT_BACKUP_DRILL_RETENTION_DAYS, DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS,
+    DEFAULT_INSTALL_TRACE_RETENTION_DAYS, DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS,
+    DEFAULT_SENTINEL_EVENT_RETENTION_DAYS, DEFAULT_SMART_HISTORY_RETENTION_DAYS,
     DEFAULT_SMART_SAMPLE_RETENTION_DAYS, DEFAULT_TELEMETRY_RETENTION_DAYS,
     DEFAULT_VACUUM_FREELIST_PAGES, RetentionPolicy, RetentionPruneReport,
 };
 pub use schema::{LATEST_SCHEMA_VERSION, LEGACY_MAX_SCHEMA_VERSION};
 pub use sentinel::SentinelEventRecord;
+pub use smart_history::SmartHistorySampleRecord;
 pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{
     DirGrowthRecord, DirSnapshot, ProcessWriteBatchConfig, ProcessWriteBatchStats,
@@ -594,6 +599,92 @@ impl StorageDb {
     /// Deletes `smart_samples` rows whose `sampled_at_ms` is strictly older than `cutoff_ms`.
     pub fn prune_smart_samples_older_than(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
         self.with_writer(|conn| smart_samples::prune_smart_samples_older_than(conn, cutoff_ms))
+    }
+
+    /// Inserts a [`SmartHistorySampleRecord`] and returns its assigned row ID.
+    pub fn insert_smart_history_sample(
+        &self,
+        rec: &SmartHistorySampleRecord,
+    ) -> Result<i64, StorageError> {
+        self.with_writer(|conn| smart_history::insert_smart_history_sample(conn, rec))
+    }
+
+    /// Lists up to `limit` most recent [`SmartHistorySampleRecord`] entries, optionally filtered by `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_history_samples` is absent in a legacy read-only DB.
+    pub fn list_smart_history_samples(
+        &self,
+        device_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(|conn| smart_history::list_smart_history_samples(conn, device_id, limit))
+    }
+
+    /// Lists up to `limit` [`SmartHistorySampleRecord`] entries for `device_id` with
+    /// `sampled_at_ms >= since_ms` ordered chronologically (oldest first).
+    pub fn list_smart_history_samples_since(
+        &self,
+        device_id: &str,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(|conn| {
+            smart_history::list_smart_history_samples_since(conn, device_id, since_ms, limit)
+        })
+    }
+
+    /// Returns the most recent [`SmartHistorySampleRecord`] for each distinct `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_history_samples` is absent in a legacy read-only DB.
+    pub fn latest_smart_history_samples(
+        &self,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(smart_history::latest_smart_history_samples)
+    }
+
+    /// Deletes `smart_history_samples` rows whose `sampled_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_smart_history_samples_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.with_writer(|conn| {
+            smart_history::prune_smart_history_samples_older_than(conn, cutoff_ms)
+        })
+    }
+
+    /// Inserts or updates a [`BackupDrillRunRecord`] keyed by `drill_id`.
+    pub fn upsert_backup_drill_run(&self, rec: &BackupDrillRunRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| backup_drills::upsert_backup_drill_run(conn, rec))
+    }
+
+    /// Fetches a single [`BackupDrillRunRecord`] by `drill_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `backup_drill_runs` is absent in a legacy read-only DB.
+    pub fn get_backup_drill_run(
+        &self,
+        drill_id: &str,
+    ) -> Result<Option<BackupDrillRunRecord>, StorageError> {
+        self.with_reader(|conn| backup_drills::get_backup_drill_run(conn, drill_id))
+    }
+
+    /// Lists up to `limit` most recent [`BackupDrillRunRecord`] entries ordered newest first,
+    /// optionally filtered by `tool_kind`.
+    ///
+    /// Returns `Ok(Vec::new())` if `backup_drill_runs` is absent in a legacy read-only DB.
+    pub fn list_backup_drill_runs(
+        &self,
+        tool_kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackupDrillRunRecord>, StorageError> {
+        self.with_reader(|conn| backup_drills::list_backup_drill_runs(conn, tool_kind, limit))
+    }
+
+    /// Deletes `backup_drill_runs` rows whose `started_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_backup_drill_runs_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.with_writer(|conn| backup_drills::prune_backup_drill_runs_older_than(conn, cutoff_ms))
     }
 
     /// Inserts a [`PrivacyRollbackRecord`] and returns its assigned row ID.

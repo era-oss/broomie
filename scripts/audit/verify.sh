@@ -220,6 +220,10 @@ run_gate scripts/audit/lockfile_check.sh
 step 'GitHub Actions workflows'
 run_gate scripts/audit/workflow_check.sh
 
+step 'CI anti-recurrence hygiene'
+run_gate scripts/audit/ci_hygiene_check.sh --self-test
+run_gate scripts/audit/ci_hygiene_check.sh
+
 step 'typos'
 if have typos; then
   typos
@@ -237,11 +241,12 @@ cargo build --workspace --locked
 cargo build -p broomie-gui --no-default-features --locked
 
 step 'test (workspace + headless GUI, CI profile)'
-cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
-cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
+export NEXTEST_SHOW_PROGRESS="${NEXTEST_SHOW_PROGRESS:-counter}"
+cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'not binary(/^v100_/)'
+cargo nextest run -p broomie-gui --no-default-features --locked --profile ci --no-input-handler
 
 step 'test (v1.0.0 GA audit suites, CI profile)'
-cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
+cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'binary(/^v100_/)'
 
 step 'audit (cargo deny)'
 if have cargo-deny; then

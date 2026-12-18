@@ -417,6 +417,11 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             gui.config.llm.enabled = next;
             gui.settings_draft.llm.enabled = next;
         }
+        GuiAction::ToggleWinapp2TrimInstalled => {
+            let next = !gui.config.winapp2_trim_installed;
+            gui.config.winapp2_trim_installed = next;
+            gui.settings_draft.winapp2_trim_installed = next;
+        }
         GuiAction::AddToBatchUninstallQueue(item) => {
             if !gui
                 .batch_uninstall_queue

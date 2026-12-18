@@ -2178,6 +2178,7 @@ mod tests {
                 oversized_caches: Vec::new(),
                 readiness_score: 95,
                 pre_clean_warning: None,
+                coverage_audit: None,
             }),
             junk_report: Some(JunkReport {
                 generated_at: now,

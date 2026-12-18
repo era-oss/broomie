@@ -1,10 +1,10 @@
 //! Shared Track A/B GUI cards: post-update rollback banner, Backup Readiness card,
 //! BLAKE3 Audit Chain verification bar, and Pre-Mutation Snapshot 1-Click Rollback controls.
 
-use broomie_core::{Language, SnapshotRef};
+use broomie_core::{BackupDrillToolKind, Language, SnapshotRef};
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
-use rune::{El, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
+use rune::{El, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput, glyphs};
 
 use crate::components::inspector::{
     callout_banner, kv_row, neutral_badge, section_card, status_pill,
@@ -158,6 +158,151 @@ pub(crate) fn render_backup_readiness_card<S: GuiHost>(
         );
         None
     };
+
+    if let Some(cov) = state.backup_coverage_audit.as_deref().or_else(|| {
+        state
+            .backup_health
+            .as_deref()
+            .and_then(|h| h.coverage_audit.as_ref())
+    }) {
+        let cov_role = if cov.three_two_one.compliant {
+            k.c.success
+        } else {
+            k.c.warning
+        };
+        let cov_key = if cov.three_two_one.compliant {
+            "gui_m.backup.compliant"
+        } else {
+            "gui_m.backup.non_compliant"
+        };
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(status_pill(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        cov_key,
+                        &[
+                            ("copies", &cov.three_two_one.total_copies.to_string()),
+                            ("media", &cov.three_two_one.distinct_media_types.to_string()),
+                            ("offsite", &cov.three_two_one.offsite_copies.to_string()),
+                        ],
+                    ),
+                    cov_role.fg,
+                    cov_role.bg,
+                    cov_role.border,
+                )),
+        );
+        for gap in cov.gaps.iter().take(4) {
+            body = body.child(
+                text(format!(
+                    "• [{:?}] {}: {}",
+                    gap.severity,
+                    gap.asset_path.display(),
+                    gap.reason
+                ))
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+        }
+    }
+
+    if let Some(drill) = state.last_backup_drill.as_deref() {
+        body = body.child(
+            text(tr_fmt(
+                lang,
+                "gui_m.backup.drill_summary",
+                &[
+                    ("tool", drill.tool.display_name()),
+                    ("status", &drill.status),
+                    ("rto", &drill.rto_ms.to_string()),
+                    ("blake3", &drill.blake3_matched.to_string()),
+                    ("verified", &drill.files_verified.to_string()),
+                ],
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    } else if let Some(run) = state.backup_drill_runs.first() {
+        body = body.child(
+            text(tr_fmt(
+                lang,
+                "gui_m.backup.drill_summary",
+                &[
+                    ("tool", &run.tool_kind),
+                    ("status", &run.status),
+                    ("rto", &run.rto_ms.to_string()),
+                    ("blake3", &run.blake3_matched.to_string()),
+                    ("verified", &run.files_verified.to_string()),
+                ],
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    }
+
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                el().w(200.0).shrink().min_w(0.0).child(
+                    TextInput::new(&state.v14_edits.backup_drill_repo)
+                        .placeholder(tr(lang, "gui_m.backup.drill_repo_placeholder"))
+                        .label(tr(lang, "gui_m.backup.drill_repo_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.backup_drill_repo)
+                        .build(k)
+                        .key("backup-drill-repo-input"),
+                ),
+            )
+            .child(
+                Button::new(tr(lang, "gui_m.backup.coverage_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshBackupCoverageAndDrills);
+                    })
+                    .build(k)
+                    .key("backup-coverage-audit-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "gui_m.backup.drill_dry_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let repo = s.gui().v14_edits.backup_drill_repo.text.clone();
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RunBackupDrillDryRun {
+                                tool: BackupDrillToolKind::Restic,
+                                repo,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("backup-drill-dry-btn"),
+            ),
+    );
 
     section_card(
         theme,

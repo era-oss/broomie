@@ -5,10 +5,11 @@
 //! process/VRAM correlation (`llama-server`, `vllm`, `mlx_lm.server`) with strict argument
 //! sanitization and a mockable [`LocalLlmCommandRunner`] trait for deterministic testing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use broomie_platform::{ProcessInfo, ProcessInspector, SysProcessBackend};
@@ -23,6 +24,67 @@ const LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const LLM_UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const LLM_MAX_STDOUT_BYTES: u64 = 512 * 1024;
 const MAX_MODEL_NAME_LEN: usize = 256;
+const MAX_TRACKED_RESIDENT_MODELS: usize = 256;
+
+/// Tracks first-observed residency timestamps for models whose runtime reports permanent
+/// residency without a countdown TTL (such as Ollama `UNTIL = Forever`, where
+/// `keep_alive_remaining_secs == None` and `idle_duration_secs == None`).
+#[derive(Debug, Default)]
+pub struct ResidentModelResidencyTracker {
+    first_seen: HashMap<(LocalLlmRuntimeKind, String), Instant>,
+}
+
+impl ResidentModelResidencyTracker {
+    /// Creates an empty residency tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates observed residency elapsed seconds for models that lack both `idle_duration_secs`
+    /// and a finite `keep_alive_remaining_secs` (for example Ollama `UNTIL = Forever`).
+    ///
+    /// Models no longer present in `models` are pruned so a later reload starts fresh at `0s`.
+    pub fn apply_observed_residency(&mut self, models: &mut [ResidentLlmModel], now: Instant) {
+        let mut active_keys: HashSet<(LocalLlmRuntimeKind, String)> =
+            HashSet::with_capacity(models.len());
+
+        for model in models.iter_mut() {
+            if model.idle_duration_secs.is_some() || model.keep_alive_remaining_secs.is_some() {
+                continue;
+            }
+            let key_id = model
+                .model_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&model.model_name)
+                .to_string();
+            let key = (model.runtime, key_id);
+            active_keys.insert(key.clone());
+
+            let started = if let Some(&seen) = self.first_seen.get(&key) {
+                seen
+            } else {
+                if self.first_seen.len() >= MAX_TRACKED_RESIDENT_MODELS
+                    && let Some(oldest_key) = self
+                        .first_seen
+                        .iter()
+                        .min_by_key(|(_, ts)| **ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    self.first_seen.remove(&oldest_key);
+                }
+                self.first_seen.insert(key, now);
+                now
+            };
+            model.idle_duration_secs = Some(now.saturating_duration_since(started).as_secs());
+        }
+
+        self.first_seen.retain(|k, _| active_keys.contains(k));
+    }
+}
+
+static GLOBAL_RESIDENCY_TRACKER: OnceLock<Mutex<ResidentModelResidencyTracker>> = OnceLock::new();
 
 /// Supported live local LLM inference runtimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -370,6 +432,13 @@ pub fn inspect_live_local_llms_with(
 
     if runtimes_probed.is_empty() {
         notes.push("No active local LLM runtime CLIs or inference servers detected".to_string());
+    }
+
+    if let Ok(mut tracker) = GLOBAL_RESIDENCY_TRACKER
+        .get_or_init(|| Mutex::new(ResidentModelResidencyTracker::new()))
+        .lock()
+    {
+        tracker.apply_observed_residency(&mut models, Instant::now());
     }
 
     let total_resident_vram_bytes = models
@@ -1061,5 +1130,43 @@ qwen2.5:32b                 1234567890ab    20 GB     60%/40% CPU/GPU    32768  
         .expect("live unload");
         assert!(live.unloaded);
         assert_eq!(live.command_preview, "lms unload qwen2.5-7b");
+    }
+
+    #[test]
+    fn f09_ollama_forever_model_tracks_observed_residency_and_flags_idle_after_threshold() {
+        let raw = "\
+NAME              ID              SIZE      PROCESSOR    CONTEXT    UNTIL
+qwen2.5:14b       abc123def456    9.0 GB    100% GPU     8192       Forever
+llama3.1:8b       999888777666    4.9 GB    100% GPU     4096       4 minutes from now
+";
+        let mut tracker = ResidentModelResidencyTracker::new();
+        let t0 = Instant::now();
+
+        let mut models_t0 = parse_ollama_ps_output(raw);
+        assert_eq!(models_t0.len(), 2);
+        assert_eq!(models_t0[0].keep_alive_remaining_secs, None);
+        assert_eq!(models_t0[1].keep_alive_remaining_secs, Some(240));
+
+        // First observation at t0: Forever model starts at 0s (not idle yet for 60s threshold).
+        tracker.apply_observed_residency(&mut models_t0, t0);
+        assert_eq!(models_t0[0].idle_duration_secs, Some(0));
+        assert!(!is_resident_model_idle(&models_t0[0], 60));
+        // Finite-TTL model must keep its countdown semantics untouched.
+        assert_eq!(models_t0[1].idle_duration_secs, None);
+
+        // After 65s of uninterrupted residency, Ollama Forever model is flagged idle.
+        let mut models_t1 = parse_ollama_ps_output(raw);
+        tracker.apply_observed_residency(&mut models_t1, t0 + Duration::from_secs(65));
+        assert_eq!(models_t1[0].idle_duration_secs, Some(65));
+        assert!(is_resident_model_idle(&models_t1[0], 60));
+        assert!(!is_resident_model_idle(&models_t1[0], 120));
+
+        // Unloading (disappearing from snapshot) resets tracked residency on reload.
+        let mut empty: Vec<ResidentLlmModel> = Vec::new();
+        tracker.apply_observed_residency(&mut empty, t0 + Duration::from_secs(70));
+        let mut reloaded = parse_ollama_ps_output(raw);
+        tracker.apply_observed_residency(&mut reloaded, t0 + Duration::from_secs(75));
+        assert_eq!(reloaded[0].idle_duration_secs, Some(0));
+        assert!(!is_resident_model_idle(&reloaded[0], 60));
     }
 }

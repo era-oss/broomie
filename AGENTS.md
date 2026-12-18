@@ -18,6 +18,7 @@ mise-managed tools, and re-run; a `SKIP:` line is not a pass. A gate that cannot
 ## Before you say a change is done
 
 ```bash
+cargo clippy --workspace --all-targets -- -D warnings  # fast lint check after test edits before `git commit`
 mise run verify:fast   # everything except the GUI smoke, for a fast loop
 mise run verify        # the full gate; required before the final commit
 ```
@@ -30,6 +31,7 @@ not evidence.
 | Gate | Command | Fails CI when |
 | :--- | :--- | :--- |
 | Format | `cargo fmt --all -- --check`, `cargo fmt --manifest-path fuzz/Cargo.toml -- --check`, `taplo format --check $(git ls-files '*.toml')` | any unformatted Rust or TOML file |
+| CI hygiene | `bash scripts/audit/ci_hygiene_check.sh --self-test && bash scripts/audit/ci_hygiene_check.sh` | nextest visibility/output config regresses, tight `<= 1s` `.elapsed()` assertions appear in tests, `*_for_mode` helpers call host-OS path APIs, raw `Path::starts_with` appears in safety/vault paths, or un-pinned `RealCoreBackend`/`PreMutationGuard` tests hit live VSS/OS snapshots |
 | Typos | `typos` | a misspelling outside `_typos.toml` allowlist |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings`, `-p broomie-gui --no-default-features --all-targets`, `--manifest-path fuzz/Cargo.toml --all-targets` | any clippy warning, including in tests and benches |
 | Build | `cargo build --workspace --locked`, `-p broomie-gui --no-default-features --locked` | the workspace or the headless GUI config does not build |
@@ -57,8 +59,16 @@ not evidence.
 - Never use raw `Path::starts_with` on user, vault, or temp paths (use `path_starts_with` for
   verbatim `\\?\` and Windows case-insensitive matching), and never assert `.contains(&path)` or
   `.contains(&id)` on raw JSON/TOML strings — always deserialize first.
+- Keep `*_for_mode` helpers purely lexical/byte-level and OS-mode-independent: never call
+  `Path::is_absolute()`, `Path::starts_with()`, or other host-dependent `std::path` APIs inside
+  `*_for_mode`; test both POSIX and Windows inputs plus cross-OS rejection.
 - Never use bare `sleep(...)` for readiness or task-execution ordering in tests: synchronize via
-  `oneshot`/`Notify` readiness channels or bounded polling loops (`timeout(2-5s, ...)`).
+  `oneshot`/`Notify` readiness channels or bounded polling loops (`timeout(2-5s, ...)`), and do not
+  add tight `<= 1s` wall-clock `.elapsed()` assertions outside isolated perf benchmarks (which must
+  carry `// ci-hygiene:allow-timing-budget` if asserting `<= 1s`).
+- Run `cargo clippy --workspace --all-targets -- -D warnings` after test edits before `git commit`
+  to catch lints (such as `clippy::let-underscore-must-use`) early instead of waiting on a full
+  `lefthook` run.
 - Test error-truncation logic against `>= 100`-char `/private/var/folders/...`-length paths on
   Linux so macOS long-path truncation bugs fail locally.
 - Run `bash scripts/audit/windows_check.sh` and `bash scripts/audit/macos_check.sh` immediately

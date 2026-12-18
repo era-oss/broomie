@@ -188,6 +188,7 @@ async fn read_only_rejects_all_14_mutating_v13_commands_with_zero_side_effects()
             ini_content: "[App *]\nFileKey1=%LocalAppData%\\App\\Cache|*.tmp\n".into(),
             expected_sha256: None,
             dry_run: false,
+            trim_installed: false,
         },
         CoreCommand::RunBatchSilentUninstall {
             items: Vec::new(),

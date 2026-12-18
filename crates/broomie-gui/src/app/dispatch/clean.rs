@@ -1995,6 +1995,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             dry_run,
         } => {
             s.gui.busy = true;
+            let trim_installed = s.gui.config.winapp2_trim_installed;
             s.spawn_command(
                 TaskSlot::Mutation,
                 CoreCommand::ImportWinapp2Ini {
@@ -2002,6 +2003,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     ini_content,
                     expected_sha256,
                     dry_run,
+                    trim_installed,
                 },
             );
         }
@@ -2046,7 +2048,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 );
             }
         }
-        GuiAction::ToggleExplainerAiOptIn => {
+        GuiAction::ToggleExplainerAiOptIn | GuiAction::ToggleWinapp2TrimInstalled => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
         }

@@ -1496,6 +1496,7 @@ pub(crate) async fn run_ingest(
 
     let cfg = AgentIngestServerConfig {
         bind_addr: local_addr,
+        daemon_endpoint: broomie_core::daemon::resolve_daemon_endpoint(&paths).ok(),
         ..AgentIngestServerConfig::default()
     };
     serve_agent_ingest_on_listener(listener, cfg, storage, pricing, None, None, None, cancel)

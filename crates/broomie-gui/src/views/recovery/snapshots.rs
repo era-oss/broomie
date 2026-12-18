@@ -358,6 +358,9 @@ pub(super) fn render_snapshots<S: GuiHost>(
             theme, lang, snap_ref, dispatch,
         ));
     }
+    root_col = root_col.child(render_unified_snapshot_history_card(
+        state, theme, lang, dispatch,
+    ));
     if state.ui_mode.is_power() {
         root_col = root_col.child(render_snapper_diff_rollback_card(
             state, theme, lang, dispatch,
@@ -578,6 +581,283 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
         theme,
         "recovery-snapper-card",
         tr(lang, "snapper.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
+}
+
+fn render_unified_snapshot_history_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let can_diff = !rec.unified_diff_base_id.trim().is_empty()
+        && !rec.unified_diff_target_id.trim().is_empty();
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    el().w(220.0).shrink().min_w(0.0).child(
+                        TextInput::new(&state.v14_edits.snapshot_history_pattern)
+                            .placeholder(tr(lang, "recovery.snapshots.history_placeholder"))
+                            .label(tr(lang, "recovery.snapshots.history_placeholder"))
+                            .width(None)
+                            .on_edit(|s: &mut S| {
+                                &mut s.gui_mut().v14_edits.snapshot_history_pattern
+                            })
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().v14_edits.snapshot_history_pattern.text.clone();
+                                dispatch(s, tx, GuiAction::SetSnapshotHistoryPattern(val));
+                            })
+                            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SearchSnapshotHistory);
+                            })
+                            .build(k)
+                            .key("recovery-snapshot-history-pattern-input"),
+                    ),
+                )
+                .child(
+                    Checkbox::new(rec.snapshot_history_regex)
+                        .label(tr(lang, "recovery.snapshots.history_regex"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            let next = !s.gui().recovery.snapshot_history_regex;
+                            dispatch(s, tx, GuiAction::ToggleSnapshotHistoryRegex(next));
+                        })
+                        .build(k)
+                        .key("recovery-snapshot-history-regex-chk"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.snapshots.history_search_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SearchSnapshotHistory);
+                        })
+                        .build(k)
+                        .key("recovery-snapshot-history-search-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    el().w(160.0).shrink().min_w(0.0).child(
+                        TextInput::new(&state.v14_edits.unified_diff_base)
+                            .placeholder(tr(lang, "recovery.snapshots.diff_base_placeholder"))
+                            .label(tr(lang, "recovery.snapshots.diff_base_placeholder"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.unified_diff_base)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().v14_edits.unified_diff_base.text.clone();
+                                dispatch(s, tx, GuiAction::SetUnifiedDiffBase(val));
+                            })
+                            .build(k)
+                            .key("recovery-unified-diff-base-input"),
+                    ),
+                )
+                .child(
+                    el().w(160.0).shrink().min_w(0.0).child(
+                        TextInput::new(&state.v14_edits.unified_diff_target)
+                            .placeholder(tr(lang, "recovery.snapshots.diff_target_placeholder"))
+                            .label(tr(lang, "recovery.snapshots.diff_target_placeholder"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.unified_diff_target)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().v14_edits.unified_diff_target.text.clone();
+                                dispatch(s, tx, GuiAction::SetUnifiedDiffTarget(val));
+                            })
+                            .build(k)
+                            .key("recovery-unified-diff-target-input"),
+                    ),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.snapshots.unified_diff_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_diff)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DiffUnifiedSnapshots);
+                        })
+                        .build(k)
+                        .key("recovery-unified-diff-btn"),
+                ),
+        );
+
+    if let Some(hist) = &rec.snapshot_history_report {
+        if hist.versions.is_empty() {
+            body = body.child(
+                text(tr(lang, "recovery.snapshots.history_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        } else {
+            for (idx, ver) in hist.versions.iter().take(12).enumerate() {
+                let sid = ver.snapshot_id.clone();
+                let rel = ver.rel_path.clone();
+                let hash_short = ver
+                    .blake3_hex
+                    .as_deref()
+                    .map(|h| &h[..h.len().min(10)])
+                    .unwrap_or("—");
+                body = body.child(
+                    row()
+                        .key(format!("unified-history-ver-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(6.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(neutral_badge(
+                            theme,
+                            format_snapshot_provider_localized(lang, ver.provider),
+                        ))
+                        .child(
+                            text(format!(
+                                "{} · {} · {} · {hash_short}",
+                                ver.snapshot_name,
+                                ver.rel_path.display(),
+                                format_bytes_localized(lang, ver.size_bytes),
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "recovery.snapshots.restore_one_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RestoreSnapshotHistoryItem {
+                                            snapshot_id: sid.clone(),
+                                            rel_path: rel.clone(),
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("unified-history-restore-{idx}")),
+                        ),
+                );
+            }
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "recovery.snapshots.history_empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    if let Some(diff) = &rec.unified_snapshot_diff {
+        let mut diff_col = col()
+            .key("recovery-unified-snapshot-diff")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.created",
+                            &[("count", &diff.created_count.to_string())],
+                        ),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ))
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.modified",
+                            &[("count", &diff.modified_count.to_string())],
+                        ),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ))
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.deleted",
+                            &[("count", &diff.deleted_count.to_string())],
+                        ),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    )),
+            );
+        for (idx, entry) in diff.entries.iter().take(15).enumerate() {
+            let tag = match entry.kind {
+                SnapperChangeKind::Created => "+",
+                SnapperChangeKind::Deleted => "-",
+                SnapperChangeKind::Modified => "~",
+                SnapperChangeKind::PermissionsChanged => "p",
+                SnapperChangeKind::TypeChanged => "t",
+            };
+            diff_col = diff_col.child(
+                text(format!("{tag} {}", entry.rel_path.display()))
+                    .key(format!("unified-diff-entry-{idx}"))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+        body = body.child(diff_col);
+    }
+
+    section_card(
+        theme,
+        "recovery-unified-snapshot-history-card",
+        tr(lang, "recovery.snapshots.history_title"),
         None,
         Some(k.c.info.fg),
         None,

@@ -102,7 +102,7 @@ fn v12_to_v13_migration_preserves_legacy_rows_and_anchors_hash_chain() -> TestRe
     drop(ro_v12);
 
     // RW open migrates v12 -> v13 cleanly without altering legacy rows.
-    assert_eq!(LATEST_SCHEMA_VERSION, 14);
+    assert_eq!(LATEST_SCHEMA_VERSION, 15);
     let rw = StorageDb::open(&db_path)?;
     let post_mig_report = rw.verify_audit_log_chain()?;
     assert!(post_mig_report.valid);

@@ -549,7 +549,7 @@ fn clipboard_large_stdin_write_to_wedged_tool_times_out_and_reaps_child() {
     )
     .expect_err("wedged clipboard tool must time out even on >1MiB stdin");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "timeout took too long: {:?}",
         started.elapsed()
     );

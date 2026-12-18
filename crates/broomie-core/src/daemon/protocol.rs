@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::agent_ingest::StuckLoopAlert;
 use crate::config::BroomieConfig;
 use crate::error::BroomieError;
 use crate::events::{CoreCommand, CoreEvent};
@@ -430,6 +431,12 @@ pub enum ClientFrame {
         #[serde(default)]
         topics: Vec<DaemonTopic>,
     },
+    /// Forwards newly detected stuck-agent loop alerts from an external `broomie agents ingest`
+    /// listener into the daemon's [`DaemonEventBus`] (`DaemonTopic::TriggerAlert`).
+    PublishStuckLoopAlerts {
+        req_id: u64,
+        alerts: Vec<StuckLoopAlert>,
+    },
 }
 
 impl ClientFrame {
@@ -447,7 +454,8 @@ impl ClientFrame {
             | Self::DaemonStatus { req_id }
             | Self::DaemonShutdown { req_id, .. }
             | Self::SubscribeEvents { req_id, .. }
-            | Self::UnsubscribeEvents { req_id, .. } => Some(*req_id),
+            | Self::UnsubscribeEvents { req_id, .. }
+            | Self::PublishStuckLoopAlerts { req_id, .. } => Some(*req_id),
         }
     }
 }
@@ -523,6 +531,11 @@ pub enum ServerFrame {
         req_id: u64,
         topics: Vec<DaemonTopic>,
     },
+    /// Acknowledges `PublishStuckLoopAlerts` with the count of fresh alerts published to the bus.
+    AlertsPublished {
+        req_id: u64,
+        published: usize,
+    },
     /// Unsolicited push event for a subscribed topic.
     ///
     /// `seq` increases monotonically per daemon; `dropped` counts events skipped for this
@@ -550,7 +563,8 @@ impl ServerFrame {
             | Self::JobCancelled { req_id, .. }
             | Self::Status { req_id, .. }
             | Self::ShutdownAck { req_id, .. }
-            | Self::SubscriptionAck { req_id, .. } => Some(*req_id),
+            | Self::SubscriptionAck { req_id, .. }
+            | Self::AlertsPublished { req_id, .. } => Some(*req_id),
         }
     }
 }
@@ -1020,6 +1034,15 @@ fn client_frame_schema() -> serde_json::Value {
                     "req_id": { "type": "integer", "minimum": 0 },
                     "topics": { "type": "array", "items": { "$ref": "#/$defs/DaemonTopic" } }
                 }
+            },
+            {
+                "type": "object",
+                "required": ["type", "req_id", "alerts"],
+                "properties": {
+                    "type": { "const": "publish_stuck_loop_alerts" },
+                    "req_id": { "type": "integer", "minimum": 0 },
+                    "alerts": { "type": "array", "items": { "type": "object" } }
+                }
             }
         ]
     })
@@ -1161,6 +1184,15 @@ fn server_frame_schema() -> serde_json::Value {
                     "type": { "const": "subscription_ack" },
                     "req_id": { "type": "integer" },
                     "topics": { "type": "array", "items": { "$ref": "#/$defs/DaemonTopic" } }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["type", "req_id", "published"],
+                "properties": {
+                    "type": { "const": "alerts_published" },
+                    "req_id": { "type": "integer" },
+                    "published": { "type": "integer", "minimum": 0 }
                 }
             },
             {

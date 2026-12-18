@@ -19,15 +19,16 @@ use broomie_cleaners::{
     WipeFreeSpaceReport,
 };
 use broomie_monitor::{
-    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
-    DiskForecastReport, EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
-    McpFirewallReport, MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport,
-    PcapInspectReport, PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot,
-    ProcessDetailSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
-    SentinelStatus, SleepBlockerEntry, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
-    SmartTrendDelta, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, TimerStatus,
-    TriggerAlertEvent,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
+    BackupCoverageAuditReport, BackupHealthReport, BootProfileReport, BootServiceDelta,
+    CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport, EcmpProbeConfig,
+    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
+    SleepBlockerEntry, SmartDegradationVelocity, SmartExtendedDiagnostics, SmartHealthGrade,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SocketInspectionSnapshot,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_platform::{
     ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
@@ -41,12 +42,15 @@ use broomie_recovery::{
     NsrlFilterReport, PreMutationRollbackResult, PreviewPayload, QuarantineRestoreOutcome,
     RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
     RecoveryScanSummary, ScanMode, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry,
-    SnapshotInfo, SnapshotRef, TrashItem, TrashPermissionNotice, UnlockCredential,
-    UnlockVolumeInfo, VirtualRaidConfig, VirtualRaidInspection, VirtualTreeNode,
+    SnapshotHistoryQuery, SnapshotHistoryReport, SnapshotInfo, SnapshotRef, SurfaceScanOptions,
+    SurfaceScanReport, TrashItem, TrashPermissionNotice, UnifiedSnapshotDiffReport,
+    UnlockCredential, UnlockVolumeInfo, VaultThinningPreview, VirtualRaidConfig,
+    VirtualRaidInspection, VirtualTreeNode,
 };
 use broomie_storage::{
-    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
-    QuarantineEntryRecord, SentinelEventRecord, TriggerRuleRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, BackupDrillRunRecord,
+    DiskSnapshotSummary, QuarantineEntryRecord, SentinelEventRecord, SmartHistorySampleRecord,
+    TriggerRuleRecord,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,6 +58,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, AutoStartStatus};
+use crate::backup_drill::{BackupDrillReport, BackupDrillRequest};
 use crate::ci_clean::{CiCleanReport, CiCleanRequest};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::DaemonEndpoint;
@@ -743,6 +748,8 @@ pub enum CoreCommand {
         ini_content: String,
         expected_sha256: Option<String>,
         dry_run: bool,
+        #[serde(default)]
+        trim_installed: bool,
     },
     ExplainEntity {
         kind: ExplainerKind,
@@ -1046,6 +1053,36 @@ pub enum CoreCommand {
     SampleBootProfileDeltas,
     ExportBootProfileCsv {
         path: PathBuf,
+    },
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    RunBackupDrill(BackupDrillRequest),
+    ListBackupDrillRuns {
+        #[serde(default)]
+        tool_kind: Option<String>,
+        limit: usize,
+    },
+    AuditBackupCoverage,
+    QuerySmartHistory {
+        #[serde(default)]
+        device_id: Option<String>,
+        limit: usize,
+    },
+    RunSmartSurfaceScan {
+        source_path: PathBuf,
+        #[serde(default)]
+        options: SurfaceScanOptions,
+    },
+    SearchSnapshotHistory {
+        query: SnapshotHistoryQuery,
+    },
+    DiffUnifiedSnapshots {
+        base_snapshot_id: String,
+        target_snapshot_id: String,
+        #[serde(default)]
+        max_entries: usize,
+    },
+    PreviewVaultThinning {
+        incoming_bytes: u64,
     },
 }
 
@@ -1485,6 +1522,19 @@ pub enum CoreEvent {
         path: PathBuf,
         bytes_written: u64,
     },
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    BackupDrillCompleted(Box<BackupDrillReport>),
+    BackupDrillRunsListed(Vec<BackupDrillRunRecord>),
+    BackupCoverageAudited(Box<BackupCoverageAuditReport>),
+    SmartHistoryReady {
+        samples: Vec<SmartHistorySampleRecord>,
+        velocities: Vec<SmartDegradationVelocity>,
+        extended: Vec<SmartExtendedDiagnostics>,
+    },
+    SmartSurfaceScanReady(Box<SurfaceScanReport>),
+    SnapshotHistoryReady(Box<SnapshotHistoryReport>),
+    UnifiedSnapshotDiffReady(Box<UnifiedSnapshotDiffReport>),
+    VaultThinningPreviewReady(Box<VaultThinningPreview>),
     AutomationEventRecorded(AutomationEvent),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),

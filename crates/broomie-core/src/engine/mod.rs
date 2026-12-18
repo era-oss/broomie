@@ -778,6 +778,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListVaultEntries { .. }
         | CoreCommand::RestoreVaultEntry { .. }
         | CoreCommand::PruneVaultExpired
+        | CoreCommand::PreviewVaultThinning { .. }
         | CoreCommand::RepairMp4WithReference { .. } => 2,
 
         CoreCommand::GetSpaceReclaimedAnalytics { .. }
@@ -860,6 +861,11 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListLlmModels { .. }
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
+        | CoreCommand::RunBackupDrill(_)
+        | CoreCommand::ListBackupDrillRuns { .. }
+        | CoreCommand::AuditBackupCoverage
+        | CoreCommand::QuerySmartHistory { .. }
+        | CoreCommand::RunSmartSurfaceScan { .. }
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
         | CoreCommand::InspectLiveLocalLlms
@@ -896,6 +902,8 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListSnapshots
         | CoreCommand::BrowseSnapshotDir { .. }
         | CoreCommand::RestoreSnapshotItems { .. }
+        | CoreCommand::SearchSnapshotHistory { .. }
+        | CoreCommand::DiffUnifiedSnapshots { .. }
         | CoreCommand::ListRecoveryDrives
         | CoreCommand::InspectRecoverySource { .. }
         | CoreCommand::ReadRecoverySourceHex { .. }
@@ -1442,6 +1450,10 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::PruneVaultExpired => self.cmd_prune_vault_expired(events).await,
+            CoreCommand::PreviewVaultThinning { incoming_bytes } => {
+                self.cmd_preview_vault_thinning(incoming_bytes, events)
+                    .await
+            }
             CoreCommand::RepairMp4WithReference {
                 broken_path,
                 reference_path,
@@ -1726,12 +1738,14 @@ impl RealCoreBackend {
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             } => {
                 self.cmd_import_winapp2_ini(
                     source_label,
                     ini_content,
                     expected_sha256,
                     dry_run,
+                    trim_installed,
                     events,
                 )
                 .await
@@ -1946,6 +1960,22 @@ impl RealCoreBackend {
             }
             CoreCommand::VerifyAuditChain => self.cmd_verify_audit_chain(events).await,
             CoreCommand::AuditBackups => self.cmd_audit_backups(events).await,
+            CoreCommand::RunBackupDrill(req) => self.cmd_run_backup_drill(req, events).await,
+            CoreCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                self.cmd_list_backup_drill_runs(tool_kind, limit, events)
+                    .await
+            }
+            CoreCommand::AuditBackupCoverage => self.cmd_audit_backup_coverage(events).await,
+            CoreCommand::QuerySmartHistory { device_id, limit } => {
+                self.cmd_query_smart_history(device_id, limit, events).await
+            }
+            CoreCommand::RunSmartSurfaceScan {
+                source_path,
+                options,
+            } => {
+                self.cmd_run_smart_surface_scan(source_path, options, events, cancel)
+                    .await
+            }
             CoreCommand::AssessAiModelsVramFit => {
                 self.cmd_assess_ai_models_vram_fit(events, cancel).await
             }
@@ -2068,6 +2098,8 @@ impl RealCoreBackend {
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::SearchSnapshotHistory { .. }
+            | CoreCommand::DiffUnifiedSnapshots { .. }
             | CoreCommand::ListRecoveryDrives
             | CoreCommand::InspectRecoverySource { .. }
             | CoreCommand::ReadRecoverySourceHex { .. }

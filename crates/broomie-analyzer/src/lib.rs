@@ -133,9 +133,10 @@ pub use duplicates::{
 pub use error::AnalyzerError;
 pub use fleet::{
     DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_TIMEOUT_SECS, DEFAULT_REMOTE_BROOMIE_BIN,
-    FleetBackupFreshnessSummary, FleetCleanupProposalSummary, FleetDiskEtaSummary, FleetExecOutput,
-    FleetHost, FleetInventory, FleetNodeProposal, FleetNodeStatus, FleetProposalsReport,
-    FleetSmartZfsSummary, FleetStatusReport, FleetTransport, FleetTransportMode,
+    FleetBackupDrillSummary, FleetBackupFreshnessSummary, FleetCleanupProposalSummary,
+    FleetDiskEtaSummary, FleetExecOutput, FleetHost, FleetInventory, FleetNodeProposal,
+    FleetNodeStatus, FleetProposalsReport, FleetRemoteDiskSummary, FleetSmartZfsSummary,
+    FleetStatusReport, FleetStoragePoolSummary, FleetTransport, FleetTransportMode,
     MAX_FLEET_CONFIG_BYTES, MAX_FLEET_MAX_CONCURRENCY, MAX_FLEET_STDOUT_BYTES,
     SshStdioFleetTransport, import_ssh_config, import_tailscale_status_json, parse_ssh_config,
     run_fleet_proposals, run_fleet_status, validate_fleet_tag, validate_ssh_target,

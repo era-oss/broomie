@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use broomie_core::BackupDrillReport;
 use broomie_core::analyzer::{
     AppRemnant, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport, BrowserExtensionInfo,
     BtrfsCompsizeReport, CollectorBasket, ConfigReference, DiskColorMode, DiskSizeBasis,
@@ -49,13 +50,14 @@ use broomie_core::events::{
     MAX_AUTOMATION_TIMELINE_LEN, NetworkContextSnapshot, OtlpPushReport,
 };
 use broomie_core::monitor::{
-    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
-    DiskForecastReport, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
-    LiveLocalLlmSnapshot, LlmUnloadOutcome, McpFirewallReport, MonitorExportFormat,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot, ProcessSocketSummary,
-    ReapReport, ResourceSnapshot, SentinelStatus, SleepBlockerEntry, SmartCareContextEvaluation,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
+    BackupCoverageAuditReport, BackupHealthReport, BootProfileReport, BootServiceDelta,
+    CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport, EcmpTracerouteReport,
+    HardwareHealthSnapshot, JunkReport, LiveLocalLlmSnapshot, LlmUnloadOutcome, McpFirewallReport,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SleepBlockerEntry,
+    SmartCareContextEvaluation, SmartDegradationVelocity, SmartExtendedDiagnostics,
     SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SocketInspectionSnapshot,
     SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
@@ -64,12 +66,14 @@ use broomie_core::platform::{
     PlatformProfile, VolumeSanitizationProfile,
 };
 use broomie_core::recovery::QuarantineRestoreOutcome;
+use broomie_core::recovery::SurfaceScanReport;
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::{
     AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
     InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
     TriggerRuleRecord,
 };
+use broomie_core::storage::{BackupDrillRunRecord, SmartHistorySampleRecord};
 use broomie_core::{
     AgentBurnSnapshot, AgentFlightSessionSummary, AgentIngestReport, AiModelsVramReport,
     AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo,
@@ -832,6 +836,16 @@ pub struct GuiState {
     pub pool_health: Option<Box<PoolHealthReport>>,
     pub nix_gc_roots: Option<Box<NixGcRootPinReport>>,
     pub fleet_status: Option<Box<FleetStatusReport>>,
+    pub backup_coverage_audit: Option<Box<BackupCoverageAuditReport>>,
+    pub backup_drill_runs: Vec<BackupDrillRunRecord>,
+    pub last_backup_drill: Option<Box<BackupDrillReport>>,
+    pub smart_history_samples: Vec<SmartHistorySampleRecord>,
+    pub smart_degradation_velocities: Vec<SmartDegradationVelocity>,
+    pub smart_extended_diagnostics: Vec<SmartExtendedDiagnostics>,
+    pub smart_surface_scan_report: Option<Box<SurfaceScanReport>>,
+    pub surface_scan_source_draft: String,
+    pub fleet_muted_disks: BTreeSet<String>,
+    pub fleet_archived_disks: BTreeSet<String>,
     pub fleet_proposals: Option<Box<FleetProposalsReport>>,
     pub fleet_tag_filter: String,
     pub last_fleet_import: Option<Box<FleetImportReport>>,
@@ -1499,6 +1513,16 @@ impl GuiState {
             pool_health: None,
             nix_gc_roots: None,
             fleet_status: None,
+            backup_coverage_audit: None,
+            backup_drill_runs: Vec::new(),
+            last_backup_drill: None,
+            smart_history_samples: Vec::new(),
+            smart_degradation_velocities: Vec::new(),
+            smart_extended_diagnostics: Vec::new(),
+            smart_surface_scan_report: None,
+            surface_scan_source_draft: String::new(),
+            fleet_muted_disks: BTreeSet::new(),
+            fleet_archived_disks: BTreeSet::new(),
             fleet_proposals: None,
             fleet_tag_filter: String::new(),
             last_fleet_import: None,

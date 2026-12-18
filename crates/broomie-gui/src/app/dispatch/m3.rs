@@ -362,6 +362,10 @@ pub(super) fn try_dispatch_headless(
         GuiAction::VerifyAuditChain
         | GuiAction::RollbackPreMutationSnapshot { .. }
         | GuiAction::RefreshBackupAudit
+        | GuiAction::RefreshBackupCoverageAndDrills
+        | GuiAction::RunBackupDrillDryRun { .. }
+        | GuiAction::QuerySmartHistory { .. }
+        | GuiAction::RunSmartSurfaceScan { .. }
         | GuiAction::AssessAiModelsVramFit
         | GuiAction::SetVramAdvisorContext(_)
         | GuiAction::SetVramAdvisorKvQuant(_)
@@ -385,6 +389,24 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::ImportFleetTargetsSsh
         | GuiAction::ImportFleetTargetsTailscale
         | GuiAction::SyncCommunityRulePack { .. } => DispatchOutcome::Handled,
+        GuiAction::SetSurfaceScanSourceDraft(src) => {
+            gui.surface_scan_source_draft = src.clone();
+            DispatchOutcome::Handled
+        }
+        GuiAction::ToggleFleetDiskMute { host_id, device_id } => {
+            let key = format!("{host_id}::{device_id}");
+            if !gui.fleet_muted_disks.remove(&key) {
+                gui.fleet_muted_disks.insert(key);
+            }
+            DispatchOutcome::Handled
+        }
+        GuiAction::ToggleFleetDiskArchive { host_id, device_id } => {
+            let key = format!("{host_id}::{device_id}");
+            if !gui.fleet_archived_disks.remove(&key) {
+                gui.fleet_archived_disks.insert(key);
+            }
+            DispatchOutcome::Handled
+        }
         other => DispatchOutcome::Unhandled(other),
     }
 }
@@ -588,6 +610,59 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::RefreshBackupAudit => {
             let _ = s.try_spawn_scan_cmd(TaskSlot::Plan, CoreCommand::AuditBackups, true);
+            DispatchOutcome::Handled
+        }
+        GuiAction::RefreshBackupCoverageAndDrills => {
+            let _ = s.try_spawn_scan(
+                TaskSlot::Plan,
+                vec![
+                    CoreCommand::AuditBackupCoverage,
+                    CoreCommand::ListBackupDrillRuns {
+                        tool_kind: None,
+                        limit: 10,
+                    },
+                ],
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::RunBackupDrillDryRun { tool, repo } => {
+            let repo_or_volume = if repo.trim().is_empty() {
+                s.home_dir.display().to_string()
+            } else {
+                repo
+            };
+            s.spawn_command(
+                TaskSlot::Plan,
+                CoreCommand::RunBackupDrill(broomie_core::BackupDrillRequest {
+                    tool,
+                    repo_or_volume,
+                    snapshot_id: None,
+                    dry_run: true,
+                }),
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::QuerySmartHistory { device_id } => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::DiskMeta,
+                CoreCommand::QuerySmartHistory {
+                    device_id,
+                    limit: 90,
+                },
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::RunSmartSurfaceScan { source_path } => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::DiskMeta,
+                CoreCommand::RunSmartSurfaceScan {
+                    source_path,
+                    options: broomie_core::recovery::SurfaceScanOptions::default(),
+                },
+                true,
+            );
             DispatchOutcome::Handled
         }
         GuiAction::AssessAiModelsVramFit => {
@@ -892,6 +967,9 @@ pub(super) fn try_dispatch_live(
             }
             DispatchOutcome::Handled
         }
+        GuiAction::SetSurfaceScanSourceDraft(_)
+        | GuiAction::ToggleFleetDiskMute { .. }
+        | GuiAction::ToggleFleetDiskArchive { .. } => DispatchOutcome::Handled,
         other => DispatchOutcome::Unhandled(other),
     }
 }

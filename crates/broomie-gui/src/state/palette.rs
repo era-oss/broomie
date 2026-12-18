@@ -1078,6 +1078,11 @@ pub struct V14TextEdits {
     pub policy_envelope_categories: rune::TextEdit,
     pub policy_envelope_max_mb: rune::TextEdit,
     pub policy_envelope_days: rune::TextEdit,
+    pub snapshot_history_pattern: rune::TextEdit,
+    pub unified_diff_base: rune::TextEdit,
+    pub unified_diff_target: rune::TextEdit,
+    pub backup_drill_repo: rune::TextEdit,
+    pub surface_scan_source: rune::TextEdit,
 }
 
 #[cfg(feature = "rune-ui")]
@@ -1108,6 +1113,11 @@ impl Default for V14TextEdits {
             policy_envelope_categories: rune::TextEdit::new("system_cache,dev_global"),
             policy_envelope_max_mb: rune::TextEdit::new("2048"),
             policy_envelope_days: rune::TextEdit::new("30"),
+            snapshot_history_pattern: rune::TextEdit::new("*"),
+            unified_diff_base: rune::TextEdit::new(""),
+            unified_diff_target: rune::TextEdit::new(""),
+            backup_drill_repo: rune::TextEdit::new(""),
+            surface_scan_source: rune::TextEdit::new(""),
         }
     }
 }

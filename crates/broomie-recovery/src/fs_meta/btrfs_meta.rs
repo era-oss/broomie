@@ -46,8 +46,16 @@ const BTRFS_COMPRESS_NONE: u8 = 0;
 const BTRFS_COMPRESS_ZLIB: u8 = 1;
 const BTRFS_COMPRESS_LZO: u8 = 2;
 const BTRFS_COMPRESS_ZSTD: u8 = 3;
-const MAX_BTRFS_DECOMP_FILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BTRFS_EXTENT_READ_BYTES: usize = 8 * 1024 * 1024;
+/// Small compressed files (<= 1 MiB) are materialized inline into `resident_data` for instant preview.
+/// Larger compressed files (> 1 MiB, up to multi-GiB) stream extent-by-extent on export/preview
+/// with bounded constant memory (<= 4 MiB peak buffer).
+const BTRFS_RESIDENT_MATERIALIZE_LIMIT: u64 = 1024 * 1024;
+/// Per-extent compressed read ceiling (2 MiB) so `comp_buf + decomp_buf` stays strictly <= 4 MiB.
+const BTRFS_STREAM_MAX_COMP_EXTENT_BYTES: usize = 2 * 1024 * 1024;
+/// Per-extent decompressed ceiling (2 MiB) for LZO/ZSTD single-extent decode (Btrfs standard max is 128 KiB).
+const BTRFS_STREAM_MAX_DECOMP_EXTENT_BYTES: usize = 2 * 1024 * 1024;
+/// Chunk size for streaming ZLIB decompression and zero-hole fills (64 KiB).
+const BTRFS_STREAM_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 const BTRFS_BG_RAID0: u64 = 1 << 4;
 const BTRFS_BG_RAID1: u64 = 1 << 5;
@@ -534,35 +542,83 @@ fn scan_btrfs_internal(
                 });
             let mut disk_extents = Vec::new();
             let mut resident_data = None;
+            let mut streamed_target_len = 0u64;
 
             if has_compressed || is_striped_multi {
-                let Some(buf) = reconstruct_btrfs_file(
-                    reader,
-                    multi_devices,
-                    &chunks,
-                    cluster_size as usize,
-                    ino.size,
-                    &exts,
-                ) else {
-                    let codec_label = exts
-                        .iter()
-                        .find_map(|e| match e.compression {
-                            BTRFS_COMPRESS_ZLIB => Some("ZLIB"),
-                            BTRFS_COMPRESS_LZO => Some("LZO"),
-                            BTRFS_COMPRESS_ZSTD => Some("ZSTD"),
-                            _ => None,
-                        })
-                        .unwrap_or("striped/parity");
-                    let w = format!(
-                        "Btrfs {codec_label} compressed/striped inode {} could not be reconstructed cleanly; skipped.",
-                        ino.inode_id
-                    );
-                    if !warnings.contains(&w) {
-                        warnings.push(w);
-                    }
+                let target_len_u64 = compute_btrfs_target_len(ino.size, &exts);
+                if target_len_u64 == 0 {
                     continue;
-                };
-                resident_data = Some(buf);
+                }
+                if target_len_u64 <= BTRFS_RESIDENT_MATERIALIZE_LIMIT || is_striped_multi {
+                    let Some(buf) = reconstruct_btrfs_file(
+                        reader,
+                        multi_devices,
+                        &chunks,
+                        cluster_size as usize,
+                        ino.size,
+                        &exts,
+                    ) else {
+                        let codec_label = exts
+                            .iter()
+                            .find_map(|e| match e.compression {
+                                BTRFS_COMPRESS_ZLIB => Some("ZLIB"),
+                                BTRFS_COMPRESS_LZO => Some("LZO"),
+                                BTRFS_COMPRESS_ZSTD => Some("ZSTD"),
+                                _ => None,
+                            })
+                            .unwrap_or("striped/parity");
+                        let w = format!(
+                            "Btrfs {codec_label} compressed/striped inode {} could not be reconstructed cleanly; skipped.",
+                            ino.inode_id
+                        );
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                        continue;
+                    };
+                    resident_data = Some(buf);
+                } else {
+                    // Large compressed file (> 1 MiB): validate header/first compressed extent
+                    // with bounded memory (<= 4 MiB) and defer full decompression to streaming
+                    // export/preview so arbitrarily large compressed files never OOM RAM.
+                    let mut probe_sink = BoundedSink::new(BTRFS_STREAM_IO_CHUNK_BYTES);
+                    let probe_ok = stream_btrfs_extents_to_writer(
+                        reader,
+                        multi_devices,
+                        &chunks,
+                        cluster_size as usize,
+                        ino.size,
+                        &exts,
+                        Some(BTRFS_STREAM_IO_CHUNK_BYTES as u64),
+                        &mut probe_sink,
+                    )
+                    .is_some();
+                    if !probe_ok {
+                        let codec_label = exts
+                            .iter()
+                            .find_map(|e| match e.compression {
+                                BTRFS_COMPRESS_ZLIB => Some("ZLIB"),
+                                BTRFS_COMPRESS_LZO => Some("LZO"),
+                                BTRFS_COMPRESS_ZSTD => Some("ZSTD"),
+                                _ => None,
+                            })
+                            .unwrap_or("compressed");
+                        let w = format!(
+                            "Btrfs {codec_label} compressed inode {} failed streaming probe; skipped.",
+                            ino.inode_id
+                        );
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                        continue;
+                    }
+                    for ed in &exts {
+                        if let Some(ext) = ed.extent {
+                            disk_extents.push(ext);
+                        }
+                    }
+                    streamed_target_len = target_len_u64;
+                }
             } else {
                 let mut cursor_off = 0u64;
                 for ed in exts {
@@ -591,12 +647,15 @@ fn scan_btrfs_internal(
                 continue;
             }
 
+            let streamed_compressed = streamed_target_len > 0;
             let size_bytes = if let Some(ref rd) = resident_data {
                 if ino.size > 0 {
                     ino.size.min(rd.len() as u64)
                 } else {
                     rd.len() as u64
                 }
+            } else if streamed_compressed {
+                streamed_target_len
             } else if ino.size > 0 {
                 clamp_extents_to_size(&mut disk_extents, ino.size);
                 ino.size
@@ -649,7 +708,12 @@ fn scan_btrfs_internal(
             candidates.push(RecoveryCandidate {
                 id,
                 tier: RecoveryTier::FilesystemMetadata,
-                kind: if tree_id == FS_TREE_OBJECTID {
+                kind: if streamed_compressed {
+                    format!(
+                        "Btrfs Compressed File [tree={tree_id},ino={}]",
+                        ino.inode_id
+                    )
+                } else if tree_id == FS_TREE_OBJECTID {
                     "Btrfs Metadata File".to_string()
                 } else {
                     format!("Btrfs Subvolume ({tree_id}) File")
@@ -665,7 +729,7 @@ fn scan_btrfs_internal(
                 offset,
                 extents: disk_extents,
                 size_bytes,
-                validation: if resident_data.is_some() {
+                validation: if resident_data.is_some() || streamed_compressed {
                     ValidationLevel::Validated
                 } else {
                     ValidationLevel::Heuristic
@@ -2323,6 +2387,225 @@ fn decompress_btrfs_extent_payload(
     }
 }
 
+struct BoundedSink {
+    written: usize,
+    limit: usize,
+}
+
+impl BoundedSink {
+    const fn new(limit: usize) -> Self {
+        Self { written: 0, limit }
+    }
+}
+
+impl std::io::Write for BoundedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len()).min(self.limit);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compute_btrfs_target_len(inode_size: u64, exts: &[BtrfsExtentData]) -> u64 {
+    if inode_size > 0 {
+        inode_size
+    } else {
+        exts.iter()
+            .map(|e| e.file_offset.saturating_add(e.num_bytes))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+fn write_zeroes_chunked<W: std::io::Write>(out: &mut W, mut count: u64) -> std::io::Result<()> {
+    let zeros = [0u8; BTRFS_STREAM_IO_CHUNK_BYTES];
+    while count > 0 {
+        let step = usize::try_from(count.min(zeros.len() as u64)).unwrap_or(zeros.len());
+        out.write_all(&zeros[..step])?;
+        count -= step as u64;
+    }
+    Ok(())
+}
+
+/// Streams a Btrfs ZLIB compressed extent directly into `out` in `64 KiB` chunks without
+/// allocating the full decompressed extent in memory.
+fn stream_zlib_extent_to_writer<W: std::io::Write>(
+    compressed: &[u8],
+    ext_offset: u64,
+    take_max: u64,
+    out: &mut W,
+) -> Option<u64> {
+    use std::io::Read;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut buf = [0u8; BTRFS_STREAM_IO_CHUNK_BYTES];
+    let mut skip_rem = ext_offset;
+    let mut write_rem = take_max;
+    let mut written = 0u64;
+
+    while write_rem > 0 {
+        let want = if skip_rem > 0 {
+            usize::try_from(skip_rem.min(buf.len() as u64)).unwrap_or(buf.len())
+        } else {
+            usize::try_from(write_rem.min(buf.len() as u64)).unwrap_or(buf.len())
+        };
+        let n = decoder.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        if skip_rem > 0 {
+            skip_rem -= n as u64;
+        } else {
+            out.write_all(&buf[..n]).ok()?;
+            write_rem -= n as u64;
+            written += n as u64;
+        }
+    }
+    if skip_rem > 0 && written == 0 {
+        return None;
+    }
+    Some(written)
+}
+
+/// Streams a Btrfs file's extents (uncompressed, sparse, ZLIB, LZO, or ZSTD) directly into `out`
+/// with strictly bounded constant memory (`<= 4 MiB` peak scratch buffer regardless of file size).
+#[allow(clippy::too_many_arguments)]
+fn stream_btrfs_extents_to_writer<W: std::io::Write>(
+    reader: &dyn ReadAt,
+    multi_devices: Option<&HashMap<u64, Arc<dyn ReadAt>>>,
+    chunks: &[BtrfsChunk],
+    sectorsize: usize,
+    inode_size: u64,
+    exts: &[BtrfsExtentData],
+    max_output_bytes: Option<u64>,
+    out: &mut W,
+) -> Option<u64> {
+    let target_len = compute_btrfs_target_len(inode_size, exts);
+    let effective_limit = max_output_bytes.map_or(target_len, |m| target_len.min(m));
+    if effective_limit == 0 {
+        return None;
+    }
+
+    let mut written = 0u64;
+    let mut comp_buf: Vec<u8> = Vec::new();
+    let mut raw_chunk = vec![0u8; BTRFS_STREAM_IO_CHUNK_BYTES];
+
+    for ed in exts {
+        if written >= effective_limit {
+            break;
+        }
+        let file_off = ed.file_offset.min(effective_limit);
+        if file_off > written {
+            let hole = file_off - written;
+            write_zeroes_chunked(out, hole).ok()?;
+            written += hole;
+        }
+        if written >= effective_limit {
+            break;
+        }
+
+        if let Some(ref raw_inline) = ed.inline_data {
+            let rem = effective_limit - written;
+            if ed.compression == BTRFS_COMPRESS_ZLIB {
+                let got = stream_zlib_extent_to_writer(raw_inline, 0, rem, out)?;
+                written += got;
+            } else if ed.compression != BTRFS_COMPRESS_NONE {
+                let dec = decompress_btrfs_extent_payload(
+                    ed.compression,
+                    raw_inline,
+                    sectorsize,
+                    BTRFS_STREAM_MAX_DECOMP_EXTENT_BYTES,
+                )?;
+                let take = (dec.len() as u64).min(rem) as usize;
+                out.write_all(&dec[..take]).ok()?;
+                written += take as u64;
+            } else {
+                let want = rem.min(ed.ram_bytes.max(raw_inline.len() as u64));
+                let take = (raw_inline.len() as u64).min(want) as usize;
+                out.write_all(&raw_inline[..take]).ok()?;
+                written += take as u64;
+            }
+            continue;
+        }
+
+        let take_max = ed.num_bytes.min(effective_limit - written);
+        if take_max == 0 {
+            continue;
+        }
+        if ed.disk_bytenr == 0 {
+            write_zeroes_chunked(out, take_max).ok()?;
+            written += take_max;
+            continue;
+        }
+
+        if ed.compression != BTRFS_COMPRESS_NONE {
+            let disk_len = usize::try_from(ed.disk_num_bytes).ok()?;
+            if disk_len == 0 || disk_len > BTRFS_STREAM_MAX_COMP_EXTENT_BYTES {
+                return None;
+            }
+            comp_buf.resize(disk_len, 0);
+            let got =
+                read_btrfs_logical(reader, multi_devices, chunks, ed.disk_bytenr, &mut comp_buf)?;
+            if got < disk_len {
+                return None;
+            }
+
+            if ed.compression == BTRFS_COMPRESS_ZLIB {
+                let n = stream_zlib_extent_to_writer(&comp_buf, ed.ext_offset, take_max, out)?;
+                written += n;
+            } else {
+                let ext_off = usize::try_from(ed.ext_offset).ok()?;
+                let decomp_cap = usize::try_from(ed.ram_bytes)
+                    .unwrap_or(BTRFS_STREAM_MAX_DECOMP_EXTENT_BYTES)
+                    .max(ext_off.saturating_add(usize::try_from(ed.num_bytes).unwrap_or(0)))
+                    .min(BTRFS_STREAM_MAX_DECOMP_EXTENT_BYTES);
+                let dec = decompress_btrfs_extent_payload(
+                    ed.compression,
+                    &comp_buf,
+                    sectorsize,
+                    decomp_cap,
+                )?;
+                if ext_off >= dec.len() {
+                    return None;
+                }
+                let take_us = usize::try_from(take_max).unwrap_or(dec.len());
+                let end = ext_off.saturating_add(take_us).min(dec.len());
+                out.write_all(&dec[ext_off..end]).ok()?;
+                written += (end - ext_off) as u64;
+            }
+        } else {
+            let mut rem = take_max;
+            let mut cur_log = ed.disk_bytenr.saturating_add(ed.ext_offset);
+            while rem > 0 {
+                let step =
+                    usize::try_from(rem.min(raw_chunk.len() as u64)).unwrap_or(raw_chunk.len());
+                let got = read_btrfs_logical(
+                    reader,
+                    multi_devices,
+                    chunks,
+                    cur_log,
+                    &mut raw_chunk[..step],
+                )?;
+                if got == 0 {
+                    break;
+                }
+                out.write_all(&raw_chunk[..got]).ok()?;
+                written += got as u64;
+                cur_log = cur_log.saturating_add(got as u64);
+                rem -= got as u64;
+            }
+        }
+    }
+
+    if inode_size > 0 && written < effective_limit {
+        write_zeroes_chunked(out, effective_limit - written).ok()?;
+        written = effective_limit;
+    }
+    Some(written)
+}
+
 fn reconstruct_btrfs_file(
     reader: &dyn ReadAt,
     multi_devices: Option<&HashMap<u64, Arc<dyn ReadAt>>>,
@@ -2331,103 +2614,253 @@ fn reconstruct_btrfs_file(
     inode_size: u64,
     exts: &[BtrfsExtentData],
 ) -> Option<Vec<u8>> {
-    let target_len_u64 = if inode_size > 0 {
-        inode_size
-    } else {
-        exts.iter()
-            .map(|e| e.file_offset.saturating_add(e.num_bytes))
-            .max()
-            .unwrap_or(0)
-    };
+    let target_len_u64 = compute_btrfs_target_len(inode_size, exts);
     let target_len = usize::try_from(target_len_u64).ok()?;
-    if target_len == 0 || target_len > MAX_BTRFS_DECOMP_FILE_BYTES {
+    if target_len == 0 || target_len_u64 > BTRFS_RESIDENT_MATERIALIZE_LIMIT {
         return None;
     }
-
     let mut out = Vec::with_capacity(target_len);
-    for ed in exts {
-        if out.len() >= target_len {
-            break;
-        }
-        let file_off = usize::try_from(ed.file_offset)
-            .unwrap_or(target_len)
-            .min(target_len);
-        if file_off > out.len() {
-            out.resize(file_off, 0);
-        }
-        if let Some(ref raw_inline) = ed.inline_data {
-            let want = (target_len - out.len()).min(
-                usize::try_from(ed.ram_bytes)
-                    .unwrap_or(target_len)
-                    .max(raw_inline.len()),
-            );
-            if ed.compression != BTRFS_COMPRESS_NONE {
-                let dec = decompress_btrfs_extent_payload(
-                    ed.compression,
-                    raw_inline,
-                    sectorsize,
-                    MAX_BTRFS_EXTENT_READ_BYTES,
-                )?;
-                let take = dec.len().min(target_len - out.len());
-                out.extend_from_slice(&dec[..take]);
-            } else {
-                let take = raw_inline.len().min(want).min(target_len - out.len());
-                out.extend_from_slice(&raw_inline[..take]);
-            }
-            continue;
-        }
-
-        let num_bytes = usize::try_from(ed.num_bytes).ok()?;
-        let take_max = num_bytes.min(target_len - out.len());
-        if ed.disk_bytenr == 0 {
-            out.resize(out.len() + take_max, 0);
-            continue;
-        }
-        if ed.compression != BTRFS_COMPRESS_NONE {
-            let disk_len = usize::try_from(ed.disk_num_bytes).ok()?;
-            if disk_len == 0 || disk_len > MAX_BTRFS_EXTENT_READ_BYTES {
-                return None;
-            }
-            let mut comp_buf = vec![0u8; disk_len];
-            let got =
-                read_btrfs_logical(reader, multi_devices, chunks, ed.disk_bytenr, &mut comp_buf)?;
-            if got < disk_len {
-                return None;
-            }
-            let ext_off = usize::try_from(ed.ext_offset).ok()?;
-            let decomp_cap = usize::try_from(ed.ram_bytes)
-                .unwrap_or(MAX_BTRFS_EXTENT_READ_BYTES)
-                .max(ext_off.saturating_add(num_bytes))
-                .min(MAX_BTRFS_EXTENT_READ_BYTES);
-            let dec =
-                decompress_btrfs_extent_payload(ed.compression, &comp_buf, sectorsize, decomp_cap)?;
-            if ext_off >= dec.len() {
-                return None;
-            }
-            let end = ext_off.saturating_add(take_max).min(dec.len());
-            out.extend_from_slice(&dec[ext_off..end]);
-        } else {
-            if take_max > MAX_BTRFS_EXTENT_READ_BYTES {
-                return None;
-            }
-            let mut raw = vec![0u8; take_max];
-            let got = read_btrfs_logical(
-                reader,
-                multi_devices,
-                chunks,
-                ed.disk_bytenr.saturating_add(ed.ext_offset),
-                &mut raw,
-            )?;
-            out.extend_from_slice(&raw[..got]);
-        }
-    }
-
+    stream_btrfs_extents_to_writer(
+        reader,
+        multi_devices,
+        chunks,
+        sectorsize,
+        inode_size,
+        exts,
+        Some(target_len_u64),
+        &mut out,
+    )?;
     if out.len() > target_len {
         out.truncate(target_len);
-    } else if inode_size > 0 && out.len() < target_len {
-        out.resize(target_len, 0);
     }
     Some(out)
+}
+
+fn parse_btrfs_stream_tag(kind: &str) -> Option<(u64, u64)> {
+    let tag = kind.strip_prefix("Btrfs Compressed File [tree=")?;
+    let inner = tag.strip_suffix(']')?;
+    let (tree_s, ino_s) = inner.split_once(",ino=")?;
+    Some((tree_s.parse().ok()?, ino_s.parse().ok()?))
+}
+
+/// Streams a Btrfs compressed inode (`subvol_id`, `inode_id`) directly from `reader` into `out`
+/// using strictly bounded constant memory (`<= 4 MiB` peak buffer), supporting files well beyond
+/// the old 16 MiB RAM ceiling.
+pub fn stream_btrfs_inode_to_writer<W: std::io::Write>(
+    reader: &dyn ReadAt,
+    subvol_id: u64,
+    inode_id: u64,
+    max_output_bytes: Option<u64>,
+    out: &mut W,
+) -> Result<u64, RecoveryError> {
+    let source_len = reader.len()?;
+    if source_len < BTRFS_SUPER_OFFSET + 0x400 {
+        return Err(RecoveryError::InvalidFormat(
+            "source too small for Btrfs superblock".to_string(),
+        ));
+    }
+    let mut sb = [0u8; 4096];
+    let n = reader.read_exact_or_eof(BTRFS_SUPER_OFFSET, &mut sb)?;
+    if n < 0x330 || &sb[0x40..0x48] != BTRFS_MAGIC {
+        return Err(RecoveryError::InvalidFormat(
+            "invalid Btrfs _BHRfS_M superblock magic".to_string(),
+        ));
+    }
+    let root_logical = u64::from_le_bytes(arr8(&sb, 0x50));
+    let chunk_root_logical = u64::from_le_bytes(arr8(&sb, 0x58));
+    let sectorsize = u64::from(u32::from_le_bytes([sb[0x90], sb[0x91], sb[0x92], sb[0x93]]));
+    let nodesize = u32::from_le_bytes([sb[0x94], sb[0x95], sb[0x96], sb[0x97]]) as usize;
+    let sys_chunk_array_size =
+        (u32::from_le_bytes([sb[0xA0], sb[0xA1], sb[0xA2], sb[0xA3]]) as usize).min(2048);
+    if nodesize < 4096 || !nodesize.is_power_of_two() || nodesize > 65536 {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "unsupported Btrfs nodesize {nodesize}"
+        )));
+    }
+    let cluster_size = if sectorsize >= 512 && sectorsize.is_power_of_two() {
+        sectorsize as usize
+    } else {
+        4096
+    };
+    let sb_devid = u64::from_le_bytes(arr8(&sb, 0xC9));
+    let cancel = CancellationToken::new();
+    let mut warnings = Vec::new();
+    let mut occupied = BTreeMap::new();
+    let mut chunks = parse_sys_chunk_array(
+        &sb[0x32B..0x32B + sys_chunk_array_size],
+        sb_devid,
+        false,
+        &mut warnings,
+    );
+    sort_chunks(&mut chunks);
+
+    if chunk_root_logical != 0 {
+        let mut more = Vec::new();
+        let mut cw = Vec::new();
+        traverse_btrfs_tree(
+            reader,
+            None,
+            &chunks,
+            nodesize,
+            chunk_root_logical,
+            &mut occupied,
+            &cancel,
+            &mut warnings,
+            |key, item| {
+                if key.item_type == CHUNK_ITEM_KEY
+                    && let Some(c) =
+                        parse_btrfs_chunk_item(key.offset, item, sb_devid, false, &mut cw)
+                {
+                    more.push(c);
+                }
+            },
+        );
+        if !more.is_empty() {
+            chunks.extend(more);
+            sort_chunks(&mut chunks);
+        }
+    }
+
+    let mut target_root_bytenr = None;
+    if root_logical != 0 {
+        traverse_btrfs_tree(
+            reader,
+            None,
+            &chunks,
+            nodesize,
+            root_logical,
+            &mut occupied,
+            &cancel,
+            &mut warnings,
+            |key, item| {
+                if key.item_type == ROOT_ITEM_KEY && key.objectid == subvol_id && item.len() >= 184
+                {
+                    let bytenr = u64::from_le_bytes(arr8(item, 176));
+                    if bytenr != 0 {
+                        target_root_bytenr = Some(bytenr);
+                    }
+                }
+            },
+        );
+    }
+
+    let root_bytenr = target_root_bytenr.ok_or_else(|| {
+        RecoveryError::NotFound(format!("Btrfs subvolume tree {subvol_id} not found"))
+    })?;
+
+    let mut inode_size = 0u64;
+    let mut exts = Vec::new();
+    traverse_btrfs_tree(
+        reader,
+        None,
+        &chunks,
+        nodesize,
+        root_bytenr,
+        &mut occupied,
+        &cancel,
+        &mut warnings,
+        |key, item| {
+            if key.objectid != inode_id {
+                return;
+            }
+            if key.item_type == INODE_ITEM_KEY && item.len() >= 24 {
+                inode_size = u64::from_le_bytes(arr8(item, 16));
+            } else if key.item_type == EXTENT_DATA_KEY && item.len() >= 21 {
+                let ram_bytes = u64::from_le_bytes(arr8(item, 8));
+                let compression = item[16];
+                let encryption = item[17];
+                let ext_type = item[20];
+                if ext_type == FILE_EXTENT_INLINE {
+                    exts.push(BtrfsExtentData {
+                        file_offset: key.offset,
+                        compression,
+                        encryption,
+                        ram_bytes,
+                        disk_bytenr: 0,
+                        disk_num_bytes: 0,
+                        ext_offset: 0,
+                        num_bytes: item[21..].len() as u64,
+                        extent: None,
+                        inline_data: Some(item[21..].to_vec()),
+                    });
+                } else if (ext_type == FILE_EXTENT_REG || ext_type == FILE_EXTENT_PREALLOC)
+                    && item.len() >= 53
+                {
+                    let disk_bytenr = u64::from_le_bytes(arr8(item, 21));
+                    let disk_num_bytes = u64::from_le_bytes(arr8(item, 29));
+                    let ext_offset = u64::from_le_bytes(arr8(item, 37));
+                    let num_bytes = u64::from_le_bytes(arr8(item, 45));
+                    if num_bytes > 0 {
+                        exts.push(BtrfsExtentData {
+                            file_offset: key.offset,
+                            compression,
+                            encryption,
+                            ram_bytes,
+                            disk_bytenr,
+                            disk_num_bytes,
+                            ext_offset,
+                            num_bytes,
+                            extent: None,
+                            inline_data: None,
+                        });
+                    }
+                }
+            }
+        },
+    );
+
+    if exts.is_empty() {
+        return Err(RecoveryError::NotFound(format!(
+            "Btrfs inode {inode_id} has no extents"
+        )));
+    }
+    exts.sort_by_key(|e| e.file_offset);
+    stream_btrfs_extents_to_writer(
+        reader,
+        None,
+        &chunks,
+        cluster_size,
+        inode_size,
+        &exts,
+        max_output_bytes,
+        out,
+    )
+    .ok_or_else(|| {
+        RecoveryError::InvalidFormat(format!(
+            "failed streaming Btrfs compressed inode {inode_id}"
+        ))
+    })
+}
+
+/// If `candidate` is a streamed compressed Btrfs candidate, decompresses and streams it directly
+/// into `out` with bounded constant memory (`<= 4 MiB` peak buffer). Returns `Ok(None)` for
+/// non-streamed candidates.
+pub fn try_stream_btrfs_candidate_to_writer<W: std::io::Write>(
+    reader: &dyn ReadAt,
+    candidate: &RecoveryCandidate,
+    out: &mut W,
+) -> Result<Option<u64>, RecoveryError> {
+    let Some((tree_id, inode_id)) = parse_btrfs_stream_tag(&candidate.kind) else {
+        return Ok(None);
+    };
+    let n =
+        stream_btrfs_inode_to_writer(reader, tree_id, inode_id, Some(candidate.size_bytes), out)?;
+    Ok(Some(n))
+}
+
+/// Reads at most `cap` decompressed bytes from a streamed Btrfs compressed candidate for preview.
+pub fn read_btrfs_candidate_prefix(
+    reader: &dyn ReadAt,
+    candidate: &RecoveryCandidate,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), RecoveryError> {
+    let Some((tree_id, inode_id)) = parse_btrfs_stream_tag(&candidate.kind) else {
+        return Ok((Vec::new(), false));
+    };
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let cap_u64 = (cap as u64).min(candidate.size_bytes);
+    let _ = stream_btrfs_inode_to_writer(reader, tree_id, inode_id, Some(cap_u64), &mut buf)?;
+    Ok((buf, candidate.size_bytes > cap as u64))
 }
 
 fn sort_chunks(chunks: &mut Vec<BtrfsChunk>) {
@@ -2694,6 +3127,133 @@ mod tests {
             !r.iter()
                 .any(|e| e.offset <= 0x15000 && e.offset + e.length > 0x15000)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn btrfs_streaming_decompression_exceeds_20_mib_with_bounded_memory()
+    -> Result<(), RecoveryError> {
+        // Construct a synthetic Btrfs image containing a 22 MiB ZLIB-compressed file
+        // (176 × 128 KiB compressed extents), well above the legacy 16 MiB RAM cap!
+        let extent_uncomp_len = 128 * 1024usize;
+        let num_extents = 176usize; // 22 MiB uncompressed
+        let total_uncomp = (extent_uncomp_len * num_extents) as u64;
+
+        // One highly compressible 128 KiB pattern -> ~400 bytes ZLIB compressed per extent!
+        let mut block_plain = vec![b'B'; extent_uncomp_len];
+        block_plain[0..16].copy_from_slice(b"BTRFS-STREAM-22M");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&block_plain).ok();
+        let comp_chunk = enc.finish().unwrap_or_default();
+        assert!(comp_chunk.len() < 4096);
+
+        // Compute expected BLAKE3 hash of the full 22 MiB uncompressed file
+        let mut expected_hasher = blake3::Hasher::new();
+        for _ in 0..num_extents {
+            expected_hasher.update(&block_plain);
+        }
+        let expected_hash = expected_hasher.finalize();
+
+        // Disk layout (nodesize = 16384 so all 176 EXTENT_DATA items fit in a single FS_TREE leaf!):
+        // 0x10000: Superblock
+        // 0x20000: Root tree (16 KiB)
+        // 0x24000: FS_TREE leaf (16 KiB)
+        // 0x30000: Compressed payload chunk (reused logically across extents)
+        let mut disk = vec![0u8; 256 * 1024];
+        disk[0x10040..0x10048].copy_from_slice(b"_BHRfS_M");
+        disk[0x10050..0x10058].copy_from_slice(&0x20000u64.to_le_bytes()); // root_logical
+        disk[0x10058..0x10060].copy_from_slice(&0u64.to_le_bytes()); // no extra chunk tree
+        let disk_len_bytes = disk.len() as u64;
+        disk[0x10070..0x10078].copy_from_slice(&disk_len_bytes.to_le_bytes());
+        disk[0x10090..0x10094].copy_from_slice(&4096u32.to_le_bytes());
+        disk[0x10094..0x10098].copy_from_slice(&16384u32.to_le_bytes()); // nodesize 16 KiB
+
+        let sys_chunk_off = 0x1032Busize;
+        let mut pos = sys_chunk_off;
+        disk[pos..pos + 8].copy_from_slice(&256u64.to_le_bytes());
+        disk[pos + 8] = CHUNK_ITEM_KEY;
+        disk[pos + 9..pos + 17].copy_from_slice(&0x10000u64.to_le_bytes());
+        pos += 17;
+        disk[pos..pos + 8].copy_from_slice(&0x30000u64.to_le_bytes());
+        disk[pos + 44..pos + 46].copy_from_slice(&1u16.to_le_bytes());
+        disk[pos + 48 + 8..pos + 48 + 16].copy_from_slice(&0x10000u64.to_le_bytes());
+        pos += 80;
+        disk[0x100A0..0x100A4].copy_from_slice(&((pos - sys_chunk_off) as u32).to_le_bytes());
+
+        // Root tree -> FS_TREE (5) at 0x24000
+        let mut fs_root = vec![0u8; 184];
+        fs_root[168..176].copy_from_slice(&256u64.to_le_bytes());
+        fs_root[176..184].copy_from_slice(&0x24000u64.to_le_bytes());
+        leaf(
+            &mut disk[0x20000..0x24000],
+            &[(5, ROOT_ITEM_KEY, 0, &fs_root)],
+        );
+
+        // Write compressed chunk at 0x30000
+        disk[0x30000..0x30000 + comp_chunk.len()].copy_from_slice(&comp_chunk);
+
+        let mut dir_item = vec![0u8; 30 + 11];
+        dir_item[0..8].copy_from_slice(&257u64.to_le_bytes());
+        dir_item[27..29].copy_from_slice(&11u16.to_le_bytes());
+        dir_item[29] = 1;
+        dir_item[30..41].copy_from_slice(b"big22mb.bin");
+
+        let mut ino257 = vec![0u8; 160];
+        ino257[16..24].copy_from_slice(&total_uncomp.to_le_bytes());
+        ino257[52..56].copy_from_slice(&0o100644u32.to_le_bytes());
+
+        let mut ext_items: Vec<Vec<u8>> = Vec::with_capacity(num_extents);
+        for _ in 0..num_extents {
+            let mut ext = vec![0u8; 53];
+            ext[8..16].copy_from_slice(&(extent_uncomp_len as u64).to_le_bytes());
+            ext[16] = BTRFS_COMPRESS_ZLIB;
+            ext[20] = FILE_EXTENT_REG;
+            ext[21..29].copy_from_slice(&0x30000u64.to_le_bytes());
+            ext[29..37].copy_from_slice(&(comp_chunk.len() as u64).to_le_bytes());
+            ext[37..45].copy_from_slice(&0u64.to_le_bytes());
+            ext[45..53].copy_from_slice(&(extent_uncomp_len as u64).to_le_bytes());
+            ext_items.push(ext);
+        }
+
+        let mut leaf_entries: Vec<(u64, u8, u64, &[u8])> = Vec::with_capacity(num_extents + 2);
+        leaf_entries.push((256, DIR_ITEM_KEY, 1, &dir_item));
+        leaf_entries.push((257, INODE_ITEM_KEY, 0, &ino257));
+        for (i, e) in ext_items.iter().enumerate() {
+            leaf_entries.push((
+                257,
+                EXTENT_DATA_KEY,
+                (i * extent_uncomp_len) as u64,
+                e.as_slice(),
+            ));
+        }
+        leaf(&mut disk[0x24000..0x28000], &leaf_entries);
+
+        let reader: Arc<dyn ReadAt> = Arc::new(MemorySource::new(disk));
+        let mut next_id = 1u64;
+        let scan = scan_btrfs(reader.as_ref(), &mut next_id, &CancellationToken::new())?;
+        assert_eq!(scan.candidates.len(), 1);
+        let cand = &scan.candidates[0];
+        assert_eq!(cand.size_bytes, total_uncomp);
+        assert!(
+            cand.resident_data.is_none(),
+            "22 MiB compressed Btrfs file must stream instead of materializing in RAM"
+        );
+
+        struct HashWriter(blake3::Hasher);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut hw = HashWriter(blake3::Hasher::new());
+        let streamed = try_stream_btrfs_candidate_to_writer(reader.as_ref(), cand, &mut hw)?;
+        assert_eq!(streamed, Some(total_uncomp));
+        assert_eq!(hw.0.finalize(), expected_hash);
         Ok(())
     }
 }

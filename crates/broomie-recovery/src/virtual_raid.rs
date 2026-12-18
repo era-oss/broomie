@@ -1636,6 +1636,10 @@ pub enum Lvm2SegmentType {
     Linear,
     /// Striped mapping across `stripe_count` PVs with `stripe_size_bytes`.
     Striped,
+    /// LVM2 thin-pool container (`metadata` + `pool` backing LVs).
+    ThinPool,
+    /// LVM2 thin logical volume inside a `thin-pool` (`thin_pool` + `device_id`).
+    Thin,
 }
 
 /// Single stripe leg within an LVM2 segment.
@@ -1972,10 +1976,11 @@ pub fn parse_lvm2_mda_ascii(text: &str) -> Result<Lvm2VgMetadata, RecoveryError>
                 "extent_count" => cur_seg.extent_count = val.parse::<u64>().unwrap_or(0),
                 "type" => {
                     let t = val.trim_matches('"');
-                    cur_seg.seg_type = if t == "striped" {
-                        Lvm2SegmentType::Striped
-                    } else {
-                        Lvm2SegmentType::Linear
+                    cur_seg.seg_type = match t {
+                        "striped" => Lvm2SegmentType::Striped,
+                        "thin-pool" => Lvm2SegmentType::ThinPool,
+                        "thin" => Lvm2SegmentType::Thin,
+                        _ => Lvm2SegmentType::Linear,
                     };
                 }
                 "stripe_size" => {

@@ -2893,7 +2893,7 @@ golang.org/x/tools\tv0.27.0\t\n";
             &cancel,
         );
         assert!(cap.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

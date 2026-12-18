@@ -5,9 +5,12 @@ use broomie_core::monitor::{
     DiskSmartHealth, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport,
     SmartTrendDelta, ThermalThrottleState, build_smart_story_report,
 };
+use broomie_core::recovery::SurfaceLatencyBucket;
 use broomie_i18n::{format_decimal, format_number, tr, tr_fmt};
 use rune::{Align, Color, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Cell, ControlSize, Table, TableColumn, TableStyle};
+use rune_kit::{
+    Button, ButtonVariant, Cell, ControlSize, Table, TableColumn, TableStyle, TextInput,
+};
 
 use super::*;
 use crate::components::filter_bar::{FilterSegmentOption, filter_segment_track};
@@ -17,7 +20,7 @@ use crate::components::inspector::{
 };
 use crate::state::{
     FilePickTarget, GuiNavContext, GuiSection, GuiSubViewTarget, HardwareSubTab, RecoverySubTab,
-    RmaExportFormat,
+    RmaExportFormat, format_bytes_localized,
 };
 
 pub(super) fn render_hardware_subview<S: GuiHost>(
@@ -1157,6 +1160,14 @@ fn render_storage_smart_tab<S: GuiHost>(
         })
         .build(k)
         .key("monitor-smart-rma-btn");
+    let history_btn = Button::new(tr(lang, "monitor.smart.history_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::QuerySmartHistory { device_id: None });
+        })
+        .build(k)
+        .key("monitor-smart-history-btn");
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut drives: Vec<UnifiedDrive<'_>> = Vec::new();
@@ -1238,7 +1249,61 @@ fn render_storage_smart_tab<S: GuiHost>(
                 .key(format!("disk-rma-fmt-{}", fmt_opt.extension())),
         );
     }
+    rma_fmt_row = rma_fmt_row.child(history_btn);
     body = body.child(rma_fmt_row);
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                el().w(240.0).shrink().min_w(0.0).child(
+                    TextInput::new(&state.v14_edits.surface_scan_source)
+                        .placeholder(tr(lang, "monitor.smart.surface_placeholder"))
+                        .label(tr(lang, "monitor.smart.surface_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.surface_scan_source)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.surface_scan_source.text.clone();
+                            dispatch(s, tx, GuiAction::SetSurfaceScanSourceDraft(val));
+                        })
+                        .build(k)
+                        .key("monitor-smart-surface-input"),
+                ),
+            )
+            .child(
+                Button::new(tr(lang, "monitor.smart.surface_scan_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let draft = s
+                            .gui()
+                            .v14_edits
+                            .surface_scan_source
+                            .text
+                            .trim()
+                            .to_string();
+                        let fallback = s
+                            .gui()
+                            .hardware_health
+                            .as_ref()
+                            .and_then(|h| h.smart_disks.first())
+                            .map(|d| d.device.clone())
+                            .unwrap_or_else(|| "/dev/nvme0n1".to_string());
+                        let source_path = std::path::PathBuf::from(if draft.is_empty() {
+                            fallback
+                        } else {
+                            draft
+                        });
+                        dispatch(s, tx, GuiAction::RunSmartSurfaceScan { source_path });
+                    })
+                    .build(k)
+                    .key("monitor-smart-surface-scan-btn"),
+            ),
+    );
     if let Some((out_path, dev_cnt)) = state.last_rma_bundle.as_deref() {
         let rma = tr_fmt(
             lang,
@@ -1485,6 +1550,75 @@ fn render_storage_smart_tab<S: GuiHost>(
                 card_col = append_ssd_benchmark_rows(card_col, theme, lang, bench);
             }
 
+            if let Some(vel) = state
+                .smart_degradation_velocities
+                .iter()
+                .find(|v| v.device_id == drv.device_id)
+            {
+                let wear_rate = vel
+                    .wear_velocity_pct_per_30d
+                    .map(|r| format!("{r:.2}"))
+                    .unwrap_or_else(|| "0.00".to_string());
+                let eta_str = vel
+                    .estimated_remaining_days
+                    .map(|d| format!("{d}d"))
+                    .unwrap_or_else(|| "—".to_string());
+                card_col = card_col.child(kv_row(
+                    theme,
+                    tr(lang, "monitor.smart.velocity_label"),
+                    tr_fmt(
+                        lang,
+                        "monitor.smart.velocity_fmt",
+                        &[
+                            ("samples", &vel.sample_count.to_string()),
+                            ("days", &format!("{:.0}", vel.span_days)),
+                            ("wear_rate", &wear_rate),
+                            ("eta", &eta_str),
+                        ],
+                    ),
+                    false,
+                ));
+            }
+
+            if let Some(ext) = state
+                .smart_extended_diagnostics
+                .iter()
+                .find(|e| e.device_id == drv.device_id)
+            {
+                card_col = card_col.child(kv_row(
+                    theme,
+                    tr(lang, "monitor.smart.extended_label"),
+                    tr_fmt(
+                        lang,
+                        "monitor.smart.extended_fmt",
+                        &[
+                            ("errors", &ext.error_log.total_errors.to_string()),
+                            ("tests", &ext.self_test_log.len().to_string()),
+                        ],
+                    ),
+                    false,
+                ));
+                if let Some(ref bridge) = ext.usb_bridge
+                    && bridge.detected
+                {
+                    card_col = card_col.child(
+                        text(tr_fmt(
+                            lang,
+                            "monitor.smart.usb_bridge_hint",
+                            &[(
+                                "flag",
+                                bridge.remediation_flag.as_deref().unwrap_or("-d sat"),
+                            )],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                    );
+                }
+            }
+
             body = body.child(apply_card_surface(
                 card_col.padding(12.0),
                 theme,
@@ -1492,6 +1626,85 @@ fn render_storage_smart_tab<S: GuiHost>(
             ));
             let _ = matched_bench;
         }
+    }
+
+    if let Some(surf) = state.smart_surface_scan_report.as_deref() {
+        let mut heat_row = row()
+            .key("monitor-smart-surface-heatmap-strip")
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .flex_wrap()
+            .shrink();
+        for (bidx, bin) in surf.bins.iter().take(64).enumerate() {
+            let color = match bin.bucket {
+                SurfaceLatencyBucket::Healthy => k.c.success.fg,
+                SurfaceLatencyBucket::Moderate => k.c.info.fg,
+                SurfaceLatencyBucket::SlowWeak => k.c.warning.fg,
+                SurfaceLatencyBucket::Critical => k.c.danger.fg,
+            };
+            heat_row = heat_row.child(
+                el().key(format!("surface-bin-{bidx}"))
+                    .w(8.0)
+                    .h(14.0)
+                    .radius(2.0)
+                    .fill(color),
+            );
+        }
+        body = body.child(apply_card_surface(
+            col()
+                .key("monitor-smart-surface-scan-card")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .padding(12.0)
+                .child(
+                    text(tr(lang, "monitor.smart.surface_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(tr_fmt(
+                        lang,
+                        "monitor.smart.surface_summary",
+                        &[
+                            ("scanned", &format_bytes_localized(lang, surf.scanned_bytes)),
+                            ("total", &format_bytes_localized(lang, surf.source_bytes)),
+                            ("max_ms", &format!("{:.1}", surf.max_latency_ms)),
+                            ("p95_ms", &format!("{:.1}", surf.p95_latency_ms)),
+                            ("pauses", &surf.thermal_pauses.to_string()),
+                        ],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                )
+                .child(
+                    text(tr_fmt(
+                        lang,
+                        "monitor.smart.surface_buckets",
+                        &[
+                            ("healthy", &surf.healthy_bins.to_string()),
+                            ("moderate", &surf.moderate_bins.to_string()),
+                            ("slow", &surf.slow_weak_bins.to_string()),
+                            ("critical", &surf.critical_bins.to_string()),
+                        ],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                )
+                .child(heat_row),
+            theme,
+            k.radius.sm,
+        ));
     }
 
     if let Some(bench) = state.ssd_benchmark_report.as_deref() {

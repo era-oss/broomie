@@ -849,6 +849,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
             expected_sha256,
         } => {
             s.gui.busy = true;
+            let trim_installed = s.gui.config.winapp2_trim_installed;
             s.spawn_command(
                 TaskSlot::Mutation,
                 CoreCommand::ImportWinapp2Ini {
@@ -856,6 +857,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                     ini_content,
                     expected_sha256,
                     dry_run: false,
+                    trim_installed,
                 },
             );
         }

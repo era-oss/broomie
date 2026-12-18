@@ -3279,6 +3279,51 @@ fn render_datasets_tab<S: GuiHost>(
         body = body.child(r);
     }
 
+    let winapp2_trim_switch = Switch::new(state.config.winapp2_trim_installed)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleWinapp2TrimInstalled);
+        })
+        .build(k)
+        .label(tr(lang, "datasets.winapp2_trim_installed_label"))
+        .key("settings-datasets-winapp2-trim-switch");
+
+    body = body.child(
+        col()
+            .key("settings-datasets-winapp2-trim-box")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        text(tr(lang, "datasets.winapp2_trim_installed_label"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    )
+                    .child(winapp2_trim_switch),
+            )
+            .child(
+                text(tr(lang, "datasets.winapp2_trim_installed_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+    );
+
     let mut catalog_col = col()
         .key("settings-datasets-catalog-section")
         .w_full()

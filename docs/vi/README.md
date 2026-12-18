@@ -35,7 +35,7 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 
 Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.6.1`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
 
-- **Tầng 0**: `broomie-platform` (đường dẫn `StandardPaths`, nâng quyền cục bộ, tiến trình, CoW `try_cow_clone_file`, Keychain OS, SHA-256) · `broomie-storage` (SQLite nhúng `SCHEMA_V14`, WAL + `ReaderPool`, `query_only = ON` khi chỉ đọc).
+- **Tầng 0**: `broomie-platform` (đường dẫn `StandardPaths`, nâng quyền cục bộ, tiến trình, CoW `try_cow_clone_file`, Keychain OS, SHA-256) · `broomie-storage` (SQLite nhúng `SCHEMA_V15`, WAL + `ReaderPool`, `query_only = ON` khi chỉ đọc).
 - **Tầng 0.5**: `broomie-helper` (daemon tối giản quyền **tùy chọn 100%**, xác thực ngang hàng `SO_PEERCRED`/`LOCAL_PEERCRED` và SDDL Windows, đúng 4 RPC hẹp + `Ping`, kiểm tra tải thử eBPF trên Linux + dự phòng `/proc` `UserSpaceFallback`).
 - **Tầng 1**: `broomie-cleaners` · `broomie-monitor` · `broomie-analyzer` · `broomie-recovery`.
 - **Tầng 2**: `broomie-core` (`SafetyGuard`, `SignedCleanupProposal`, `DaemonControl`, cầu nối khôi phục, `--emit-script`, di tản khẩn cấp).
@@ -77,7 +77,7 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.6.1
 
 ### Giám sát Trực tiếp, Network Time Machine & Tiện ích Homelab
 - **DriveDx S.M.A.R.T., Gói RMA PDF & Di tản Khẩn cấp**: Diễn giải S.M.A.R.T. bằng ngôn ngữ tự nhiên, ước lượng tuổi thọ SSD, xuất gói chẩn đoán RMA (`.pdf` 1.4, `.md`, `.json`, `.zip`), và tự động bật trình hướng dẫn di tản chỉ đọc khi ổ chuyển từ `Healthy` sang `Warning`/`Failing`.
-- **Network Time Machine, GeoIP & Cảnh báo Bất thường**: Giám sát socket/băng thông Linux trực tiếp qua `NETLINK_SOCK_DIAG` (IPv4/IPv6 TCP + UDP gồm QUIC/HTTP3/DNS, không tạo tiến trình `ss` mỗi nhịp; có dự phòng `ss -tinp` trong sandbox), tổng hợp lưu lượng lịch sử phân tầng 24h / 30 ngày / 365 ngày (`SCHEMA_V14`), bộ đọc `.mmdb` thuần Rust ngoại tuyến, xuất/kiểm tra **`.pcap` tóm tắt luồng tổng hợp** có giới hạn (siêu dữ liệu luồng, không phải bắt gói thô trên dây), cảnh báo tiến trình lạ/Wi-Fi Evil-Twin/thiết bị LAN mới, danh mục 6.000+ cổng dịch vụ.
+- **Network Time Machine, GeoIP & Cảnh báo Bất thường**: Giám sát socket/băng thông Linux trực tiếp qua `NETLINK_SOCK_DIAG` (IPv4/IPv6 TCP + UDP gồm QUIC/HTTP3/DNS, không tạo tiến trình `ss` mỗi nhịp; có dự phòng `ss -tinp` trong sandbox), tổng hợp lưu lượng lịch sử phân tầng 24h / 30 ngày / 365 ngày (`SCHEMA_V15`), bộ đọc `.mmdb` thuần Rust ngoại tuyến, xuất/kiểm tra **`.pcap` tóm tắt luồng tổng hợp** có giới hạn (siêu dữ liệu luồng, không phải bắt gói thô trên dây), cảnh báo tiến trình lạ/Wi-Fi Evil-Twin/thiết bị LAN mới, danh mục 6.000+ cổng dịch vụ.
 - **Tiện ích Homelab**: Phân tích ổ đĩa từ xa chỉ đọc (`broomie analyze ssh://`), nâng cấp cụm từ xa (`broomie upgrade --remote` có kiểm tra trước), xuất OpenMetrics/Prometheus `/metrics` mặc định `127.0.0.1` (`broomie status --prometheus`), dò đa đường ECMP (`broomie network ecmp`, tự động lùi minh bạch về `SingleHopTcpFallback` khi thiếu công cụ traceroute ngoài), pin thiết bị Bluetooth, và chỉ số năng lượng tiến trình (`PowerScore`).
 
 ### Bộ Khôi phục Dữ liệu Chuyên sâu (Giai đoạn A / B / C)

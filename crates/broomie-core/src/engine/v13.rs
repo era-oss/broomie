@@ -16,7 +16,8 @@ use broomie_analyzer::{
     scan_local_pup_threats, verify_machine_bundle_live,
 };
 use broomie_cleaners::{
-    WipeFreeSpaceOptions, transpile_winapp2_ini, verify_and_install_winapp2_pack,
+    Winapp2ImportOptions, WipeFreeSpaceOptions, transpile_winapp2_ini_with_options,
+    verify_and_install_winapp2_pack_with_options,
     verify_sha256_bytes as cleaners_verify_sha256_bytes, wipe_free_space,
 };
 #[cfg(feature = "mutating-engine")]
@@ -437,6 +438,7 @@ fn install_staged_dataset_file(
     staged: tempfile::NamedTempFile,
     byte_len: u64,
     expected_norm: Option<&str>,
+    winapp2_trim_installed: bool,
 ) -> Result<(), BroomieError> {
     match kind {
         DatasetPackKind::Winapp2Ini => {
@@ -450,7 +452,16 @@ fn install_staged_dataset_file(
             let text = std::fs::read_to_string(staged.path()).map_err(|e| {
                 BroomieError::Other(format!("Winapp2.ini must be valid UTF-8: {e}"))
             })?;
-            verify_and_install_winapp2_pack(paths, &text, expected_norm, false)?;
+            let opts = Winapp2ImportOptions {
+                trim_installed: winapp2_trim_installed,
+            };
+            verify_and_install_winapp2_pack_with_options(
+                paths,
+                &text,
+                expected_norm,
+                false,
+                &opts,
+            )?;
         }
         DatasetPackKind::PupSignatures => {
             const MAX_PUP_PACK_BYTES: u64 = 2 * 1024 * 1024;
@@ -1837,25 +1848,33 @@ impl RealCoreBackend {
         ini_content: String,
         expected_sha256: Option<String>,
         dry_run: bool,
+        trim_installed: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let paths = self.paths.clone();
         let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let options = Winapp2ImportOptions { trim_installed };
             if dry_run {
                 if let Some(ref exp) = expected_sha256 {
                     cleaners_verify_sha256_bytes(ini_content.as_bytes(), exp)?;
                 }
-                let mut report = transpile_winapp2_ini(&source_label, &ini_content);
+                let mut report = transpile_winapp2_ini_with_options(
+                    &source_label,
+                    &ini_content,
+                    Some(&paths),
+                    &options,
+                );
                 if report.source_label.trim().is_empty() {
                     report.source_label = "Winapp2.ini".to_string();
                 }
                 Ok(report)
             } else {
-                let mut report = verify_and_install_winapp2_pack(
+                let mut report = verify_and_install_winapp2_pack_with_options(
                     &paths,
                     &ini_content,
                     expected_sha256.as_deref(),
                     false,
+                    &options,
                 )?;
                 if !source_label.trim().is_empty() {
                     report.source_label = source_label;
@@ -2265,6 +2284,7 @@ impl RealCoreBackend {
                 staged,
                 byte_len,
                 expected_norm.as_deref(),
+                cfg.winapp2_trim_installed,
             )?;
 
             Ok(list_dataset_statuses(&paths, &cfg))
