@@ -1,8 +1,26 @@
-use rusqlite::{Connection, Row, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
 use crate::is_missing_table_error;
+
+/// Retention duration for raw 60-second `network_flow_rollups` rows before downsampling to 3600s.
+pub const NETWORK_ROLLUP_RAW_RETENTION_HOURS: i64 = 24;
+/// Retention duration for 3600-second `network_flow_rollups` rows before downsampling to 86400s.
+pub const NETWORK_ROLLUP_HOURLY_RETENTION_DAYS: i64 = 30;
+/// Maximum retention duration for 86400-second `network_flow_rollups` rows before deletion.
+pub const NETWORK_ROLLUP_DAILY_RETENTION_DAYS: i64 = 365;
+
+/// Bucket width in seconds for raw network flow rollups.
+pub const NETWORK_ROLLUP_RAW_BUCKET_SECS: i64 = 60;
+/// Bucket width in seconds for hourly network flow rollups.
+pub const NETWORK_ROLLUP_HOURLY_BUCKET_SECS: i64 = 3600;
+/// Bucket width in seconds for daily network flow rollups.
+pub const NETWORK_ROLLUP_DAILY_BUCKET_SECS: i64 = 86_400;
+
+/// Maximum number of source rows consumed per downsampling tier per retention cycle so
+/// write transactions remain bounded even after long offline gaps.
+const MAX_DOWNSAMPLE_SOURCE_ROWS_PER_TIER: usize = 50_000;
 
 const INSERT_NETWORK_FLOW_ROLLUP_SQL: &str = "INSERT INTO network_flow_rollups (
         bucket_start_ms, bucket_secs, pid, process_name, app_group,
@@ -178,6 +196,263 @@ pub(crate) fn prune_network_rollups_before(
         };
     let deleted = stmt.execute(params![cutoff_ms])?;
     Ok(deleted)
+}
+
+/// Summary of `network_flow_rollups` maintenance performed during a retention prune cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NetworkRollupRetentionCounts {
+    /// Expired rows older than 365 days removed from `network_flow_rollups`.
+    pub deleted_expired: usize,
+    /// Fine-grained (`bucket_secs < 3600`) rows rolled up into 3600s buckets.
+    pub downsampled_3600s: usize,
+    /// Sub-daily (`bucket_secs < 86400`) rows rolled up into 86400s buckets.
+    pub downsampled_86400s: usize,
+}
+
+struct AggregatedRollupBucket {
+    bucket_start_ms: i64,
+    pid: i64,
+    process_name: String,
+    app_group: String,
+    remote_ip: String,
+    remote_port: i64,
+    protocol: String,
+    asn: Option<i64>,
+    asn_org: Option<String>,
+    country_code: Option<String>,
+    service_name: Option<String>,
+    rx_bytes: i64,
+    tx_bytes: i64,
+}
+
+/// Executes within an active write transaction to enforce the three-tier retention schedule:
+/// 1. Delete rows older than `daily_cutoff_ms` (365 days).
+/// 2. Roll up `bucket_secs < 86400` older than `hourly_cutoff_ms` (30 days) into `86400s` buckets.
+/// 3. Roll up `bucket_secs < 3600` older than `raw_cutoff_ms` (24 hours) into `3600s` buckets.
+///
+/// Running 86400s before 3600s collapses stale (>30d) raw rows directly into daily buckets in one
+/// pass, while merging into any pre-existing target bucket guarantees idempotency and prevents
+/// double counting. Each tier is bounded to `MAX_DOWNSAMPLE_SOURCE_ROWS_PER_TIER` rows per pass.
+pub(crate) fn downsample_and_prune_network_rollups(
+    conn: &Connection,
+    raw_cutoff_ms: i64,
+    hourly_cutoff_ms: i64,
+    daily_cutoff_ms: i64,
+) -> Result<NetworkRollupRetentionCounts, StorageError> {
+    let deleted_expired = prune_network_rollups_before(conn, daily_cutoff_ms)?;
+    let downsampled_86400s = downsample_tier(
+        conn,
+        NETWORK_ROLLUP_DAILY_BUCKET_SECS,
+        hourly_cutoff_ms,
+        MAX_DOWNSAMPLE_SOURCE_ROWS_PER_TIER,
+    )?;
+    let downsampled_3600s = downsample_tier(
+        conn,
+        NETWORK_ROLLUP_HOURLY_BUCKET_SECS,
+        raw_cutoff_ms,
+        MAX_DOWNSAMPLE_SOURCE_ROWS_PER_TIER,
+    )?;
+    Ok(NetworkRollupRetentionCounts {
+        deleted_expired,
+        downsampled_3600s,
+        downsampled_86400s,
+    })
+}
+
+fn downsample_tier(
+    conn: &Connection,
+    target_bucket_secs: i64,
+    cutoff_ms: i64,
+    max_source_rows: usize,
+) -> Result<usize, StorageError> {
+    if max_source_rows == 0 || target_bucket_secs <= 0 {
+        return Ok(0);
+    }
+    let target_bucket_ms = target_bucket_secs.saturating_mul(1000);
+    let max_rows_i64 = i64::try_from(max_source_rows).unwrap_or(i64::MAX);
+
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _broomie_rollup_src (id INTEGER PRIMARY KEY);
+         DELETE FROM _broomie_rollup_src;",
+    )?;
+
+    let queued = match conn.execute(
+        "INSERT INTO _broomie_rollup_src (id)
+         SELECT id
+         FROM network_flow_rollups
+         WHERE bucket_secs < ?1
+           AND bucket_start_ms < ?2
+         ORDER BY bucket_start_ms ASC, id ASC
+         LIMIT ?3",
+        params![target_bucket_secs, cutoff_ms, max_rows_i64],
+    ) {
+        Ok(n) => n,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    if queued == 0 {
+        return Ok(0);
+    }
+
+    let agg_rows = {
+        let mut agg_stmt = conn.prepare_cached(
+            "SELECT
+                CASE
+                    WHEN r.bucket_start_ms >= 0 OR r.bucket_start_ms % ?1 = 0
+                        THEN (r.bucket_start_ms / ?1) * ?1
+                    ELSE ((r.bucket_start_ms / ?1) - 1) * ?1
+                END AS aligned_start_ms,
+                CASE WHEN MIN(r.pid) = MAX(r.pid) THEN MIN(r.pid) ELSE 0 END AS pid,
+                r.process_name,
+                r.app_group,
+                r.remote_ip,
+                r.remote_port,
+                r.protocol,
+                r.asn,
+                MAX(r.asn_org) AS asn_org,
+                r.country_code,
+                r.service_name,
+                SUM(r.rx_bytes) AS rx_sum,
+                SUM(r.tx_bytes) AS tx_sum
+             FROM network_flow_rollups r
+             INNER JOIN _broomie_rollup_src s ON s.id = r.id
+             GROUP BY
+                aligned_start_ms,
+                r.process_name,
+                r.app_group,
+                r.remote_ip,
+                r.remote_port,
+                r.protocol,
+                r.asn,
+                r.country_code,
+                r.service_name",
+        )?;
+        let rows = agg_stmt.query_map(params![target_bucket_ms], |row| {
+            Ok(AggregatedRollupBucket {
+                bucket_start_ms: row.get(0)?,
+                pid: row.get(1)?,
+                process_name: row.get(2)?,
+                app_group: row.get(3)?,
+                remote_ip: row.get(4)?,
+                remote_port: row.get(5)?,
+                protocol: row.get(6)?,
+                asn: row.get(7)?,
+                asn_org: row.get(8)?,
+                country_code: row.get(9)?,
+                service_name: row.get(10)?,
+                rx_bytes: value_to_nonneg_i64(row.get(11)?),
+                tx_bytes: value_to_nonneg_i64(row.get(12)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let deleted = conn.execute(
+        "DELETE FROM network_flow_rollups
+         WHERE id IN (SELECT id FROM _broomie_rollup_src)",
+        [],
+    )?;
+    conn.execute("DELETE FROM _broomie_rollup_src", [])?;
+
+    let mut find_existing_stmt = conn.prepare_cached(
+        "SELECT id, pid, rx_bytes, tx_bytes
+         FROM network_flow_rollups
+         WHERE bucket_start_ms = ?1
+           AND bucket_secs = ?2
+           AND process_name = ?3
+           AND app_group = ?4
+           AND remote_ip = ?5
+           AND remote_port = ?6
+           AND protocol = ?7
+           AND asn IS ?8
+           AND country_code IS ?9
+           AND service_name IS ?10
+         ORDER BY id ASC
+         LIMIT 1",
+    )?;
+    let mut update_existing_stmt = conn.prepare_cached(
+        "UPDATE network_flow_rollups
+         SET pid = ?1,
+             asn_org = COALESCE(asn_org, ?2),
+             rx_bytes = ?3,
+             tx_bytes = ?4
+         WHERE id = ?5",
+    )?;
+    let mut insert_stmt = conn.prepare_cached(INSERT_NETWORK_FLOW_ROLLUP_SQL)?;
+
+    for agg in agg_rows {
+        let existing: Option<(i64, i64, i64, i64)> = find_existing_stmt
+            .query_row(
+                params![
+                    agg.bucket_start_ms,
+                    target_bucket_secs,
+                    agg.process_name,
+                    agg.app_group,
+                    agg.remote_ip,
+                    agg.remote_port,
+                    agg.protocol,
+                    agg.asn,
+                    agg.country_code,
+                    agg.service_name,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, existing_pid, existing_rx, existing_tx)) = existing {
+            let merged_pid = if existing_pid == agg.pid {
+                existing_pid
+            } else {
+                0
+            };
+            let merged_rx = existing_rx.max(0).saturating_add(agg.rx_bytes);
+            let merged_tx = existing_tx.max(0).saturating_add(agg.tx_bytes);
+            update_existing_stmt.execute(params![
+                merged_pid,
+                agg.asn_org,
+                merged_rx,
+                merged_tx,
+                existing_id,
+            ])?;
+        } else {
+            insert_stmt.execute(params![
+                agg.bucket_start_ms,
+                target_bucket_secs,
+                agg.pid,
+                agg.process_name,
+                agg.app_group,
+                agg.remote_ip,
+                agg.remote_port,
+                agg.protocol,
+                agg.asn,
+                agg.asn_org,
+                agg.country_code,
+                agg.service_name,
+                agg.rx_bytes,
+                agg.tx_bytes,
+            ])?;
+        }
+    }
+
+    Ok(deleted)
+}
+
+fn value_to_nonneg_i64(val: rusqlite::types::Value) -> i64 {
+    match val {
+        rusqlite::types::Value::Integer(n) => n.max(0),
+        rusqlite::types::Value::Real(f) if f.is_finite() && f >= 0.0 => {
+            if f >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                f as i64
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn map_network_flow_rollup_row(row: &Row<'_>) -> rusqlite::Result<NetworkFlowRollupRecord> {

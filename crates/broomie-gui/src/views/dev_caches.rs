@@ -145,8 +145,35 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = DevCachesSubView::ALL
+        .iter()
+        .filter(|sv| !sv.visible_in(state.ui_mode))
+        .count();
     let trailing_trash = (state.dev_caches_subview == DevCachesSubView::GitHygiene)
         .then(|| empty_trash_header_pill(state, theme, dispatch));
+    let power_chip = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "dev-caches-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
+    let trailing = match (power_chip, trailing_trash) {
+        (Some(p), Some(t)) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .child(p)
+                .child(t),
+        ),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
 
     let subview_bar = el()
         .key("dev-caches-subview-bar")
@@ -156,7 +183,7 @@ pub fn render<S: GuiHost>(
             theme,
             "dev-caches-subview-tabs",
             &tab_specs,
-            trailing_trash,
+            trailing,
             reduced_motion,
             dispatch,
         ));
@@ -1272,6 +1299,182 @@ fn render_dev_caches_tab<S: GuiHost>(
         .child(sticky_dock)
 }
 
+fn render_live_local_llm_panel<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let header_actions = vec![
+        Button::new(tr(lang, "gui_m.ai.live_llm_probe_btn"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectLiveLocalLlms);
+            })
+            .build(k)
+            .key("dev-ai-live-llm-probe-btn"),
+    ];
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    if let Some(snap) = &state.live_local_llms {
+        body = body.child(
+            neutral_badge(
+                theme,
+                tr_fmt(
+                    lang,
+                    "gui_m.ai.live_llm_summary",
+                    &[
+                        ("count", &snap.models.len().to_string()),
+                        ("idle", &snap.idle_models_count.to_string()),
+                        (
+                            "vram",
+                            &format_bytes_localized(lang, snap.total_resident_vram_bytes),
+                        ),
+                        (
+                            "ram",
+                            &format_bytes_localized(lang, snap.total_resident_ram_bytes),
+                        ),
+                    ],
+                ),
+            )
+            .key("dev-ai-live-llm-summary-pill"),
+        );
+
+        if snap.models.is_empty() {
+            body = body.child(
+                text(tr(lang, "gui_m.ai.live_llm_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        } else {
+            for (idx, model) in snap.models.iter().take(8).enumerate() {
+                let vram_str = model
+                    .resident_vram_bytes
+                    .map(|b| format_bytes_localized(lang, b))
+                    .unwrap_or_else(|| "-".to_string());
+                let split_str = model.layer_split_label.as_deref().unwrap_or("-");
+                let ttl_str = model.keep_alive_ttl.as_deref().unwrap_or("-");
+                let idle_str = model
+                    .idle_duration_secs
+                    .map(|s| format!("{s}s"))
+                    .unwrap_or_else(|| "-".to_string());
+                let meta_line = format!(
+                    "{} · {split_str} · VRAM {vram_str} · TTL {ttl_str} · idle {idle_str}",
+                    model.runtime.display_name(),
+                );
+
+                let mut row_el = row()
+                    .key(format!("dev-ai-live-llm-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(status_pill(
+                        theme,
+                        model.runtime.display_name(),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(model.model_name.as_str())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .w_full()
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(meta_line)
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
+                            ),
+                    );
+
+                if model.unload_supported {
+                    let rt = model.runtime;
+                    let name = model.model_name.clone();
+                    row_el = row_el.child(
+                        Button::new(tr(lang, "gui_m.ai.live_llm_unload_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::UnloadLocalLlmModel {
+                                        runtime: rt,
+                                        model_name: name.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("dev-ai-live-llm-unload-{idx}")),
+                    );
+                }
+
+                body = body.child(row_el);
+            }
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "gui_m.ai.live_llm_opt_in_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    if let Some(outcome) = &state.last_llm_unload {
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "gui_m.ai.live_llm_unload_btn"),
+            tr_fmt(
+                lang,
+                "gui_m.ai.live_llm_unloaded",
+                &[
+                    ("model", &outcome.model_name),
+                    ("runtime", outcome.runtime.display_name()),
+                ],
+            ),
+            true,
+        ));
+    }
+
+    section_card(
+        theme,
+        "dev-ai-live-llm-hub",
+        tr(lang, "gui_m.ai.live_llm_title"),
+        None,
+        Some(k.c.bg_accent),
+        Some(&glyphs::SPARKLE),
+        header_actions,
+        body,
+    )
+}
+
 fn render_ai_models_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -1426,6 +1629,7 @@ fn render_ai_models_tab<S: GuiHost>(
     if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
         out = out.child(report_card);
     }
+    out = out.child(render_live_local_llm_panel(state, theme, dispatch));
     if state.ai_models_vram.is_some()
         || state
             .ai_models

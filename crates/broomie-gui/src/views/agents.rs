@@ -9,8 +9,9 @@ use broomie_core::monitor::{
     ReapReport,
 };
 use broomie_core::{
-    Language, ProposalVerifyStatus, ResolvedSupportedAgent, ScanProfile, SupportedAgentCapability,
-    SupportedAgentLiveStatus, resolve_supported_coding_agents,
+    Language, McpClientKind, McpClientSelection, ProposalVerifyStatus, ResolvedSupportedAgent,
+    ScanProfile, SupportedAgentCapability, SupportedAgentLiveStatus,
+    resolve_supported_coding_agents,
 };
 use broomie_i18n::{format_datetime, format_time, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
@@ -23,6 +24,10 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, bento_card, hub_tabs_bar_with_badges, kv_row, neutral_badge,
     section_card, status_pill, unified_empty_state,
+};
+use crate::components::mcp_context_tax::{McpContextTaxCardProps, render_mcp_context_tax_card};
+use crate::components::mcp_setup_card::{
+    McpSetupCardCallbacks, McpSetupCardProps, McpSetupProfileChoice, render_mcp_setup_card,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
@@ -95,6 +100,11 @@ pub fn render<S: GuiHost>(
         .as_ref()
         .map(|r| r.alerts.len())
         .unwrap_or(0);
+    let ingest_loop_alerts = state
+        .agent_ingest
+        .as_ref()
+        .map(|r| r.stuck_loop_alerts.len())
+        .unwrap_or(0);
 
     let tab_items: Vec<HubTabItem<'_>> = AgentsSubView::ALL
         .iter()
@@ -107,6 +117,11 @@ pub fn render<S: GuiHost>(
                 GuiAction::SetAgentsSubView(sv),
             );
             match sv {
+                AgentsSubView::UsageCost if ingest_loop_alerts > 0 => {
+                    item = item
+                        .badge(ingest_loop_alerts.to_string())
+                        .badge_color(k.c.danger.fg);
+                }
                 AgentsSubView::McpSecurity if sec_findings > 0 => {
                     item = item
                         .badge(sec_findings.to_string())
@@ -132,11 +147,28 @@ pub fn render<S: GuiHost>(
         .build(k)
         .key("agents-supported-catalog-btn");
 
+    let hidden_power = AgentsSubView::ALL
+        .iter()
+        .filter(|sv| !sv.visible_in(state.ui_mode))
+        .count();
+    let mut trailing_row = row().gap(6.0).center_y().flex_wrap().shrink().min_w(0.0);
+    if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "agents-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    ) {
+        trailing_row = trailing_row.child(power_chip);
+    }
+    trailing_row = trailing_row.child(catalog_btn);
+
     let top_bar = hub_tabs_bar_with_badges(
         theme,
         "agents-tabs",
         &tab_items,
-        Some(catalog_btn),
+        Some(trailing_row),
         reduced_motion,
         dispatch,
     );
@@ -1195,7 +1227,12 @@ fn render_usage_cost_subview<S: GuiHost>(
         .key("agents-subview-usage-cost")
         .w_full()
         .min_w(0.0)
-        .gap(12.0);
+        .gap(12.0)
+        .child(
+            crate::components::agent_ingest_panel::render_agent_ingest_panel(
+                state, theme, dispatch,
+            ),
+        );
 
     let Some(rep) = &state.agent_usage else {
         return out.child(bento_card(
@@ -1411,6 +1448,12 @@ fn render_usage_cost_subview<S: GuiHost>(
         ));
     }
 
+    out = out.child(render_mcp_context_tax_card(
+        McpContextTaxCardProps::new(&rep.mcp_context_tax),
+        theme,
+        lang,
+    ));
+
     let mut harness_col = col().w_full().min_w(0.0).gap(4.0);
     for h in rep.by_harness.iter().take(12) {
         let tok_label = tr_fmt(
@@ -1514,6 +1557,91 @@ fn render_usage_cost_subview<S: GuiHost>(
     out
 }
 
+fn mcp_setup_select_profile<S: GuiHost>(s: &mut S, tx: &mut Tx, choice: McpSetupProfileChoice) {
+    S::dispatch_action(s, tx, GuiAction::SetMcpSetupProfile(choice));
+}
+
+fn mcp_setup_install_client<S: GuiHost>(
+    s: &mut S,
+    tx: &mut Tx,
+    client: McpClientKind,
+    profile: McpSetupProfileChoice,
+) {
+    S::dispatch_action(
+        s,
+        tx,
+        GuiAction::InstallMcpClientConfigs {
+            selection: McpClientSelection::Client(client),
+            profile,
+            dry_run: false,
+            uninstall: false,
+        },
+    );
+}
+
+fn mcp_setup_uninstall_client<S: GuiHost>(s: &mut S, tx: &mut Tx, client: McpClientKind) {
+    S::dispatch_action(
+        s,
+        tx,
+        GuiAction::InstallMcpClientConfigs {
+            selection: McpClientSelection::Client(client),
+            profile: McpSetupProfileChoice::Full,
+            dry_run: false,
+            uninstall: true,
+        },
+    );
+}
+
+fn mcp_setup_preview_all<S: GuiHost>(s: &mut S, tx: &mut Tx, profile: McpSetupProfileChoice) {
+    S::dispatch_action(
+        s,
+        tx,
+        GuiAction::InstallMcpClientConfigs {
+            selection: McpClientSelection::All,
+            profile,
+            dry_run: true,
+            uninstall: false,
+        },
+    );
+}
+
+fn mcp_setup_install_all<S: GuiHost>(s: &mut S, tx: &mut Tx, profile: McpSetupProfileChoice) {
+    S::dispatch_action(
+        s,
+        tx,
+        GuiAction::InstallMcpClientConfigs {
+            selection: McpClientSelection::All,
+            profile,
+            dry_run: false,
+            uninstall: false,
+        },
+    );
+}
+
+fn render_mcp_setup_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+) -> El {
+    render_mcp_setup_card(
+        McpSetupCardProps {
+            targets: &state.mcp_client_targets,
+            selected_profile: state.mcp_setup_profile,
+            busy: state.mcp_setup_busy,
+            last_report: state.last_mcp_install_report.as_deref(),
+        },
+        McpSetupCardCallbacks::<S> {
+            on_select_profile: mcp_setup_select_profile::<S>,
+            on_install_client: mcp_setup_install_client::<S>,
+            on_uninstall_client: mcp_setup_uninstall_client::<S>,
+            on_preview_all: mcp_setup_preview_all::<S>,
+            on_install_all: mcp_setup_install_all::<S>,
+        },
+        theme,
+        lang,
+    )
+}
+
 fn render_mcp_security_subview<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -1549,7 +1677,8 @@ fn render_mcp_security_subview<S: GuiHost>(
         .key("agents-subview-mcp-security")
         .w_full()
         .min_w(0.0)
-        .gap(12.0);
+        .gap(12.0)
+        .child(render_mcp_setup_section::<S>(state, theme, lang));
 
     let Some(rep) = &state.mcp_security else {
         return out.child(bento_card(

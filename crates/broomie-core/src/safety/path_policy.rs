@@ -223,7 +223,7 @@ impl SafetyGuard {
         path: &Path,
         policy: DescendantExemptionPolicy,
     ) -> bool {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || broomie_cleaners::is_protected_messenger_artifact(path) {
             return true;
         }
         let slash_norm = normalize_slashes_lower(path);
@@ -297,7 +297,7 @@ impl SafetyGuard {
         path: &Path,
         policy: DescendantExemptionPolicy,
     ) -> bool {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || broomie_cleaners::is_protected_messenger_artifact(path) {
             return true;
         }
         let slash_norm = normalize_slashes_lower(path);
@@ -331,7 +331,7 @@ impl SafetyGuard {
         path: &Path,
         policy: DescendantExemptionPolicy,
     ) -> bool {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || broomie_cleaners::is_protected_messenger_artifact(path) {
             return true;
         }
 
@@ -481,7 +481,7 @@ impl SafetyGuard {
         path: &Path,
         policy: DescendantExemptionPolicy,
     ) -> bool {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || broomie_cleaners::is_protected_messenger_artifact(path) {
             return true;
         }
         let slash_norm = normalize_slashes_lower(path);

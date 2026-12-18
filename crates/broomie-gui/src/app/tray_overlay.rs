@@ -10,7 +10,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use broomie_core::{Language, ThemeKind};
+use broomie_core::{
+    AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BurnThreshold, DaemonEvent, Language,
+    ThemeKind, pending_safe_updates_event,
+};
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
     Align, AppHandle, Color, Cx, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput,
@@ -23,7 +26,8 @@ use tokio::sync::mpsc;
 use super::dispatch::dispatch_live;
 use super::tray_poll::{RuneAppState, sync_live_or_tray_wakes};
 use crate::state::{
-    GuiAction, GuiState, format_bytes_localized, format_rate_localized, now_epoch_ms,
+    AppsSubView, GuiAction, GuiSection, GuiState, TrayPendingUpdates, TraySentinelPrompt,
+    format_bytes_localized, format_rate_localized, now_epoch_ms,
 };
 
 const MAX_SPARK_POINTS: usize = 24;
@@ -44,6 +48,10 @@ pub enum TrayOverlayAction {
     OpenMainWindow,
     OpenPopoverFromMiniWidget,
     HidePopover,
+    OpenAgentsBurn,
+    InspectSentinelRemnants(String),
+    DismissSentinelPrompt,
+    OpenAppsUpdates,
 }
 
 /// Thread-safe command bridge connecting isolated overlay state types back to [`RuneAppState`].
@@ -137,6 +145,49 @@ pub fn handle_tray_overlay_action(
         TrayOverlayAction::HidePopover => {
             dispatch_live(state, tx, GuiAction::HideTrayPopover);
         }
+        TrayOverlayAction::OpenAgentsBurn => {
+            state.tray_overlays.hide_popover(&mut state.gui);
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(state, tx, GuiAction::Navigate(GuiSection::Agents));
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
+        }
+        TrayOverlayAction::InspectSentinelRemnants(app_name) => {
+            state.tray_overlays.hide_popover(&mut state.gui);
+            if let Some(prompt) = state.gui.tray_pushed_sentinel_app.take() {
+                state.gui.tray_sentinel_dismissed_at_ms = Some(prompt.captured_at_ms);
+            }
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(
+                state,
+                tx,
+                GuiAction::InspectSentinelAppInUninstaller(app_name),
+            );
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
+        }
+        TrayOverlayAction::DismissSentinelPrompt => {
+            if let Some(prompt) = state.gui.tray_pushed_sentinel_app.take() {
+                state.gui.tray_sentinel_dismissed_at_ms = Some(prompt.captured_at_ms);
+            } else if let Some(ev) = state.gui.sentinel_events.iter().find(|ev| !ev.acknowledged) {
+                state.gui.tray_sentinel_dismissed_at_ms = Some(ev.captured_at.timestamp_millis());
+            }
+            state.tray_overlays.sync_from_gui(&state.gui);
+        }
+        TrayOverlayAction::OpenAppsUpdates => {
+            state.tray_overlays.hide_popover(&mut state.gui);
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(state, tx, GuiAction::Navigate(GuiSection::AppsStartup));
+            dispatch_live(state, tx, GuiAction::SetAppsSubView(AppsSubView::Outdated));
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
+        }
     }
 }
 
@@ -163,6 +214,7 @@ pub struct TrayBluetoothBattery {
 pub struct TrayPopoverSnapshot {
     pub lang: Language,
     pub theme_kind: ThemeKind,
+    pub ui_font_scale: f32,
     pub cpu_percent: f32,
     pub mem_percent: f32,
     pub mem_used_bytes: u64,
@@ -174,6 +226,9 @@ pub struct TrayPopoverSnapshot {
     pub fan_rpm: Option<u32>,
     pub health_score: Option<u8>,
     pub agent_5h_cost_usd: f64,
+    pub agent_burn: AgentBurnSnapshot,
+    pub sentinel_remnant_prompt: Option<TraySentinelPrompt>,
+    pub pending_safe_updates: Option<TrayPendingUpdates>,
     pub floating_widget_enabled: bool,
     pub cpu_history: Vec<f32>,
     pub mem_history: Vec<f32>,
@@ -188,6 +243,7 @@ impl Default for TrayPopoverSnapshot {
         Self {
             lang: Language::En,
             theme_kind: ThemeKind::Adaptive,
+            ui_font_scale: crate::state::FONT_SCALE_DEFAULT,
             cpu_percent: 0.0,
             mem_percent: 0.0,
             mem_used_bytes: 0,
@@ -199,6 +255,16 @@ impl Default for TrayPopoverSnapshot {
             fan_rpm: None,
             health_score: None,
             agent_5h_cost_usd: 0.0,
+            agent_burn: AgentBurnSnapshot::from_window(
+                0,
+                5,
+                0,
+                0.0,
+                0.0,
+                AGENT_BURN_DEFAULT_5H_QUOTA_USD,
+            ),
+            sentinel_remnant_prompt: None,
+            pending_safe_updates: None,
             floating_widget_enabled: false,
             cpu_history: Vec::new(),
             mem_history: Vec::new(),
@@ -255,6 +321,88 @@ fn proc_sort_cmp(
         .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
 }
 
+fn resolve_agent_burn_from_gui(gui: &GuiState) -> AgentBurnSnapshot {
+    if let Some(pushed) = &gui.tray_pushed_agent_burn {
+        return pushed.clone();
+    }
+    let active_agents = gui
+        .agents
+        .as_ref()
+        .map_or(0, |a| u32::try_from(a.active_count).unwrap_or(u32::MAX));
+    let (window_hours, window_tokens, window_usd, burn_rate) =
+        gui.agent_usage.as_ref().map_or((5, 0, 0.0, 0.0), |u| {
+            (
+                u.rolling_window.window_hours,
+                u.rolling_window.window_tokens,
+                u.rolling_window.window_usd,
+                u.rolling_window.burn_rate_usd_per_hour,
+            )
+        });
+    AgentBurnSnapshot::from_window(
+        active_agents,
+        window_hours,
+        window_tokens,
+        window_usd,
+        burn_rate,
+        AGENT_BURN_DEFAULT_5H_QUOTA_USD,
+    )
+}
+
+fn resolve_sentinel_prompt_from_gui(gui: &GuiState) -> Option<TraySentinelPrompt> {
+    if let Some(pushed) = &gui.tray_pushed_sentinel_app {
+        if gui
+            .tray_sentinel_dismissed_at_ms
+            .is_some_and(|ts| pushed.captured_at_ms <= ts)
+        {
+            return None;
+        }
+        return Some(pushed.clone());
+    }
+    gui.sentinel_events
+        .iter()
+        .find(|ev| {
+            !ev.acknowledged
+                && gui
+                    .tray_sentinel_dismissed_at_ms
+                    .is_none_or(|ts| ev.captured_at.timestamp_millis() > ts)
+        })
+        .map(|ev| TraySentinelPrompt {
+            app_name: ev.app_name.clone(),
+            trigger_path: ev.trigger_path.clone(),
+            remnant_count: ev.remnant_count,
+            remnant_bytes: ev.remnant_bytes,
+            captured_at_ms: ev.captured_at.timestamp_millis(),
+        })
+}
+
+fn resolve_pending_safe_updates_from_gui(gui: &GuiState) -> Option<TrayPendingUpdates> {
+    if let Some(pushed) = &gui.tray_pushed_pending_updates {
+        return (pushed.count > 0).then(|| pushed.clone());
+    }
+    let report = gui.outdated_report.as_ref()?;
+    let DaemonEvent::PendingSafeUpdates {
+        count,
+        sample_names,
+    } = pending_safe_updates_event(report)
+    else {
+        return None;
+    };
+    (count > 0).then_some(TrayPendingUpdates {
+        count,
+        sample_names,
+    })
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
 impl TrayPopoverSnapshot {
     pub fn from_gui(gui: &GuiState) -> Self {
         let res = gui.resources.as_ref();
@@ -287,10 +435,10 @@ impl TrayPopoverSnapshot {
             });
         let fan_rpm = extract_fan_rpm(gui);
         let health_score = gui.health_score().map(|h| h.score);
-        let agent_5h_cost_usd = gui
-            .agent_usage
-            .as_ref()
-            .map_or(0.0, |u| u.rolling_window.window_usd);
+        let agent_burn = resolve_agent_burn_from_gui(gui);
+        let agent_5h_cost_usd = agent_burn.window_usd;
+        let sentinel_remnant_prompt = resolve_sentinel_prompt_from_gui(gui);
+        let pending_safe_updates = resolve_pending_safe_updates_from_gui(gui);
 
         let top_hogs = res
             .map(|r| {
@@ -361,6 +509,7 @@ impl TrayPopoverSnapshot {
         Self {
             lang: gui.active_lang(),
             theme_kind: gui.active_theme(),
+            ui_font_scale: gui.ui_font_scale,
             cpu_percent,
             mem_percent,
             mem_used_bytes,
@@ -372,6 +521,9 @@ impl TrayPopoverSnapshot {
             fan_rpm,
             health_score,
             agent_5h_cost_usd,
+            agent_burn,
+            sentinel_remnant_prompt,
+            pending_safe_updates,
             floating_widget_enabled: gui.config.tray_floating_widget_enabled,
             cpu_history: tail(&gui.cpu_history),
             mem_history: tail(&gui.mem_history),
@@ -424,14 +576,15 @@ impl TrayOverlayFingerprint {
             });
         let fan_rpm = extract_fan_rpm(gui);
         let health_score = gui.health_score().map(|h| h.score);
-        let agent_5h_cost_usd = gui
-            .agent_usage
-            .as_ref()
-            .map_or(0.0f64, |u| u.rolling_window.window_usd);
+        let agent_burn = resolve_agent_burn_from_gui(gui);
+        let agent_5h_cost_usd = agent_burn.window_usd;
+        let sentinel_prompt = resolve_sentinel_prompt_from_gui(gui);
+        let pending_updates = resolve_pending_safe_updates_from_gui(gui);
 
         let mut h = DefaultHasher::new();
         (gui.active_lang() as u8).hash(&mut h);
         (gui.active_theme() as u8).hash(&mut h);
+        gui.ui_font_scale.to_bits().hash(&mut h);
         cpu_percent.to_bits().hash(&mut h);
         mem_percent.to_bits().hash(&mut h);
         net_rx_bps.to_bits().hash(&mut h);
@@ -441,6 +594,12 @@ impl TrayOverlayFingerprint {
         fan_rpm.hash(&mut h);
         health_score.hash(&mut h);
         agent_5h_cost_usd.to_bits().hash(&mut h);
+        agent_burn.active_agents.hash(&mut h);
+        agent_burn.window_tokens.hash(&mut h);
+        agent_burn.quota_usd.to_bits().hash(&mut h);
+        agent_burn.threshold.hash(&mut h);
+        sentinel_prompt.hash(&mut h);
+        pending_updates.hash(&mut h);
         gui.config.tray_floating_widget_enabled.hash(&mut h);
         gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
 
@@ -619,7 +778,8 @@ fn render_sparkline_bars(points: &[f32], max_val: f32, bar_color: Color, track_c
 pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>) -> El {
     let snap = &state.snapshot;
     let lang = snap.lang;
-    let theme = super::resolve_cached_theme(snap.theme_kind, cx.system_dark());
+    let theme =
+        super::resolve_cached_theme_scaled(snap.theme_kind, cx.system_dark(), snap.ui_font_scale);
     let k = &theme.kit;
 
     let health_label = snap
@@ -888,6 +1048,9 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
 
     let actions_row_1 = row()
         .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
         .gap(6.0)
         .child(
             Button::new(tr(lang, "tray.popover.smart_care_btn"))
@@ -917,6 +1080,9 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
 
     let actions_row_2 = row()
         .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
         .gap(6.0)
         .child(
             Button::new(tr(lang, "tray.popover.floating_toggle"))
@@ -948,6 +1114,117 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .key("tray-popover-open-main-btn"),
         );
 
+    let burn = &snap.agent_burn;
+    let burn_ratio = (burn.quota_used_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let (badge_bg, badge_border, badge_fg, badge_label) = match burn.threshold {
+        BurnThreshold::Critical95 => (
+            k.c.danger.bg,
+            k.c.danger.border,
+            k.c.danger.fg,
+            tr(lang, "tray.popover.ai_quota_crit95").to_string(),
+        ),
+        BurnThreshold::Warn80 => (
+            k.c.warning.bg,
+            k.c.warning.border,
+            k.c.warning.fg,
+            tr(lang, "tray.popover.ai_quota_warn80").to_string(),
+        ),
+        BurnThreshold::Normal => (
+            k.c.layer_03,
+            k.c.border_muted,
+            k.c.text_muted,
+            format!("{:.0}%", burn.quota_used_pct.min(100.0)),
+        ),
+    };
+    let ai_burn_card = col()
+        .key("tray-popover-ai-burn-card")
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(5.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .flex_wrap()
+                .shrink()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "tray.popover.ai_burn_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("tray-popover-ai-agents-pill")
+                        .px(6.0)
+                        .py(1.5)
+                        .radius(999.0)
+                        .fill(k.c.info.bg)
+                        .border(1.0, k.c.info.border)
+                        .child(
+                            text(tr_fmt(
+                                lang,
+                                "tray.popover.ai_agents_active",
+                                &[("count", &burn.active_agents.to_string())],
+                            ))
+                            .font(k.ty.small_medium)
+                            .color(k.c.info.fg),
+                        ),
+                )
+                .child(
+                    el().key("tray-popover-ai-burn-threshold")
+                        .px(6.0)
+                        .py(1.5)
+                        .radius(999.0)
+                        .fill(badge_bg)
+                        .border(1.0, badge_border)
+                        .child(text(badge_label).font(k.ty.small_medium).color(badge_fg)),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "tray.popover.ai_inspect_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                            if let Some(b) = &s.bridge {
+                                b.send(TrayOverlayAction::OpenAgentsBurn);
+                            }
+                        })
+                        .build(k)
+                        .key("tray-popover-ai-burn-open-btn"),
+                ),
+        )
+        .child(
+            text(tr_fmt(
+                lang,
+                "tray.popover.ai_burn_metrics",
+                &[
+                    ("usd", &format!("${:.2}", burn.window_usd)),
+                    ("quota", &format!("${:.0}", burn.quota_usd)),
+                    ("tokens", &format_compact_tokens(burn.window_tokens)),
+                ],
+            ))
+            .key("tray-popover-ai-burn-metrics")
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(
+            Progress::new(Some(burn_ratio))
+                .build(k)
+                .key("tray-popover-ai-burn-gauge"),
+        );
+
     let mut card = col()
         .key("tray-popover-card")
         .role("dialog")
@@ -961,7 +1238,125 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
         .border(1.0, k.c.border_muted)
         .child(header)
         .child(spark_row)
-        .child(sensors_strip);
+        .child(sensors_strip)
+        .child(ai_burn_card);
+
+    if let Some(prompt) = &snap.sentinel_remnant_prompt {
+        let inspect_app = prompt.app_name.clone();
+        let prompt_text = tr_fmt(
+            lang,
+            "tray.popover.sentinel_trashed",
+            &[
+                ("app", &prompt.app_name),
+                ("count", &prompt.remnant_count.to_string()),
+                ("size", &format_bytes_localized(lang, prompt.remnant_bytes)),
+            ],
+        );
+        card = card.child(
+            col()
+                .key("tray-popover-sentinel-remnant-pill")
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.warning.bg)
+                .border(1.0, k.c.warning.border)
+                .child(
+                    text(prompt_text)
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .flex_wrap()
+                        .shrink()
+                        .gap(6.0)
+                        .child(
+                            Button::new(tr(lang, "tray.popover.sentinel_inspect_btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                    if let Some(b) = &s.bridge {
+                                        b.send(TrayOverlayAction::InspectSentinelRemnants(
+                                            inspect_app.clone(),
+                                        ));
+                                    }
+                                })
+                                .build(k)
+                                .key("tray-popover-sentinel-inspect-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "tray.popover.dismiss_btn"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                    if let Some(b) = &s.bridge {
+                                        b.send(TrayOverlayAction::DismissSentinelPrompt);
+                                    }
+                                })
+                                .build(k)
+                                .key("tray-popover-sentinel-dismiss-btn"),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(updates) = &snap.pending_safe_updates
+        && updates.count > 0
+    {
+        let headline = tr_fmt(
+            lang,
+            "tray.popover.safe_updates_ready",
+            &[("count", &updates.count.to_string())],
+        );
+        let full_label = if updates.sample_names.is_empty() {
+            headline
+        } else {
+            format!("{headline} ({})", updates.sample_names.join(", "))
+        };
+        card = card.child(
+            row()
+                .key("tray-popover-safe-updates-pill")
+                .w_full()
+                .min_w(0.0)
+                .flex_wrap()
+                .shrink()
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(full_label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new(tr(lang, "tray.popover.safe_updates_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                            if let Some(b) = &s.bridge {
+                                b.send(TrayOverlayAction::OpenAppsUpdates);
+                            }
+                        })
+                        .build(k)
+                        .key("tray-popover-safe-updates-btn"),
+                ),
+        );
+    }
 
     if !snap.bluetooth_batteries.is_empty() || snap.top_energy_hog.is_some() {
         let mut ext_strip = row()
@@ -1116,7 +1511,8 @@ pub fn view_floating_mini_widget(
 ) -> El {
     let snap = &state.snapshot;
     let lang = snap.lang;
-    let theme = super::resolve_cached_theme(snap.theme_kind, cx.system_dark());
+    let theme =
+        super::resolve_cached_theme_scaled(snap.theme_kind, cx.system_dark(), snap.ui_font_scale);
     let k = &theme.kit;
 
     let rx_str = format_rate_localized(lang, snap.net_rx_bps);
@@ -1485,6 +1881,8 @@ pub struct TrayOverlays {
     pub floating: Option<OverlayHandle<FloatingMiniWidgetState>>,
     pub screen_clean: Option<OverlayHandle<ScreenCleanState>>,
     pub last_overlay_fingerprint: Option<TrayOverlayFingerprint>,
+    pub daemon_pubsub_active: bool,
+    pub daemon_pubsub_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl TrayOverlays {
@@ -1508,7 +1906,7 @@ impl TrayOverlays {
                     OverlaySpec::new("broomie-tray-popover", (380.0, 420.0), view_tray_popover)
                         .options(tray_popover_overlay_options())
                         .fit_content_height()
-                        .max_size((420.0, 560.0))
+                        .max_size((420.0, 680.0))
                         .on_key(|s: &mut TrayPopoverState, ev: &KeyEvent, _tx: &mut Tx| {
                             if ev.key == Key::Escape {
                                 if let Some(b) = &s.bridge {

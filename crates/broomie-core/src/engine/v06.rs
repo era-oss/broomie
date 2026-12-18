@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use broomie_analyzer::{
     InstallDiffReport, InstallSnapshot, PackageOwnershipReport, capture_install_snapshot,
     default_install_trace_roots, diff_install_snapshots, inspect_package_disk_ownership,
+    inspect_package_disk_ownership_from_tree,
 };
 use broomie_cleaners::{import_cleanerml_xml, install_validated_rule_toml};
 use broomie_monitor::{
@@ -11,8 +12,9 @@ use broomie_monitor::{
 };
 use broomie_recovery::{
     ConflictPolicy, Mp4RepairReport, VaultConfig, VaultProtectOutcome, VaultPruneSummary,
-    VaultRestoreOutcome, VaultSnapshotItem, repair_mp4_file, vault_protect_file_with_total,
-    vault_prune_entries, vault_restore_entry,
+    VaultRestoreOutcome, VaultSnapshotItem, VaultThinningPreview, repair_mp4_file,
+    vault_preview_thinning, vault_protect_file_with_total, vault_prune_entries,
+    vault_restore_entry,
 };
 use broomie_storage::{InstallTraceRecord, SpaceReclaimedAnalytics, VaultEntryRecord};
 use chrono::Utc;
@@ -61,6 +63,7 @@ fn vault_record_to_item(rec: &VaultEntryRecord) -> VaultSnapshotItem {
         expires_at: rec.expires_at,
         watched_root: PathBuf::from(&rec.watched_root),
         used_cow_clone: rec.used_cow_clone,
+        used_hardlink: false,
     }
 }
 
@@ -462,6 +465,47 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_preview_vault_thinning(
+        &self,
+        incoming_bytes: u64,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let vault_cfg = self.effective_vault_config();
+        let storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+
+        let preview =
+            tokio::task::spawn_blocking(move || -> Result<VaultThinningPreview, BroomieError> {
+                let items: Vec<VaultSnapshotItem> =
+                    if let Some(db) = open_storage_or_read_only(storage, &db_path, &blocked)? {
+                        db.list_vault_entries(usize::MAX)?
+                            .iter()
+                            .map(vault_record_to_item)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                Ok(vault_preview_thinning(
+                    &items,
+                    Utc::now(),
+                    vault_cfg.max_total_bytes,
+                    incoming_bytes,
+                ))
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("preview vault thinning join error: {e}"))
+            })??;
+
+        Self::emit(
+            &events,
+            CoreEvent::VaultThinningPreviewReady(Box::new(preview)),
+        )
+        .await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_repair_mp4_with_reference(
         &self,
         broken_path: PathBuf,
@@ -604,9 +648,20 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
+        let cached_tree = self
+            .last_disk_tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|t| t.path == root)
+            .cloned();
         let cancel_bg = cancel.clone();
         let report: PackageOwnershipReport = tokio::task::spawn_blocking(move || {
-            inspect_package_disk_ownership(&root, max_files, &cancel_bg)
+            if let Some(tree) = cached_tree {
+                inspect_package_disk_ownership_from_tree(&tree, max_files, &cancel_bg)
+            } else {
+                inspect_package_disk_ownership(&root, max_files, &cancel_bg)
+            }
         })
         .await
         .map_err(|e| {

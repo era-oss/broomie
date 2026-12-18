@@ -1,5 +1,3 @@
-#[cfg(not(target_os = "macos"))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -34,103 +32,6 @@ use crate::state::{
 use crate::theme::theme_color_scheme;
 
 use super::*;
-
-pub(in crate::app) fn spawn_preview_file_safe(gui: &mut GuiState, path: PathBuf) {
-    let lang = gui.active_lang();
-    if let Some(entry) = gui.large_files.iter().find(|e| e.path == path)
-        && entry.is_cloud_placeholder
-    {
-        let msg = tr(lang, "gui.disk.quick_look_cloud_disabled").to_string();
-        gui.status_message = msg.clone();
-        gui.push_toast(
-            GuiToastLevel::Warn,
-            tr(lang, "gui.disk.quick_look"),
-            msg,
-            None,
-        );
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let preview_path = path;
-        if let Err(err) = std::thread::Builder::new()
-            .name("broomie-preview".to_string())
-            .spawn(move || {
-                if let Err(err) = std::process::Command::new("qlmanage")
-                    .arg("-p")
-                    .arg(&preview_path)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    tracing::debug!(%err, "failed to preview file via qlmanage");
-                }
-            })
-        {
-            tracing::debug!(%err, "failed to spawn broomie-preview thread");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let safe_preview_ext = matches!(
-            ext.as_str(),
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "svg"
-                | "pdf"
-                | "txt"
-                | "md"
-                | "json"
-                | "toml"
-                | "yaml"
-                | "yml"
-                | "csv"
-                | "log"
-                | "mp4"
-                | "mov"
-                | "mkv"
-                | "webm"
-                | "mp3"
-                | "wav"
-                | "flac"
-                | "m4a"
-        );
-        let target = if safe_preview_ext {
-            path
-        } else {
-            path.parent().map(Path::to_path_buf).unwrap_or(path)
-        };
-        if let Err(err) = std::thread::Builder::new()
-            .name("broomie-preview".to_string())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    if let Err(err) = std::process::Command::new("xdg-open").arg(&target).status() {
-                        tracing::debug!(%err, "failed to preview file via xdg-open");
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if let Err(err) = std::process::Command::new("explorer").arg(&target).status() {
-                        tracing::debug!(%err, "failed to preview file via explorer");
-                    }
-                }
-            })
-        {
-            tracing::debug!(%err, "failed to spawn broomie-preview thread");
-        }
-    }
-}
 
 pub(in crate::app) fn resolve_safe_update_release_url(gui: &GuiState) -> String {
     let url = gui
@@ -1292,6 +1193,9 @@ pub(super) fn try_dispatch_headless(
             )
             .to_string();
         }
+        GuiAction::RefreshContextMenus | GuiAction::ToggleContextMenus => {
+            gui.context_menu_busy = true;
+        }
         GuiAction::CopyText {
             text: payload,
             toast_message,
@@ -1812,6 +1716,90 @@ pub(super) fn try_dispatch_live(
                 TaskSlot::Startup,
                 CoreCommand::SetAutoStart { enabled, mode },
             );
+        }
+        GuiAction::RefreshContextMenus => {
+            let paths = s.backend.paths();
+            let exe = std::env::current_exe()
+                .map(|p| broomie_core::platform::context_menus::resolve_broomie_cli_exe(&p))
+                .unwrap_or_else(|_| PathBuf::from("broomie"));
+            let handle = s.app_handle.clone();
+            s.rt_handle.spawn_blocking(move || {
+                let res = broomie_core::platform::context_menus::context_menu_status(&paths, &exe);
+                handle.update(move |st: &mut RuneAppState, _tx: &mut Tx| {
+                    st.gui.context_menu_busy = false;
+                    if let Ok(status) = res {
+                        st.gui.context_menu_status = Some(status);
+                    }
+                });
+            });
+        }
+        GuiAction::ToggleContextMenus => {
+            if s.backend.is_read_only() {
+                s.gui.context_menu_busy = false;
+                let lang = s.gui.active_lang();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "settings.context_menus_section"),
+                    tr(lang, "cli.integrations.read_only_refused"),
+                    None,
+                );
+                return DispatchOutcome::Handled;
+            }
+            let target_install = !s
+                .gui
+                .context_menu_status
+                .as_ref()
+                .is_some_and(|st| st.installed);
+            let paths = s.backend.paths();
+            let exe = std::env::current_exe()
+                .map(|p| broomie_core::platform::context_menus::resolve_broomie_cli_exe(&p))
+                .unwrap_or_else(|_| PathBuf::from("broomie"));
+            let handle = s.app_handle.clone();
+            s.rt_handle.spawn_blocking(move || {
+                let res = if target_install {
+                    broomie_core::platform::context_menus::install_context_menus(
+                        &paths, &exe, false,
+                    )
+                } else {
+                    broomie_core::platform::context_menus::uninstall_context_menus(
+                        &paths, &exe, false,
+                    )
+                };
+                handle.update(move |st: &mut RuneAppState, _tx: &mut Tx| {
+                    st.gui.context_menu_busy = false;
+                    let lang = st.gui.active_lang();
+                    match res {
+                        Ok(status) => {
+                            let installed = status.installed;
+                            st.gui.context_menu_status = Some(status);
+                            let msg = tr(
+                                lang,
+                                if installed {
+                                    "settings.context_menus_installed_toast"
+                                } else {
+                                    "settings.context_menus_uninstalled_toast"
+                                },
+                            )
+                            .to_string();
+                            st.gui.status_message = msg.clone();
+                            st.gui.push_toast(
+                                GuiToastLevel::Success,
+                                tr(lang, "settings.context_menus_section"),
+                                msg,
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            st.gui.push_toast(
+                                GuiToastLevel::Error,
+                                tr(lang, "settings.context_menus_section"),
+                                err.to_string(),
+                                None,
+                            );
+                        }
+                    }
+                });
+            });
         }
         GuiAction::SaveSettings => {
             let cfg = s.gui.settings_draft.clone();

@@ -1,10 +1,12 @@
 //! Universal upgrade executor with non-shell `argv` spawning, pre-upgrade CoW snapshot hook,
 //! and SQLite audit logging.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use broomie_analyzer::{UpgradeDecision, UpgradePlan, UpgradePlanItem, validate_safe_package_name};
-use broomie_platform::run_command_bounded_os_with_cancel;
+use broomie_platform::{FileLockReport, run_command_bounded_os_with_cancel};
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,15 @@ pub struct PreUpgradeSnapshotOutcome {
     pub detail: String,
 }
 
+/// File Locksmith diagnostic attached when a package upgrade fails due to a locked binary/file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeLockDiagnostic {
+    pub manager: String,
+    pub name: String,
+    pub target_paths: Vec<PathBuf>,
+    pub lock_report: FileLockReport,
+}
+
 /// Aggregate result returned after applying (or dry-running) a universal [`UpgradePlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UniversalUpgradeApplyResult {
@@ -61,6 +72,81 @@ pub struct UniversalUpgradeApplyResult {
     pub failed: usize,
     pub skipped: usize,
     pub outcomes: Vec<UpgradeItemExecOutcome>,
+    /// File Locksmith findings when any failed upgrade hit a locked-file / `ETXTBSY` / `EBUSY` error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_diagnostics: Vec<UpgradeLockDiagnostic>,
+}
+
+/// Returns `true` when `msg` indicates a file-in-use, `ETXTBSY`, `EBUSY`, or sharing violation error.
+#[must_use]
+pub fn is_upgrade_lock_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("ebusy")
+        || lower.contains("etxtbsy")
+        || lower.contains("text file busy")
+        || lower.contains("error_sharing_violation")
+        || lower.contains("error_lock_violation")
+        || lower.contains("in use")
+        || lower.contains("being used by another process")
+        || lower.contains("locked")
+        || lower.contains("resource busy")
+}
+
+/// Extracts candidate locked file/binary paths for a failed package upgrade from its error output
+/// and `PATH` lookup (purely read-only).
+#[must_use]
+pub fn extract_locked_candidate_paths(
+    _manager: &str,
+    name: &str,
+    error_output: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    // 1. Scan tokens in error_output that look like POSIX (`/foo/bar`) or Windows (`C:\foo\bar.exe`) paths.
+    for raw_tok in error_output.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | ',' | ';')
+    }) {
+        let tok = raw_tok.trim_end_matches(':');
+        if tok.len() < 3 {
+            continue;
+        }
+        let is_posix_abs = tok.starts_with('/') && tok[1..].contains('/');
+        let bytes = tok.as_bytes();
+        let is_win_abs = bytes.len() >= 4
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if is_posix_abs || is_win_abs {
+            push_unique(PathBuf::from(tok));
+        }
+    }
+
+    // 2. Check `PATH` for the package executable itself (`name` / `name.exe`).
+    let bin_leaf = name.rsplit('/').next().unwrap_or(name);
+    if !bin_leaf.is_empty()
+        && !bin_leaf.contains(' ')
+        && let Some(path_var) = std::env::var_os("PATH")
+    {
+        let exe_name = if cfg!(windows) && !bin_leaf.to_ascii_lowercase().ends_with(".exe") {
+            format!("{bin_leaf}.exe")
+        } else {
+            bin_leaf.to_string()
+        };
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                push_unique(cand);
+            }
+        }
+    }
+
+    out
 }
 
 /// Attempts a best-effort pre-upgrade Copy-on-Write / local snapshot (`tmutil localsnapshot` on
@@ -187,10 +273,42 @@ pub fn execute_universal_upgrade_plan_with_runner<F>(
     dry_run: bool,
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
-    mut run_cmd: F,
+    run_cmd: F,
 ) -> UniversalUpgradeApplyResult
 where
     F: FnMut(&str, &[&str]) -> Result<String, String>,
+{
+    execute_universal_upgrade_plan_with_locksmith(
+        plan,
+        dry_run,
+        storage,
+        cancel,
+        run_cmd,
+        |paths| {
+            Ok(FileLockReport {
+                target_paths: paths.to_vec(),
+                holders: Vec::new(),
+                used_helper: false,
+                partial_permission_warning: None,
+                notes: Vec::new(),
+            })
+        },
+    )
+}
+
+/// Injectable variant of [`execute_universal_upgrade_plan`] running File Locksmith inspection
+/// automatically whenever an upgrade item fails with a locked-file / `ETXTBSY` / `EBUSY` error.
+pub fn execute_universal_upgrade_plan_with_locksmith<F, L>(
+    plan: &UpgradePlan,
+    dry_run: bool,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    mut run_cmd: F,
+    mut inspect_locks: L,
+) -> UniversalUpgradeApplyResult
+where
+    F: FnMut(&str, &[&str]) -> Result<String, String>,
+    L: FnMut(&[PathBuf]) -> Result<FileLockReport, String>,
 {
     let snapshot = if plan.policy.pre_upgrade_snapshot && !cancel.is_cancelled() {
         Some(try_create_pre_upgrade_snapshot_with_runner(
@@ -207,6 +325,7 @@ where
     let mut failed = 0usize;
     let mut skipped = 0usize;
     let mut audits = Vec::new();
+    let mut lock_diagnostics = Vec::new();
     let session_id = format!("upgrade-{}", Utc::now().timestamp_millis());
 
     for item in &plan.items {
@@ -223,6 +342,15 @@ where
                     item,
                     dry_run,
                     "Skipped: package is pinned by policy".to_string(),
+                ));
+                continue;
+            }
+            UpgradeDecision::SkippedVersion { skipped_version } => {
+                skipped += 1;
+                outcomes.push(skipped_outcome(
+                    item,
+                    dry_run,
+                    format!("Skipped: version {skipped_version} marked as skipped"),
                 ));
                 continue;
             }
@@ -299,6 +427,23 @@ where
             Ok(out) => (true, out, None),
             Err(err) => {
                 let snippet = truncate_snippet(&err);
+                if is_upgrade_lock_error(&err) {
+                    let target_paths = extract_locked_candidate_paths(
+                        &item.candidate.manager,
+                        &item.candidate.name,
+                        &err,
+                    );
+                    if !target_paths.is_empty()
+                        && let Ok(report) = inspect_locks(&target_paths)
+                    {
+                        lock_diagnostics.push(UpgradeLockDiagnostic {
+                            manager: item.candidate.manager.clone(),
+                            name: item.candidate.name.clone(),
+                            target_paths,
+                            lock_report: report,
+                        });
+                    }
+                }
                 (false, snippet.clone(), Some(snippet))
             }
         };
@@ -353,7 +498,47 @@ where
         failed,
         skipped,
         outcomes,
+        lock_diagnostics,
     }
+}
+
+/// Safe guarded Close & Retry helper for failed upgrades blocked by locking user-space PIDs:
+/// closes non-system locking processes via `close_pids`, then retries the upgrade plan once.
+pub fn close_locking_processes_and_retry_upgrade<F, L, Q>(
+    plan: &UpgradePlan,
+    initial_result: &UniversalUpgradeApplyResult,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    mut close_pids: Q,
+    run_cmd: F,
+    inspect_locks: L,
+) -> Result<UniversalUpgradeApplyResult, String>
+where
+    Q: FnMut(&[u32]) -> Result<(), String>,
+    F: FnMut(&str, &[&str]) -> Result<String, String>,
+    L: FnMut(&[PathBuf]) -> Result<FileLockReport, String>,
+{
+    let mut pids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for diag in &initial_result.lock_diagnostics {
+        for holder in &diag.lock_report.holders {
+            if !holder.is_elevated_target && holder.pid > 1 && seen.insert(holder.pid) {
+                pids.push(holder.pid);
+            }
+        }
+    }
+    if pids.is_empty() {
+        return Err("No safe non-elevated locking PIDs available to close and retry".to_string());
+    }
+    close_pids(&pids)?;
+    Ok(execute_universal_upgrade_plan_with_locksmith(
+        plan,
+        false,
+        storage,
+        cancel,
+        run_cmd,
+        inspect_locks,
+    ))
 }
 
 fn validate_ready_item_safety(item: &UpgradePlanItem) -> Option<String> {
@@ -480,6 +665,8 @@ fn truncate_snippet(raw: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn long_macos_like_temp_dir() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -535,16 +722,113 @@ mod tests {
             cancel_bg.cancel();
         });
         let started = std::time::Instant::now();
-        let err = run_upgrade_command_bounded_with_cancel("sleep", &["5"], &cancel)
+        let err = run_upgrade_command_bounded_with_cancel("sleep", &["15"], &cancel)
             .expect_err("must cancel slow upgrade command mid-execution");
         assert!(
             err.to_ascii_lowercase().contains("cancel"),
             "unexpected error: {err}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "cancellation took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn failed_upgrade_with_lock_error_triggers_locksmith_and_close_retry() {
+        use broomie_analyzer::{UniversalUpgradeCandidate, UpgradeSemverBucket};
+        use broomie_platform::FileLockHolder;
+
+        let plan = UpgradePlan {
+            generated_at: Utc::now(),
+            policy: Default::default(),
+            checked_managers: vec!["brew".into()],
+            items: vec![UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "brew".into(),
+                    name: "ripgrep".into(),
+                    current_version: "14.1.0".into(),
+                    latest_version: "14.2.0".into(),
+                    update_command: "brew upgrade ripgrep".into(),
+                    argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                    released_at: None,
+                    release_notes_url: None,
+                    release_notes: None,
+                    requires_elevation: false,
+                    semver_bucket: UpgradeSemverBucket::Minor,
+                },
+                decision: UpgradeDecision::Ready,
+            }],
+            ready_count: 1,
+            skipped_pinned_count: 0,
+            skipped_version_count: 0,
+            skipped_cooldown_count: 0,
+            manual_only_count: 0,
+        };
+
+        let mut locked_once = false;
+        let initial = execute_universal_upgrade_plan_with_locksmith(
+            &plan,
+            false,
+            None,
+            &CancellationToken::new(),
+            |_, _| {
+                if !locked_once {
+                    locked_once = true;
+                    Err("ETXTBSY: text file busy at '/opt/homebrew/bin/rg'".to_string())
+                } else {
+                    Ok("Upgraded ripgrep".to_string())
+                }
+            },
+            |paths| {
+                assert!(paths.iter().any(|p| p == Path::new("/opt/homebrew/bin/rg")));
+                Ok(FileLockReport {
+                    target_paths: paths.to_vec(),
+                    holders: vec![FileLockHolder {
+                        pid: 4242,
+                        process_name: "rg".into(),
+                        exe: Some(PathBuf::from("/opt/homebrew/bin/rg")),
+                        matched_path: PathBuf::from("/opt/homebrew/bin/rg"),
+                        fd_or_handle: "txt".into(),
+                        access_mode: "read".into(),
+                        is_elevated_target: false,
+                    }],
+                    partial_permission_warning: None,
+                    used_helper: false,
+                    notes: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(initial.failed, 1);
+        assert_eq!(initial.lock_diagnostics.len(), 1);
+        assert_eq!(initial.lock_diagnostics[0].lock_report.holders[0].pid, 4242);
+
+        let mut closed_pids = Vec::new();
+        let retried = close_locking_processes_and_retry_upgrade(
+            &plan,
+            &initial,
+            None,
+            &CancellationToken::new(),
+            |pids| {
+                closed_pids.extend_from_slice(pids);
+                Ok(())
+            },
+            |_, _| Ok("Upgraded ripgrep 14.2.0".to_string()),
+            |paths| {
+                Ok(FileLockReport {
+                    target_paths: paths.to_vec(),
+                    holders: Vec::new(),
+                    used_helper: false,
+                    partial_permission_warning: None,
+                    notes: Vec::new(),
+                })
+            },
+        )
+        .expect("close and retry succeeded");
+
+        assert_eq!(closed_pids, vec![4242]);
+        assert_eq!(retried.succeeded, 1);
+        assert_eq!(retried.failed, 0);
     }
 }

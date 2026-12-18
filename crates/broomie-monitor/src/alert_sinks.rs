@@ -419,7 +419,8 @@ impl AlertNotification {
             | TriggerMetric::CpuTempCelsius
             | TriggerMetric::BatteryPercent
             | TriggerMetric::BackupStaleHours
-            | TriggerMetric::DiskDaysRemaining => AlertSeverity::Warning,
+            | TriggerMetric::DiskDaysRemaining
+            | TriggerMetric::IdleLlmVramPressurePercent => AlertSeverity::Warning,
             TriggerMetric::PublicIpChanged => AlertSeverity::Info,
         };
         let mut metadata = BTreeMap::new();

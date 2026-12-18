@@ -264,23 +264,56 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                     );
                 }
 
-                // Real Thumbnail / Text Snippet / Hex Dump Preview
+                // Real Thumbnail / Rich Text Snippet / Hex Dump Preview (supports Live Preview during active scan)
                 if let Some(prev) = &rec.preview
                     && prev.candidate_id == cid
                 {
-                    let mut prev_box = col()
-                        .key("recovery-inspector-preview-box")
+                    let mut prev_hdr = row()
                         .w_full()
-                        .padding(8.0)
+                        .min_w(0.0)
                         .gap(6.0)
-                        .radius(k.radius.sm)
-                        .fill(k.c.layer_02)
-                        .border(1.0, k.c.border_muted)
+                        .flex_wrap()
+                        .center_y()
                         .child(
                             text(tr(lang, "recovery.inspector.preview"))
                                 .font(theme.ty_overline)
                                 .color(k.c.text_muted),
                         );
+                    if rec.scanning {
+                        prev_hdr = prev_hdr.child(
+                            status_pill(
+                                theme,
+                                tr(lang, "recovery.preview.live_badge"),
+                                k.c.info.fg,
+                                k.c.info.bg,
+                                k.c.info.border,
+                            )
+                            .key("recovery-inspector-live-preview-badge"),
+                        );
+                    }
+                    let mut prev_box = col()
+                        .key("recovery-inspector-preview-box")
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .gap(6.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(prev_hdr);
+                    if let Some(ref note) = prev.note
+                        && prev.kind != PreviewKind::Unsupported
+                    {
+                        prev_box = prev_box.child(
+                            text(note)
+                                .font(k.ty.small)
+                                .color(k.c.info.fg)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0)
+                                .key("recovery-inspector-preview-note"),
+                        );
+                    }
                     match prev.kind {
                         PreviewKind::ImageThumbnailPng => {
                             if let Some((px_id, px)) = &state.widgets.recovery_preview_pixels
@@ -302,7 +335,10 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                     prev.data.len()
                                 ))
                                 .font(k.ty.small)
-                                .color(k.c.text_muted),
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
                             );
                         }
                         PreviewKind::TextSnippet | PreviewKind::HexDump => {
@@ -311,7 +347,9 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                     .key("recovery-inspector-preview-text")
                                     .font(k.ty.mono)
                                     .color(k.c.text_base)
-                                    .wrap(),
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
                             );
                         }
                         PreviewKind::Unsupported => {
@@ -321,7 +359,10 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                         tr(lang, "gui.detail.preview_unavailable")
                                     }))
                                     .font(k.ty.small)
-                                    .color(k.c.text_muted),
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
                                 );
                         }
                     }

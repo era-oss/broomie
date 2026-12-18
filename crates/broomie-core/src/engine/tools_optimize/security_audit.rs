@@ -820,4 +820,41 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::McpSecretMigrated(Box::new(result))).await;
         Ok(())
     }
+
+    pub(in crate::engine) async fn cmd_detect_mcp_client_targets(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let paths = self.paths.clone();
+        let os = self.profile.os.clone();
+        let targets = tokio::task::spawn_blocking(move || {
+            crate::mcp_install::detect_mcp_client_targets(&paths, &os)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("detect mcp client targets join error: {e}")))?;
+        Self::emit(&events, CoreEvent::McpClientTargetsReady(targets)).await;
+        Ok(())
+    }
+
+    pub(in crate::engine) async fn cmd_install_mcp_client_configs(
+        &self,
+        request: crate::mcp_install::McpInstallRequest,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let paths = self.paths.clone();
+        let os = self.profile.os.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::mcp_install::install_mcp_client_configs(&paths, &os, &request)
+        })
+        .await
+        .map_err(|e| {
+            BroomieError::Other(format!("install mcp client configs join error: {e}"))
+        })??;
+        Self::emit(
+            &events,
+            CoreEvent::McpClientConfigsInstalled(Box::new(report)),
+        )
+        .await;
+        Ok(())
+    }
 }

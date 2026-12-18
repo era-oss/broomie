@@ -1027,6 +1027,15 @@ fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketCon
     use std::fmt::Write as _;
     use std::fs;
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pids = map_linux_proc_fd_inodes_multi(pid_to_name, &target_inodes);
+        return build_socket_rows_from_netlink_entries(&entries, &inode_to_pids, pid_to_name);
+    }
+
     let mut inode_map: HashMap<u64, ProcSocketEntry> = HashMap::new();
     for (path, is_ipv6, is_udp) in [
         ("/proc/net/tcp", false, false),
@@ -1415,6 +1424,15 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
         return Vec::new();
     }
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pids = map_linux_proc_fd_inodes_multi(pid_to_name, &target_inodes);
+        return build_socket_summaries_from_netlink_entries(&entries, &inode_to_pids, pid_to_name);
+    }
+
     let mut inode_map: HashMap<u64, CompactProcSocket> = HashMap::new();
     let tables = [
         ("/proc/net/tcp", false, false),
@@ -1550,14 +1568,18 @@ fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 #[cfg(target_os = "windows")]
 fn sample_windows_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
     let native = sample_windows_sockets_native(pid_to_name);
-    resolve_native_or_fallback_sockets(native, pid_to_name, || {
+    let mut summaries = resolve_native_or_fallback_sockets(native, pid_to_name, || {
         let Some(raw) =
             run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
         else {
             return Vec::new();
         };
         parse_windows_netstat_ano(&raw)
-    })
+    });
+    if let Some(etw_events) = drain_active_windows_etw_network_events() {
+        merge_windows_etw_events_into_socket_summaries(&etw_events, pid_to_name, &mut summaries);
+    }
+    summaries
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,10 +1592,10 @@ const MAX_GLOBAL_TOP_HOSTS: usize = 20;
 /// Acquisition mode used to collect per-process network bandwidth counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BandwidthCaptureMode {
-    /// Zero-driver local kernel counters (`ss`/NETLINK_SOCK_DIAG, `nettop`, or OS TCP stats).
+    /// Zero-driver local kernel socket/stats counters (Linux native `NETLINK_SOCK_DIAG`
+    /// with `ss -tinp` fallback, macOS `nettop` + `libproc`, or Windows IP Helper
+    /// `GetExtendedTcpTable` / TCP EStats).
     KernelZeroDriver,
-    /// Optional Linux `CAP_NET_RAW` packet-capable telemetry path.
-    LinuxPacketCapNetRaw,
     /// Bandwidth counters were unavailable on this platform or environment.
     Unavailable,
 }
@@ -2455,6 +2477,724 @@ pub fn enrich_socket_remote_endpoints(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Native Linux NETLINK_SOCK_DIAG (AF_NETLINK / NETLINK_INET_DIAG) Wire Protocol
+// ---------------------------------------------------------------------------
+
+/// Linux Netlink protocol constant for socket diagnostics (`NETLINK_SOCK_DIAG` / `NETLINK_INET_DIAG`).
+pub const NETLINK_SOCK_DIAG_PROTO: i32 = 4;
+/// Netlink message type for `SOCK_DIAG_BY_FAMILY`.
+pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
+
+const NLMSG_NOOP: u16 = 1;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_DUMP: u16 = 0x0300;
+const INET_DIAG_INFO: u16 = 2;
+const LINUX_AF_INET: u8 = 2;
+const LINUX_AF_INET6: u8 = 10;
+const LINUX_IPPROTO_TCP: u8 = 6;
+const LINUX_IPPROTO_UDP: u8 = 17;
+const NLMSG_HDRLEN: usize = 16;
+const INET_DIAG_REQ_V2_LEN: usize = 56;
+const INET_DIAG_MSG_LEN: usize = 72;
+const NLA_HDRLEN: usize = 4;
+const NLA_TYPE_MASK: u16 = 0x3FFF;
+const TCPI_BYTES_ACKED_OFFSET: usize = 120;
+const TCPI_BYTES_RECEIVED_OFFSET: usize = 128;
+const TCPI_BYTES_SENT_OFFSET: usize = 200;
+
+/// Decoded socket row from Linux `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetlinkInetDiagEntry {
+    /// Transport protocol (`Tcp` or `Udp`).
+    pub protocol: SocketProtocol,
+    /// Whether the socket belongs to `AF_INET6`.
+    pub is_ipv6: bool,
+    /// Raw Linux kernel socket state (`1` = ESTABLISHED, `10` = LISTEN, `7` = CLOSE/UDP, etc.).
+    pub raw_state: u8,
+    /// Normalized socket state.
+    pub state: SocketState,
+    /// Local IP address string.
+    pub local_addr: String,
+    /// Local port in host byte order.
+    pub local_port: u16,
+    /// Remote IP address string.
+    pub remote_addr: String,
+    /// Remote port in host byte order.
+    pub remote_port: u16,
+    /// Kernel socket inode (`idiag_inode`) mapped to PIDs via `/proc/<pid>/fd`.
+    pub inode: u64,
+    /// Cumulative received bytes from `INET_DIAG_INFO` (`tcpi_bytes_received`), `0` for UDP.
+    pub rx_bytes: u64,
+    /// Cumulative transmitted bytes from `INET_DIAG_INFO` (`tcpi_bytes_sent` or fallback
+    /// `tcpi_bytes_acked`), `0` for UDP.
+    pub tx_bytes: u64,
+}
+
+/// Outcome of decoding one `recv` datagram from a `NETLINK_SOCK_DIAG` multipart dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetlinkDiagChunkOutcome {
+    /// Additional netlink datagrams are expected before `NLMSG_DONE`.
+    Continue,
+    /// Received `NLMSG_DONE`; multipart dump completed cleanly.
+    Done,
+    /// Received `NLMSG_ERROR` with non-zero kernel `-errno`.
+    KernelError(i32),
+}
+
+const fn nlmsg_align(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+/// Builds a 72-byte Linux `NETLINK_SOCK_DIAG` (`nlmsghdr` + `inet_diag_req_v2`) dump request
+/// for IPv4/IPv6 TCP or UDP sockets.
+#[must_use]
+pub fn build_netlink_inet_diag_request(
+    is_ipv6: bool,
+    is_udp: bool,
+    seq: u32,
+) -> [u8; NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN] {
+    let mut buf = [0u8; NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN];
+    let total_len = (NLMSG_HDRLEN + INET_DIAG_REQ_V2_LEN) as u32;
+    let flags = NLM_F_REQUEST | NLM_F_DUMP;
+
+    // struct nlmsghdr (16 bytes, native endian)
+    buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    buf[6..8].copy_from_slice(&flags.to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[12..16].copy_from_slice(&0u32.to_ne_bytes());
+
+    // struct inet_diag_req_v2 (56 bytes)
+    let req = &mut buf[NLMSG_HDRLEN..];
+    req[0] = if is_ipv6 {
+        LINUX_AF_INET6
+    } else {
+        LINUX_AF_INET
+    };
+    req[1] = if is_udp {
+        LINUX_IPPROTO_UDP
+    } else {
+        LINUX_IPPROTO_TCP
+    };
+    req[2] = if is_udp {
+        0
+    } else {
+        1u8 << (INET_DIAG_INFO - 1)
+    };
+    req[3] = 0; // pad
+    req[4..8].copy_from_slice(&u32::MAX.to_ne_bytes()); // idiag_states = all
+    // req[8..56] = zeroed inet_diag_sockid
+    buf
+}
+
+/// Extracts `(rx_bytes, tx_bytes)` from a raw Linux `INET_DIAG_INFO` (`struct tcp_info`) payload.
+///
+/// Uses `tcpi_bytes_received` (offset 128) for RX and `tcpi_bytes_sent` (offset 200) for TX,
+/// falling back to `tcpi_bytes_acked` (offset 120) when the kernel returns a shorter `tcp_info`
+/// or zero `tcpi_bytes_sent`.
+#[must_use]
+pub fn parse_linux_tcp_info_bytes(info: &[u8]) -> (u64, u64) {
+    let bytes_acked = if info.len() >= TCPI_BYTES_ACKED_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_ACKED_OFFSET],
+            info[TCPI_BYTES_ACKED_OFFSET + 1],
+            info[TCPI_BYTES_ACKED_OFFSET + 2],
+            info[TCPI_BYTES_ACKED_OFFSET + 3],
+            info[TCPI_BYTES_ACKED_OFFSET + 4],
+            info[TCPI_BYTES_ACKED_OFFSET + 5],
+            info[TCPI_BYTES_ACKED_OFFSET + 6],
+            info[TCPI_BYTES_ACKED_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let bytes_received = if info.len() >= TCPI_BYTES_RECEIVED_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_RECEIVED_OFFSET],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 1],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 2],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 3],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 4],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 5],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 6],
+            info[TCPI_BYTES_RECEIVED_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let bytes_sent = if info.len() >= TCPI_BYTES_SENT_OFFSET + 8 {
+        u64::from_ne_bytes([
+            info[TCPI_BYTES_SENT_OFFSET],
+            info[TCPI_BYTES_SENT_OFFSET + 1],
+            info[TCPI_BYTES_SENT_OFFSET + 2],
+            info[TCPI_BYTES_SENT_OFFSET + 3],
+            info[TCPI_BYTES_SENT_OFFSET + 4],
+            info[TCPI_BYTES_SENT_OFFSET + 5],
+            info[TCPI_BYTES_SENT_OFFSET + 6],
+            info[TCPI_BYTES_SENT_OFFSET + 7],
+        ])
+    } else {
+        0
+    };
+    let tx_bytes = if bytes_sent > 0 {
+        bytes_sent
+    } else {
+        bytes_acked
+    };
+    (bytes_received, tx_bytes)
+}
+
+/// Parses a binary `NETLINK_SOCK_DIAG` response buffer into [`NetlinkInetDiagEntry`] records.
+///
+/// Unconditional cross-platform wire decoder safe against truncated or malformed netlink headers
+/// and attributes.
+pub fn parse_netlink_inet_diag_messages(
+    buf: &[u8],
+    protocol: SocketProtocol,
+    out: &mut Vec<NetlinkInetDiagEntry>,
+) -> NetlinkDiagChunkOutcome {
+    let mut offset = 0usize;
+    while offset + NLMSG_HDRLEN <= buf.len() {
+        let nlmsg_len = u32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let nlmsg_type = u16::from_ne_bytes([buf[offset + 4], buf[offset + 5]]);
+
+        if nlmsg_len < NLMSG_HDRLEN || offset.saturating_add(nlmsg_len) > buf.len() {
+            break;
+        }
+        let msg_end = offset + nlmsg_len;
+
+        match nlmsg_type {
+            NLMSG_NOOP => {}
+            NLMSG_DONE => return NetlinkDiagChunkOutcome::Done,
+            NLMSG_ERROR => {
+                if nlmsg_len >= NLMSG_HDRLEN + 4 {
+                    let err_code = i32::from_ne_bytes([
+                        buf[offset + NLMSG_HDRLEN],
+                        buf[offset + NLMSG_HDRLEN + 1],
+                        buf[offset + NLMSG_HDRLEN + 2],
+                        buf[offset + NLMSG_HDRLEN + 3],
+                    ]);
+                    if err_code != 0 {
+                        return NetlinkDiagChunkOutcome::KernelError(err_code);
+                    }
+                }
+            }
+            SOCK_DIAG_BY_FAMILY if nlmsg_len >= NLMSG_HDRLEN + INET_DIAG_MSG_LEN => {
+                let msg = &buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + INET_DIAG_MSG_LEN];
+                let family = msg[0];
+                let is_ipv6 = match family {
+                    LINUX_AF_INET => false,
+                    LINUX_AF_INET6 => true,
+                    _ => {
+                        let step = nlmsg_align(nlmsg_len);
+                        if step == 0 {
+                            break;
+                        }
+                        offset = offset.saturating_add(step);
+                        continue;
+                    }
+                };
+                let raw_state = msg[1];
+                let state = match raw_state {
+                    1 => SocketState::Established,
+                    10 => SocketState::Listen,
+                    _ => SocketState::Other,
+                };
+                let local_port = u16::from_be_bytes([msg[4], msg[5]]);
+                let remote_port = u16::from_be_bytes([msg[6], msg[7]]);
+                let (local_addr, remote_addr) = if is_ipv6 {
+                    let mut src16 = [0u8; 16];
+                    let mut dst16 = [0u8; 16];
+                    src16.copy_from_slice(&msg[8..24]);
+                    dst16.copy_from_slice(&msg[24..40]);
+                    (
+                        Ipv6Addr::from(src16).to_string(),
+                        Ipv6Addr::from(dst16).to_string(),
+                    )
+                } else {
+                    (
+                        Ipv4Addr::new(msg[8], msg[9], msg[10], msg[11]).to_string(),
+                        Ipv4Addr::new(msg[24], msg[25], msg[26], msg[27]).to_string(),
+                    )
+                };
+                let inode = u64::from(u32::from_ne_bytes([msg[68], msg[69], msg[70], msg[71]]));
+
+                let mut rx_bytes = 0u64;
+                let mut tx_bytes = 0u64;
+                let attrs = &buf[offset + NLMSG_HDRLEN + INET_DIAG_MSG_LEN..msg_end];
+                let mut attr_off = 0usize;
+                while attr_off + NLA_HDRLEN <= attrs.len() {
+                    let nla_len =
+                        u16::from_ne_bytes([attrs[attr_off], attrs[attr_off + 1]]) as usize;
+                    let nla_type = u16::from_ne_bytes([attrs[attr_off + 2], attrs[attr_off + 3]])
+                        & NLA_TYPE_MASK;
+                    if nla_len < NLA_HDRLEN || attr_off.saturating_add(nla_len) > attrs.len() {
+                        break;
+                    }
+                    if nla_type == INET_DIAG_INFO {
+                        let payload = &attrs[attr_off + NLA_HDRLEN..attr_off + nla_len];
+                        let (rx, tx) = parse_linux_tcp_info_bytes(payload);
+                        rx_bytes = rx;
+                        tx_bytes = tx;
+                    }
+                    let attr_step = nlmsg_align(nla_len);
+                    if attr_step == 0 {
+                        break;
+                    }
+                    attr_off = attr_off.saturating_add(attr_step);
+                }
+
+                out.push(NetlinkInetDiagEntry {
+                    protocol,
+                    is_ipv6,
+                    raw_state,
+                    state,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    inode,
+                    rx_bytes,
+                    tx_bytes,
+                });
+            }
+            _ => {}
+        }
+
+        let step = nlmsg_align(nlmsg_len);
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+    NetlinkDiagChunkOutcome::Continue
+}
+
+/// Converts decoded [`NetlinkInetDiagEntry`] rows and an `inode -> pid` map into
+/// [`BandwidthRawSample`] observations (covering both TCP byte counters and UDP/QUIC/DNS flows).
+#[must_use]
+pub fn build_bandwidth_samples_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pid: &HashMap<u64, u32>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<BandwidthRawSample> {
+    let mut observations = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        // Skip passive TCP LISTEN sockets with zero traffic and no remote peer (matches `ss -tinp`).
+        if entry.protocol == SocketProtocol::Tcp
+            && entry.state == SocketState::Listen
+            && entry.rx_bytes == 0
+            && entry.tx_bytes == 0
+            && entry.remote_port == 0
+        {
+            continue;
+        }
+        if entry.protocol == SocketProtocol::Udp && entry.local_port == 0 && entry.remote_port == 0
+        {
+            continue;
+        }
+        let Some(&pid) = inode_to_pid.get(&entry.inode) else {
+            continue;
+        };
+        let Some(process_name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        let remote_host = if is_unspecified_remote_host(&entry.remote_addr) {
+            None
+        } else {
+            Some(entry.remote_addr.clone())
+        };
+        let remote_port = (entry.remote_port > 0).then_some(entry.remote_port);
+        observations.push(BandwidthRawSample {
+            pid,
+            process_name: process_name.clone(),
+            remote_host,
+            remote_port,
+            rx_bytes: entry.rx_bytes,
+            tx_bytes: entry.tx_bytes,
+            active_sockets: 1,
+        });
+    }
+    observations
+}
+
+/// Converts decoded [`NetlinkInetDiagEntry`] rows and an `inode -> pids` map into
+/// [`SocketConnectionRow`] items for the Active Socket Inspector & Dev Ports explorer.
+#[must_use]
+pub fn build_socket_rows_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pids: &HashMap<u64, Vec<u32>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        let Some(pids) = inode_to_pids.get(&entry.inode) else {
+            continue;
+        };
+        let protocol = match entry.protocol {
+            SocketProtocol::Tcp => "TCP",
+            SocketProtocol::Udp => "UDP",
+        };
+        let state = match entry.protocol {
+            SocketProtocol::Udp => "UDP",
+            SocketProtocol::Tcp => match entry.state {
+                SocketState::Listen => "LISTEN",
+                SocketState::Established => "ESTABLISHED",
+                SocketState::Other => "OTHER",
+            },
+        };
+        let (remote_addr, remote_port) =
+            if entry.remote_port > 0 && !is_unspecified_remote_host(&entry.remote_addr) {
+                (Some(entry.remote_addr.clone()), Some(entry.remote_port))
+            } else {
+                (None, None)
+            };
+        for &pid in pids {
+            let Some(proc_name) = pid_to_name.get(&pid) else {
+                continue;
+            };
+            out.push(SocketConnectionRow {
+                pid,
+                process_name: proc_name.clone(),
+                protocol: protocol.to_string(),
+                state: state.to_string(),
+                local_addr: entry.local_addr.clone(),
+                local_port: entry.local_port,
+                remote_addr: remote_addr.clone(),
+                remote_port,
+                service: None,
+                country_code: None,
+                asn_org: None,
+            });
+        }
+    }
+    out
+}
+
+/// Summarizes decoded [`NetlinkInetDiagEntry`] rows into [`ProcessSocketSummary`] entries.
+#[must_use]
+pub fn build_socket_summaries_from_netlink_entries(
+    entries: &[NetlinkInetDiagEntry],
+    inode_to_pids: &HashMap<u64, Vec<u32>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<ProcessSocketSummary> {
+    let mut acc_map: HashMap<u32, ProcessAcc> = HashMap::new();
+    for entry in entries {
+        if entry.inode == 0 {
+            continue;
+        }
+        let Some(pids) = inode_to_pids.get(&entry.inode) else {
+            continue;
+        };
+        let remote_ep = if entry.remote_port > 0 && !is_unspecified_remote_host(&entry.remote_addr)
+        {
+            Some(if entry.is_ipv6 {
+                format!("[{}]:{}", entry.remote_addr, entry.remote_port)
+            } else {
+                format!("{}:{}", entry.remote_addr, entry.remote_port)
+            })
+        } else {
+            None
+        };
+        for &pid in pids {
+            let Some(proc_name) = pid_to_name.get(&pid) else {
+                continue;
+            };
+            let acc = acc_map.entry(pid).or_insert_with(|| ProcessAcc {
+                process_name: proc_name.clone(),
+                ..Default::default()
+            });
+            match entry.protocol {
+                SocketProtocol::Udp => acc.udp_sockets += 1,
+                SocketProtocol::Tcp => match entry.state {
+                    SocketState::Established => acc.tcp_established += 1,
+                    SocketState::Listen => acc.tcp_listen += 1,
+                    SocketState::Other => {}
+                },
+            }
+            if entry.local_port > 0 {
+                acc.local_ports.insert(entry.local_port);
+            }
+            if let Some(ref ep) = remote_ep {
+                acc.remote_endpoints.insert(ep.clone());
+            }
+        }
+    }
+
+    let mut summaries: Vec<ProcessSocketSummary> = acc_map
+        .into_iter()
+        .filter(|(_, acc)| acc.tcp_established > 0 || acc.tcp_listen > 0 || acc.udp_sockets > 0)
+        .map(|(pid, acc)| acc.into_summary(pid))
+        .collect();
+    sort_summaries(&mut summaries);
+    summaries
+}
+
+#[cfg(target_os = "linux")]
+struct NetlinkFdGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for NetlinkFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: `self.0` is an exclusively owned file descriptor opened by `libc::socket`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_netlink_sock_diag_table(
+    fd: libc::c_int,
+    is_ipv6: bool,
+    is_udp: bool,
+    seq: u32,
+    recv_buf: &mut [u8],
+    out: &mut Vec<NetlinkInetDiagEntry>,
+) -> Result<(), i32> {
+    let req = build_netlink_inet_diag_request(is_ipv6, is_udp, seq);
+    let mut addr: libc::sockaddr_nl = unsafe {
+        // SAFETY: `sockaddr_nl` is a plain C POD struct; zero-init sets `nl_pad`, `nl_pid`, and `nl_groups` to 0.
+        std::mem::zeroed()
+    };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+
+    loop {
+        // SAFETY: `fd` is a valid open netlink socket, `req` is a 72-byte stack buffer, and `addr` is a valid `sockaddr_nl`.
+        let sent = unsafe {
+            libc::sendto(
+                fd,
+                req.as_ptr().cast::<libc::c_void>(),
+                req.len(),
+                0,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(-err);
+        }
+        break;
+    }
+
+    let protocol = if is_udp {
+        SocketProtocol::Udp
+    } else {
+        SocketProtocol::Tcp
+    };
+    for _ in 0..4096 {
+        // SAFETY: `fd` is a valid open netlink socket and `recv_buf` is a valid mutable slice.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                recv_buf.as_mut_ptr().cast::<libc::c_void>(),
+                recv_buf.len(),
+                0,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(-err);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        match parse_netlink_inet_diag_messages(&recv_buf[..n as usize], protocol, out) {
+            NetlinkDiagChunkOutcome::Continue => {}
+            NetlinkDiagChunkOutcome::Done => return Ok(()),
+            NetlinkDiagChunkOutcome::KernelError(code) => return Err(code),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_netlink_all_inet_sockets() -> Option<Vec<NetlinkInetDiagEntry>> {
+    // SAFETY: Standard Linux `socket(2)` syscall with no pointer arguments; fd checked `< 0`.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            NETLINK_SOCK_DIAG_PROTO,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = NetlinkFdGuard(raw_fd);
+
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `fd.0` is an open netlink socket and `tv` is a valid stack `libc::timeval`.
+        unsafe {
+            libc::setsockopt(
+                fd.0,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
+    let mut recv_buf = vec![0u8; 32 * 1024];
+    let mut entries = Vec::with_capacity(128);
+    let mut any_ok = false;
+
+    for (seq, (is_ipv6, is_udp)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        if query_linux_netlink_sock_diag_table(
+            fd.0,
+            is_ipv6,
+            is_udp,
+            (seq as u32) + 1,
+            &mut recv_buf,
+            &mut entries,
+        )
+        .is_ok()
+        {
+            any_ok = true;
+        }
+    }
+
+    any_ok.then_some(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn map_linux_proc_fd_inodes_single(
+    pid_to_name: &HashMap<u32, String>,
+    target_inodes: &HashSet<u64>,
+) -> HashMap<u64, u32> {
+    use std::fmt::Write as _;
+    use std::fs;
+
+    if target_inodes.is_empty() || pid_to_name.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut pids: Vec<u32> = pid_to_name.keys().copied().collect();
+    pids.sort_unstable();
+
+    let mut inode_to_pid: HashMap<u64, u32> = HashMap::with_capacity(target_inodes.len());
+    let mut fd_dir = String::with_capacity(32);
+
+    for pid in pids {
+        if inode_to_pid.len() >= target_inodes.len() {
+            break;
+        }
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if target_inodes.contains(&inode) {
+                inode_to_pid.entry(inode).or_insert(pid);
+            }
+        }
+    }
+
+    inode_to_pid
+}
+
+#[cfg(target_os = "linux")]
+fn map_linux_proc_fd_inodes_multi(
+    pid_to_name: &HashMap<u32, String>,
+    target_inodes: &HashSet<u64>,
+) -> HashMap<u64, Vec<u32>> {
+    use std::fmt::Write as _;
+    use std::fs;
+
+    if target_inodes.is_empty() || pid_to_name.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut pids: Vec<u32> = pid_to_name.keys().copied().collect();
+    pids.sort_unstable();
+
+    let mut inode_to_pids: HashMap<u64, Vec<u32>> = HashMap::with_capacity(target_inodes.len());
+    let mut seen_for_pid = HashSet::new();
+    let mut fd_dir = String::with_capacity(32);
+
+    for pid in pids {
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        seen_for_pid.clear();
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if target_inodes.contains(&inode) && seen_for_pid.insert(inode) {
+                inode_to_pids.entry(inode).or_default().push(pid);
+            }
+        }
+    }
+
+    inode_to_pids
+}
+
 #[cfg(target_os = "linux")]
 fn collect_platform_bandwidth_observations(
     pid_to_name: &HashMap<u32, String>,
@@ -2464,29 +3204,31 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
-    let (capture_mode, mut fallback_note) = if enable_packet_probe {
-        let has_cap = std::fs::read_to_string("/proc/self/status")
-            .map(|s| parse_linux_cap_eff_has_net_raw(&s))
-            .unwrap_or(false);
-        if has_cap {
-            (BandwidthCaptureMode::LinuxPacketCapNetRaw, None)
-        } else {
-            (
-                BandwidthCaptureMode::KernelZeroDriver,
-                Some(
-                    "CAP_NET_RAW unavailable in CapEff; gracefully falling back to zero-driver Linux kernel counters (ss/NETLINK_SOCK_DIAG)."
-                        .to_string(),
-                ),
-            )
-        }
-    } else {
-        (BandwidthCaptureMode::KernelZeroDriver, None)
-    };
+    let packet_probe_note = enable_packet_probe.then(|| {
+        "Raw wire packet capture is not active; using native zero-driver Linux NETLINK_SOCK_DIAG kernel socket counters (IPv4/IPv6 TCP + UDP)."
+            .to_string()
+    });
 
+    if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+        let target_inodes: HashSet<u64> = entries
+            .iter()
+            .filter_map(|e| (e.inode > 0).then_some(e.inode))
+            .collect();
+        let inode_to_pid = map_linux_proc_fd_inodes_single(pid_to_name, &target_inodes);
+        let observations =
+            build_bandwidth_samples_from_netlink_entries(&entries, &inode_to_pid, pid_to_name);
+        return (
+            BandwidthCaptureMode::KernelZeroDriver,
+            packet_probe_note,
+            observations,
+        );
+    }
+
+    // Clean fallback when AF_NETLINK / NETLINK_SOCK_DIAG is blocked in a restricted sandbox.
     let Some(raw) = run_command_bounded("ss", &["-tinp"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
     else {
-        let note = fallback_note.take().unwrap_or_else(|| {
-            "ss -tinp unavailable or timed out; kernel socket byte counters unavailable."
+        let note = packet_probe_note.unwrap_or_else(|| {
+            "NETLINK_SOCK_DIAG and ss -tinp unavailable; kernel socket byte counters unavailable."
                 .to_string()
         });
         return (BandwidthCaptureMode::Unavailable, Some(note), Vec::new());
@@ -2527,7 +3269,15 @@ fn collect_platform_bandwidth_observations(
         });
     }
 
-    (capture_mode, fallback_note, observations)
+    let fallback_note = Some(
+        "NETLINK_SOCK_DIAG unavailable in this environment; using ss -tinp TCP socket stats fallback."
+            .to_string(),
+    );
+    (
+        BandwidthCaptureMode::KernelZeroDriver,
+        fallback_note,
+        observations,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2541,7 +3291,7 @@ fn collect_platform_bandwidth_observations(
 ) {
     let fallback_note = if enable_packet_probe {
         Some(
-            "Packet-level probe is Linux-only; using zero-driver macOS nettop + libproc kernel counters."
+            "Raw wire packet capture is not active; using zero-driver macOS nettop + libproc kernel socket counters."
                 .to_string(),
         )
     } else {
@@ -2584,30 +3334,55 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
-    let etw_ready = if enable_packet_probe {
-        probe_windows_etw_kernel_network_available()
+    let etw_events = if enable_packet_probe {
+        try_collect_windows_etw_network_events()
     } else {
-        false
+        None
     };
+    let etw_active = etw_events.is_some();
 
-    let mut fallback_note = if enable_packet_probe && !etw_ready {
-        Some(
-            "Elevated Kernel-Network ETW session unavailable; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats counters."
-                .to_string(),
-        )
+    let mut fallback_note = if enable_packet_probe {
+        if etw_active {
+            Some(
+                "Windows read-only ETW Kernel-Network session active alongside IP Helper counters."
+                    .to_string(),
+            )
+        } else {
+            Some(
+                "Windows ETW Kernel-Network session requires elevation; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats kernel socket counters."
+                    .to_string(),
+            )
+        }
     } else {
         None
     };
 
-    if let Some((observations, estats_enabled)) =
+    if let Some((mut observations, estats_enabled)) =
         collect_windows_iphelper_bandwidth_observations(pid_to_name)
     {
-        if !estats_enabled && fallback_note.is_none() {
+        if let Some(events) = etw_events {
+            merge_windows_etw_events_into_bandwidth_samples(
+                &events,
+                pid_to_name,
+                &mut observations,
+            );
+        }
+        if !estats_enabled && !etw_active && fallback_note.is_none() {
             fallback_note = Some(
                 "Windows TCP EStats collection requires elevation on some connections; socket endpoints collected via GetExtendedTcpTable."
                     .to_string(),
             );
         }
+        return (
+            BandwidthCaptureMode::KernelZeroDriver,
+            fallback_note,
+            observations,
+        );
+    }
+
+    if let Some(events) = etw_events {
+        let mut observations = Vec::new();
+        merge_windows_etw_events_into_bandwidth_samples(&events, pid_to_name, &mut observations);
         return (
             BandwidthCaptureMode::KernelZeroDriver,
             fallback_note,
@@ -2891,64 +3666,263 @@ pub fn parse_windows_tcp_estats_data_rod(raw: &[u8]) -> Option<(u64, u64)> {
     Some((data_bytes_in, data_bytes_out))
 }
 
+/// `Microsoft-Windows-Kernel-Network` ETW provider GUID (`{7dd42a49-5329-4832-8dfd-43d979153a88}`).
+pub const WINDOWS_ETW_KERNEL_NETWORK_GUID_U128: u128 = 0x7dd42a49_5329_4832_8dfd_43d979153a88;
+
+/// Decoded `Microsoft-Windows-Kernel-Network` ETW `EVENT_RECORD` observation (IPv4/IPv6 TCP/UDP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsEtwNetworkEvent {
+    /// Owning process ID.
+    pub pid: u32,
+    /// Transport protocol (`Tcp` or `Udp`).
+    pub protocol: SocketProtocol,
+    /// Whether addresses are IPv6.
+    pub is_ipv6: bool,
+    /// Local IP address string.
+    pub local_addr: String,
+    /// Local port in host byte order.
+    pub local_port: u16,
+    /// Remote peer IP address string.
+    pub remote_addr: String,
+    /// Remote peer port in host byte order.
+    pub remote_port: u16,
+    /// Bytes received in this event (0 for send/connect events).
+    pub rx_bytes: u64,
+    /// Bytes sent in this event (0 for recv/connect events).
+    pub tx_bytes: u64,
+}
+
+/// Decodes a `Microsoft-Windows-Kernel-Network` ETW `EVENT_RECORD` payload into a structured
+/// [`WindowsEtwNetworkEvent`], supporting TCP/UDP IPv4 (10, 11, 12, 15, 42, 43) and
+/// IPv6 (26, 27, 28, 31, 58, 59) events.
+pub fn parse_windows_etw_network_record(
+    event_id: u16,
+    header_pid: u32,
+    payload: &[u8],
+) -> Option<WindowsEtwNetworkEvent> {
+    let (is_ipv6, protocol, is_recv, is_data) = match event_id {
+        10 => (false, SocketProtocol::Tcp, false, true),
+        11 => (false, SocketProtocol::Tcp, true, true),
+        12 | 15 => (false, SocketProtocol::Tcp, false, false),
+        42 => (false, SocketProtocol::Udp, false, true),
+        43 => (false, SocketProtocol::Udp, true, true),
+        26 => (true, SocketProtocol::Tcp, false, true),
+        27 => (true, SocketProtocol::Tcp, true, true),
+        28 | 31 => (true, SocketProtocol::Tcp, false, false),
+        58 => (true, SocketProtocol::Udp, false, true),
+        59 => (true, SocketProtocol::Udp, true, true),
+        _ => return None,
+    };
+
+    if !is_ipv6 {
+        if payload.len() < 20 {
+            return None;
+        }
+        let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+        let pid = if header_pid > 0 { header_pid } else { ev_pid };
+        let size = if is_data {
+            u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?))
+        } else {
+            0
+        };
+        let remote_addr =
+            Ipv4Addr::new(payload[8], payload[9], payload[10], payload[11]).to_string();
+        let local_addr =
+            Ipv4Addr::new(payload[12], payload[13], payload[14], payload[15]).to_string();
+        let remote_port = u16::from_be_bytes([payload[16], payload[17]]);
+        let local_port = u16::from_be_bytes([payload[18], payload[19]]);
+        let (rx_bytes, tx_bytes) = if is_recv { (size, 0) } else { (0, size) };
+        Some(WindowsEtwNetworkEvent {
+            pid,
+            protocol,
+            is_ipv6: false,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            rx_bytes,
+            tx_bytes,
+        })
+    } else {
+        if payload.len() < 44 {
+            return None;
+        }
+        let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+        let pid = if header_pid > 0 { header_pid } else { ev_pid };
+        let size = if is_data {
+            u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?))
+        } else {
+            0
+        };
+        let d6: [u8; 16] = payload[8..24].try_into().ok()?;
+        let s6: [u8; 16] = payload[24..40].try_into().ok()?;
+        let remote_addr = Ipv6Addr::from(d6).to_string();
+        let local_addr = Ipv6Addr::from(s6).to_string();
+        let remote_port = u16::from_be_bytes([payload[40], payload[41]]);
+        let local_port = u16::from_be_bytes([payload[42], payload[43]]);
+        let (rx_bytes, tx_bytes) = if is_recv { (size, 0) } else { (0, size) };
+        Some(WindowsEtwNetworkEvent {
+            pid,
+            protocol,
+            is_ipv6: true,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            rx_bytes,
+            tx_bytes,
+        })
+    }
+}
+
 /// Decodes a `Microsoft-Windows-Kernel-Network` TCP/UDP ETW event payload into a cumulative-delta
-/// [`BandwidthRawSample`], supporting IPv4 (opcodes 10/11) and IPv6 (opcodes 26/27).
+/// [`BandwidthRawSample`], supporting IPv4 (10/11/12/15/42/43) and IPv6 (26/27/28/31/58/59).
 pub fn parse_windows_etw_network_event(
     event_id: u16,
     pid: u32,
     process_name: &str,
     payload: &[u8],
 ) -> Option<BandwidthRawSample> {
-    // Event IDs in Microsoft-Windows-Kernel-Network:
-    // 10 = TCP/IPv4 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;4]@8, saddr: [u8;4]@12, dport: u16BE@16, sport: u16BE@18)
-    // 11 = TCP/IPv4 Data Received
-    // 26 = TCP/IPv6 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;16]@8, saddr: [u8;16]@24, dport: u16BE@40, sport: u16BE@42)
-    // 27 = TCP/IPv6 Data Received
-    match event_id {
-        10 | 11 => {
-            if payload.len() < 20 {
-                return None;
-            }
-            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
-            let effective_pid = if pid > 0 { pid } else { ev_pid };
-            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
-            let daddr = Ipv4Addr::new(payload[8], payload[9], payload[10], payload[11]).to_string();
-            let dport = u16::from_be_bytes([payload[16], payload[17]]);
-            let (rx_bytes, tx_bytes) = if event_id == 11 { (size, 0) } else { (0, size) };
-            Some(BandwidthRawSample {
-                pid: effective_pid,
-                process_name: process_name.to_string(),
-                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
-                remote_port: (dport > 0).then_some(dport),
-                rx_bytes,
-                tx_bytes,
-                active_sockets: 1,
-            })
+    let ev = parse_windows_etw_network_record(event_id, pid, payload)?;
+    Some(BandwidthRawSample {
+        pid: ev.pid,
+        process_name: process_name.to_string(),
+        remote_host: (!is_unspecified_remote_host(&ev.remote_addr)).then_some(ev.remote_addr),
+        remote_port: (ev.remote_port > 0).then_some(ev.remote_port),
+        rx_bytes: ev.rx_bytes,
+        tx_bytes: ev.tx_bytes,
+        active_sockets: 1,
+    })
+}
+
+/// Merges transient Windows ETW network observations into `observations` so short-lived
+/// connections and UDP/TCP byte transfers captured between IP Helper polls are attributed cleanly.
+pub fn merge_windows_etw_events_into_bandwidth_samples(
+    events: &[WindowsEtwNetworkEvent],
+    pid_to_name: &HashMap<u32, String>,
+    observations: &mut Vec<BandwidthRawSample>,
+) {
+    type EtwBandwidthKey = (u32, Option<String>, Option<u16>);
+    let mut agg: HashMap<EtwBandwidthKey, (u64, u64)> = HashMap::new();
+    for ev in events {
+        if !pid_to_name.contains_key(&ev.pid) {
+            continue;
         }
-        26 | 27 => {
-            if payload.len() < 44 {
-                return None;
-            }
-            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
-            let effective_pid = if pid > 0 { pid } else { ev_pid };
-            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
-            let mut addr_bytes = [0u8; 16];
-            addr_bytes.copy_from_slice(&payload[8..24]);
-            let daddr = Ipv6Addr::from(addr_bytes).to_string();
-            let dport = u16::from_be_bytes([payload[40], payload[41]]);
-            let (rx_bytes, tx_bytes) = if event_id == 27 { (size, 0) } else { (0, size) };
-            Some(BandwidthRawSample {
-                pid: effective_pid,
-                process_name: process_name.to_string(),
-                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
-                remote_port: (dport > 0).then_some(dport),
-                rx_bytes,
-                tx_bytes,
-                active_sockets: 1,
-            })
-        }
-        _ => None,
+        let remote_host =
+            (!is_unspecified_remote_host(&ev.remote_addr)).then(|| ev.remote_addr.clone());
+        let remote_port = (ev.remote_port > 0).then_some(ev.remote_port);
+        let entry = agg
+            .entry((ev.pid, remote_host, remote_port))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(ev.rx_bytes);
+        entry.1 = entry.1.saturating_add(ev.tx_bytes);
     }
+
+    for ((pid, remote_host, remote_port), (rx_bytes, tx_bytes)) in agg {
+        let Some(process_name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        if let Some(existing) = observations.iter_mut().find(|obs| {
+            obs.pid == pid && obs.remote_host == remote_host && obs.remote_port == remote_port
+        }) {
+            if existing.rx_bytes == 0 && existing.tx_bytes == 0 {
+                existing.rx_bytes = rx_bytes;
+                existing.tx_bytes = tx_bytes;
+            }
+        } else {
+            observations.push(BandwidthRawSample {
+                pid,
+                process_name: process_name.clone(),
+                remote_host,
+                remote_port,
+                rx_bytes,
+                tx_bytes,
+                active_sockets: 1,
+            });
+        }
+    }
+}
+
+/// Merges transient Windows ETW network connections into [`ProcessSocketSummary`] entries so
+/// short-lived outbound endpoints are preserved alongside `GetExtendedTcpTable` snapshots.
+pub fn merge_windows_etw_events_into_socket_summaries(
+    events: &[WindowsEtwNetworkEvent],
+    pid_to_name: &HashMap<u32, String>,
+    summaries: &mut Vec<ProcessSocketSummary>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let mut by_pid: HashMap<u32, usize> = summaries
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.pid, idx))
+        .collect();
+
+    for ev in events {
+        let Some(name) = pid_to_name.get(&ev.pid) else {
+            continue;
+        };
+        let endpoint = if !is_unspecified_remote_host(&ev.remote_addr) && ev.remote_port > 0 {
+            Some(if ev.is_ipv6 {
+                format!("[{}]:{}", ev.remote_addr, ev.remote_port)
+            } else {
+                format!("{}:{}", ev.remote_addr, ev.remote_port)
+            })
+        } else {
+            None
+        };
+
+        if let Some(&idx) = by_pid.get(&ev.pid) {
+            let summary = &mut summaries[idx];
+            if ev.local_port > 0 && !summary.local_ports.contains(&ev.local_port) {
+                summary.local_ports.push(ev.local_port);
+                summary.local_ports.sort_unstable();
+            }
+            if let Some(ep) = endpoint
+                && !summary.remote_endpoints.contains(&ep)
+            {
+                summary.remote_endpoints.push(ep);
+                summary.remote_endpoints.sort();
+                match ev.protocol {
+                    SocketProtocol::Tcp => summary.tcp_established += 1,
+                    SocketProtocol::Udp => summary.udp_sockets += 1,
+                }
+            }
+        } else if endpoint.is_some() || ev.local_port > 0 {
+            let mut local_ports = Vec::new();
+            if ev.local_port > 0 {
+                local_ports.push(ev.local_port);
+            }
+            let mut remote_endpoints = Vec::new();
+            let (tcp_established, udp_sockets) = if let Some(ep) = endpoint {
+                remote_endpoints.push(ep);
+                match ev.protocol {
+                    SocketProtocol::Tcp => (1, 0),
+                    SocketProtocol::Udp => (0, 1),
+                }
+            } else {
+                match ev.protocol {
+                    SocketProtocol::Tcp => (0, 0),
+                    SocketProtocol::Udp => (0, 1),
+                }
+            };
+            let idx = summaries.len();
+            summaries.push(ProcessSocketSummary {
+                pid: ev.pid,
+                process_name: name.clone(),
+                tcp_established,
+                tcp_listen: 0,
+                udp_sockets,
+                local_ports,
+                remote_endpoints,
+                enriched_remotes: Vec::new(),
+            });
+            by_pid.insert(ev.pid, idx);
+        }
+    }
+
+    sort_summaries(summaries);
 }
 
 /// Summarizes Windows TCP/UDP table rows into [`ProcessSocketSummary`] entries.
@@ -3155,40 +4129,6 @@ pub fn enrich_nettop_rows_with_endpoints(
     observations
 }
 
-#[cfg(target_os = "windows")]
-fn is_windows_process_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a stack out-pointer.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if ok == 0 || token.is_null() {
-        return false;
-    }
-
-    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-    let mut ret_len = 0u32;
-    // SAFETY: `token` is a valid token handle and `elevation` is a properly sized `TOKEN_ELEVATION`.
-    let info_ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            std::ptr::addr_of_mut!(elevation).cast(),
-            u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(0),
-            &mut ret_len,
-        )
-    };
-    // SAFETY: `token` was opened by `OpenProcessToken`.
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    info_ok != 0 && elevation.TokenIsElevated != 0
-}
-
 /// Allocates 8-byte-aligned backing storage for an `EVENT_TRACE_PROPERTIES` header followed by a
 /// null-terminated UTF-16 logger name at byte offset `props_size`, returning `(backing, total_bytes)`.
 #[cfg(any(target_os = "windows", test))]
@@ -3215,78 +4155,303 @@ fn allocate_aligned_etw_properties_backing(
 }
 
 #[cfg(target_os = "windows")]
-fn probe_windows_etw_kernel_network_available() -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+mod windows_net_etw {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Diagnostics::Etw::{
-        CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
-        EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
+        CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
+        EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
+        OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+        PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION,
+        WNODE_FLAG_TRACED_GUID,
     };
+    use windows_sys::core::GUID;
 
-    if !is_windows_process_elevated() {
-        return false;
+    const SESSION_NAME: &str = "BroomieMonitorNetEtw";
+    const INVALID_TRACE_HANDLE: u64 = u64::MAX;
+    const MAX_BUFFERED_NET_EVENTS: usize = 4096;
+    const NET_PROVIDER_GUID: GUID = GUID::from_u128(WINDOWS_ETW_KERNEL_NETWORK_GUID_U128);
+
+    struct NetEtwState {
+        events: Mutex<VecDeque<WindowsEtwNetworkEvent>>,
+        stop: AtomicBool,
     }
 
-    // Microsoft-Windows-Kernel-Network {7DD42A49-5329-4832-8DFD-43D979153A88}
-    let kernel_network_guid = windows_sys::core::GUID {
-        data1: 0x7DD4_2A49,
-        data2: 0x5329,
-        data3: 0x4832,
-        data4: [0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88],
-    };
-
-    let session_name = format!("BroomieNetEtwProbe_{}", std::process::id());
-    let mut wide_name: Vec<u16> = std::ffi::OsStr::new(&session_name).encode_wide().collect();
-    wide_name.push(0);
-
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let (mut backing, total_bytes) =
-        allocate_aligned_etw_properties_backing(props_size, &wide_name);
-
-    let props_ptr = backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-    // SAFETY: `backing` is 8-byte aligned (`Vec<u64>`) and at least `size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes` bytes long.
-    unsafe {
-        let props = &mut *props_ptr;
-        props.Wnode.BufferSize = u32::try_from(total_bytes).unwrap_or(0);
-        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.Wnode.ClientContext = 1; // QPC clock resolution
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.LoggerNameOffset = u32::try_from(props_size).unwrap_or(0);
+    unsafe extern "system" fn buffer_cb(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+        if logfile.is_null() {
+            return 0;
+        }
+        // SAFETY: `logfile.Context` points to `Arc<NetEtwState>` owned by the consumer thread.
+        let ptr = unsafe { (*logfile).Context };
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `ptr` remains live until `ProcessTrace` exits.
+        let state = unsafe { &*(ptr as *const NetEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            0
+        } else {
+            1
+        }
     }
 
-    let mut trace_handle = CONTROLTRACE_HANDLE { Value: 0 };
-    // SAFETY: `trace_handle`, `wide_name`, and `props_ptr` are valid for the `StartTraceW` call.
-    let start_rc = unsafe { StartTraceW(&mut trace_handle, wide_name.as_ptr(), props_ptr) };
-    if start_rc != ERROR_SUCCESS {
-        return false;
+    unsafe extern "system" fn record_cb(record: *mut EVENT_RECORD) {
+        if record.is_null() {
+            return;
+        }
+        // SAFETY: `record` is provided by ETW `ProcessTrace`.
+        let rec = unsafe { &*record };
+        if rec.UserContext.is_null() || rec.UserData.is_null() || rec.UserDataLength == 0 {
+            return;
+        }
+        // SAFETY: `UserContext` points to `NetEtwState` kept alive by the consumer thread.
+        let state = unsafe { &*(rec.UserContext as *const NetEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let g = &rec.EventHeader.ProviderId;
+        if g.data1 != NET_PROVIDER_GUID.data1
+            || g.data2 != NET_PROVIDER_GUID.data2
+            || g.data3 != NET_PROVIDER_GUID.data3
+            || g.data4 != NET_PROVIDER_GUID.data4
+        {
+            return;
+        }
+        // SAFETY: `UserData` is valid for `UserDataLength` bytes during the callback.
+        let payload = unsafe {
+            std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength))
+        };
+        if let Some(ev) = parse_windows_etw_network_record(
+            rec.EventHeader.EventDescriptor.Id,
+            rec.EventHeader.ProcessId,
+            payload,
+        ) && let Ok(mut q) = state.events.lock()
+        {
+            if q.len() >= MAX_BUFFERED_NET_EVENTS {
+                let _ = q.pop_front();
+            }
+            q.push_back(ev);
+        }
     }
 
-    // SAFETY: `trace_handle` is active; `EnableTraceEx2` enables the Kernel-Network provider.
-    let enable_rc = unsafe {
-        EnableTraceEx2(
-            trace_handle,
-            &kernel_network_guid,
-            1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
-            4, // TRACE_LEVEL_INFORMATION
-            0x30,
-            0,
-            0,
-            std::ptr::null(),
-        )
-    };
-
-    // Stop immediately so we never leave a background kernel ETW session active.
-    // SAFETY: `trace_handle` and `props_ptr` are valid; `EVENT_TRACE_CONTROL_STOP` tears down the session.
-    unsafe {
-        let _ = ControlTraceW(
-            trace_handle,
-            wide_name.as_ptr(),
-            props_ptr,
-            EVENT_TRACE_CONTROL_STOP,
-        );
+    pub struct WindowsNetworkEtwSession {
+        session_name_wide: Vec<u16>,
+        control_handle: CONTROLTRACE_HANDLE,
+        trace_handle: PROCESSTRACE_HANDLE,
+        state: Arc<NetEtwState>,
+        worker: Option<std::thread::JoinHandle<()>>,
     }
 
-    enable_rc == ERROR_SUCCESS
+    impl WindowsNetworkEtwSession {
+        fn start() -> Option<Self> {
+            let session_name_wide: Vec<u16> = SESSION_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) =
+                allocate_aligned_etw_properties_backing(props_size, &session_name_wide);
+
+            let init_props = |buf: &mut [u64]| {
+                // SAFETY: `buf` is 8-byte aligned and large enough for `EVENT_TRACE_PROPERTIES`.
+                let props = unsafe { &mut *(buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>()) };
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                props.Wnode.ClientContext = 1;
+                props.BufferSize = 64;
+                props.MinimumBuffers = 2;
+                props.MaximumBuffers = 8;
+                props.FlushTimer = 1;
+                props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                props.LoggerNameOffset = props_size as u32;
+            };
+
+            init_props(&mut backing);
+            let mut control_handle = CONTROLTRACE_HANDLE { Value: 0 };
+            // SAFETY: `backing` holds initialized `EVENT_TRACE_PROPERTIES` + wide logger name.
+            let mut rc = unsafe {
+                StartTraceW(
+                    &mut control_handle,
+                    session_name_wide.as_ptr(),
+                    backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                )
+            };
+            if rc == ERROR_ALREADY_EXISTS {
+                let (mut stop_buf, _) =
+                    allocate_aligned_etw_properties_backing(props_size, &session_name_wide);
+                init_props(&mut stop_buf);
+                // SAFETY: Stopping stale session before retry.
+                unsafe {
+                    let _ = ControlTraceW(
+                        CONTROLTRACE_HANDLE { Value: 0 },
+                        session_name_wide.as_ptr(),
+                        stop_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                init_props(&mut backing);
+                // SAFETY: Retrying `StartTraceW` after cleanup.
+                rc = unsafe {
+                    StartTraceW(
+                        &mut control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                    )
+                };
+            }
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+
+            // SAFETY: Enabling read-only `Microsoft-Windows-Kernel-Network` provider.
+            let rc_en = unsafe {
+                EnableTraceEx2(
+                    control_handle,
+                    &NET_PROVIDER_GUID,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    u64::MAX,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc_en != ERROR_SUCCESS {
+                // SAFETY: Provider enable failed; stop trace cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let state = Arc::new(NetEtwState {
+                events: Mutex::new(VecDeque::with_capacity(256)),
+                stop: AtomicBool::new(false),
+            });
+
+            let mut logger_name_mut = session_name_wide.clone();
+            let mut logfile = EVENT_TRACE_LOGFILEW {
+                LoggerName: logger_name_mut.as_mut_ptr(),
+                Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                    ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
+                        | PROCESS_TRACE_MODE_EVENT_RECORD,
+                },
+                Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                    EventRecordCallback: Some(record_cb),
+                },
+                BufferCallback: Some(buffer_cb),
+                Context: Arc::as_ptr(&state) as *mut c_void,
+                ..EVENT_TRACE_LOGFILEW::default()
+            };
+
+            // SAFETY: `logfile` references valid NUL-terminated logger name and live `state`.
+            let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+            if trace_handle.Value == INVALID_TRACE_HANDLE {
+                // SAFETY: `OpenTraceW` failed; stop trace cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let thread_state = Arc::clone(&state);
+            let h_val = trace_handle.Value;
+            let worker = std::thread::Builder::new()
+                .name("broomie-net-etw".to_string())
+                .spawn(move || {
+                    let _keep = thread_state;
+                    let handles = [PROCESSTRACE_HANDLE { Value: h_val }];
+                    // SAFETY: `handles[0]` is opened by `OpenTraceW` and `_keep` outlives `ProcessTrace`.
+                    unsafe {
+                        let _ =
+                            ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null());
+                    }
+                })
+                .ok()?;
+
+            Some(Self {
+                session_name_wide,
+                control_handle,
+                trace_handle,
+                state,
+                worker: Some(worker),
+            })
+        }
+
+        fn drain(&self) -> Vec<WindowsEtwNetworkEvent> {
+            let Ok(mut q) = self.state.events.lock() else {
+                return Vec::new();
+            };
+            q.drain(..).collect()
+        }
+    }
+
+    impl Drop for WindowsNetworkEtwSession {
+        fn drop(&mut self) {
+            self.state.stop.store(true, Ordering::Relaxed);
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) =
+                allocate_aligned_etw_properties_backing(props_size, &self.session_name_wide);
+            // SAFETY: Cleanly stop and close ETW trace session on drop.
+            unsafe {
+                let props = &mut *(backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>());
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.LoggerNameOffset = props_size as u32;
+                let _ = ControlTraceW(
+                    self.control_handle,
+                    self.session_name_wide.as_ptr(),
+                    props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                let _ = CloseTrace(self.trace_handle);
+            }
+            if let Some(worker) = self.worker.take() {
+                drop(worker.join());
+            }
+        }
+    }
+
+    static SESSION: OnceLock<Option<WindowsNetworkEtwSession>> = OnceLock::new();
+
+    pub fn try_collect() -> Option<Vec<WindowsEtwNetworkEvent>> {
+        let session = SESSION
+            .get_or_init(WindowsNetworkEtwSession::start)
+            .as_ref()?;
+        Some(session.drain())
+    }
+
+    pub fn drain_if_active() -> Option<Vec<WindowsEtwNetworkEvent>> {
+        let session = SESSION.get()?.as_ref()?;
+        Some(session.drain())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_collect_windows_etw_network_events() -> Option<Vec<WindowsEtwNetworkEvent>> {
+    windows_net_etw::try_collect()
+}
+
+#[cfg(target_os = "windows")]
+fn drain_active_windows_etw_network_events() -> Option<Vec<WindowsEtwNetworkEvent>> {
+    windows_net_etw::drain_if_active()
 }
 
 #[cfg(target_os = "windows")]
@@ -4069,6 +5234,744 @@ fn collect_macos_libproc_socket_rows_checked(
     }
 }
 
+/// Hierarchical grouping dimension for Network Intelligence 2.0 connection inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkGroupBy {
+    /// Group live connections by owning application/process name.
+    #[default]
+    App,
+    /// Group live connections by remote host/domain/service endpoint.
+    Domain,
+    /// Group live connections by remote Autonomous System organization (`asn_org`).
+    Asn,
+    /// Group live connections by remote ISO country code (`country_code`).
+    Country,
+}
+
+impl NetworkGroupBy {
+    /// All supported grouping dimensions in UI display order.
+    pub const ALL: &'static [Self] = &[Self::App, Self::Domain, Self::Asn, Self::Country];
+
+    /// Stable lowercase slug for widget keys.
+    #[must_use]
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Domain => "domain",
+            Self::Asn => "asn",
+            Self::Country => "country",
+        }
+    }
+}
+
+/// Aggregated hierarchical connection group returned by [`group_socket_connections`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConnectionGroup {
+    /// Stable grouping key.
+    pub group_key: String,
+    /// Display label for the group header.
+    pub group_label: String,
+    /// Total socket rows in this group.
+    pub connection_count: usize,
+    /// Count of `ESTABLISHED` sockets in this group.
+    pub established_count: usize,
+    /// Count of `LISTEN` sockets in this group.
+    pub listen_count: usize,
+    /// Aggregate estimated RX bytes/sec across distinct member PIDs.
+    pub rx_bytes_per_sec: u64,
+    /// Aggregate estimated TX bytes/sec across distinct member PIDs.
+    pub tx_bytes_per_sec: u64,
+    /// Member socket rows in deterministic order.
+    pub members: Vec<SocketConnectionRow>,
+}
+
+/// Groups live [`SocketConnectionRow`] entries hierarchically by [`NetworkGroupBy`]
+/// (`App`, `Domain`, `Asn`, or `Country`) with optional per-PID bandwidth attribution.
+#[must_use]
+pub fn group_socket_connections(
+    snapshot: &SocketInspectionSnapshot,
+    bandwidth: Option<&ProcessBandwidthSnapshot>,
+    group_by: NetworkGroupBy,
+) -> Vec<NetworkConnectionGroup> {
+    let bw_by_pid: HashMap<u32, (u64, u64)> = bandwidth
+        .map(|b| {
+            b.processes
+                .iter()
+                .map(|p| (p.pid, (p.rx_bytes_per_sec, p.tx_bytes_per_sec)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut groups: std::collections::BTreeMap<
+        String,
+        (String, Vec<SocketConnectionRow>, HashSet<u32>),
+    > = std::collections::BTreeMap::new();
+    for conn in &snapshot.connections {
+        let (key, label) = match group_by {
+            NetworkGroupBy::App => {
+                let name = if conn.process_name.trim().is_empty() {
+                    format!("PID {}", conn.pid)
+                } else {
+                    conn.process_name.clone()
+                };
+                (name.to_ascii_lowercase(), name)
+            }
+            NetworkGroupBy::Domain => {
+                let host = conn
+                    .remote_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|addr| match &conn.service {
+                        Some(svc) if !svc.is_empty() => format!("{addr} ({svc})"),
+                        _ => addr.to_string(),
+                    })
+                    .unwrap_or_else(|| "Local / Listening".to_string());
+                (host.to_ascii_lowercase(), host)
+            }
+            NetworkGroupBy::Asn => {
+                let asn = conn
+                    .asn_org
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Local / Unresolved ASN")
+                    .to_string();
+                (asn.to_ascii_lowercase(), asn)
+            }
+            NetworkGroupBy::Country => {
+                let cc = conn
+                    .country_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("LOCAL")
+                    .to_ascii_uppercase();
+                (cc.clone(), cc)
+            }
+        };
+        let entry = groups
+            .entry(key)
+            .or_insert_with(|| (label, Vec::new(), HashSet::new()));
+        entry.1.push(conn.clone());
+        entry.2.insert(conn.pid);
+    }
+
+    let mut out: Vec<NetworkConnectionGroup> = groups
+        .into_iter()
+        .map(|(group_key, (group_label, members, pids))| {
+            let established_count = members
+                .iter()
+                .filter(|c| c.state.eq_ignore_ascii_case("ESTABLISHED"))
+                .count();
+            let listen_count = members
+                .iter()
+                .filter(|c| c.state.eq_ignore_ascii_case("LISTEN"))
+                .count();
+            let mut rx_bps = 0u64;
+            let mut tx_bps = 0u64;
+            for pid in pids {
+                if let Some(&(r, t)) = bw_by_pid.get(&pid) {
+                    rx_bps = rx_bps.saturating_add(r);
+                    tx_bps = tx_bps.saturating_add(t);
+                }
+            }
+            let connection_count = members.len();
+            NetworkConnectionGroup {
+                group_key,
+                group_label,
+                connection_count,
+                established_count,
+                listen_count,
+                rx_bytes_per_sec: rx_bps,
+                tx_bytes_per_sec: tx_bps,
+                members,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let bw_a = a.rx_bytes_per_sec.saturating_add(a.tx_bytes_per_sec);
+        let bw_b = b.rx_bytes_per_sec.saturating_add(b.tx_bytes_per_sec);
+        bw_b.cmp(&bw_a)
+            .then_with(|| b.connection_count.cmp(&a.connection_count))
+            .then_with(|| a.group_label.cmp(&b.group_label))
+    });
+    out
+}
+
+/// DNS transport encryption posture derived purely from configured OS resolvers (zero wire capture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsTransportPosture {
+    /// DNS-over-HTTPS (DoH).
+    EncryptedDoH,
+    /// DNS-over-TLS (DoT, TCP/853 or explicit `DNSOverTLS=yes`).
+    EncryptedDoT,
+    /// DNS-over-QUIC (DoQ).
+    EncryptedDoQ,
+    /// Local loopback DNS stub resolver (`127.0.0.53`, `127.0.0.1`, `::1`) without explicit DoT/DoH proof.
+    LoopbackStub,
+    /// Unencrypted plaintext UDP/TCP port 53 resolver.
+    PlaintextUdp53,
+    /// Unclassified resolver endpoint.
+    Unknown,
+}
+
+/// Single audited DNS resolver entry with transport encryption posture and offline `.mmdb` ASN/country.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsResolverAuditEntry {
+    /// Configured resolver IP address or URI (`1.1.1.1`, `https://dns.quad9.net/dns-query`, etc.).
+    pub address: String,
+    /// Effective DNS port (`53`, `443`, `853`, etc.).
+    pub port: u16,
+    /// Classified transport encryption posture.
+    pub posture: DnsTransportPosture,
+    /// `true` when this resolver uses encrypted DNS (`DoH` / `DoT` / `DoQ`).
+    pub encrypted: bool,
+    /// Recognized public resolver provider hint, if matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_hint: Option<String>,
+    /// Autonomous System Number from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    /// Autonomous System Organization from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_org: Option<String>,
+    /// ISO 3166-1 alpha-2 country code from local `.mmdb`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    /// Optional OS interface or scope label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+}
+
+/// Read-only DNS Encryption Posture Audit report (zero raw packet capture).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsPostureAuditReport {
+    /// Deduplicated configured DNS resolvers with encryption posture and GeoIP/ASN context.
+    pub resolvers: Vec<DnsResolverAuditEntry>,
+    /// Count of encrypted resolvers (`DoH` / `DoT` / `DoQ`).
+    pub encrypted_count: usize,
+    /// Count of plaintext UDP:53 resolvers.
+    pub plaintext_count: usize,
+    /// Count of local loopback stub resolvers.
+    pub loopback_stub_count: usize,
+    /// `true` when at least one encrypted resolver is configured and zero plaintext resolvers exist.
+    pub overall_encrypted: bool,
+    /// Concise human-readable posture summary.
+    pub summary: String,
+}
+
+fn known_dns_provider_hint(addr: &str) -> Option<&'static str> {
+    let lower = addr.to_ascii_lowercase();
+    if lower.starts_with("1.1.1.")
+        || lower.starts_with("1.0.0.")
+        || lower.starts_with("2606:4700:4700::")
+        || lower.contains("cloudflare-dns.com")
+    {
+        Some("Cloudflare")
+    } else if lower == "8.8.8.8"
+        || lower == "8.8.4.4"
+        || lower.starts_with("2001:4860:4860::")
+        || lower.contains("dns.google")
+    {
+        Some("Google Public DNS")
+    } else if lower == "9.9.9.9"
+        || lower == "149.112.112.112"
+        || lower.starts_with("2620:fe::")
+        || lower.contains("quad9.net")
+    {
+        Some("Quad9")
+    } else if lower.contains("nextdns.io")
+        || lower.starts_with("45.90.28.")
+        || lower.starts_with("45.90.30.")
+    {
+        Some("NextDNS")
+    } else if lower == "100.100.100.100" {
+        Some("Tailscale MagicDNS")
+    } else {
+        None
+    }
+}
+
+/// Audits configured OS DNS resolvers for plaintext UDP:53 vs encrypted DoH/DoT/DoQ posture
+/// and enriches each IP via optional local `.mmdb` GeoIP/ASN databases (zero wire capture).
+#[must_use]
+pub fn audit_dns_posture_from_config(
+    resolv_conf: Option<&str>,
+    resolvectl_status: Option<&str>,
+    scutil_dns: Option<&str>,
+    windows_dns_json: Option<&str>,
+    mmdb_readers: &[&crate::mmdb::MmdbReader],
+) -> DnsPostureAuditReport {
+    let mut raw_entries: Vec<(String, u16, DnsTransportPosture, Option<String>)> = Vec::new();
+    let mut systemd_dot_enabled = false;
+
+    if let Some(rc) = resolvectl_status {
+        let mut current_iface: Option<String> = None;
+        let mut link_dot = false;
+        for line in rc.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Link ") {
+                current_iface = trimmed
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .map(str::to_string);
+                link_dot = false;
+            } else if trimmed.starts_with("Global") {
+                current_iface = Some("Global".to_string());
+                link_dot = false;
+            }
+            if trimmed.contains("+DNSOverTLS")
+                || trimmed.to_ascii_lowercase().contains("dnsovertls=yes")
+                || trimmed
+                    .to_ascii_lowercase()
+                    .contains("dnsovertls=opportunistic")
+            {
+                systemd_dot_enabled = true;
+                link_dot = true;
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("Current DNS Server:")
+                .or_else(|| trimmed.strip_prefix("DNS Servers:"))
+            {
+                for tok in rest.split_whitespace() {
+                    let (addr, port, explicit_posture) = parse_dns_endpoint_token(tok);
+                    if addr.is_empty() {
+                        continue;
+                    }
+                    let posture = match explicit_posture {
+                        DnsTransportPosture::PlaintextUdp53 if link_dot || systemd_dot_enabled => {
+                            DnsTransportPosture::EncryptedDoT
+                        }
+                        other => other,
+                    };
+                    let eff_port = if posture == DnsTransportPosture::EncryptedDoT && port == 53 {
+                        853
+                    } else {
+                        port
+                    };
+                    raw_entries.push((addr, eff_port, posture, current_iface.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some(rc) = resolv_conf {
+        for line in rc.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver")
+                && let Some(tok) = rest.split_whitespace().next()
+            {
+                let (addr, port, mut posture) = parse_dns_endpoint_token(tok);
+                if !addr.is_empty() {
+                    if posture == DnsTransportPosture::LoopbackStub && systemd_dot_enabled {
+                        posture = DnsTransportPosture::EncryptedDoT;
+                    }
+                    raw_entries.push((addr, port, posture, Some("resolv.conf".to_string())));
+                }
+            }
+        }
+    }
+
+    if let Some(sc) = scutil_dns {
+        let mut cur_iface: Option<String> = None;
+        for line in sc.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("if_index") {
+                cur_iface = rest
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .map(str::to_string);
+            } else if trimmed.starts_with("nameserver[")
+                && let Some((_, rhs)) = trimmed.split_once(':')
+            {
+                let tok = rhs.trim();
+                let (addr, port, posture) = parse_dns_endpoint_token(tok);
+                if !addr.is_empty() {
+                    raw_entries.push((addr, port, posture, cur_iface.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some(win_raw) = windows_dns_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(win_raw.trim())
+    {
+        let items: Vec<&serde_json::Value> = match &val {
+            serde_json::Value::Array(arr) => arr.iter().collect(),
+            serde_json::Value::Object(_) => vec![&val],
+            _ => Vec::new(),
+        };
+        for item in items {
+            let iface = item
+                .get("InterfaceAlias")
+                .or_else(|| item.get("interface"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let doh = item
+                .get("DohTemplate")
+                .or_else(|| item.get("doh_template"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(url) = doh {
+                let (addr, port, posture) = parse_dns_endpoint_token(url);
+                raw_entries.push((addr, port, posture, iface.clone()));
+            }
+            if let Some(servers) = item
+                .get("ServerAddresses")
+                .or_else(|| item.get("servers"))
+                .and_then(|v| v.as_array())
+            {
+                for s in servers {
+                    if let Some(tok) = s.as_str() {
+                        let (addr, port, mut posture) = parse_dns_endpoint_token(tok);
+                        if doh.is_some() && posture == DnsTransportPosture::PlaintextUdp53 {
+                            posture = DnsTransportPosture::EncryptedDoH;
+                        }
+                        if !addr.is_empty() {
+                            raw_entries.push((addr, port, posture, iface.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut resolvers: Vec<DnsResolverAuditEntry> = Vec::new();
+    for (address, port, posture, interface) in raw_entries {
+        if !seen.insert((address.clone(), port)) {
+            continue;
+        }
+        let encrypted = matches!(
+            posture,
+            DnsTransportPosture::EncryptedDoH
+                | DnsTransportPosture::EncryptedDoT
+                | DnsTransportPosture::EncryptedDoQ
+        );
+        let geo = if mmdb_readers.is_empty() {
+            None
+        } else {
+            let country_db = mmdb_readers.first().copied();
+            let asn_db = mmdb_readers.get(1).copied().or(country_db);
+            crate::mmdb::parse_and_lookup_ip(country_db, asn_db, &address)
+        };
+        resolvers.push(DnsResolverAuditEntry {
+            provider_hint: known_dns_provider_hint(&address).map(str::to_string),
+            asn: geo.as_ref().and_then(|g| g.asn),
+            asn_org: geo.as_ref().and_then(|g| g.asn_org.clone()),
+            country_code: geo.as_ref().and_then(|g| g.country_code.clone()),
+            address,
+            port,
+            posture,
+            encrypted,
+            interface,
+        });
+    }
+
+    let encrypted_count = resolvers.iter().filter(|r| r.encrypted).count();
+    let plaintext_count = resolvers
+        .iter()
+        .filter(|r| r.posture == DnsTransportPosture::PlaintextUdp53)
+        .count();
+    let loopback_stub_count = resolvers
+        .iter()
+        .filter(|r| r.posture == DnsTransportPosture::LoopbackStub)
+        .count();
+    let overall_encrypted = encrypted_count > 0 && plaintext_count == 0;
+    let summary = if resolvers.is_empty() {
+        "No configured DNS resolvers detected".to_string()
+    } else if overall_encrypted {
+        format!("Encrypted DNS active ({encrypted_count} DoH/DoT/DoQ resolver(s))")
+    } else if plaintext_count > 0 {
+        format!(
+            "Plaintext UDP:53 detected ({plaintext_count} plaintext, {encrypted_count} encrypted)"
+        )
+    } else {
+        format!("Local loopback stub only ({loopback_stub_count} stub resolver(s))")
+    };
+
+    DnsPostureAuditReport {
+        resolvers,
+        encrypted_count,
+        plaintext_count,
+        loopback_stub_count,
+        overall_encrypted,
+        summary,
+    }
+}
+
+fn parse_dns_endpoint_token(raw: &str) -> (String, u16, DnsTransportPosture) {
+    let clean = raw.trim().trim_end_matches(',');
+    if clean.is_empty() {
+        return (String::new(), 53, DnsTransportPosture::Unknown);
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return (clean.to_string(), 443, DnsTransportPosture::EncryptedDoH);
+    }
+    if lower.starts_with("tls://") {
+        return (clean.to_string(), 853, DnsTransportPosture::EncryptedDoT);
+    }
+    if lower.starts_with("quic://") {
+        return (clean.to_string(), 853, DnsTransportPosture::EncryptedDoQ);
+    }
+
+    // systemd-resolved syntax: `1.1.1.1#cloudflare-dns.com` or `1.1.1.1:853#cloudflare-dns.com`
+    let (before_hash, has_sni) = match clean.split_once('#') {
+        Some((lhs, rhs)) if !rhs.is_empty() => (lhs, true),
+        _ => (clean, false),
+    };
+    let (addr, port) = if let Ok(ip) = before_hash.parse::<IpAddr>() {
+        (ip.to_string(), 53u16)
+    } else if let Some((h, p_str)) = before_hash.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h.trim_matches(['[', ']']).to_string(), p)
+    } else {
+        (before_hash.to_string(), 53u16)
+    };
+
+    let posture = if port == 853 || has_sni {
+        DnsTransportPosture::EncryptedDoT
+    } else if port == 443 {
+        DnsTransportPosture::EncryptedDoH
+    } else if is_loopback_bind(&addr) || addr == "127.0.0.53" || addr == "127.0.0.54" {
+        DnsTransportPosture::LoopbackStub
+    } else if addr.parse::<IpAddr>().is_ok() {
+        DnsTransportPosture::PlaintextUdp53
+    } else {
+        DnsTransportPosture::Unknown
+    };
+    (addr, port, posture)
+}
+
+/// Audits DNS encryption posture from already-sampled [`crate::network_anomalies::NetworkInterfaceSummary`]
+/// entries plus optional local `.mmdb` databases.
+#[must_use]
+pub fn audit_dns_posture_from_interfaces(
+    interfaces: &[crate::network_anomalies::NetworkInterfaceSummary],
+    mmdb_readers: &[&crate::mmdb::MmdbReader],
+) -> DnsPostureAuditReport {
+    let mut synthetic_resolv = String::new();
+    for iface in interfaces {
+        for dns in &iface.dns_servers {
+            let trimmed = dns.trim();
+            if !trimmed.is_empty() {
+                synthetic_resolv.push_str("nameserver ");
+                synthetic_resolv.push_str(trimmed);
+                synthetic_resolv.push('\n');
+            }
+        }
+    }
+    audit_dns_posture_from_config(
+        (!synthetic_resolv.is_empty()).then_some(synthetic_resolv.as_str()),
+        None,
+        None,
+        None,
+        mmdb_readers,
+    )
+}
+
+/// Exposure classification badge for a `Dev Listening Port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningPortExposure {
+    /// Bound strictly to loopback (`127.0.0.1` / `::1`) with no Tailscale Serve/Funnel proxy.
+    Loopback,
+    /// Bound to all interfaces (`0.0.0.0` / `::` / `*`) or a LAN IP.
+    LanAllInterfaces,
+    /// Exposed to the private tailnet via `tailscale serve`.
+    TailscaleServe,
+    /// Exposed publicly to the internet via `tailscale funnel`.
+    PublicFunnel,
+}
+
+/// Parsed Tailscale Serve / Funnel exposure targeting a local listening port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleServeExposure {
+    /// Local target port being proxied by Tailscale Serve/Funnel.
+    pub local_port: u16,
+    /// Exposure scope (`TailscaleServe` vs `PublicFunnel`).
+    pub exposure: ListeningPortExposure,
+    /// Optional Tailscale DNS host/URL serving this port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+}
+
+/// Mockable non-shell runner for `tailscale serve status --json`.
+pub trait TailscaleServeProbe: Send + Sync {
+    /// Returns `Ok(Some(json))` when `tailscale serve status --json` succeeds, or `Ok(None)`
+    /// when Tailscale is not installed or serve is inactive.
+    fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError>;
+}
+
+/// Default live non-shell runner invoking `tailscale serve status --json`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemTailscaleServeProbe;
+
+impl TailscaleServeProbe for SystemTailscaleServeProbe {
+    fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            match crate::cmd::run_command_bounded(
+                "tailscale",
+                &["serve", "status", "--json"],
+                Duration::from_millis(1200),
+                512 * 1024,
+            ) {
+                Some(out) => {
+                    let text = out.trim().to_string();
+                    if text.is_empty() || text == "{}" {
+                        Ok(None)
+                    } else {
+                        Ok(Some(text))
+                    }
+                }
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Ok(None)
+        }
+    }
+}
+
+/// Extracts a local port number from Tailscale Serve proxy targets such as
+/// `"http://127.0.0.1:3000"`, `"127.0.0.1:8080"`, or `"localhost:5173"`.
+fn extract_tailscale_proxy_local_port(target: &str) -> Option<u16> {
+    let trimmed = target.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+        .or_else(|| trimmed.strip_prefix("http+insecure://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let port_str = authority.rsplit_once(':')?.1;
+    port_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Parses `tailscale serve status --json` output into per-port [`TailscaleServeExposure`] entries.
+pub fn parse_tailscale_serve_status_json(
+    raw: &str,
+) -> Result<Vec<TailscaleServeExposure>, crate::error::MonitorError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(Vec::new());
+    }
+    let doc: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        crate::error::MonitorError::InvalidAction(format!(
+            "invalid tailscale serve status JSON: {e}"
+        ))
+    })?;
+
+    let mut funnel_hosts: HashSet<String> = HashSet::new();
+    if let Some(af) = doc.get("AllowFunnel").and_then(|v| v.as_object()) {
+        for (host_port, enabled) in af {
+            if enabled.as_bool() == Some(true) {
+                funnel_hosts.insert(host_port.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut by_port: std::collections::BTreeMap<u16, TailscaleServeExposure> =
+        std::collections::BTreeMap::new();
+    let mut record = |port: u16, exposure: ListeningPortExposure, url: Option<String>| {
+        by_port
+            .entry(port)
+            .and_modify(|existing| {
+                if exposure == ListeningPortExposure::PublicFunnel {
+                    existing.exposure = ListeningPortExposure::PublicFunnel;
+                    if url.is_some() {
+                        existing.public_url = url.clone();
+                    }
+                }
+            })
+            .or_insert(TailscaleServeExposure {
+                local_port: port,
+                exposure,
+                public_url: url,
+            });
+    };
+
+    if let Some(web) = doc.get("Web").and_then(|v| v.as_object()) {
+        for (host_port, cfg) in web {
+            let is_funnel = funnel_hosts.contains(&host_port.to_ascii_lowercase());
+            let exposure = if is_funnel {
+                ListeningPortExposure::PublicFunnel
+            } else {
+                ListeningPortExposure::TailscaleServe
+            };
+            if let Some(handlers) = cfg.get("Handlers").and_then(|v| v.as_object()) {
+                for (mount, handler) in handlers {
+                    if let Some(proxy) = handler.get("Proxy").and_then(|v| v.as_str())
+                        && let Some(local_port) = extract_tailscale_proxy_local_port(proxy)
+                    {
+                        let url = format!("https://{host_port}{mount}");
+                        record(local_port, exposure, Some(url));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(tcp) = doc.get("TCP").and_then(|v| v.as_object()) {
+        for (ext_port, cfg) in tcp {
+            let is_funnel = funnel_hosts
+                .iter()
+                .any(|hp| hp.ends_with(&format!(":{ext_port}")));
+            let exposure = if is_funnel {
+                ListeningPortExposure::PublicFunnel
+            } else {
+                ListeningPortExposure::TailscaleServe
+            };
+            if let Some(fwd) = cfg.get("TCPForward").and_then(|v| v.as_str())
+                && let Some(local_port) = extract_tailscale_proxy_local_port(fwd)
+            {
+                record(local_port, exposure, Some(format!("tcp:{ext_port}")));
+            }
+        }
+    }
+
+    Ok(by_port.into_values().collect())
+}
+
+/// Queries Tailscale Serve/Funnel exposures using any mockable [`TailscaleServeProbe`].
+#[must_use]
+pub fn sample_tailscale_serve_exposures_with_probe(
+    probe: &dyn TailscaleServeProbe,
+) -> Vec<TailscaleServeExposure> {
+    match probe.serve_status_json() {
+        Ok(Some(raw)) => parse_tailscale_serve_status_json(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Classifies the effective exposure badge for a [`ListeningPortEntry`] given active Tailscale
+/// Serve/Funnel mappings (`PublicFunnel` > `TailscaleServe` > `LanAllInterfaces` > `Loopback`).
+#[must_use]
+pub fn classify_listening_port_exposure(
+    entry: &ListeningPortEntry,
+    ts_exposures: &[TailscaleServeExposure],
+) -> ListeningPortExposure {
+    if let Some(ts) = ts_exposures.iter().find(|e| e.local_port == entry.port) {
+        return ts.exposure;
+    }
+    if entry.is_loopback {
+        ListeningPortExposure::Loopback
+    } else {
+        ListeningPortExposure::LanAllInterfaces
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4188,7 +6091,9 @@ n*:5353
         etw_payload[0..4].copy_from_slice(&4242u32.to_le_bytes());
         etw_payload[4..8].copy_from_slice(&4096u32.to_le_bytes());
         etw_payload[8..12].copy_from_slice(&[1, 1, 1, 1]);
+        etw_payload[12..16].copy_from_slice(&[192, 168, 1, 50]);
         etw_payload[16..18].copy_from_slice(&443u16.to_be_bytes());
+        etw_payload[18..20].copy_from_slice(&50505u16.to_be_bytes());
         let ev = parse_windows_etw_network_event(11, 0, "curl.exe", &etw_payload)
             .expect("etw recv event");
         assert_eq!(ev.pid, 4242);
@@ -4196,6 +6101,59 @@ n*:5353
         assert_eq!(ev.tx_bytes, 0);
         assert_eq!(ev.remote_host.as_deref(), Some("1.1.1.1"));
         assert_eq!(ev.remote_port, Some(443));
+
+        // Structured ETW IPv4 TCP Connect (event 12) + IPv6 UDP Send (event 58) + merge into summaries/bandwidth
+        let rec_v4 =
+            parse_windows_etw_network_record(12, 4242, &etw_payload).expect("etw connect record");
+        assert_eq!(rec_v4.protocol, SocketProtocol::Tcp);
+        assert_eq!(rec_v4.local_port, 50505);
+        assert_eq!(rec_v4.remote_addr, "1.1.1.1");
+        assert_eq!(rec_v4.rx_bytes, 0);
+        assert_eq!(rec_v4.tx_bytes, 0);
+
+        let mut etw_v6 = [0u8; 44];
+        etw_v6[0..4].copy_from_slice(&4242u32.to_le_bytes());
+        etw_v6[4..8].copy_from_slice(&1200u32.to_le_bytes());
+        etw_v6[8..24]
+            .copy_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets());
+        etw_v6[24..40].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        etw_v6[40..42].copy_from_slice(&53u16.to_be_bytes());
+        etw_v6[42..44].copy_from_slice(&60053u16.to_be_bytes());
+        let rec_v6 = parse_windows_etw_network_record(58, 0, &etw_v6).expect("etw udp6 send");
+        assert_eq!(rec_v6.protocol, SocketProtocol::Udp);
+        assert!(rec_v6.is_ipv6);
+        assert_eq!(rec_v6.tx_bytes, 1200);
+        assert_eq!(rec_v6.remote_port, 53);
+
+        let mut pid_map = HashMap::new();
+        pid_map.insert(4242, "curl.exe".to_string());
+        let mut summaries = Vec::new();
+        merge_windows_etw_events_into_socket_summaries(
+            &[rec_v4.clone(), rec_v6.clone()],
+            &pid_map,
+            &mut summaries,
+        );
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].tcp_established, 1);
+        assert_eq!(summaries[0].udp_sockets, 1);
+        assert!(
+            summaries[0]
+                .remote_endpoints
+                .contains(&"1.1.1.1:443".to_string())
+        );
+        assert!(
+            summaries[0]
+                .remote_endpoints
+                .contains(&"[2606:4700:4700::1111]:53".to_string())
+        );
+
+        let mut bw = Vec::new();
+        merge_windows_etw_events_into_bandwidth_samples(&[rec_v4, rec_v6], &pid_map, &mut bw);
+        assert_eq!(bw.len(), 2);
+        assert!(
+            bw.iter()
+                .any(|s| s.tx_bytes == 1200 && s.remote_port == Some(53))
+        );
     }
 
     #[test]
@@ -4529,5 +6487,466 @@ Active Connections
         assert!(empty.processes.is_empty());
         assert_eq!(empty.total_rx_bytes_per_sec, 0);
         assert_eq!(empty.total_tx_bytes_per_sec, 0);
+    }
+
+    fn craft_netlink_inet_diag_msg(
+        family: u8,
+        state: u8,
+        sport: u16,
+        dport: u16,
+        src: [u8; 16],
+        dst: [u8; 16],
+        inode: u32,
+        tcp_info_payload: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        if let Some(info) = tcp_info_payload {
+            let nla_len = (NLA_HDRLEN + info.len()) as u16;
+            attrs.extend_from_slice(&nla_len.to_ne_bytes());
+            attrs.extend_from_slice(&INET_DIAG_INFO.to_ne_bytes());
+            attrs.extend_from_slice(info);
+            while attrs.len() % 4 != 0 {
+                attrs.push(0);
+            }
+        }
+        let nlmsg_len = (NLMSG_HDRLEN + INET_DIAG_MSG_LEN + attrs.len()) as u32;
+        let mut msg = Vec::with_capacity(nlmsg_align(nlmsg_len as usize));
+        msg.extend_from_slice(&nlmsg_len.to_ne_bytes());
+        msg.extend_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        msg.extend_from_slice(&0x0002u16.to_ne_bytes()); // NLM_F_MULTI
+        msg.extend_from_slice(&1u32.to_ne_bytes()); // seq
+        msg.extend_from_slice(&0u32.to_ne_bytes()); // pid
+
+        let mut body = [0u8; INET_DIAG_MSG_LEN];
+        body[0] = family;
+        body[1] = state;
+        body[4..6].copy_from_slice(&sport.to_be_bytes());
+        body[6..8].copy_from_slice(&dport.to_be_bytes());
+        body[8..24].copy_from_slice(&src);
+        body[24..40].copy_from_slice(&dst);
+        body[68..72].copy_from_slice(&inode.to_ne_bytes());
+        msg.extend_from_slice(&body);
+        msg.extend_from_slice(&attrs);
+        while msg.len() % 4 != 0 {
+            msg.push(0);
+        }
+        msg
+    }
+
+    fn craft_nlmsg_control(msg_type: u16, err_code: Option<i32>) -> Vec<u8> {
+        let payload_len = if err_code.is_some() { 4 } else { 0 };
+        let nlmsg_len = (NLMSG_HDRLEN + payload_len) as u32;
+        let mut msg = Vec::with_capacity(nlmsg_len as usize);
+        msg.extend_from_slice(&nlmsg_len.to_ne_bytes());
+        msg.extend_from_slice(&msg_type.to_ne_bytes());
+        msg.extend_from_slice(&0u16.to_ne_bytes());
+        msg.extend_from_slice(&1u32.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        if let Some(code) = err_code {
+            msg.extend_from_slice(&code.to_ne_bytes());
+        }
+        msg
+    }
+
+    #[test]
+    fn netlink_inet_diag_request_encodes_ipv4_ipv6_tcp_udp_wire_headers() {
+        let tcp4 = build_netlink_inet_diag_request(false, false, 7);
+        assert_eq!(tcp4.len(), 72);
+        assert_eq!(u32::from_ne_bytes([tcp4[0], tcp4[1], tcp4[2], tcp4[3]]), 72);
+        assert_eq!(u16::from_ne_bytes([tcp4[4], tcp4[5]]), SOCK_DIAG_BY_FAMILY);
+        assert_eq!(
+            u16::from_ne_bytes([tcp4[6], tcp4[7]]),
+            NLM_F_REQUEST | NLM_F_DUMP
+        );
+        assert_eq!(
+            u32::from_ne_bytes([tcp4[8], tcp4[9], tcp4[10], tcp4[11]]),
+            7
+        );
+        assert_eq!(tcp4[16], LINUX_AF_INET);
+        assert_eq!(tcp4[17], LINUX_IPPROTO_TCP);
+        assert_eq!(tcp4[18], 1u8 << (INET_DIAG_INFO - 1));
+        assert_eq!(
+            u32::from_ne_bytes([tcp4[20], tcp4[21], tcp4[22], tcp4[23]]),
+            u32::MAX
+        );
+
+        let udp6 = build_netlink_inet_diag_request(true, true, 42);
+        assert_eq!(udp6[16], LINUX_AF_INET6);
+        assert_eq!(udp6[17], LINUX_IPPROTO_UDP);
+        assert_eq!(udp6[18], 0);
+    }
+
+    #[test]
+    fn netlink_inet_diag_parser_decodes_ipv4_ipv6_tcp_udp_and_handles_control_and_truncation() {
+        // 1. IPv4 TCP with full tcp_info (bytes_sent > 0 takes precedence over bytes_acked)
+        let mut tcp_info_full = vec![0u8; 216];
+        tcp_info_full[TCPI_BYTES_ACKED_OFFSET..TCPI_BYTES_ACKED_OFFSET + 8]
+            .copy_from_slice(&4_000u64.to_ne_bytes());
+        tcp_info_full[TCPI_BYTES_RECEIVED_OFFSET..TCPI_BYTES_RECEIVED_OFFSET + 8]
+            .copy_from_slice(&123_456u64.to_ne_bytes());
+        tcp_info_full[TCPI_BYTES_SENT_OFFSET..TCPI_BYTES_SENT_OFFSET + 8]
+            .copy_from_slice(&65_432u64.to_ne_bytes());
+
+        let mut src4 = [0u8; 16];
+        src4[..4].copy_from_slice(&[10, 0, 0, 5]);
+        let mut dst4 = [0u8; 16];
+        dst4[..4].copy_from_slice(&[1, 1, 1, 1]);
+
+        // 2. IPv6 TCP with shorter tcp_info (falls back cleanly to bytes_acked)
+        let mut tcp_info_short = vec![0u8; 144];
+        tcp_info_short[TCPI_BYTES_ACKED_OFFSET..TCPI_BYTES_ACKED_OFFSET + 8]
+            .copy_from_slice(&9_999u64.to_ne_bytes());
+        tcp_info_short[TCPI_BYTES_RECEIVED_OFFSET..TCPI_BYTES_RECEIVED_OFFSET + 8]
+            .copy_from_slice(&8_888u64.to_ne_bytes());
+        let src6 = Ipv6Addr::LOCALHOST.octets();
+        let dst6 = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets();
+
+        // Combine NOOP + ACK(0) + TCP4 + TCP6 + LISTEN + DONE into one binary stream.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_NOOP, None));
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_ERROR, Some(0)));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            1, // ESTABLISHED
+            51234,
+            443,
+            src4,
+            dst4,
+            7777,
+            Some(&tcp_info_full),
+        ));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET6,
+            1, // ESTABLISHED
+            51235,
+            443,
+            src6,
+            dst6,
+            8888,
+            Some(&tcp_info_short),
+        ));
+        stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            10, // LISTEN
+            8080,
+            0,
+            [0u8; 16],
+            [0u8; 16],
+            9999,
+            None,
+        ));
+        stream.extend_from_slice(&craft_nlmsg_control(NLMSG_DONE, None));
+
+        let mut tcp_entries = Vec::new();
+        let outcome =
+            parse_netlink_inet_diag_messages(&stream, SocketProtocol::Tcp, &mut tcp_entries);
+        assert_eq!(outcome, NetlinkDiagChunkOutcome::Done);
+        assert_eq!(tcp_entries.len(), 3);
+
+        assert_eq!(tcp_entries[0].protocol, SocketProtocol::Tcp);
+        assert!(!tcp_entries[0].is_ipv6);
+        assert_eq!(tcp_entries[0].state, SocketState::Established);
+        assert_eq!(tcp_entries[0].local_addr, "10.0.0.5");
+        assert_eq!(tcp_entries[0].local_port, 51234);
+        assert_eq!(tcp_entries[0].remote_addr, "1.1.1.1");
+        assert_eq!(tcp_entries[0].remote_port, 443);
+        assert_eq!(tcp_entries[0].inode, 7777);
+        assert_eq!(tcp_entries[0].rx_bytes, 123_456);
+        assert_eq!(tcp_entries[0].tx_bytes, 65_432);
+
+        assert!(tcp_entries[1].is_ipv6);
+        assert_eq!(tcp_entries[1].local_addr, "::1");
+        assert_eq!(tcp_entries[1].remote_addr, "2606:4700:4700::1111");
+        assert_eq!(tcp_entries[1].rx_bytes, 8_888);
+        assert_eq!(tcp_entries[1].tx_bytes, 9_999);
+
+        assert_eq!(tcp_entries[2].state, SocketState::Listen);
+        assert_eq!(tcp_entries[2].local_port, 8080);
+
+        // 3. UDP QUIC/HTTP3 (443) + DNS (53) entries
+        let mut udp_dst = [0u8; 16];
+        udp_dst[..4].copy_from_slice(&[8, 8, 8, 8]);
+        let mut udp_stream = Vec::new();
+        udp_stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            1,
+            54000,
+            443,
+            src4,
+            dst4,
+            4444,
+            None,
+        ));
+        udp_stream.extend_from_slice(&craft_netlink_inet_diag_msg(
+            LINUX_AF_INET,
+            7, // CLOSE/unconnected or connected DNS
+            54001,
+            53,
+            src4,
+            udp_dst,
+            5555,
+            None,
+        ));
+        let mut udp_entries = Vec::new();
+        let udp_outcome =
+            parse_netlink_inet_diag_messages(&udp_stream, SocketProtocol::Udp, &mut udp_entries);
+        assert_eq!(udp_outcome, NetlinkDiagChunkOutcome::Continue);
+        assert_eq!(udp_entries.len(), 2);
+        assert_eq!(udp_entries[0].protocol, SocketProtocol::Udp);
+        assert_eq!(udp_entries[0].remote_port, 443);
+        assert_eq!(udp_entries[1].remote_addr, "8.8.8.8");
+        assert_eq!(udp_entries[1].remote_port, 53);
+
+        // 4. Aggregation: maps inodes -> PIDs, includes TCP + UDP QUIC/DNS, skips idle TCP LISTEN.
+        let mut all_entries = tcp_entries;
+        all_entries.extend(udp_entries);
+        let mut inode_to_pid = HashMap::new();
+        inode_to_pid.insert(7777, 100);
+        inode_to_pid.insert(8888, 100);
+        inode_to_pid.insert(9999, 100);
+        inode_to_pid.insert(4444, 200);
+        inode_to_pid.insert(5555, 200);
+        let mut pid_to_name = HashMap::new();
+        pid_to_name.insert(100, "curl".to_string());
+        pid_to_name.insert(200, "chromium".to_string());
+
+        let bw =
+            build_bandwidth_samples_from_netlink_entries(&all_entries, &inode_to_pid, &pid_to_name);
+        assert_eq!(
+            bw.len(),
+            4,
+            "passive TCP LISTEN skipped, 2 TCP + 2 UDP kept"
+        );
+        assert!(
+            bw.iter()
+                .any(|s| s.pid == 100 && s.rx_bytes == 123_456 && s.tx_bytes == 65_432)
+        );
+        assert!(
+            bw.iter()
+                .any(|s| s.pid == 200 && s.remote_port == Some(443))
+        );
+        assert!(bw.iter().any(|s| s.pid == 200 && s.remote_port == Some(53)));
+
+        let mut inode_to_pids = HashMap::new();
+        for (&inode, &pid) in &inode_to_pid {
+            inode_to_pids.insert(inode, vec![pid]);
+        }
+        let rows =
+            build_socket_rows_from_netlink_entries(&all_entries, &inode_to_pids, &pid_to_name);
+        assert_eq!(
+            rows.len(),
+            5,
+            "all TCP (incl. LISTEN) and UDP rows included"
+        );
+        let summaries =
+            build_socket_summaries_from_netlink_entries(&all_entries, &inode_to_pids, &pid_to_name);
+        assert_eq!(summaries.len(), 2);
+        let curl = summaries.iter().find(|s| s.pid == 100).expect("curl");
+        assert_eq!(curl.tcp_established, 2);
+        assert_eq!(curl.tcp_listen, 1);
+        let chrome = summaries.iter().find(|s| s.pid == 200).expect("chromium");
+        assert_eq!(chrome.udp_sockets, 2);
+
+        // 5. Kernel error (-EPERM) and truncated buffers fail safely without panicking.
+        let err_buf = craft_nlmsg_control(NLMSG_ERROR, Some(-1));
+        let mut empty = Vec::new();
+        assert_eq!(
+            parse_netlink_inet_diag_messages(&err_buf, SocketProtocol::Tcp, &mut empty),
+            NetlinkDiagChunkOutcome::KernelError(-1)
+        );
+        assert!(empty.is_empty());
+
+        let trunc = &stream[..NLMSG_HDRLEN + 10];
+        assert_eq!(
+            parse_netlink_inet_diag_messages(trunc, SocketProtocol::Tcp, &mut empty),
+            NetlinkDiagChunkOutcome::Continue
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_native_netlink_sock_diag_captures_live_tcp_and_udp_sockets() {
+        let tcp_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp listener");
+        let tcp_port = tcp_listener.local_addr().expect("tcp addr").port();
+        let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp socket");
+        let udp_port = udp_sock.local_addr().expect("udp addr").port();
+
+        // If the sandbox blocks AF_NETLINK entirely, `query_linux_netlink_all_inet_sockets`
+        // returns `None` cleanly; on standard Linux kernels it must return both our TCP & UDP ports.
+        if let Some(entries) = query_linux_netlink_all_inet_sockets() {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.protocol == SocketProtocol::Tcp && e.local_port == tcp_port),
+                "expected NETLINK_SOCK_DIAG to capture live TCP port {tcp_port}"
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.protocol == SocketProtocol::Udp && e.local_port == udp_port),
+                "expected NETLINK_SOCK_DIAG to capture live UDP port {udp_port}"
+            );
+        }
+        drop((tcp_listener, udp_sock));
+    }
+
+    #[test]
+    fn network_2_0_grouping_dns_posture_and_tailscale_serve_funnel_badges() {
+        // 1. Hierarchical connection grouping (App / Domain / ASN / Country)
+        let snap = SocketInspectionSnapshot {
+            connections: vec![
+                SocketConnectionRow {
+                    pid: 10,
+                    process_name: "curl".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "ESTABLISHED".to_string(),
+                    local_addr: "192.168.1.5".to_string(),
+                    local_port: 50000,
+                    remote_addr: Some("1.1.1.1".to_string()),
+                    remote_port: Some(443),
+                    service: Some("HTTPS".to_string()),
+                    country_code: Some("US".to_string()),
+                    asn_org: Some("Cloudflare".to_string()),
+                },
+                SocketConnectionRow {
+                    pid: 20,
+                    process_name: "firefox".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "ESTABLISHED".to_string(),
+                    local_addr: "192.168.1.5".to_string(),
+                    local_port: 50001,
+                    remote_addr: Some("1.1.1.1".to_string()),
+                    remote_port: Some(443),
+                    service: Some("HTTPS".to_string()),
+                    country_code: Some("US".to_string()),
+                    asn_org: Some("Cloudflare".to_string()),
+                },
+                SocketConnectionRow {
+                    pid: 30,
+                    process_name: "node".to_string(),
+                    protocol: "TCP".to_string(),
+                    state: "LISTEN".to_string(),
+                    local_addr: "127.0.0.1".to_string(),
+                    local_port: 3000,
+                    remote_addr: None,
+                    remote_port: None,
+                    service: Some("HTTP".to_string()),
+                    country_code: None,
+                    asn_org: None,
+                },
+            ],
+            listening_ports: vec![
+                ListeningPortEntry {
+                    port: 3000,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 30,
+                    process_name: "node".to_string(),
+                    service: Some("HTTP".to_string()),
+                    is_loopback: true,
+                },
+                ListeningPortEntry {
+                    port: 8080,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 31,
+                    process_name: "vite".to_string(),
+                    service: Some("HTTP".to_string()),
+                    is_loopback: true,
+                },
+                ListeningPortEntry {
+                    port: 5432,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "0.0.0.0".to_string(),
+                    pid: 32,
+                    process_name: "postgres".to_string(),
+                    service: Some("PostgreSQL".to_string()),
+                    is_loopback: false,
+                },
+                ListeningPortEntry {
+                    port: 6379,
+                    protocol: "TCP".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    pid: 33,
+                    process_name: "redis".to_string(),
+                    service: Some("Redis".to_string()),
+                    is_loopback: true,
+                },
+            ],
+        };
+        assert_eq!(
+            group_socket_connections(&snap, None, NetworkGroupBy::App).len(),
+            3
+        );
+        let by_asn = group_socket_connections(&snap, None, NetworkGroupBy::Asn);
+        assert_eq!(by_asn[0].group_label, "Cloudflare");
+        assert_eq!(by_asn[0].connection_count, 2);
+        let by_country = group_socket_connections(&snap, None, NetworkGroupBy::Country);
+        assert_eq!(by_country[0].group_label, "US");
+        let by_domain = group_socket_connections(&snap, None, NetworkGroupBy::Domain);
+        assert_eq!(by_domain[0].group_label, "1.1.1.1 (HTTPS)");
+
+        // 2. DNS Encryption Posture Audit (DoT/DoH vs plaintext UDP:53)
+        let dot_report = audit_dns_posture_from_config(
+            Some("nameserver 127.0.0.53\n"),
+            Some(
+                "Global\n  Protocols: +LLMNR +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        );
+        assert!(dot_report.overall_encrypted);
+        assert_eq!(dot_report.plaintext_count, 0);
+        assert!(dot_report.encrypted_count >= 1);
+
+        let plain_report =
+            audit_dns_posture_from_config(Some("nameserver 8.8.8.8\n"), None, None, None, &[]);
+        assert!(!plain_report.overall_encrypted);
+        assert_eq!(plain_report.plaintext_count, 1);
+        assert_eq!(
+            plain_report.resolvers[0].provider_hint.as_deref(),
+            Some("Google Public DNS")
+        );
+
+        // 3. Tailscale Serve / Funnel exposure badges via mockable probe
+        struct MockTsProbe(String);
+        impl TailscaleServeProbe for MockTsProbe {
+            fn serve_status_json(&self) -> Result<Option<String>, crate::error::MonitorError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let ts_probe = MockTsProbe(
+            r#"{
+              "AllowFunnel": { "devbox.tail123.ts.net:443": true },
+              "Web": {
+                "devbox.tail123.ts.net:443": {
+                  "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                },
+                "devbox.tail123.ts.net:8443": {
+                  "Handlers": { "/": { "Proxy": "http://127.0.0.1:8080" } }
+                }
+              }
+            }"#
+            .to_string(),
+        );
+        let exposures = sample_tailscale_serve_exposures_with_probe(&ts_probe);
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[0], &exposures),
+            ListeningPortExposure::PublicFunnel
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[1], &exposures),
+            ListeningPortExposure::TailscaleServe
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[2], &exposures),
+            ListeningPortExposure::LanAllInterfaces
+        );
+        assert_eq!(
+            classify_listening_port_exposure(&snap.listening_ports[3], &exposures),
+            ListeningPortExposure::Loopback
+        );
     }
 }

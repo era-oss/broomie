@@ -125,6 +125,7 @@ fn agents_command_center_v2_subviews_and_catalog_overlay_render_and_dispatch() {
             reason: "Oversized turn-1 MCP schema".to_string(),
             detected_at: Utc::now(),
         }],
+        mcp_context_tax: Vec::new(),
         unpriced_model_count: 0,
         files_scanned: 3,
         files_cache_hit: 1,

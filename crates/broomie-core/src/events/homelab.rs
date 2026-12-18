@@ -91,6 +91,9 @@ pub enum HomelabCommand {
     ScanRemoteDiskSsh {
         target_uri: String,
     },
+    ScanRcloneDisk {
+        target_uri: String,
+    },
     PlanRemoteUpgrade {
         hosts: Vec<String>,
         #[serde(default)]
@@ -137,6 +140,7 @@ impl From<HomelabCommand> for CoreCommand {
             HomelabCommand::ScanRemoteDiskSsh { target_uri } => {
                 Self::ScanRemoteDiskSsh { target_uri }
             }
+            HomelabCommand::ScanRcloneDisk { target_uri } => Self::ScanRcloneDisk { target_uri },
             HomelabCommand::PlanRemoteUpgrade {
                 hosts,
                 pre_hook,
@@ -194,6 +198,7 @@ impl TryFrom<CoreCommand> for HomelabCommand {
             CoreCommand::ScanRemoteDiskSsh { target_uri } => {
                 Ok(Self::ScanRemoteDiskSsh { target_uri })
             }
+            CoreCommand::ScanRcloneDisk { target_uri } => Ok(Self::ScanRcloneDisk { target_uri }),
             CoreCommand::PlanRemoteUpgrade {
                 hosts,
                 pre_hook,
@@ -249,6 +254,7 @@ impl TryFrom<CoreCommand> for HomelabCommand {
 #[allow(clippy::large_enum_variant)]
 pub enum HomelabEvent {
     RemoteDiskSshReady(Box<RemoteSshScanReport>),
+    RcloneDiskScanReady(Box<RcloneScanReport>),
     RemoteUpgradePlanReady(Box<RemoteUpgradePlan>),
     RemoteUpgradeApplied(Box<RemoteUpgradeReport>),
     EcmpTracerouteReady(Box<EcmpTracerouteReport>),
@@ -262,6 +268,7 @@ impl From<HomelabEvent> for CoreEvent {
     fn from(ev: HomelabEvent) -> Self {
         match ev {
             HomelabEvent::RemoteDiskSshReady(v0) => Self::RemoteDiskSshReady(v0),
+            HomelabEvent::RcloneDiskScanReady(v0) => Self::RcloneDiskScanReady(v0),
             HomelabEvent::RemoteUpgradePlanReady(v0) => Self::RemoteUpgradePlanReady(v0),
             HomelabEvent::RemoteUpgradeApplied(v0) => Self::RemoteUpgradeApplied(v0),
             HomelabEvent::EcmpTracerouteReady(v0) => Self::EcmpTracerouteReady(v0),
@@ -281,6 +288,7 @@ impl TryFrom<CoreEvent> for HomelabEvent {
     fn try_from(ev: CoreEvent) -> Result<Self, Self::Error> {
         match ev {
             CoreEvent::RemoteDiskSshReady(v0) => Ok(Self::RemoteDiskSshReady(v0)),
+            CoreEvent::RcloneDiskScanReady(v0) => Ok(Self::RcloneDiskScanReady(v0)),
             CoreEvent::RemoteUpgradePlanReady(v0) => Ok(Self::RemoteUpgradePlanReady(v0)),
             CoreEvent::RemoteUpgradeApplied(v0) => Ok(Self::RemoteUpgradeApplied(v0)),
             CoreEvent::EcmpTracerouteReady(v0) => Ok(Self::EcmpTracerouteReady(v0)),

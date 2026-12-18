@@ -107,7 +107,6 @@ pub async fn run_telemetry(
 fn format_capture_mode(mode: BandwidthCaptureMode) -> &'static str {
     match mode {
         BandwidthCaptureMode::KernelZeroDriver => cli_tr("cli.telemetry.mode_kernel"),
-        BandwidthCaptureMode::LinuxPacketCapNetRaw => cli_tr("cli.telemetry.mode_cap_net_raw"),
         BandwidthCaptureMode::Unavailable => cli_tr("cli.telemetry.mode_unavailable"),
     }
 }

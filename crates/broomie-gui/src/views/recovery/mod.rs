@@ -160,17 +160,19 @@ pub fn render<S: GuiHost>(
         );
     }
 
-    if !state.ui_mode.is_power() {
-        trailing = trailing.child(
-            Button::new(tr(lang, "recovery.unlock_power_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
-                })
-                .build(k)
-                .key("recovery-unlock-power-btn"),
-        );
+    let hidden_power = RecoverySubTab::ALL
+        .iter()
+        .filter(|tab| !tab.visible_in(state.ui_mode))
+        .count();
+    if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "recovery-unlock-power-btn",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    ) {
+        trailing = trailing.child(power_chip);
     }
 
     let top_bar = rune::el()
@@ -201,28 +203,173 @@ pub fn render<S: GuiHost>(
         }
     };
 
-    col()
+    let triage_toggle_label = if rec.triage_guide_open {
+        tr(lang, "recovery.triage.toggle_hide")
+    } else {
+        tr(lang, "recovery.triage.toggle_show")
+    };
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(tr(lang, "recovery.title"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(tr(lang, "recovery.subtitle"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        )
+        .child(
+            Button::new(triage_toggle_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleRecoveryTriageGuide);
+                })
+                .build(k)
+                .key("recovery-triage-toggle-btn"),
+        );
+
+    let mut root = col()
         .key("view-recovery")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(
+        .child(header);
+
+    if rec.triage_guide_open {
+        root = root.child(render_triage_entry_strip(theme, lang, dispatch));
+    }
+
+    root.child(top_bar).child(body)
+}
+
+fn render_triage_entry_strip<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let scenarios: [(u8, &str, &str, rune::Color); 4] = [
+        (
+            0,
+            tr(lang, "recovery.triage.deleted_title"),
+            tr(lang, "recovery.triage.deleted_desc"),
+            k.c.success.fg,
+        ),
+        (
+            1,
+            tr(lang, "recovery.triage.formatted_title"),
+            tr(lang, "recovery.triage.formatted_desc"),
+            k.c.info.fg,
+        ),
+        (
+            2,
+            tr(lang, "recovery.triage.failing_title"),
+            tr(lang, "recovery.triage.failing_desc"),
+            k.c.danger.fg,
+        ),
+        (
+            3,
+            tr(lang, "recovery.triage.corrupted_title"),
+            tr(lang, "recovery.triage.corrupted_desc"),
+            k.c.warning.fg,
+        ),
+    ];
+
+    let mut cards = row()
+        .key("recovery-triage-cards")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap();
+    for (idx, title, desc, accent) in scenarios {
+        cards = cards.child(
             col()
-                .gap(2.0)
+                .key(format!("recovery-triage-card-{idx}"))
+                .role("button")
+                .label(title)
+                .grow(1.0)
+                .shrink()
+                .min_w(190.0)
+                .padding(10.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectRecoveryTriageScenario(idx));
+                })
                 .child(
-                    text(tr(lang, "recovery.title"))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
+                    text(title)
+                        .font(k.ty.small_medium)
+                        .color(accent)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 )
                 .child(
-                    text(tr(lang, "recovery.subtitle"))
+                    text(desc)
                         .font(k.ty.small)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    col()
+        .key("recovery-triage-strip")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(tr(lang, "recovery.triage.title"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(tr(lang, "recovery.triage.subtitle"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 ),
         )
-        .child(top_bar)
-        .child(body)
+        .child(cards)
 }
 
 pub(super) fn safe_destination_flow_strip(

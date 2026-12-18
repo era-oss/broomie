@@ -3,10 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport, SmartTrendDelta,
-    SsdTrimAndBenchmarkReport,
+    SmartDegradationVelocity, SmartExtendedDiagnostics, SmartHealthGrade, SmartPredictiveReport,
+    SmartProtocol, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
 };
-use broomie_core::recovery::{DestinationCheck, EmergencyEvacuationSummary};
+use broomie_core::recovery::{
+    DestinationCheck, EmergencyEvacuationSummary, SurfaceScanOptions, SurfaceScanReport,
+};
+use broomie_core::storage::SmartHistorySampleRecord;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,15 @@ pub struct RmaBundleExportOutput {
     pub device_count: usize,
 }
 
-/// Dispatches `broomie smart [story | trim-bench | rma-bundle | evacuate]`.
+/// Output emitted by `broomie smart history`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartHistoryOutput {
+    pub samples: Vec<SmartHistorySampleRecord>,
+    pub velocities: Vec<SmartDegradationVelocity>,
+    pub extended: Vec<SmartExtendedDiagnostics>,
+}
+
+/// Dispatches `broomie smart [story | trim-bench | rma-bundle | evacuate | history | surface-scan]`.
 pub async fn run_smart(
     args: SmartArgs,
     json: bool,
@@ -72,6 +83,28 @@ pub async fn run_smart(
                 json,
                 backend,
                 confirm,
+                out,
+            )
+            .await
+        }
+        Some(SmartSubcommand::History { device, limit }) => {
+            run_smart_history(device, limit, json, backend, out).await
+        }
+        Some(SmartSubcommand::SurfaceScan {
+            source,
+            chunk_bytes,
+            bins,
+            max_bytes,
+            start_offset,
+        }) => {
+            run_smart_surface_scan(
+                source,
+                chunk_bytes,
+                bins,
+                max_bytes,
+                start_offset,
+                json,
+                backend,
                 out,
             )
             .await
@@ -661,5 +694,170 @@ fn write_evacuation_human(
         )
         .into_diagnostic()?;
     }
+    Ok(())
+}
+
+async fn run_smart_history(
+    device_id: Option<String>,
+    limit: usize,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::QuerySmartHistory { device_id, limit }).await?;
+    let payload = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            } => Some(SmartHistoryOutput {
+                samples,
+                velocities,
+                extended,
+            }),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SmartHistoryReady")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &payload);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.history_header",
+            &[
+                ("samples", &format_number(payload.samples.len())),
+                ("drives", &format_number(payload.velocities.len())),
+                ("extended", &format_number(payload.extended.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    for vel in &payload.velocities {
+        let eta = vel
+            .estimated_remaining_days
+            .map(|d| format!("{d}d"))
+            .unwrap_or_else(|| "-".to_string());
+        let wear = vel
+            .latest_wear_pct
+            .map(|w| format!("{w}%"))
+            .unwrap_or_else(|| "-".to_string());
+        let temp = vel
+            .latest_temp_c
+            .map(|t| format!("{t}°C"))
+            .unwrap_or_else(|| "-".to_string());
+        writeln!(
+            out,
+            "  {} ({}) · temp {temp} · wear {wear} · ETA {eta}",
+            vel.device_id, vel.model,
+        )
+        .into_diagnostic()?;
+    }
+
+    for ext in &payload.extended {
+        writeln!(
+            out,
+            "  [extended] {} · errors={} · selftests={}",
+            ext.device_id,
+            ext.error_log.total_errors,
+            ext.self_test_log.len(),
+        )
+        .into_diagnostic()?;
+        if let Some(ref bridge) = ext.usb_bridge
+            && bridge.detected
+        {
+            writeln!(
+                out,
+                "    USB bridge hint: {} ({})",
+                bridge.remediation_flag.as_deref().unwrap_or("-d sat"),
+                bridge.detail
+            )
+            .into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_smart_surface_scan(
+    source: PathBuf,
+    chunk_bytes: usize,
+    bins: usize,
+    max_bytes: Option<u64>,
+    start_offset: u64,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(source)?;
+    let options = SurfaceScanOptions {
+        chunk_bytes,
+        target_bins: bins,
+        max_bytes,
+        start_offset,
+        ..SurfaceScanOptions::default()
+    };
+    let events = run_command(
+        backend,
+        CoreCommand::RunSmartSurfaceScan {
+            source_path,
+            options,
+        },
+    )
+    .await?;
+
+    let report: SurfaceScanReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartSurfaceScanReady(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SmartSurfaceScanReady")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.surface_header",
+            &[
+                ("source", &report.source_label),
+                ("scanned", &format_bytes(report.scanned_bytes)),
+                ("total", &format_bytes(report.source_bytes)),
+                ("healthy", &format_number(report.healthy_bins)),
+                ("moderate", &format_number(report.moderate_bins)),
+                ("slow", &format_number(report.slow_weak_bins)),
+                ("critical", &format_number(report.critical_bins)),
+                ("max_ms", &format!("{:.1}", report.max_latency_ms)),
+                ("pauses", &format_number(report.thermal_pauses)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
     Ok(())
 }

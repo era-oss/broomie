@@ -1172,7 +1172,7 @@ smart.image_first_cta	先创建磁盘镜像
 smart.override_failing	仍然继续（不安全覆盖）
 telemetry.bandwidth.title	按进程与主机统计的网络带宽
 telemetry.bandwidth.zero_driver	零驱动内核模式
-telemetry.bandwidth.cap_net_raw	数据包探测 (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	套接字统计诊断说明（零驱动）
 telemetry.bandwidth.empty	尚未观测到活动的按进程网络流量。
 telemetry.sensors.title	深度硬件传感器与压力
 telemetry.sensors.apple_silicon	Apple Silicon 无根传感器
@@ -1266,11 +1266,11 @@ anomalies.silent_mode_desc	在会议、演示或屏幕共享期间抑制非关�
 anomalies.suppressed_badge	已抑制（静默模式）
 anomalies.scan_btn	检查异常
 anomalies.empty	未检测到网络异常。
-pcap.title	受限 PCAP 导出与检查器
-pcap.export_btn	导出受限 .pcap
+pcap.title	合成流量摘要 PCAP 导出与检查器
+pcap.export_btn	导出流量摘要 .pcap
 pcap.inspect_btn	检查 .pcap 文件
-pcap.max_bounds_note	以标准 libpcap 格式严格限制在 {max_packets} 个数据包 / {max_mib} MiB 以内。
-pcap.empty	尚未加载 PCAP 帧。请导出或选择 .pcap 文件进行检查。
+pcap.max_bounds_note	导出合成流量摘要元数据（非原始网卡抓包），以标准 libpcap 格式严格限制在 {max_packets} 条记录 / {max_mib} MiB 以内。
+pcap.empty	尚未加载 PCAP 记录。请导出合成流量摘要 .pcap 或选择要检查的 .pcap 文件。
 pup.title	本地离线广告软件与 PUP 扫描器
 pup.scan_btn	扫描高风险热点位置
 pup.ondemand_note	严格按需扫描下载目录、扩展程序、持久化启动项和临时文件夹（零内核钩子）。
@@ -1487,6 +1487,9 @@ explainer.offline_badge	离线规则库（零联网）
 explainer.ai_opt_in_badge	可选 AI 回退（Ollama / BYOK）
 explainer.ai_opt_in_notice	离线解释默认使用内置规则词典。仅在显式启用时才会调用 Ollama 或 BYOK API。
 explainer.explain_btn	解释此项
+explainer.ask_ai_btn	询问 AI
+explainer.configure_ai_btn	配置 AI
+explainer.ai_not_configured_hint	使用“询问 AI”前，请先在设置 -> 守护进程与启动中启用外部 AI / LLM（BYOK 或 Ollama）。
 explainer.loading	正在查询解释...
 explainer.unavailable	未找到此项的详细说明条目。
 agents.inspector.harness	工具链
@@ -2041,14 +2044,14 @@ helper.uninstall_btn	卸载辅助服务
 helper.refresh_btn	刷新辅助服务状态
 helper.dry_run_btn	预览安装计划（试运行）
 helper.capabilities_title	最小化窄范围 RPC 能力
-helper.cap_ebpf	StreamEbpfEvents（基于 UserSpaceFallback 的只读跟踪点）
+helper.cap_ebpf	StreamEbpfEvents（仅探针校验 + /proc UserSpaceFallback）
 helper.cap_locks	InspectSystemLocks（只读 FD/句柄锁检查）
 helper.cap_priority	AdjustPrioritySafe（仅降低优先级 nice，绝不提升或触及受保护 PID）
 helper.cap_sensors	ReadPrivilegedSensors（SMART / NVMe / 温度遥测）
 helper.peer_auth_label	对端身份验证
 helper.peer_auth_desc	强制执行 Unix SO_PEERCRED UID 匹配或 Windows 命名管道 SDDL SID 验证。
 helper.zero_destructive_guarantee	协议保证零破坏性文件 RPC 与零任意 Shell 执行。
-helper.ebpf_fallback_note	eBPF 模式：当内核缺少 BTF 或 CAP_BPF 时，优雅降级至 UserSpaceFallback。
+helper.ebpf_fallback_note	eBPF 模式：当前仅执行加载探针校验，实时事件通过 /proc UserSpaceFallback 输出（CO-RE ringbuf 采集器计划中）。
 helper.install_confirm	安装可选的最小权限 `broomie-helper` 系统服务？
 helper.uninstall_confirm	卸载 `broomie-helper` 系统服务？
 tray.popover.title	Broomie 实时监控
@@ -2067,6 +2070,17 @@ tray.popover.smart_care_btn	一键智能维护
 tray.popover.floating_toggle	悬浮迷你组件
 tray.popover.screen_clean_btn	15 秒屏幕清洁
 tray.popover.open_main_btn	打开主窗口
+tray.popover.ai_burn_title	AI 5小时消耗
+tray.popover.ai_agents_active	{count} 运行中
+tray.popover.ai_burn_metrics	{usd} / {quota} · {tokens} tok
+tray.popover.ai_quota_warn80	80% 配额
+tray.popover.ai_quota_crit95	95% 告急
+tray.popover.ai_inspect_btn	代理
+tray.popover.sentinel_trashed	{app} 已移入废纸篓 · {count} 项残留 ({size})
+tray.popover.sentinel_inspect_btn	检查并清理
+tray.popover.dismiss_btn	忽略
+tray.popover.safe_updates_ready	{count} 项安全更新就绪
+tray.popover.safe_updates_btn	打开更新
 tray.floating.title	Broomie 迷你遥测
 tray.floating.click_hint	点击打开实时浮窗
 tray.floating.strip_fmt	CPU {cpu}% · 内存 {ram}% · ↓{rx} ↑{tx}
@@ -2279,7 +2293,7 @@ tui.tools.low_disk_alert_free	低磁盘告警可用空间 %
 tui.tools.defer_schedule_on_battery	使用电池时推迟计划任务
 tui.tools.defer_when_agents_active	Agent 活跃时推迟
 tui.tools.upgrade_release_cooldown	升级发布冷却期
-tui.tools.packet_bandwidth_probe	数据包带宽探测
+tui.tools.packet_bandwidth_probe	套接字统计诊断说明
 tui.tools.virustotal_v3_api_key	VirusTotal v3 API Key
 tui.tools.configured_masked	已配置（已掩码）
 tui.tools.not_set_enter_edit	未设置（按 [Enter] 编辑）
@@ -4100,7 +4114,7 @@ gui_m.dialog.filter_mp4_mov	MP4 / MOV 视频
 gui_m.dialog.filter_cleanerml	CleanerML XML
 gui_m.dialog.filter_winapp2	Winapp2 INI
 gui_m.dialog.filter_dataset	数据集包
-gui_m.dialog.filter_pcap	PCAP 抓包文件
+gui_m.dialog.filter_pcap	PCAP / 流量摘要文件
 gui_m.dialog.filter_ddrescue_map	ddrescue 映射文件
 gui_m.dialog.filter_carver_rules	数据雕刻规则 TOML
 gui_m.dialog.filter_rma_bundle	RMA 诊断包
@@ -5084,7 +5098,6 @@ cli.quarantine.col_path	路径
 cli.quarantine.finding_detail	  原因：{reason} | 操作：{action}
 cli.telemetry.missing_trim_report	后端未输出 SSD TRIM/基准测试报告
 cli.telemetry.mode_kernel	零驱动内核模式
-cli.telemetry.mode_cap_net_raw	Linux 数据包捕获 (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	不可用
 cli.telemetry.bandwidth_title	实时进程带宽（{ts} | 模式：{mode}）
 cli.telemetry.throughput_line	总吞吐量：RX {rx}/s | TX {tx}/s
@@ -5139,7 +5152,7 @@ cli.telemetry.boot_gantt_heading	\n== 启动阶段甘特图 ==
 cli.telemetry.slowest_services_heading	\n== 最慢服务 ({count}) ==
 cli.telemetry.boot_critical_tag	 [关键]
 cli.telemetry.critical_chain_heading	\n== 关键路径 ==
-cli.network.pcap_exported	已导出 PCAP：{path}（数据包：{packets}，字节：{bytes}）
+cli.network.pcap_exported	已导出合成流量摘要 PCAP：{path}（记录数：{packets}，字节数：{bytes}）
 cli.network.ecmp_header	ECMP 多路径路由追踪：{target}（工具：{tool}，流数：{flows}，不同路径：{paths}，检测到 ECMP：{detected}）
 cli.network.divergent_hops	分叉跳点 (TTL)：{hops}
 cli.network.no_hops	（未记录到跳点响应）
@@ -6818,6 +6831,7 @@ monitor.view_tree	进程树
 monitor.window_hint	时间窗
 key.hw_net	硬件/网络
 ecmp.status_divergent	多路径分流
+ecmp.status_fallback	单跳 TCP 回退
 ecmp.status_single	单路径
 ecmp.target_placeholder	目标 IP 或主机（如 1.1.1.1）
 locks.col_handle	句柄 / FD
@@ -6930,3 +6944,386 @@ agent_storage.custom_days_hint	输入最小天数（例如 15，或输入 0 显�
 agent_storage.custom_days_invalid	请输入有效的非负整数天数（例如 15，或 0 显示全部）。
 agent_storage.none_cleanable_filtered	当前筛选条件下没有可清理的 Agent 数据项。
 agent_storage.filter_empty	没有符合当前时长或搜索筛选条件的 Agent 数据项。
+opt.linux_pkg_cache.title	安全清理 Linux 软件包缓存
+opt.linux_pkg_cache.explain	安全回收缓存的 APT (.deb)、DNF/libdnf5 (.rpm 及元数据) 以及未被引用的 Flatpak 运行时/SDK。已安装软件包不受影响，包管理器会在需要时自动重新获取元数据。
+opt.win_delivery_optimization.title	Windows 传递优化缓存
+opt.win_delivery_optimization.explain	使用 Microsoft 内置的 Delete-DeliveryOptimizationCache 命令安全清理 Windows 更新 P2P 缓存；Windows 更新会在需要时自动重新下载文件。
+opt.win_crash_dumps.title	清理 Windows 崩溃转储文件
+opt.win_crash_dumps.explain	在调试完成后回收过期的内核 MEMORY.DMP、Minidump 及应用 CrashDumps 空间的操作建议。
+opt.win_wer_queue.title	Windows 错误报告 (WER) 队列
+opt.win_wer_queue.explain	在不禁用 Windows 诊断功能的前提下，清理已归档的 Windows 错误报告崩溃包的操作建议。
+opt.win_shader_cache.title	重置 DirectX 与 GPU 着色器缓存
+opt.win_shader_cache.explain	可逆清理过大的 DirectX 与显卡着色器缓存；下次启动 3D 应用或游戏时将自动重新编译新着色器。
+opt.win_update_download.title	Windows 更新下载缓存
+opt.win_update_download.explain	通过磁盘清理安全清除 SoftwareDistribution\Download 中残留的安装文件，不会中断正在进行的系统更新。
+opt.win_storage_sense.title	Windows 存储感知与临时文件夹清理
+opt.win_storage_sense.explain	当用户或系统 Temp 目录超过 1 GiB 时，建议启用 Windows 存储感知以按计划自动清理过期临时文件。
+opt.win_defender_cache.title	Defender 扫描历史与支持日志
+opt.win_defender_cache.explain	清理过大的 Defender 扫描历史和诊断支持日志，同时完全保留实时保护和隔离区记录。
+# M2 ux-ia
+ui_mode.show_power_tools_chip	显示高级工具 (+{count})
+monitor.auto_tab.fleet_remote	Homelab 与集群
+gui.deeplink.open_space_lens	在空间透视中打开
+gui.deeplink.filter_in_cleaner	在清理器中查看
+gui.deeplink.open_in_agents	在代理树中打开
+gui.jump.privacy_hint	在 清理 → 隐私与卫生 中统一管理。
+gui.jump.open_privacy_cleaner	打开隐私与卫生
+gui.jump.probalance_hint	在 监控 → 自动化与启动 中统一管理。
+gui.jump.open_probalance_monitor	在监控中打开 ProBalance
+gui.jump.audit_chain_hint	BLAKE3 审计链验证统一位于 垃圾雷达 → 审计日志。
+gui.jump.open_audit_radar	打开审计链
+gui.jump.smart_hint	SMART 遥测、TRIM 基准、RMA 导出与存储池统一位于 监控 → 硬件。
+gui.jump.open_smart_monitor	打开存储与 SMART
+gui.jump.fleet_hint	Homelab 集群概览、SSH 磁盘分析与批量远程升级统一位于 监控 → 自动化。
+gui.jump.open_fleet_monitor	打开 Homelab 与集群
+gui_m.audit.chain_title	BLAKE3 审计链
+gui.palette.cat_recipes	引导式工作流
+gui.recipe.section_title	引导式工作流
+gui.recipe.section_subtitle	面向任务的快捷流程，直达对应工具并启动实时扫描。
+gui.recipe.launch_cta	开始流程 →
+gui.recipe.reclaim_dev_title	回收开发 / Docker / AI 空间
+gui.recipe.reclaim_dev_desc	安全清理过期构建缓存、Docker 镜像层与本地模型权重。
+gui.recipe.harden_mcp_title	加固编程代理与 MCP 安全
+gui.recipe.harden_mcp_desc	审计 MCP 密钥泄露、高危工具链与实时防火墙告警。
+gui.recipe.diagnose_growth_title	诊断磁盘异常增长
+gui.recipe.diagnose_growth_desc	定位高写入源与耗尽时间预测，并一键跳转至空间透视。
+gui.recipe.evacuate_drive_title	故障前磁盘应急迁移
+gui.recipe.evacuate_drive_desc	检查 SMART 健康状态并打开只读镜像与应急迁移向导。
+gui.recipe.audit_fleet_title	审计 Homelab 集群
+gui.recipe.audit_fleet_desc	检查远程节点健康、SMART/ZFS 状态与签名清理提案。
+gui.onboarding.persona_heading	选择你的工作区焦点
+gui.onboarding.persona_subtitle	预设仅调整初始视图深度与工作流顺序，随时可切换。
+gui.onboarding.persona_dev_title	开发者
+gui.onboarding.persona_dev_desc	聚焦开发缓存、Docker、Git 卫生与简洁的标准模式。
+gui.onboarding.persona_ai_title	AI 运维
+gui.onboarding.persona_ai_desc	聚焦编程代理、MCP 安全、签名提案与本地大模型。
+gui.onboarding.persona_homelab_title	家庭实验室
+gui.onboarding.persona_homelab_desc	开启高级模式，直达集群概览、SMART/ZFS 与远程 SSH。
+gui.onboarding.persona_full_title	全功能高级模式
+gui.onboarding.persona_full_desc	解锁所有取证、网络、数据恢复与自动化高级工具。
+gui_m.fleet.import_ssh_btn	导入 SSH 配置
+gui_m.fleet.import_tailscale_btn	导入 Tailscale 节点
+gui_m.fleet.import_done	已导入 {imported} 台集群主机（共 {total} 台）
+gui_m.policy_code.title	策略即代码
+gui_m.policy_code.subtitle	校验 `.broomie-policy.toml` 文件或对比当前生效配置的差异。
+gui_m.policy_code.path_label	策略文件路径
+gui_m.policy_code.path_placeholder	.broomie-policy.toml
+gui_m.policy_code.validate_btn	校验策略
+gui_m.policy_code.diff_btn	对比当前配置
+gui_m.policy_code.status_valid	策略有效
+gui_m.policy_code.status_invalid	策略无效
+gui_m.policy_code.valid_ok	策略校验通过：{path}
+gui_m.policy_code.valid_err	策略校验发现 {count} 个错误
+gui_m.policy_code.diff_done	策略差异：{count} 项变更
+gui_m.envelope.sign_title	签发策略信封
+gui_m.envelope.sign_subtitle	创建本地签名的受限自主清理信封（仅限安全项、每日上限、有效期限）。
+gui_m.envelope.sign_id_label	信封 ID
+gui_m.envelope.sign_id_placeholder	daily-safe-caches
+gui_m.envelope.sign_cats_label	允许的分类
+gui_m.envelope.sign_cats_placeholder	system_cache,dev_global
+gui_m.envelope.sign_max_mb_label	每日上限 MiB
+gui_m.envelope.sign_days_label	有效天数
+gui_m.envelope.sign_require_snap	要求 CoW 快照
+gui_m.envelope.sign_btn	签发信封
+gui_m.envelope.signed_status	已签发策略信封 `{id}`
+gui_m.rules_pack.title	社区规则包同步
+gui_m.rules_pack.subtitle	安装可选社区清理规则包前严格校验 Ed25519 签名与 SHA-256。
+gui_m.rules_pack.source_label	规则包路径或 URL
+gui_m.rules_pack.source_placeholder	/path/to/pack.tar.gz 或 https://...
+gui_m.rules_pack.pubkey_label	固定 Ed25519 公钥（可选）
+gui_m.rules_pack.pubkey_placeholder	64 位十六进制公钥
+gui_m.rules_pack.dry_run_btn	校验（演练）
+gui_m.rules_pack.sync_btn	校验并安装
+gui_m.rules_pack.sync_done	规则包 `{name}` 已同步（{count} 条规则）
+# M2 cli-tui
+cli.agents.firewall_header	MCP 运行时防火墙（已检查 MCP 服务器: {inspected}，告警: {alerts}，遥测: {mode}）
+cli.agents.firewall_no_alerts	未检测到 MCP 行为违规。
+cli.agents.firewall_alert_row	[{severity}] {server} (pid {pid}，违规 pid {offending}，宿主 {harness}) {violation}: {target}
+cli.agents.firewall_alert_detail	{detail} | 建议: {hint} | 来源: {source}
+cli.agents.firewall_kind_credential_read	读取敏感凭据
+cli.agents.firewall_kind_public_socket	异常公网出站套接字
+cli.agents.firewall_kind_shell_spawn	异常 Shell 启动
+tui.first_run.title	欢迎使用 Broomie
+tui.first_run.hint	Tab/1-9 切换分区 · ↑↓ 移动 · Space 选择 · s 扫描 · Ctrl+P 命令面板 · ? 帮助 · q 退出
+tui.first_run.dismiss	[Esc/d] 关闭
+
+# M2 mcp-ergo
+mcp_setup.title	一键 MCP 客户端配置
+mcp_setup.subtitle	配置 AI 编程助手连接 Broomie 严格只读 MCP 服务器，并在修改前自动创建 CoW 备份。
+mcp_setup.profile_label	工具集配置文件
+mcp_setup.profile_core	核心 (12)
+mcp_setup.profile_dev	开发 (15)
+mcp_setup.profile_security	安全 (14)
+mcp_setup.profile_recovery	恢复 (12)
+mcp_setup.profile_full	完整 (66)
+mcp_setup.status_configured	已配置
+mcp_setup.status_detected	已检测
+mcp_setup.status_not_detected	未检测到
+mcp_setup.install_btn	安装
+mcp_setup.update_btn	更新
+mcp_setup.uninstall_btn	卸载
+mcp_setup.dry_run_btn	预览 (Dry Run)
+mcp_setup.install_all_btn	为所有已检测客户端安装
+mcp_setup.cow_backup_note	每次修改配置前都会先创建带时间戳的写时复制 (CoW) 备份。
+mcp_setup.active_profile_badge	配置文件: {profile}
+mcp_setup.cli_header	{mode_tag}MCP 客户端配置 (--profile {profile}, 命令: {command})
+mcp_setup.cli_backup_dir	备份目录: {path}
+mcp_setup.cli_target_line	  [{outcome}] {client} ({path})
+mcp_setup.cli_backup_note	    备份: {path} ({kind})
+mcp_setup.cli_cow_kind	CoW reflink
+mcp_setup.cli_copy_kind	带时间戳副本
+mcp_setup.cli_outcome_would_install	将安装
+mcp_setup.cli_outcome_installed	已安装
+mcp_setup.cli_outcome_updated	已更新
+mcp_setup.cli_outcome_up_to_date	已是最新
+mcp_setup.cli_outcome_would_uninstall	将卸载
+mcp_setup.cli_outcome_uninstalled	已卸载
+mcp_setup.cli_outcome_not_configured	未配置
+mcp_setup.cli_outcome_skipped	已跳过 (未检测到)
+explainer.trust.why_safe	安全原因
+explainer.trust.why_not_safe	风险提示
+explainer.trust.rebuild_cost	重建成本
+explainer.trust.never_touches	绝不触碰
+explainer.trust.provenance	来源
+explainer.provenance.os_standard	系统标准
+explainer.provenance.vendor_docs	官方厂商文档
+explainer.provenance.broomie_rule	Broomie 规则
+explainer.provenance.app_blueprint	应用蓝图
+explainer.provenance.community_dataset	社区数据集
+explainer.provenance.local_override	本地覆盖
+explainer.provenance.heuristic	离线启发式
+explainer.provenance.ai_assisted	AI 辅助
+explainer.badge.safe_yes	可安全清理 / 停用
+explainer.badge.safe_no	建议保留 / 先行核查
+datasets.pack_homebrew_zap	Homebrew Cask zap 应用蓝图
+datasets.catalog_title	精选签名目录（一键按需安装）
+datasets.catalog_desc	所有目录下载仅在您主动点击时触发，并通过 Minisign + SHA-256 严格验签。
+datasets.sync_btn	同步签名包
+datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	捕获会话前 Agent Flight Recorder 检查点失败：{error}
+cli.sandbox_run.missing_command	sandbox-run 需要在 `--` 后提供目标命令
+cli.sandbox_run.cwd_failed	解析 sandbox-run 当前工作目录失败：{error}
+cli.sandbox_run.paths_failed	解析 sandbox-run 用户标准路径失败：{error}
+cli.sandbox_run.policy_failed	沙箱策略被拒绝：{error}
+cli.sandbox_run.flight_failed	捕获会话前 Agent Flight Recorder 检查点失败：{error}
+cli.sandbox_run.spawn_failed	在沙箱中启动命令 '{program}' 失败：{error}
+cli.sandbox_run.wait_panicked	sandbox-run 等待任务发生 panic：{error}
+cli.sandbox_run.dry_run_header	沙箱模拟运行计划（{backend} 于 {os}）
+cli.sandbox_run.dry_run_cwd	  工作目录（读写） : {cwd}
+cli.sandbox_run.dry_run_worktree	  Git 工作树（读写）: {path}
+cli.sandbox_run.dry_run_write_paths	  允许写入         : {count} 个路径
+cli.sandbox_run.dry_run_read_paths	  允许读取         : {count} 个显式路径（+ 系统运行时）
+cli.sandbox_run.dry_run_denied_paths	  敏感路径拒绝     : {count} 个受保护路径
+cli.sandbox_run.dry_run_flight	  Flight 检查点    : 已启用（启动前将快照工作区）
+cli.sandbox_run.dry_run_command	  执行命令         : {command}
+cli.agents.usage_mcp_tax_header	== 各 MCP 服务器首轮上下文开销 ==
+mcp_tax.empty	未在 Claude、Cursor、Zed、Codex、Windsurf 或 Antigravity 配置中检测到已安装的 MCP 服务器。
+mcp_tax.observed_badge	{sessions} 会话/7天
+mcp_tax.projected_badge	预估
+mcp_tax.row_metrics	{tools} 工具 · {tokens} tok ({share}%) · ${usd}/周
+mcp_tax.source_baseline	已锁定 Schema
+mcp_tax.source_heuristic	启发式估算
+mcp_tax.source_profile	配置档
+mcp_tax.subtitle	按已安装的 MCP 服务器归因的首轮工具 Schema Token 开销与每周预计 USD 花费。
+mcp_tax.summary_badge	{servers} 个服务器 · {tokens} 首轮 tok · ${usd}/周
+mcp_tax.title	首轮 MCP 上下文税
+agent_ingest.title	本地主机 Agent 遥测与死循环防护
+agent_ingest.subtitle	可选的 127.0.0.1 OTLP/钩子接收、按仓库 USD 归因、上下文饱和度与死循环检测。
+agent_ingest.refresh_btn	刷新会话
+agent_ingest.endpoint_badge	回环 API: {addr}
+agent_ingest.empty	尚无接收到的 OTLP/钩子会话。运行 `broomie agents ingest` 以记录本地 Agent 跨度。
+agent_ingest.loops_title	Agent 死循环告警
+agent_ingest.loops_none	未检测到 Agent 失败死循环。
+agent_ingest.pause_btn	暂停 Agent
+agent_ingest.rewind_btn	在黑匣子中回退
+agent_ingest.inspect_flight_btn	打开黑匣子
+agent_ingest.repo_usd_title	按仓库 / 分支 USD 归因
+agent_ingest.sessions_title	已接收会话与上下文饱和度
+agent_ingest.ctx_normal	上下文 {pct}%
+agent_ingest.ctx_warning	上下文 {pct}% (偏高)
+agent_ingest.ctx_critical	上下文 {pct}% (严重)
+agent_ingest.compacted_badge	已压缩 {count}次
+cli.agents.ingest_readonly_blocked	只读模式下已禁用 Agent 遥测接收
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest 正在回环地址 http://{addr} 监听
+cli.agents.ingest_endpoints	  端点: POST /v1/traces (OTLP JSON), POST /v1/hooks (生命周期钩子), GET /healthz
+cli.agents.sessions_header	已接收 Agent 会话 ({sessions}) — {tokens} tokens, ${usd}, {alerts} 条死循环告警
+cli.agents.sessions_empty	(尚未记录任何 Agent 遥测会话)
+cli.agents.sessions_repo_header	按仓库 / 分支 USD 归因:
+cli.agents.sessions_alerts_header	活动 Agent 死循环告警:
+settings.context_menus_section	文件管理器右键菜单
+settings.context_menus_toggle	用户级右键菜单
+settings.context_menus_desc	无需 root 或管理员权限即可启用右键操作（深度卸载、在 Space Lens 中查看、文件夹去重）。
+settings.context_menus_actions_label	操作
+settings.context_menus_actions_value	深度卸载 · 在 Space Lens 中查看 · 文件夹去重
+settings.context_menus_status_installed	已安装（用户级）
+settings.context_menus_status_partial	部分安装
+settings.context_menus_status_disabled	未安装
+settings.context_menus_installed_toast	已安装用户级文件管理器右键菜单。
+settings.context_menus_uninstalled_toast	已移除用户级文件管理器右键菜单。
+cli.integrations.title	用户级文件管理器右键菜单{mode_tag}
+cli.integrations.field_os	  系统:     {value}
+cli.integrations.field_status	  状态:     {value}
+cli.integrations.field_exe	  程序:     {value}
+cli.integrations.field_detail	  详情:     {value}
+cli.integrations.status_installed	已安装
+cli.integrations.status_partial	部分安装
+cli.integrations.status_disabled	未安装
+cli.integrations.read_only_refused	只读模式下无法修改右键菜单（请使用 --dry-run 重试）
+
+gui_m.ai.live_llm_title	本地运行中的 LLM 运行时
+gui_m.ai.live_llm_probe_btn	探测运行中模型
+gui_m.ai.live_llm_opt_in_hint	仅在手动触发时本地检查（启动零探测）：检查 ollama ps、lms ps、docker model ps、llama-server、vllm 与 mlx_lm.server。
+gui_m.ai.live_llm_empty	当前未检测到已加载的本地 LLM 模型。
+gui_m.ai.live_llm_summary	{count} 常驻 · {idle} 空闲 · 显存 {vram} · 内存 {ram}
+gui_m.ai.live_llm_unload_btn	卸载
+gui_m.ai.live_llm_unloaded	已卸载 {model} ({runtime})
+gui_m.ai.vram_advisor_title	KV-Cache 与 MLX 显存计算器
+gui_m.ai.vram_ctx_label	上下文
+gui_m.ai.vram_kv_quant_label	KV 量化
+gui_m.ai.vram_parallel_label	并发槽位
+gui_m.ai.wired_headroom_pill	统一内存 Wired 余量：{bytes}
+gui_m.triggers.metric_idle_llm_vram	空闲 LLM 显存压力 (%)
+datasets.winapp2_trim_installed_label	自动按本机已安装应用精简 Winapp2.ini
+datasets.winapp2_trim_installed_hint	跳过本机不存在 DetectFile 或目标路径的 Winapp2.ini 规则段。
+cli.rules.winapp2_trimmed	已精简（本机未安装）：{count}
+
+cli.backups.drill_prompt	使用 {tool} 在 {repo} 上运行沙盒恢复演练（对源仓库零写入）？ [y/N]: 
+cli.backups.drill_aborted	已中止备份恢复演练
+cli.backups.drill_header	备份恢复演练{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, 已校验={verified}, blake3={blake3})
+cli.backups.key_ready	解密密钥已就绪
+cli.backups.key_not_ready	解密密钥未就绪
+cli.backups.coverage_header	3-2-1 覆盖率审计: {status} · 副本={copies} · 介质类型={media} · 异地={offsite} · 缺口={gaps}
+cli.backups.compliant	合规
+cli.backups.non_compliant	不合规
+cli.smart.history_header	S.M.A.R.T. 时序历史: {drives} 块硬盘共 {samples} 条样本 · {extended} 份扩展报告
+cli.smart.surface_header	O_RDONLY 表面延迟 [{source}]: {scanned}/{total} · 健康={healthy} · 中等={moderate} · 较慢={slow} · 严重={critical} · 最大={max_ms}ms · 温控暂停={pauses}
+cli.recover.snapshot_history_header	统一快照历史 "{pattern}": {snapshots} 个快照中共 {versions} 个版本
+recovery.snapshots.history_title	统一文件历史与跨快照对比
+recovery.snapshots.history_placeholder	通配符或正则表达式路径过滤（如 *.rs, .ssh/*）...
+recovery.snapshots.history_regex	正则
+recovery.snapshots.history_search_btn	搜索历史
+recovery.snapshots.history_empty	输入通配符或正则表达式以跨 Snapper、ZFS、APFS、VSS 与 Timeshift 快照搜索。
+recovery.snapshots.diff_base_placeholder	基准快照 ID
+recovery.snapshots.diff_target_placeholder	目标快照 ID
+recovery.snapshots.unified_diff_btn	统一对比
+recovery.snapshots.restore_one_btn	恢复
+gui_m.backup.coverage_btn	3-2-1 审计
+gui_m.backup.drill_dry_btn	恢复演练（试运行）
+gui_m.backup.drill_repo_placeholder	备份仓库 / 数据集路径...
+gui_m.backup.compliant	符合 3-2-1（{copies} 副本，{media} 介质，{offsite} 异地）
+gui_m.backup.non_compliant	3-2-1 缺口（{copies} 副本，{media} 介质，{offsite} 异地）
+gui_m.backup.drill_summary	最近演练 [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	SMART 历史与日志
+monitor.smart.surface_scan_btn	O_RDONLY 表面扫描
+monitor.smart.surface_placeholder	用于 O_RDONLY 延迟扫描的设备或 .img 路径...
+monitor.smart.velocity_label	损耗速率与预计寿命
+monitor.smart.velocity_fmt	{samples} 样本 ({days}天) · {wear_rate}%/30天 · 预计剩余 {eta}
+monitor.smart.extended_label	NVMe 2.0 / 自检日志
+monitor.smart.extended_fmt	错误: {errors} · 自检: {tests}
+monitor.smart.usb_bridge_hint	检测到 USB UASP 桥接限制: 请使用 {flag} 重试
+monitor.smart.surface_title	O_RDONLY 表面读取延迟热力图
+monitor.smart.surface_summary	{scanned} / {total} · 最大 {max_ms}ms · p95 {p95_ms}ms · 温控暂停 {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	存储与池矩阵
+gui_m.fleet.disk_mute	静音
+gui_m.fleet.disk_unmute	取消静音
+gui_m.fleet.disk_archive	归档
+gui_m.fleet.disk_unarchive	还原
+gui_m.fleet.drill_ready	演练 {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	发生了什么？
+recovery.triage.subtitle	选择与您的数据丢失相符的场景，直接进入最安全的只读 (O_RDONLY) 恢复流程。
+recovery.triage.deleted_title	误删文件
+recovery.triage.deleted_desc	检查系统回收站、一键撤销、CoW 保险库或从未分配空间恢复文件。
+recovery.triage.formatted_title	已格式化 / 分区丢失
+recovery.triage.formatted_desc	在不修改磁盘的前提下搜索丢失的 GPT/MBR 和文件系统超级块。
+recovery.triage.failing_title	故障 / 缓慢驱动器
+recovery.triage.failing_desc	在深度扫描前先创建高容错 4 阶段 ddrescue .img 镜像克隆。
+recovery.triage.corrupted_title	损坏的视频、数据库或虚拟磁盘
+recovery.triage.corrupted_desc	修复 MP4/MOV、抢救 SQLite/Git 或扫描 VHD/VHDX/QCOW2/VMDK/DMG/E01。
+recovery.triage.toggle_hide	隐藏向导
+recovery.triage.toggle_show	发生了什么？
+recovery.filter.hide_noise_corrupt	隐藏 OS/NSRL 噪声与 <50% 完好文件
+recovery.export.custody_manifest	导出证据链清单 recovery_manifest.json (BLAKE3、区段、O_RDONLY)
+recovery.export.manifest_written	已写入证据链清单：{path}
+recovery.preview.live_badge	实时预览
+recovery.unlock.inline_drawer_title	在内存中解锁加密卷（零磁盘写入）
+recovery.unlock.inline_drawer_btn	内存中解锁
+recovery.heatmap.click_hint	点击任意扇区柱状块以查看受影响文件
+recovery.heatmap.bin_selected	区块 #{bin} (0x{start}..0x{end})：坏扇区 {bad} — {count} 个受影响文件
+recovery.heatmap.no_affected	没有扫描候选文件与该扇区区间重叠。
+recovery.hex.search_placeholder	搜索十六进制 (50 4B 03 04) 或 ASCII...
+recovery.hex.search_btn	搜索
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	字节熵：
+recovery.hex.overlays_title	结构解码叠加层
+recovery.hex.no_overlays	该偏移处未检测到 MBR、GPT、NTFS MFT、ext4、ZIP、MP4 或 SQLite 头。
+recovery.hex.hits_label	搜索命中 ({count})：
+cli.recover.raid_solve_header	自动盲测 RAID 求解器 [只读]：磁盘={disks} | 已评估={evaluated} | 前列={shown}
+cli.recover.raid_solve_empty	未能对任何候选 RAID 几何结构进行排序。
+cli.recover.raid_solve_row	  #{rank} [{conf}%] 级别={level} 布局={layout} 条带={chunk} 顺序={order} 校验={parity}% 连续性={cont}% 文件系统={fs}
+cli.recover.raid_solve_cmd	      运行：{cmd}
+cli.recover.bscan_exported	已导出便携 .bscan 会话包 [0o600]：{path} | 候选={count} | 断点偏移={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  提示：内存中的解密密钥/解锁令牌已从便携 .bscan 包中排除。
+cli.recover.bscan_imported	已校验便携 .bscan 会话包 [BLAKE3 正常]：会话={session} | 文件系统={fs} | 候选={count} | 已扫描={scanned}/{total} | 断点偏移={offset}
+cli.recover.remote_scan_header	远程 SSH NAS 扫描 [只读]：uri={uri} | 文件系统={fs} | 大小={size} | 候选={count}
+cli.recover.remote_export_done	远程 SSH 本地提取：成功={ok} 跳过={skip} 失败={fail} 字节={bytes} -> {dest}
+gui_m.fleet.containers	高负载容器
+gui_m.fleet.gpus	GPU
+monitor.spike.title	峰值进程回放
+monitor.spike.inspect_btn	峰值
+monitor.spike.clear_btn	清除
+monitor.spike.jump_forensics	打开因果取证
+monitor.spike.empty	该采样点未记录进程。
+monitor.media.title	摄像头与麦克风占用指示
+monitor.media.camera_active	摄像头使用中
+monitor.media.mic_active	麦克风使用中
+monitor.media.idle	摄像头与麦克风空闲
+monitor.mad.badge	MAD 异常
+network.group.title	分组方式
+network.group.app	应用
+network.group.domain	域名
+network.group.asn	ASN
+network.group.country	国家/地区
+network.dns_posture.title	DNS 加密状态
+network.dns_posture.encrypted	已加密 (DoH/DoT)
+network.dns_posture.plaintext	明文 UDP:53
+network.dns_posture.stub	本地回环存根
+network.col_exposure	暴露范围
+network.exposure.loopback	仅本机
+network.exposure.lan	局域网 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	公网 Funnel
+ecmp.jitter_label	抖动
+sleep.restore_all_btn	全部恢复
+cli.sleep.restore_all_prompt	恢复所有休眠的应用及系统后台服务？
+cli.sleep.restore_all_action	恢复全部休眠应用
+cli.sleep.restore_all_aborted	用户已取消全部恢复。
+cli.sleep.restore_all_summary	App Sleep 全部恢复：应用={apps} 服务={units} 失败={failures}
+cli.analyze.rclone_conflict	远程 rclone: 分析不能与本地快照、--packages、--breakdown 或 --btrfs-* 参数同时使用
+cli.analyze.rclone_header	远程 rclone 分析（只读）: {uri} (总计: {total}, 表观: {apparent}, 基准: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	警告: rclone lsjson 输出达到 {limit} 安全上限并已被截断。
+cli.upgrade.dec_skipped_version	已跳过 ({version})
+cli.upgrade.skipped_version_saved	已持久化跳过的软件包版本: {spec}
+cli.upgrade.invalid_skip_spec	无效的 --skip-version 参数 '{spec}'；应为 <pkg>@<version> 或 <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] 占用进程: {holders}
+cli.upgrade.release_notes_line	  发行说明: {notes}
+space_lens.query_placeholder	实时筛选: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	匹配 {files} 个文件 ({bytes})
+media_dupes.badge_sharpest	最清晰
+media_dupes.badge_blurry	模糊
+media_dupes.badge_overexposed	过曝
+media_dupes.badge_underexposed	欠曝
+gui.apps.skip_this_version	跳过此版本
+gui.apps.skipped_version_badge	已跳过 {version}
+gui.apps.skipped_version_status	已跳过 {manager}:{name}@{version}
+gui.apps.release_notes_btn	发行说明
+gui.apps.release_notes_loading	正在加载发行说明...
+gui.apps.release_notes_empty	暂无可用发行说明。
+gui.disk.quick_look_readonly	零写入预览
+gui.disk.rclone_placeholder	rclone:remote/prefix（只读）
+gui.disk.rclone_scan_btn	扫描远程
+gui.disk.rclone_scanning	正在通过 {target} 统计远程对象大小...
+gui.disk.rclone_scan_ready	只读远程目录树就绪: {target}
+gui.disk.rclone_title	远程存储大小统计 (rclone)
+gui.disk.rclone_readonly_badge	只读远程 (rclone)

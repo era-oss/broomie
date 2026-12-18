@@ -137,21 +137,62 @@ impl AlignedBounceBuffer {
     }
 }
 
-/// Read-only opened file or raw block device implementing [`ReadAt`].
+/// Read-only opened file, raw block device, or auto-detected virtual disk container
+/// (`VHD`, `VHDX`, `QCOW2`, `VMDK`, `DMG`, `.sparsebundle`, split raw `.001+`, `E01`)
+/// implementing [`ReadAt`].
 #[derive(Debug)]
 pub struct SourceFile {
-    file: File,
+    file: Option<File>,
     direct_file: Option<File>,
     direct_disabled: AtomicBool,
     bounce_buf: Mutex<AlignedBounceBuffer>,
     size_bytes: u64,
     sector_size: u32,
     is_raw_device: bool,
+    vdisk: Option<Arc<crate::vdisk::VirtualDiskReader>>,
+    backing_paths: Vec<std::path::PathBuf>,
 }
 
 impl SourceFile {
-    /// Opens `path` strictly read-only and probes total byte size and sector size.
+    /// Opens `path` strictly read-only, transparently adapting recognized virtual disk containers
+    /// (`VHD`, `VHDX`, `QCOW2`, `VMDK`, `DMG`, `.sparsebundle`, split raw `.001+`, `E01`) into a
+    /// flat logical [`ReadAt`] view.
     pub fn open(path: &Path) -> Result<Self, RecoveryError> {
+        match crate::vdisk::VirtualDiskReader::open_if_virtual(path) {
+            Ok(Some(vd)) => {
+                let size_bytes = vd.len()?;
+                let sector_size = vd.sector_size();
+                let backing_paths = if vd.backing_paths().is_empty() {
+                    vec![path.to_path_buf()]
+                } else {
+                    vd.backing_paths().to_vec()
+                };
+                Ok(Self {
+                    file: None,
+                    direct_file: None,
+                    direct_disabled: AtomicBool::new(true),
+                    bounce_buf: Mutex::new(AlignedBounceBuffer::new(
+                        0,
+                        usize::try_from(sector_size).unwrap_or(4096),
+                    )),
+                    size_bytes,
+                    sector_size,
+                    is_raw_device: false,
+                    vdisk: Some(Arc::new(vd)),
+                    backing_paths,
+                })
+            }
+            Ok(None) => Self::open_raw(path),
+            Err(
+                err @ (RecoveryError::PathTraversal(_) | RecoveryError::EncryptedVolume { .. }),
+            ) => Err(err),
+            Err(_) => Self::open_raw(path),
+        }
+    }
+
+    /// Opens `path` strictly read-only as a raw file or block device without virtual-disk
+    /// container translation.
+    pub fn open_raw(path: &Path) -> Result<Self, RecoveryError> {
         let file = open_source_readonly(path)?;
 
         #[cfg(unix)]
@@ -255,7 +296,7 @@ impl SourceFile {
         };
 
         Ok(Self {
-            file,
+            file: Some(file),
             direct_file,
             direct_disabled: AtomicBool::new(false),
             bounce_buf: Mutex::new(AlignedBounceBuffer::new(
@@ -265,6 +306,8 @@ impl SourceFile {
             size_bytes,
             sector_size,
             is_raw_device,
+            vdisk: None,
+            backing_paths: vec![path.to_path_buf()],
         })
     }
 
@@ -272,6 +315,19 @@ impl SourceFile {
     #[must_use]
     pub const fn sector_size(&self) -> u32 {
         self.sector_size
+    }
+
+    /// Returns the detected virtual disk container format, if `self` is backed by a virtual disk.
+    #[must_use]
+    pub fn virtual_disk_format(&self) -> Option<crate::vdisk::VirtualDiskFormat> {
+        self.vdisk.as_ref().map(|v| v.format())
+    }
+
+    /// Returns all physical backing paths for this source (including multi-segment split raw /
+    /// E01 / VMDK descriptor extents) for SameDrive destination safety validation.
+    #[must_use]
+    pub fn backing_paths(&self) -> &[std::path::PathBuf] {
+        &self.backing_paths
     }
 }
 
@@ -562,6 +618,12 @@ where
 
 impl ReadAt for SourceFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(ref vd) = self.vdisk {
+            return vd.read_at(offset, buf);
+        }
+        let Some(ref file) = self.file else {
+            return Ok(0);
+        };
         if offset >= self.size_bytes || buf.is_empty() {
             return Ok(0);
         }
@@ -602,7 +664,7 @@ impl ReadAt for SourceFile {
             }
         }
 
-        let raw_read = |off: u64, slice: &mut [u8]| file_read(&self.file, off, slice);
+        let raw_read = |off: u64, slice: &mut [u8]| file_read(file, off, slice);
 
         if self.is_raw_device {
             if let Ok(mut bounce) = self.bounce_buf.lock() {

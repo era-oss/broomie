@@ -208,6 +208,30 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
         GuiAction::SetSocketStateFilter(filter) => {
             gui.socket_state_filter = *filter;
         }
+        GuiAction::SetNetworkGroupBy(group_by) => {
+            gui.network_group_by = *group_by;
+        }
+        GuiAction::SelectTelemetrySpike { chart, window_idx } => {
+            let win_len = gui
+                .monitor_window
+                .sample_count()
+                .min(gui.process_replay_ring.len());
+            if let Some(resolved) = gui
+                .process_replay_ring
+                .resolve_windowed_sample(win_len, *window_idx)
+            {
+                gui.selected_spike_timestamp_ms = Some(resolved.captured_at_ms);
+                gui.selected_spike_source = Some(chart);
+            }
+        }
+        GuiAction::ClearTelemetrySpike => {
+            gui.selected_spike_timestamp_ms = None;
+            gui.selected_spike_source = None;
+        }
+        GuiAction::JumpSpikeToCausalForensics => {
+            gui.section = GuiSection::JunkRadar;
+            gui.radar_subview = crate::state::RadarSubView::CausalForensics;
+        }
         GuiAction::SetDevPortsFilter(q) => {
             gui.dev_ports_filter = q.clone();
             #[cfg(feature = "rune-ui")]
@@ -416,6 +440,11 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             gui.settings_draft.explainer_ai_opt_in = next;
             gui.config.llm.enabled = next;
             gui.settings_draft.llm.enabled = next;
+        }
+        GuiAction::ToggleWinapp2TrimInstalled => {
+            let next = !gui.config.winapp2_trim_installed;
+            gui.config.winapp2_trim_installed = next;
+            gui.settings_draft.winapp2_trim_installed = next;
         }
         GuiAction::AddToBatchUninstallQueue(item) => {
             if !gui
@@ -1087,6 +1116,27 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     app_id,
                     dry_run: false,
                 },
+            );
+        }
+        GuiAction::RestoreAllAppSleep => {
+            if s.gui.backend_read_only {
+                let lang = s.gui.active_lang();
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, tr(lang, "sleep.title"), msg, None);
+            } else {
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::RestoreAllAppSleep { dry_run: false },
+                );
+            }
+        }
+        GuiAction::JumpSpikeToCausalForensics => {
+            s.spawn_command(
+                TaskSlot::Radar,
+                CoreCommand::BuildCausalForensicsGraph { since_hours: 24 },
             );
         }
         GuiAction::RefreshAppSleepStates => {

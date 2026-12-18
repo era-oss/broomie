@@ -409,7 +409,7 @@ fn core10_sleep_mode_unit_reject_missing_pid_pid_reuse_db_rollback_and_partial_w
     let p2 = mk_proc(5002, "worker-b", 1_000);
     let backend = MockProcessBackend::new(vec![p1.clone(), p2.clone()], 9999);
 
-    // 1. Non-empty unit_names rejected explicitly rather than saved as silent no-op.
+    // 1. Critical OS service units are rejected explicitly before sending any signals.
     assert!(
         sleep_app(
             &db,
@@ -418,7 +418,7 @@ fn core10_sleep_mode_unit_reject_missing_pid_pid_reuse_db_rollback_and_partial_w
             "svc-app",
             "Service App",
             &[5001],
-            &["demo.service".to_string()],
+            &["systemd-journald.service".to_string()],
             false,
         )
         .is_err()

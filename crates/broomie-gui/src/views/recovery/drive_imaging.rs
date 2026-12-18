@@ -942,41 +942,138 @@ pub(super) fn render_imaging<S: GuiHost>(
             } else {
                 k.c.layer_03
             };
-            heatmap_bar = heatmap_bar.child(
-                el().key(format!("ddrescue-heatmap-bin-{}", bin.index))
-                    .grow(1.0)
-                    .h(14.0)
-                    .radius(2.0)
-                    .fill(color),
-            );
-        }
-        img_col = img_col.child(
-            col()
-                .key("recovery-ddrescue-heatmap")
-                .w_full()
-                .gap(6.0)
-                .child(kv_row(
-                    theme,
-                    tr(lang, "recovery.ddrescue.mapfile"),
-                    sum.mapfile_path.display().to_string(),
-                    true,
+            let bin_idx = bin.index;
+            let selected = rec.selected_heatmap_bin == Some(bin_idx);
+            let mut bin_el = el()
+                .key(format!("ddrescue-heatmap-bin-{bin_idx}"))
+                .role("button")
+                .label(format!(
+                    "Bin #{bin_idx} (0x{:x}, {} bad bytes)",
+                    bin.start_offset, bin.bad_bytes
                 ))
+                .grow(1.0)
+                .h(14.0)
+                .radius(2.0)
+                .fill(color)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectBadSectorHeatmapBin(bin_idx));
+                });
+            if selected {
+                bin_el = bin_el.border(1.5, k.c.text_base);
+            }
+            heatmap_bar = heatmap_bar.child(bin_el);
+        }
+        let mut heatmap_col = col()
+            .key("recovery-ddrescue-heatmap")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(kv_row(
+                theme,
+                tr(lang, "recovery.ddrescue.mapfile"),
+                sum.mapfile_path.display().to_string(),
+                true,
+            ))
+            .child(
+                text(tr_fmt(
+                    lang,
+                    "recovery.ddrescue.heatmap_summary",
+                    &[
+                        ("title", tr(lang, "recovery.ddrescue.heatmap")),
+                        ("rescued", &format_bytes_localized(lang, sum.bytes_rescued)),
+                        ("bad", &format_bytes_localized(lang, sum.bytes_bad)),
+                        ("retries", &sum.retries_performed.to_string()),
+                    ],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            )
+            .child(heatmap_bar)
+            .child(
+                text(tr(lang, "recovery.heatmap.click_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+
+        if let Some(sel_idx) = rec.selected_heatmap_bin
+            && let Some(bin) = sum.heatmap.bins.get(sel_idx)
+        {
+            let bin_start = bin.start_offset;
+            let bin_end = bin.start_offset.saturating_add(bin.length);
+            let affected: Vec<&broomie_core::recovery::FileCorruptionReport> = rec
+                .bad_sector_impact_reports
+                .iter()
+                .filter(|r| {
+                    r.affected_ranges.iter().any(|ext| {
+                        let e_end = ext.offset.saturating_add(ext.length);
+                        ext.offset < bin_end && e_end > bin_start
+                    })
+                })
+                .collect();
+            let mut impact_box = col()
+                .key("recovery-heatmap-impact-panel")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
                 .child(
                     text(tr_fmt(
                         lang,
-                        "recovery.ddrescue.heatmap_summary",
+                        "recovery.heatmap.bin_selected",
                         &[
-                            ("title", tr(lang, "recovery.ddrescue.heatmap")),
-                            ("rescued", &format_bytes_localized(lang, sum.bytes_rescued)),
-                            ("bad", &format_bytes_localized(lang, sum.bytes_bad)),
-                            ("retries", &sum.retries_performed.to_string()),
+                            ("bin", &sel_idx.to_string()),
+                            ("start", &format!("{bin_start:x}")),
+                            ("end", &format!("{bin_end:x}")),
+                            ("bad", &format_bytes_localized(lang, bin.bad_bytes)),
+                            ("count", &affected.len().to_string()),
                         ],
                     ))
                     .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-                )
-                .child(heatmap_bar),
-        );
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            if affected.is_empty() {
+                impact_box = impact_box.child(
+                    text(tr(lang, "recovery.heatmap.no_affected"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            } else {
+                for rep in affected.iter().take(12) {
+                    impact_box = impact_box.child(
+                        text(format!(
+                            "• {} — {:.1}% ({} / {})",
+                            rep.label,
+                            rep.corrupted_percent,
+                            format_bytes_localized(lang, rep.corrupted_bytes),
+                            format_bytes_localized(lang, rep.total_bytes),
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                    );
+                }
+            }
+            heatmap_col = heatmap_col.child(impact_box);
+        }
+
+        img_col = img_col.child(heatmap_col);
     }
 
     let imaging_card = section_card(
@@ -1101,15 +1198,18 @@ pub(super) fn render_imaging<S: GuiHost>(
         sess_body,
     );
 
-    // 4. Sector Hex Viewer
+    // 4. Interactive Read-Only Hex & Structure Inspector
     let hex_dump = format_sector_hex_dump(rec.sector_hex_offset, &rec.sector_hex_bytes);
-    let hex_body = col()
+    let mut hex_body = col()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.recovery_hex_offset_edit)
@@ -1161,24 +1261,210 @@ pub(super) fn render_imaging<S: GuiHost>(
                 )),
         )
         .child(
-            col()
-                .key("recovery-hex-dump")
+            row()
+                .key("recovery-hex-search-row")
                 .w_full()
-                .padding(8.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
                 .child(
-                    text(if hex_dump.is_empty() {
-                        tr(lang, "gui_m.rec.hex_empty")
-                    } else {
-                        &hex_dump
-                    })
-                    .font(k.ty.mono)
-                    .color(k.c.text_base)
-                    .wrap(),
+                    TextInput::new(&state.widgets.recovery_hex_search_edit)
+                        .placeholder(tr(lang, "recovery.hex.search_placeholder"))
+                        .label(tr(lang, "recovery.hex.search_placeholder"))
+                        .width(Some(210.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_hex_search_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.recovery_hex_search_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetRecoveryHexSearchQuery(val));
+                        })
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunRecoveryHexSearch);
+                        })
+                        .build(k)
+                        .key("recovery-hex-search-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.hex.mode_hex"))
+                        .variant(if rec.hex_search_is_hex {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoveryHexSearchMode(true));
+                        })
+                        .build(k)
+                        .key("recovery-hex-mode-hex-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.hex.mode_ascii"))
+                        .variant(if !rec.hex_search_is_hex {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoveryHexSearchMode(false));
+                        })
+                        .build(k)
+                        .key("recovery-hex-mode-ascii-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.hex.search_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(rec.hex_search_query.trim().is_empty())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunRecoveryHexSearch);
+                        })
+                        .build(k)
+                        .key("recovery-hex-search-btn"),
                 ),
         );
+
+    if !rec.hex_search_hits.is_empty() {
+        let mut hits_row = row()
+            .key("recovery-hex-hits-row")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text(tr_fmt(
+                    lang,
+                    "recovery.hex.hits_label",
+                    &[("count", &rec.hex_search_hits.len().to_string())],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+            );
+        for (i, hit) in rec.hex_search_hits.iter().take(8).enumerate() {
+            let target_off = hit.offset;
+            hits_row = hits_row.child(
+                Button::new(format!("0x{target_off:x}"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetRecoveryHexOffset(target_off));
+                    })
+                    .build(k)
+                    .key(format!("recovery-hex-hit-{i}")),
+            );
+        }
+        hex_body = hex_body.child(hits_row);
+    }
+
+    if !rec.hex_entropy_sparkline.is_empty() {
+        let max_ent = rec
+            .hex_entropy_bins
+            .iter()
+            .map(|b| b.shannon_entropy)
+            .fold(0.0f32, f32::max);
+        let top_class = broomie_core::recovery::classify_entropy(max_ent).label();
+        hex_body = hex_body.child(
+            row()
+                .key("recovery-hex-entropy-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(tr(lang, "recovery.hex.entropy_label"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(&rec.hex_entropy_sparkline)
+                        .font(k.ty.mono)
+                        .color(k.c.info.fg),
+                )
+                .child(neutral_badge(
+                    theme,
+                    format!("{max_ent:.2} b/B · {top_class}"),
+                )),
+        );
+    }
+
+    hex_body = hex_body.child(
+        col()
+            .key("recovery-hex-dump")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                text(if hex_dump.is_empty() {
+                    tr(lang, "gui_m.rec.hex_empty")
+                } else {
+                    &hex_dump
+                })
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            ),
+    );
+
+    let mut overlay_col = col()
+        .key("recovery-hex-overlays")
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(4.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(
+            text(tr(lang, "recovery.hex.overlays_title"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    if rec.hex_overlays.is_empty() {
+        overlay_col = overlay_col.child(
+            text(tr(lang, "recovery.hex.no_overlays"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for ov in &rec.hex_overlays {
+            overlay_col = overlay_col.child(
+                text(format!(
+                    "[0x{:x}] {} — {}",
+                    ov.offset, ov.format, ov.summary
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.info.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+            for f in &ov.fields {
+                overlay_col = overlay_col.child(
+                    text(format!("  • {}: {}", f.name, f.value))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+        }
+    }
+    hex_body = hex_body.child(overlay_col);
 
     let hex_card = section_card(
         theme,

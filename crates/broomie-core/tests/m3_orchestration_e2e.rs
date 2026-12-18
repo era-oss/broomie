@@ -1064,6 +1064,7 @@ async fn track_ab_commands_backup_health_vram_fit_and_two_tier_headless_quota_ti
         oversized_caches: Vec::new(),
         readiness_score: 35,
         pre_clean_warning: Some("Backup stale (>240h)".to_string()),
+        coverage_audit: None,
     };
     let scored =
         compute_health_score_with_backups(&res_snap, 0, None, &[], Some(&stale_backup_report));

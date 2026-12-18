@@ -266,6 +266,7 @@ pub enum Action {
     ToggleMonitorAppGroups,
     ToggleMonitorBgServices,
     ExplainSelectedItem,
+    ExplainSelectedItemWithAi,
     PromptInspectFileLocks,
     InspectSelectedMonitorLocks,
     SleepSelectedApp,
@@ -603,6 +604,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')))
     {
         return Action::QuickUndoLastTrash;
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
+        && (state.last_explanation.is_some() || state.selected_explainer_target().is_some())
+    {
+        return Action::ExplainSelectedItemWithAi;
     }
 
     if state.show_logs_jobs_overlay {
@@ -1055,7 +1063,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if is_tools
                 && matches!(
                     state.tools_subview,
-                    ToolsSubView::Apps | ToolsSubView::Persistence
+                    ToolsSubView::Apps | ToolsSubView::Startup | ToolsSubView::Persistence
                 ) =>
         {
             Action::ExplainSelectedItem

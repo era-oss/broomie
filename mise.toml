@@ -98,9 +98,10 @@ mise run lint
 [tasks.test]
 description = "Run the CI test profile across the workspace and the headless GUI"
 run = """
-cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
-cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
-cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
+export NEXTEST_SHOW_PROGRESS="${NEXTEST_SHOW_PROGRESS:-counter}"
+cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'not binary(/^v100_/)'
+cargo nextest run -p broomie-gui --no-default-features --locked --profile ci --no-input-handler
+cargo nextest run --workspace --locked --profile ci --no-input-handler -E 'binary(/^v100_/)'
 """
 
 [tasks.audit]
@@ -118,6 +119,13 @@ cargo machete
 [tasks."audit:update-db"]
 description = "Refresh the RustSec advisory database before a full audit"
 run = "cargo audit update-db"
+
+[tasks."audit:hygiene"]
+description = "Run CI anti-recurrence hygiene checks (including self-test)"
+run = """
+bash scripts/audit/ci_hygiene_check.sh --self-test
+bash scripts/audit/ci_hygiene_check.sh
+"""
 
 [tasks.packaging]
 description = "Validate packaging manifests, release scripts, AppStream, desktop entry and YAML"

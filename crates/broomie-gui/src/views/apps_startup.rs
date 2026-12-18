@@ -27,9 +27,9 @@ use crate::components::filter_bar::{
 };
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
-    callout_banner, empty_state, empty_trash_header_pill, h_divider, hub_tabs_bar_with_badges,
-    kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout, section_card, status_pill,
-    unified_empty_state,
+    callout_banner, empty_state, empty_trash_header_pill, explainer_banner, h_divider,
+    hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
@@ -116,11 +116,38 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = AppsSubView::ALL
+        .iter()
+        .filter(|v| !v.visible_in(state.ui_mode))
+        .count();
     let trailing_trash = matches!(
         state.apps_subview,
         AppsSubView::Uninstaller | AppsSubView::Orphans
     )
     .then(|| empty_trash_header_pill(state, theme, dispatch));
+    let power_chip = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "apps-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
+    let trailing = match (power_chip, trailing_trash) {
+        (Some(p), Some(t)) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .child(p)
+                .child(t),
+        ),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
 
     let header = el()
         .key("apps-summary")
@@ -130,7 +157,7 @@ pub fn render<S: GuiHost>(
             theme,
             "apps-subview-tabs",
             &tab_items,
-            trailing_trash,
+            trailing,
             reduced_motion,
             dispatch,
         ));
@@ -1107,15 +1134,13 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
         ));
     }
     if let Some(exp) = &state.last_explanation {
-        box_col = box_col.child(callout_banner(
+        box_col = box_col.child(explainer_banner(
+            state,
             theme,
+            lang,
             "apps-explainer-card",
-            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
-            format!("{} ({})", exp.summary, exp.safety_notes),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-            Vec::new(),
+            exp,
+            dispatch,
         ));
     }
     if let Some(batch) = &state.last_batch_uninstall {
@@ -2457,6 +2482,8 @@ struct UnifiedUpgradeRow {
     current_version: String,
     latest_version: String,
     update_command: String,
+    release_notes_url: Option<String>,
+    release_notes: Option<String>,
     decision: Option<UpgradeDecision>,
     plan_idx: Option<usize>,
     outdated_idx: Option<usize>,
@@ -2494,6 +2521,8 @@ fn collect_unified_upgrade_rows(
                 current_version: item.candidate.current_version.clone(),
                 latest_version: item.candidate.latest_version.clone(),
                 update_command: item.candidate.update_command.clone(),
+                release_notes_url: item.candidate.release_notes_url.clone(),
+                release_notes: item.candidate.release_notes.clone(),
                 decision: Some(item.decision.clone()),
                 plan_idx: Some(plan_idx),
                 outdated_idx: outdated_lookup.get(&key).copied(),
@@ -2513,6 +2542,8 @@ fn collect_unified_upgrade_rows(
                 current_version: pkg.current_version.clone(),
                 latest_version: pkg.latest_version.clone(),
                 update_command: pkg.update_command.clone(),
+                release_notes_url: None,
+                release_notes: None,
                 decision: None,
                 plan_idx: None,
                 outdated_idx: Some(outdated_idx),
@@ -3076,6 +3107,14 @@ fn render_outdated<S: GuiHost>(
                 Some(UpgradeDecision::SkippedFiltered) => {
                     (tr(lang, "impact.skipped").to_string(), k.c.info)
                 }
+                Some(UpgradeDecision::SkippedVersion { skipped_version }) => (
+                    tr_fmt(
+                        lang,
+                        "gui.apps.skipped_version_badge",
+                        &[("version", skipped_version)],
+                    ),
+                    k.c.info,
+                ),
                 Some(UpgradeDecision::ManualOnly { reason }) => (
                     format!("{}: {reason}", tr(lang, "upgrade.status_manual")),
                     k.c.warning,
@@ -3127,6 +3166,75 @@ fn render_outdated<S: GuiHost>(
             .build(k)
             .key(format!("upgrade-pin-btn-{idx}"));
 
+            let mgr_skip = item.manager.clone();
+            let name_skip = item.name.clone();
+            let ver_skip = item.latest_version.clone();
+            let is_ver_skipped =
+                matches!(item.decision, Some(UpgradeDecision::SkippedVersion { .. }))
+                    || state.config.is_package_version_skipped(
+                        &item.manager,
+                        &item.name,
+                        &item.latest_version,
+                    );
+            let skip_btn = Button::new(tr(lang, "gui.apps.skip_this_version"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(is_ver_skipped || item.latest_version.trim().is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SkipPackageVersion {
+                            manager: mgr_skip.clone(),
+                            name: name_skip.clone(),
+                            version: ver_skip.clone(),
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("upgrade-skip-ver-btn-{idx}"));
+
+            let notes_key = (
+                item.manager.to_ascii_lowercase(),
+                item.name.to_ascii_lowercase(),
+            );
+            let notes_expanded = state.expanded_release_notes.contains(&notes_key);
+            let cached_notes = state
+                .package_release_notes
+                .get(&notes_key)
+                .cloned()
+                .or_else(|| item.release_notes.clone());
+            let notes_error = state.package_release_notes_errors.get(&notes_key).cloned();
+            let notes_loading = state.package_release_notes_loading.contains(&notes_key);
+            let has_notes_source = cached_notes.is_some() || item.release_notes_url.is_some();
+            let mgr_notes = item.manager.clone();
+            let name_notes = item.name.clone();
+            let url_notes = item.release_notes_url.clone();
+            let inline_notes = item.release_notes.clone();
+            let notes_btn = has_notes_source.then(|| {
+                Button::new(tr(lang, "gui.apps.release_notes_btn"))
+                    .variant(if notes_expanded {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::TogglePackageReleaseNotes {
+                                manager: mgr_notes.clone(),
+                                name: name_notes.clone(),
+                                url: url_notes.clone(),
+                                inline_notes: inline_notes.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("upgrade-notes-btn-{idx}"))
+            });
+
             let cmd_copy = item.update_command.clone();
             let copy_toast = tr(lang, "gui.apps.update_command_copied");
             let copy_btn = Button::new(tr(lang, "key.copy"))
@@ -3177,7 +3285,11 @@ fn render_outdated<S: GuiHost>(
                     dec_role.border,
                 ))
                 .child(pin_btn)
-                .child(copy_btn);
+                .child(skip_btn);
+            if let Some(nb) = notes_btn {
+                top_line = top_line.child(nb);
+            }
+            top_line = top_line.child(copy_btn);
 
             if let Some(o_idx) = item.outdated_idx
                 && item.plan_idx.is_some()
@@ -3192,6 +3304,48 @@ fn render_outdated<S: GuiHost>(
             } else {
                 format!("upgrade-matrix-row-{idx}")
             };
+
+            let mut detail_col = col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(top_line)
+                .child(
+                    text(&item.update_command)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                );
+            if notes_expanded {
+                let notes_text = if notes_loading {
+                    tr(lang, "gui.apps.release_notes_loading").to_string()
+                } else if let Some(body) = cached_notes {
+                    body
+                } else if let Some(err) = notes_error {
+                    err
+                } else {
+                    tr(lang, "gui.apps.release_notes_empty").to_string()
+                };
+                detail_col = detail_col.child(
+                    col()
+                        .key(format!("upgrade-notes-box-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(
+                            text(notes_text)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
 
             let mut row_card = row()
                 .key(row_key)
@@ -3218,20 +3372,7 @@ fn render_outdated<S: GuiHost>(
                 )
                 .hover_fill(k.c.layer_02)
                 .child(checkbox)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(top_line)
-                        .child(
-                            text(&item.update_command)
-                                .font(theme.ty_mono_path)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                );
+                .child(detail_col);
             if theme.is_high_contrast() && checked {
                 row_card = row_card.border(1.5, k.c.border_focus);
             }
@@ -4164,6 +4305,8 @@ mod tests {
                 pre_upgrade_snapshot: true,
                 included_managers: Vec::new(),
                 excluded_managers: Vec::new(),
+                skipped_versions: Default::default(),
+                include_skipped: false,
             },
             checked_managers: vec!["brew".to_string(), "cargo".to_string(), "npm".to_string()],
             items: vec![
@@ -4181,6 +4324,7 @@ mod tests {
                         ],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4200,6 +4344,7 @@ mod tests {
                         ],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4220,6 +4365,7 @@ mod tests {
                         ],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4229,6 +4375,7 @@ mod tests {
             ready_count: 2,
             skipped_pinned_count: 1,
             skipped_cooldown_count: 0,
+            skipped_version_count: 0,
             manual_only_count: 0,
         }
     }

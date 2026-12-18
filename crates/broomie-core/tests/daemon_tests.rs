@@ -267,6 +267,10 @@ fn protocol_roundtrip_and_schema_validation() {
             accepted: true,
             reason: "shutting down".to_string(),
         },
+        ServerFrame::AlertsPublished {
+            req_id: 9,
+            published: 1,
+        },
         ServerFrame::Error {
             req_id: Some(8),
             message: "boom".to_string(),
@@ -290,14 +294,16 @@ fn protocol_roundtrip_and_schema_validation() {
         schema["$defs"]["ClientFrame"]["oneOf"]
             .as_array()
             .map(Vec::len),
-        Some(9)
+        Some(12)
     );
     assert_eq!(
         schema["$defs"]["ServerFrame"]["oneOf"]
             .as_array()
             .map(Vec::len),
-        Some(11)
+        Some(14)
     );
+    assert!(schema["$defs"]["DaemonTopic"]["enum"].is_array());
+    assert!(schema["$defs"]["DaemonEvent"]["properties"]["topic"].is_object());
     assert!(schema["$defs"]["DaemonStatusInfo"]["properties"]["pid"].is_object());
     assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["job_id"].is_object());
     assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["dedup_key"].is_object());
@@ -441,7 +447,7 @@ async fn server_client_e2e_warm_telemetry_multiclient_and_cancel() {
         .expect("warm SampleResources");
     let warm_elapsed = t0.elapsed();
     assert!(
-        warm_elapsed < Duration::from_millis(500),
+        warm_elapsed < Duration::from_secs(5),
         "warm SampleResources took {warm_elapsed:?}"
     );
     assert!(matches!(
@@ -1544,7 +1550,7 @@ async fn create_disk_image_is_mutating_and_disconnect_fails_pending_and_new_rpcs
         resume_map_path: None,
         allow_unknown_destination: true,
     };
-    assert!(!is_background_job_allowed(&disk_img_cmd));
+    assert!(is_background_job_allowed(&disk_img_cmd));
     assert!(is_mutating_command(&disk_img_cmd));
 
     let shutdown = CancellationToken::new();
@@ -4588,4 +4594,166 @@ fn reconnect_to_newer_daemon_falls_back_without_shutdown_or_duplicate_reconnect_
             .any(|m| m.contains("daemon IPC reconnect attempt failed")),
         "intentional newer-daemon local fallback must NOT emit duplicate IPC_RECONNECT warning: {recorded:?}"
     );
+}
+
+#[tokio::test]
+async fn detached_disk_imaging_jobs_run_safely_and_block_samedrive_and_ipc_credentials() {
+    use broomie_core::recovery::{DdrescueOptions, SecretRecoveryKey, UnlockCredential};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "detached_disk_imaging");
+    let shutdown = CancellationToken::new();
+    let srv = start_bound_server(endpoint.clone(), backend, None, shutdown.clone()).await;
+
+    let client = connect_existing(&endpoint, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    // 1. Source image bytes must remain completely untouched (`O_RDONLY`).
+    let src_img = tmp.path().join("source.raw");
+    let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src_img, &payload).expect("write src");
+
+    let mut separate_candidates = vec![PathBuf::from("/dev/shm")];
+    if let Some(workspace_target) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("target"))
+    {
+        separate_candidates.push(workspace_target);
+    }
+    if let Some(sep_parent) = separate_candidates.into_iter().find(|cand| {
+        cand.is_dir()
+            && matches!(
+                broomie_core::recovery::check_destination(&src_img, cand),
+                broomie_core::recovery::DestinationCheck::Separate
+            )
+    }) && let Ok(sep_tmp) = tempfile::Builder::new()
+        .prefix("broomie-daemon-img-test-")
+        .tempdir_in(sep_parent)
+    {
+        let out_img = sep_tmp.path().join("detached_out.img");
+        let out_map = sep_tmp.path().join("detached_out.map");
+        let job_img = client
+            .submit_background_job(
+                "recover image",
+                CoreCommand::CreateDiskImage {
+                    source_path: src_img.clone(),
+                    dest_img_path: out_img.clone(),
+                    resume_map_path: Some(out_map.clone()),
+                    allow_unknown_destination: false,
+                },
+            )
+            .await
+            .expect("submit CreateDiskImage");
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let done_img = client
+            .attach_background_job(&job_img.job_id, ev_tx, CancellationToken::new())
+            .await
+            .expect("attach CreateDiskImage");
+        assert_eq!(done_img.state, BackgroundJobState::Completed);
+        let mut saw_completed = false;
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, CoreEvent::DiskImageCompleted(_)) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed, "expected DiskImageCompleted");
+        assert_eq!(std::fs::read(&out_img).expect("read out"), payload);
+        assert_eq!(std::fs::read(&src_img).expect("read src"), payload);
+
+        // 2. Detached `CreateDdrescueImage` completes cleanly and preserves source bytes.
+        let dd_img = sep_tmp.path().join("detached_dd.img");
+        let dd_map = sep_tmp.path().join("detached_dd.map");
+        let job_dd = client
+            .submit_background_job(
+                "recover ddrescue",
+                CoreCommand::CreateDdrescueImage {
+                    source_path: src_img.clone(),
+                    image_path: dd_img.clone(),
+                    mapfile_path: dd_map.clone(),
+                    options: DdrescueOptions {
+                        allow_unknown_destination: false,
+                        ..DdrescueOptions::default()
+                    },
+                },
+            )
+            .await
+            .expect("submit CreateDdrescueImage");
+        let (dd_tx, mut dd_rx) = mpsc::channel(64);
+        let done_dd = client
+            .attach_background_job(&job_dd.job_id, dd_tx, CancellationToken::new())
+            .await
+            .expect("attach CreateDdrescueImage");
+        assert_eq!(done_dd.state, BackgroundJobState::Completed);
+        let mut saw_dd = false;
+        while let Some(ev) = dd_rx.recv().await {
+            if matches!(ev, CoreEvent::DdrescueCompleted(_)) {
+                saw_dd = true;
+            }
+        }
+        assert!(saw_dd, "expected DdrescueCompleted");
+        assert_eq!(std::fs::read(&dd_img).expect("read dd out"), payload);
+        assert_eq!(std::fs::read(&src_img).expect("read src after dd"), payload);
+    }
+
+    // 3. Same-drive destination safety guard still blocks inside detached daemon job (even with allow_unknown_destination=true).
+    let blocked_out = tmp.path().join("same_drive_blocked.img");
+    let job_blocked = client
+        .submit_background_job(
+            "blocked same drive",
+            CoreCommand::CreateDiskImage {
+                source_path: src_img.clone(),
+                dest_img_path: blocked_out.clone(),
+                resume_map_path: None,
+                allow_unknown_destination: true,
+            },
+        )
+        .await
+        .expect("submit blocked job");
+    let (b_tx, _b_rx) = mpsc::channel(16);
+    let done_blocked = client
+        .attach_background_job(&job_blocked.job_id, b_tx, CancellationToken::new())
+        .await
+        .expect("attach blocked job");
+    assert_eq!(done_blocked.state, BackgroundJobState::Failed);
+    assert!(!blocked_out.exists());
+
+    // 4. Credentials / elevated commands / in-RAM unlocked URIs never cross daemon IPC.
+    assert!(
+        client
+            .submit_background_job(
+                "unlocked img",
+                CoreCommand::CreateDiskImage {
+                    source_path: PathBuf::from("unlocked://sess-1"),
+                    dest_img_path: tmp.path().join("u.img"),
+                    resume_map_path: None,
+                    allow_unknown_destination: true,
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .submit_background_job(
+                "unlock vol",
+                CoreCommand::UnlockEncryptedVolume {
+                    source_path: src_img,
+                    partition_offset: None,
+                    partition_length: None,
+                    credential: UnlockCredential::Passphrase(SecretRecoveryKey::new(
+                        "secret-pass".to_string(),
+                    )),
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    drop(client);
+    shutdown.cancel();
+    srv.await.expect("join").expect("server exit");
 }

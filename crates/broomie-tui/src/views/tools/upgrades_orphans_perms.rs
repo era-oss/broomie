@@ -261,6 +261,10 @@ pub(super) fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &
                     tr(lang, "tui.tools.filtered").to_string(),
                     palette.muted_style(),
                 ),
+                UpgradeDecision::SkippedVersion { skipped_version } => (
+                    format!("{} ({skipped_version})", tr(lang, "upgrade.status_pinned")),
+                    palette.muted_style(),
+                ),
                 UpgradeDecision::ManualOnly { .. } => (
                     tr(lang, "upgrade.status_manual").to_string(),
                     Style::default().fg(palette.warning),
@@ -491,6 +495,12 @@ pub(super) fn render_upgrades_inspector(
             UpgradeDecision::SkippedFiltered => {
                 lines.push(Line::from(Span::styled(
                     lbl_filtered,
+                    palette.muted_style(),
+                )));
+            }
+            UpgradeDecision::SkippedVersion { skipped_version } => {
+                lines.push(Line::from(Span::styled(
+                    format!("Skipped version {skipped_version}"),
                     palette.muted_style(),
                 )));
             }

@@ -827,12 +827,14 @@ impl GuiState {
         let mut ready_count = 0usize;
         let mut skipped_pinned_count = 0usize;
         let mut skipped_cooldown_count = 0usize;
+        let mut skipped_version_count = 0usize;
         let mut manual_only_count = 0usize;
         for item in &items {
             match item.decision {
                 UpgradeDecision::Ready => ready_count += 1,
                 UpgradeDecision::SkippedPinned => skipped_pinned_count += 1,
                 UpgradeDecision::SkippedCooldown { .. } => skipped_cooldown_count += 1,
+                UpgradeDecision::SkippedVersion { .. } => skipped_version_count += 1,
                 UpgradeDecision::ManualOnly { .. } => manual_only_count += 1,
                 UpgradeDecision::SkippedFiltered => {}
             }
@@ -845,6 +847,7 @@ impl GuiState {
             ready_count,
             skipped_pinned_count,
             skipped_cooldown_count,
+            skipped_version_count,
             manual_only_count,
         })
     }
@@ -974,12 +977,14 @@ pub fn recompute_upgrade_plan_counts(plan: &mut UpgradePlan) {
     let mut ready = 0usize;
     let mut pinned = 0usize;
     let mut cooldown = 0usize;
+    let mut skipped_version = 0usize;
     let mut manual = 0usize;
     for item in &plan.items {
         match item.decision {
             UpgradeDecision::Ready => ready += 1,
             UpgradeDecision::SkippedPinned => pinned += 1,
             UpgradeDecision::SkippedCooldown { .. } => cooldown += 1,
+            UpgradeDecision::SkippedVersion { .. } => skipped_version += 1,
             UpgradeDecision::ManualOnly { .. } => manual += 1,
             UpgradeDecision::SkippedFiltered => {}
         }
@@ -987,6 +992,7 @@ pub fn recompute_upgrade_plan_counts(plan: &mut UpgradePlan) {
     plan.ready_count = ready;
     plan.skipped_pinned_count = pinned;
     plan.skipped_cooldown_count = cooldown;
+    plan.skipped_version_count = skipped_version;
     plan.manual_only_count = manual;
 }
 
@@ -1039,8 +1045,45 @@ impl GuiState {
                     }
                 }
             }
-            recompute_upgrade_plan_counts(plan);
+            if let Some(plan) = &mut self.universal_upgrade_plan {
+                recompute_upgrade_plan_counts(plan);
+            }
         }
         !was_pinned
+    }
+
+    /// Persists skipping `version` of `(manager, name)` in `config` and updates any cached
+    /// `universal_upgrade_plan` in place, returning the updated `BroomieConfig` to save.
+    pub fn skip_package_version(
+        &mut self,
+        manager: &str,
+        name: &str,
+        version: &str,
+    ) -> broomie_core::BroomieConfig {
+        let norm = broomie_core::analyzer::normalize_version_for_skip(version);
+        if !norm.is_empty() {
+            self.config.skip_package_version(manager, name, &norm);
+            self.settings_draft
+                .skip_package_version(manager, name, &norm);
+            if let Some(plan) = &mut self.universal_upgrade_plan {
+                let key = broomie_core::analyzer::package_skip_key(manager, name);
+                plan.policy.skipped_versions.insert(key, norm.clone());
+                for item in &mut plan.items {
+                    if item.candidate.manager.eq_ignore_ascii_case(manager)
+                        && item.candidate.name.eq_ignore_ascii_case(name)
+                        && broomie_core::analyzer::normalize_version_for_skip(
+                            &item.candidate.latest_version,
+                        )
+                        .eq_ignore_ascii_case(&norm)
+                    {
+                        item.decision = UpgradeDecision::SkippedVersion {
+                            skipped_version: norm.clone(),
+                        };
+                    }
+                }
+                recompute_upgrade_plan_counts(plan);
+            }
+        }
+        self.config.clone()
     }
 }

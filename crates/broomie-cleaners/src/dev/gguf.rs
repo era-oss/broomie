@@ -30,6 +30,108 @@ const DEFAULT_CONTEXT_LENGTH: u64 = 4096;
 const DEFAULT_HEAD_DIM: u64 = 128;
 const DEFAULT_KV_HEADS: u64 = 8;
 const MIB: u64 = 1024 * 1024;
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MLX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+const fn default_parallel_slots() -> u64 {
+    1
+}
+
+/// KV-cache quantization format for VRAM estimation.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheQuant {
+    /// Unquantized 16-bit floating point KV cache (2 bytes per element).
+    #[default]
+    Fp16,
+    /// 8-bit block-quantized KV cache (GGML Q8_0: 34 bytes per 32 elements).
+    Q8_0,
+    /// 4-bit block-quantized KV cache (GGML Q4_0: 18 bytes per 32 elements).
+    Q4_0,
+}
+
+impl KvCacheQuant {
+    /// All supported KV-cache quantization modes.
+    pub const ALL: [Self; 3] = [Self::Fp16, Self::Q8_0, Self::Q4_0];
+
+    /// Canonical lowercase identifier (`fp16`, `q8_0`, `q4_0`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Human-readable label (`FP16`, `Q8_0`, `Q4_0`).
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Fp16 => "FP16",
+            Self::Q8_0 => "Q8_0",
+            Self::Q4_0 => "Q4_0",
+        }
+    }
+
+    /// Parses a KV-cache quantization token case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fp16" | "f16" | "16" => Some(Self::Fp16),
+            "q8_0" | "q8" | "int8" => Some(Self::Q8_0),
+            "q4_0" | "q4" | "int4" => Some(Self::Q4_0),
+            _ => None,
+        }
+    }
+}
+
+/// Model weight container format inspected by the VRAM advisor.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelWeightFormat {
+    #[default]
+    Gguf,
+    MlxSafetensors,
+    Safetensors,
+}
+
+impl ModelWeightFormat {
+    /// Human-readable format name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Gguf => "GGUF",
+            Self::MlxSafetensors => "MLX",
+            Self::Safetensors => "Safetensors",
+        }
+    }
+}
+
+/// Parameterizable options for KV-cache and parallel-slot VRAM estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramCalculationOptions {
+    /// Target context window length in tokens (falls back to model metadata or 4096).
+    pub context_length: Option<u64>,
+    /// KV-cache quantization format (`fp16`, `q8_0`, `q4_0`).
+    pub kv_cache_quant: KvCacheQuant,
+    /// Concurrent request slots (`OLLAMA_NUM_PARALLEL`, >= 1).
+    pub parallel_slots: u64,
+}
+
+impl Default for VramCalculationOptions {
+    fn default() -> Self {
+        Self {
+            context_length: None,
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        }
+    }
+}
 
 /// Error returned when parsing a binary GGUF v2/v3 file or byte stream.
 #[derive(Debug)]
@@ -101,6 +203,15 @@ pub struct HostMemoryBudget {
     pub is_unified_memory: bool,
     /// Optional inference context window override in tokens (falls back to GGUF KV metadata).
     pub target_context_length: Option<u64>,
+    /// Non-pageable kernel/OS wired memory in bytes (reduces Apple Silicon unified-memory headroom).
+    #[serde(default)]
+    pub wired_memory_bytes: Option<u64>,
+    /// Selected KV-cache quantization format (`fp16`, `q8_0`, `q4_0`).
+    #[serde(default)]
+    pub kv_cache_quant: KvCacheQuant,
+    /// Concurrent inference request slots (`OLLAMA_NUM_PARALLEL`).
+    #[serde(default = "default_parallel_slots")]
+    pub parallel_slots: u64,
 }
 
 impl HostMemoryBudget {
@@ -116,7 +227,45 @@ impl HostMemoryBudget {
             system_ram_bytes,
             is_unified_memory,
             target_context_length: None,
+            wired_memory_bytes: None,
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
         }
+    }
+
+    /// Attaches observed kernel/OS wired memory bytes for Apple Silicon headroom calculation.
+    #[must_use]
+    pub fn with_wired_memory(mut self, wired_memory_bytes: Option<u64>) -> Self {
+        self.wired_memory_bytes = wired_memory_bytes;
+        self
+    }
+
+    /// Applies context window, KV-cache quantization, and parallel slot options to this budget.
+    #[must_use]
+    pub fn with_options(mut self, opts: VramCalculationOptions) -> Self {
+        if opts.context_length.is_some() {
+            self.target_context_length = opts.context_length;
+        }
+        self.kv_cache_quant = opts.kv_cache_quant;
+        self.parallel_slots = opts.parallel_slots.max(1);
+        self
+    }
+
+    /// Returns effective parallel slot count (`>= 1`).
+    #[must_use]
+    pub fn effective_parallel_slots(self) -> u64 {
+        self.parallel_slots.max(1)
+    }
+
+    /// Remaining unified memory after subtracting wired OS/kernel allocations, if known.
+    #[must_use]
+    pub fn wired_headroom_bytes(self) -> Option<u64> {
+        if !self.is_unified_memory {
+            return None;
+        }
+        let raw = self.vram_bytes.filter(|&v| v > 0)?;
+        let wired = self.wired_memory_bytes?;
+        Some(raw.saturating_sub(wired))
     }
 
     /// Effective GPU-accessible memory ceiling in bytes.
@@ -124,14 +273,20 @@ impl HostMemoryBudget {
     pub fn effective_vram_bytes(self) -> Option<u64> {
         let raw = self.vram_bytes.filter(|&v| v > 0)?;
         if self.is_unified_memory {
-            Some(raw.saturating_mul(85) / 100)
+            let cap_85 = raw.saturating_mul(85) / 100;
+            if let Some(wired) = self.wired_memory_bytes.filter(|&w| w > 0) {
+                Some(cap_85.min(raw.saturating_sub(wired)))
+            } else {
+                Some(cap_85)
+            }
         } else {
             Some(raw)
         }
     }
 }
 
-/// Extracted binary metadata from a GGUF v2/v3 header, KV table, and tensor info descriptors.
+/// Extracted binary metadata from a GGUF v2/v3 header, KV table, and tensor info descriptors,
+/// or from an Apple Silicon MLX / HuggingFace `config.json` + `*.safetensors` header set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GgufMetadata {
     pub version: u32,
@@ -154,9 +309,17 @@ pub struct GgufMetadata {
     pub tensor_bytes: u64,
     pub file_size_bytes: u64,
     pub header_end_offset: u64,
+    #[serde(default)]
+    pub model_format: ModelWeightFormat,
+    #[serde(default)]
+    pub kv_lora_rank: Option<u64>,
+    #[serde(default)]
+    pub qk_rope_head_dim: Option<u64>,
+    #[serde(default)]
+    pub shard_count: Option<u32>,
 }
 
-/// Estimated memory footprint for loading a GGUF model into GPU/CPU memory.
+/// Estimated memory footprint for loading a GGUF or MLX model into GPU/CPU memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VramFootprintEstimate {
     pub weights_bytes: u64,
@@ -164,6 +327,12 @@ pub struct VramFootprintEstimate {
     pub runtime_overhead_bytes: u64,
     pub total_estimated_bytes: u64,
     pub effective_context_length: u64,
+    #[serde(default)]
+    pub kv_cache_quant: KvCacheQuant,
+    #[serde(default = "default_parallel_slots")]
+    pub parallel_slots: u64,
+    #[serde(default)]
+    pub per_slot_kv_cache_bytes: u64,
 }
 
 /// Per-model GGUF metadata and hardware VRAM fit evaluation.
@@ -617,6 +786,10 @@ fn parse_kv_value<R: Read + Seek>(
             out.key_length = Some(num);
         } else if key_lower.ends_with(".attention.value_length") {
             out.value_length = Some(num);
+        } else if key_lower.ends_with(".attention.kv_lora_rank") {
+            out.kv_lora_rank = Some(num);
+        } else if key_lower.ends_with(".attention.qk_rope_head_dim") {
+            out.qk_rope_head_dim = Some(num);
         }
     }
 
@@ -761,16 +934,461 @@ fn approx_bits_per_weight(quant: Option<&str>) -> f64 {
     }
 }
 
-/// Estimates weights, KV cache, and runtime scratchpad memory required by a GGUF model.
+/// Returns `true` when `path` is a non-symlink regular `.safetensors` file with a valid 8-byte header prefix.
 #[must_use]
-pub fn estimate_gguf_vram_footprint(
+pub fn is_safetensors_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 10 {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !ext.eq_ignore_ascii_case("safetensors") {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if f.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len = u64::from_le_bytes(len_buf);
+    (2..=MAX_SAFETENSORS_HEADER_BYTES).contains(&header_len)
+        && 8u64
+            .checked_add(header_len)
+            .is_some_and(|end| end <= meta.len())
+}
+
+/// Parses ONLY the JSON header of a Safetensors file from an in-memory byte slice.
+pub fn parse_safetensors_bytes(bytes: &[u8]) -> Result<GgufMetadata, GgufError> {
+    let total_len =
+        u64::try_from(bytes.len()).map_err(|_| GgufError::Malformed("size overflow"))?;
+    let mut cursor = Cursor::new(bytes);
+    parse_safetensors_reader(&mut cursor, total_len, false)
+}
+
+/// Parses ONLY the JSON header of a Safetensors file on disk, refusing symlinks.
+pub fn parse_safetensors_header(path: &Path) -> Result<GgufMetadata, GgufError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(GgufError::Malformed(
+            "refusing to parse symlink as safetensors",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(GgufError::Malformed(
+            "safetensors path is not a regular file",
+        ));
+    }
+    let total_len = meta.len();
+    let mut file = File::open(path)?;
+    let mut parsed = parse_safetensors_reader(&mut file, total_len, true)?;
+    if let Some(parent) = path.parent() {
+        let cfg_path = parent.join("config.json");
+        if let Ok(cfg_meta) = std::fs::symlink_metadata(&cfg_path)
+            && !cfg_meta.file_type().is_symlink()
+            && cfg_meta.is_file()
+            && cfg_meta.len() <= MAX_MLX_CONFIG_BYTES
+            && let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        {
+            drop(apply_mlx_config_json(&raw, &mut parsed));
+        }
+        if parsed.model_name.is_none()
+            && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
+        {
+            parsed.model_name = Some(dir_name.to_string());
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_safetensors_reader<R: Read>(
+    reader: &mut R,
+    total_len: u64,
+    verify_payload_bounds: bool,
+) -> Result<GgufMetadata, GgufError> {
+    if total_len < 10 {
+        return Err(GgufError::Malformed("truncated safetensors header"));
+    }
+    let mut len_buf = [0u8; 8];
+    reader.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if !(2..=MAX_SAFETENSORS_HEADER_BYTES).contains(&header_len) {
+        return Err(GgufError::Malformed(
+            "safetensors header length outside safety bound",
+        ));
+    }
+    let header_end = 8u64
+        .checked_add(header_len)
+        .ok_or(GgufError::Malformed("safetensors header offset overflow"))?;
+    if header_end > total_len {
+        return Err(GgufError::Malformed("truncated safetensors JSON header"));
+    }
+    let header_usize = usize::try_from(header_len)
+        .map_err(|_| GgufError::Malformed("safetensors header usize overflow"))?;
+    let mut buf = vec![0u8; header_usize];
+    reader.read_exact(&mut buf)?;
+
+    let root: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&buf)
+        .map_err(|_| GgufError::Malformed("invalid safetensors JSON header"))?;
+
+    let mut tensor_count: u64 = 0;
+    let mut tensor_bytes: u64 = 0;
+    let mut parameter_count: u64 = 0;
+    let mut dtype_bytes_2d: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dtype_bytes_all: BTreeMap<String, u64> = BTreeMap::new();
+
+    for (name, val) in &root {
+        if name == "__metadata__" {
+            continue;
+        }
+        let obj = val
+            .as_object()
+            .ok_or(GgufError::Malformed("safetensors tensor entry not object"))?;
+        let dtype = obj
+            .get("dtype")
+            .and_then(|v| v.as_str())
+            .ok_or(GgufError::Malformed("safetensors tensor missing dtype"))?;
+        let shape = obj
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or(GgufError::Malformed("safetensors tensor missing shape"))?;
+        let offsets = obj
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .ok_or(GgufError::Malformed(
+                "safetensors tensor missing data_offsets",
+            ))?;
+
+        let start = offsets[0]
+            .as_u64()
+            .ok_or(GgufError::Malformed("safetensors offset not u64"))?;
+        let end = offsets[1]
+            .as_u64()
+            .ok_or(GgufError::Malformed("safetensors offset not u64"))?;
+        if end < start {
+            return Err(GgufError::Malformed("safetensors offset end < start"));
+        }
+        if verify_payload_bounds {
+            let abs_end = header_end
+                .checked_add(end)
+                .ok_or(GgufError::Malformed("safetensors payload offset overflow"))?;
+            if abs_end > total_len {
+                return Err(GgufError::Malformed(
+                    "safetensors tensor data_offsets exceed file length",
+                ));
+            }
+        }
+
+        let mut elems: u64 = if shape.is_empty() { 0 } else { 1 };
+        for d in shape {
+            let dim = d
+                .as_u64()
+                .ok_or(GgufError::Malformed("safetensors shape dim not u64"))?;
+            elems = elems
+                .checked_mul(dim)
+                .ok_or(GgufError::Malformed("safetensors element count overflow"))?;
+        }
+
+        let span = end - start;
+        tensor_count = tensor_count.saturating_add(1);
+        tensor_bytes = tensor_bytes
+            .checked_add(span)
+            .ok_or(GgufError::Malformed("safetensors tensor_bytes overflow"))?;
+        parameter_count = parameter_count
+            .checked_add(elems)
+            .ok_or(GgufError::Malformed("safetensors parameter count overflow"))?;
+
+        let dtype_upper = dtype.to_ascii_uppercase();
+        *dtype_bytes_all.entry(dtype_upper.clone()).or_insert(0) += span;
+        if shape.len() >= 2 {
+            *dtype_bytes_2d.entry(dtype_upper).or_insert(0) += span;
+        }
+    }
+
+    let dom_dtype = dtype_bytes_2d
+        .iter()
+        .max_by_key(|(_, b)| *b)
+        .or_else(|| dtype_bytes_all.iter().max_by_key(|(_, b)| *b))
+        .map(|(d, _)| d.clone());
+
+    Ok(GgufMetadata {
+        version: 0,
+        tensor_count,
+        metadata_kv_count: 0,
+        quantization: dom_dtype,
+        parameter_count: (parameter_count > 0).then_some(parameter_count),
+        tensor_bytes,
+        file_size_bytes: total_len,
+        header_end_offset: header_end,
+        model_format: ModelWeightFormat::Safetensors,
+        shard_count: Some(1),
+        ..Default::default()
+    })
+}
+
+/// Parses an Apple Silicon MLX / HuggingFace Transformers `config.json` into [`GgufMetadata`].
+pub fn apply_mlx_config_json(json_str: &str, out: &mut GgufMetadata) -> Result<(), GgufError> {
+    let val: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|_| GgufError::Malformed("invalid MLX/Transformers config.json"))?;
+    let obj = val
+        .as_object()
+        .ok_or(GgufError::Malformed("config.json root must be object"))?;
+
+    if out.architecture.is_none() {
+        out.architecture = obj
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                obj.get("architectures")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+    }
+    if out.model_name.is_none() {
+        out.model_name = obj
+            .get("_name_or_path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
+
+    let get_u64 = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_u64()))
+    };
+
+    if out.block_count.is_none() {
+        out.block_count = get_u64(&["num_hidden_layers", "n_layer", "num_layers"]);
+    }
+    if out.embedding_length.is_none() {
+        out.embedding_length = get_u64(&["hidden_size", "n_embd", "dim"]);
+    }
+    if out.head_count.is_none() {
+        out.head_count = get_u64(&["num_attention_heads", "n_head", "num_heads"]);
+    }
+    if out.head_count_kv.is_none() {
+        out.head_count_kv = get_u64(&["num_key_value_heads", "num_kv_heads", "n_head_kv"]);
+    }
+    if out.key_length.is_none() {
+        out.key_length = get_u64(&["head_dim", "qk_nope_head_dim"]);
+    }
+    if out.value_length.is_none() {
+        out.value_length = get_u64(&["head_dim", "v_head_dim"]);
+    }
+    if out.kv_lora_rank.is_none() {
+        out.kv_lora_rank = get_u64(&["kv_lora_rank"]);
+    }
+    if out.qk_rope_head_dim.is_none() {
+        out.qk_rope_head_dim = get_u64(&["qk_rope_head_dim"]);
+    }
+    if out.context_length.is_none() {
+        out.context_length = get_u64(&[
+            "max_position_embeddings",
+            "max_sequence_length",
+            "n_ctx",
+            "seq_length",
+        ]);
+    }
+
+    if let Some(q_obj) = obj
+        .get("quantization")
+        .or_else(|| obj.get("quantization_config"))
+        .and_then(|v| v.as_object())
+    {
+        out.model_format = ModelWeightFormat::MlxSafetensors;
+        if let Some(bits) = q_obj.get("bits").and_then(|v| v.as_u64()) {
+            let group = q_obj
+                .get("group_size")
+                .and_then(|v| v.as_u64())
+                .map(|g| format!("g{g}"))
+                .unwrap_or_default();
+            out.quantization = Some(if group.is_empty() {
+                format!("MLX-{bits}bit")
+            } else {
+                format!("MLX-{bits}bit-{group}")
+            });
+        } else if let Some(method) = q_obj.get("quant_method").and_then(|v| v.as_str()) {
+            out.quantization = Some(method.to_ascii_uppercase());
+        }
+    } else if out.quantization.is_none()
+        && let Some(dtype) = obj.get("torch_dtype").and_then(|v| v.as_str())
+    {
+        let dtype_lower = dtype.to_ascii_lowercase();
+        let label = match dtype_lower.as_str() {
+            "bfloat16" => "BF16",
+            "float16" => "F16",
+            "float32" => "F32",
+            other => other,
+        };
+        out.quantization = Some(label.to_string());
+    }
+
+    if out.model_format == ModelWeightFormat::Safetensors
+        && (obj.contains_key("quantization")
+            || out
+                .model_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("mlx")))
+    {
+        out.model_format = ModelWeightFormat::MlxSafetensors;
+    }
+
+    Ok(())
+}
+
+/// Parses an Apple Silicon MLX / HuggingFace model directory (`config.json` + `*.safetensors` headers).
+pub fn parse_mlx_model_dir(dir: &Path) -> Result<GgufMetadata, GgufError> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(GgufError::Malformed(
+            "MLX model path must be a real directory",
+        ));
+    }
+
+    let cfg_path = dir.join("config.json");
+    let cfg_raw = match std::fs::symlink_metadata(&cfg_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_MLX_CONFIG_BYTES => {
+            Some(std::fs::read_to_string(&cfg_path)?)
+        }
+        _ => None,
+    };
+
+    let mut shard_paths = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let p = entry.path();
+        if let Ok(m) = std::fs::symlink_metadata(&p)
+            && !m.file_type().is_symlink()
+            && m.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+        {
+            shard_paths.push(p);
+        }
+    }
+    shard_paths.sort();
+
+    if cfg_raw.is_none() && shard_paths.is_empty() {
+        return Err(GgufError::Malformed(
+            "directory contains neither config.json nor *.safetensors files",
+        ));
+    }
+
+    let mut combined = GgufMetadata {
+        model_format: ModelWeightFormat::MlxSafetensors,
+        model_name: dir.file_name().and_then(|n| n.to_str()).map(str::to_string),
+        ..Default::default()
+    };
+
+    let mut total_tensors: u64 = 0;
+    let mut total_tensor_bytes: u64 = 0;
+    let mut total_file_bytes: u64 = 0;
+    let mut total_params: u64 = 0;
+    let mut first_quant: Option<String> = None;
+
+    for shard in &shard_paths {
+        let m = std::fs::symlink_metadata(shard)?;
+        let mut f = File::open(shard)?;
+        let parsed = parse_safetensors_reader(&mut f, m.len(), true)?;
+        total_tensors = total_tensors.saturating_add(parsed.tensor_count);
+        total_tensor_bytes = total_tensor_bytes.saturating_add(parsed.tensor_bytes);
+        total_file_bytes = total_file_bytes.saturating_add(parsed.file_size_bytes);
+        total_params = total_params.saturating_add(parsed.parameter_count.unwrap_or(0));
+        if first_quant.is_none() {
+            first_quant = parsed.quantization;
+        }
+    }
+
+    combined.tensor_count = total_tensors;
+    combined.tensor_bytes = total_tensor_bytes;
+    combined.file_size_bytes = total_file_bytes;
+    combined.parameter_count = (total_params > 0).then_some(total_params);
+    combined.quantization = first_quant;
+    combined.shard_count = u32::try_from(shard_paths.len()).ok().filter(|&c| c > 0);
+
+    if let Some(raw) = cfg_raw {
+        apply_mlx_config_json(&raw, &mut combined)?;
+        // Note: MLX 4-bit/8-bit weights pack multiple weights into U32 elements in safetensors,
+        // so `tensor_bytes` already reflects exact packed on-disk bytes.
+    }
+
+    Ok(combined)
+}
+
+/// Parses model metadata from either a GGUF file, a `.safetensors` file, or an MLX model directory.
+pub fn parse_model_metadata_path(path: &Path) -> Result<GgufMetadata, GgufError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(GgufError::Malformed("refusing to parse symlink model path"));
+    }
+    if meta.is_dir() {
+        if let Ok(mlx) = parse_mlx_model_dir(path) {
+            return Ok(mlx);
+        }
+        // Fallback: single .gguf inside directory
+        let mut ggufs = Vec::new();
+        for entry in std::fs::read_dir(path)?.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && is_gguf_file(&p)
+            {
+                ggufs.push(p);
+            }
+        }
+        ggufs.sort();
+        if let Some(first) = ggufs.first() {
+            return parse_gguf_header(first);
+        }
+        return Err(GgufError::Malformed(
+            "directory does not contain MLX safetensors or GGUF files",
+        ));
+    }
+
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+    {
+        return parse_safetensors_header(path);
+    }
+
+    parse_gguf_header(path)
+}
+
+fn kv_bytes_for_elements(elements: u64, quant: KvCacheQuant) -> u64 {
+    match quant {
+        KvCacheQuant::Fp16 => elements.saturating_mul(2),
+        // GGML Q8_0: 34 bytes per 32-element block
+        KvCacheQuant::Q8_0 => elements.saturating_mul(34).div_ceil(32),
+        // GGML Q4_0: 18 bytes per 32-element block
+        KvCacheQuant::Q4_0 => elements.saturating_mul(18).div_ceil(32),
+    }
+}
+
+/// Estimates weights, KV cache (respecting quantization & parallel slots), and runtime scratchpad
+/// memory required by a GGUF or MLX model.
+#[must_use]
+pub fn estimate_gguf_vram_footprint_with_options(
     metadata: &GgufMetadata,
-    target_context_length: Option<u64>,
+    opts: VramCalculationOptions,
 ) -> VramFootprintEstimate {
-    let effective_context_length = target_context_length
+    let effective_context_length = opts
+        .context_length
         .or(metadata.context_length)
         .unwrap_or(DEFAULT_CONTEXT_LENGTH)
         .max(1);
+    let parallel_slots = opts.parallel_slots.max(1);
+    let kv_cache_quant = opts.kv_cache_quant;
 
     let payload_file_bytes = metadata
         .file_size_bytes
@@ -787,36 +1405,53 @@ pub fn estimate_gguf_vram_footprint(
         metadata.file_size_bytes
     };
 
-    let kv_cache_bytes = if let Some(layers) = metadata.block_count.filter(|&n| n > 0) {
-        let head_dim = metadata
-            .key_length
-            .or(metadata.value_length)
-            .filter(|&d| d > 0)
-            .unwrap_or_else(|| match (metadata.embedding_length, metadata.head_count) {
-                (Some(emb), Some(heads)) if heads > 0 && emb >= heads => (emb / heads).max(1),
-                _ => DEFAULT_HEAD_DIM,
-            });
-        let kv_heads = metadata
-            .head_count_kv
-            .or(metadata.head_count)
-            .filter(|&h| h > 0)
-            .unwrap_or(DEFAULT_KV_HEADS);
+    let per_slot_kv_cache_bytes = if let Some(layers) = metadata.block_count.filter(|&n| n > 0) {
+        let elems_per_token_per_layer = if let Some(lora_rank) =
+            metadata.kv_lora_rank.filter(|&r| r > 0)
+        {
+            // DeepSeek V2/V3/R1 Multi-head Latent Attention (MLA) compressed KV cache:
+            // caches `kv_lora_rank + qk_rope_head_dim` latent elements per token per layer.
+            lora_rank.saturating_add(metadata.qk_rope_head_dim.unwrap_or(0))
+        } else {
+            let head_dim = metadata
+                .key_length
+                .or(metadata.value_length)
+                .filter(|&d| d > 0)
+                .unwrap_or_else(|| match (metadata.embedding_length, metadata.head_count) {
+                    (Some(emb), Some(heads)) if heads > 0 && emb >= heads => (emb / heads).max(1),
+                    _ => DEFAULT_HEAD_DIM,
+                });
+            let k_dim = metadata.key_length.filter(|&d| d > 0).unwrap_or(head_dim);
+            let v_dim = metadata.value_length.filter(|&d| d > 0).unwrap_or(head_dim);
+            let kv_heads = metadata
+                .head_count_kv
+                .or(metadata.head_count)
+                .filter(|&h| h > 0)
+                .unwrap_or(DEFAULT_KV_HEADS);
 
-        // 2 (K + V) * layers * kv_heads * head_dim * ctx_len * 2 bytes (FP16 KV cache)
-        2u64.saturating_mul(layers)
-            .saturating_mul(kv_heads)
-            .saturating_mul(head_dim)
-            .saturating_mul(effective_context_length)
-            .saturating_mul(2)
+            kv_heads.saturating_mul(k_dim.saturating_add(v_dim))
+        };
+
+        let total_elems = layers
+            .saturating_mul(elems_per_token_per_layer)
+            .saturating_mul(effective_context_length);
+        kv_bytes_for_elements(total_elems, kv_cache_quant)
     } else if weights_bytes > 0 {
-        // Fallback heuristic when layer/KV-head metadata is absent (~64 KiB per token per ~4 GiB weights, min 64 KiB/token).
+        // Fallback heuristic when layer/KV-head metadata is absent (~64 KiB/token FP16 per 4 GiB weights).
         let scale = (weights_bytes / (4 * 1024 * 1024 * 1024)).max(1);
-        effective_context_length
+        let fp16_bytes = effective_context_length
             .saturating_mul(64 * 1024)
-            .saturating_mul(scale)
+            .saturating_mul(scale);
+        match kv_cache_quant {
+            KvCacheQuant::Fp16 => fp16_bytes,
+            KvCacheQuant::Q8_0 => fp16_bytes.saturating_mul(34) / 64,
+            KvCacheQuant::Q4_0 => fp16_bytes.saturating_mul(18) / 64,
+        }
     } else {
         0
     };
+
+    let kv_cache_bytes = per_slot_kv_cache_bytes.saturating_mul(parallel_slots);
 
     let runtime_overhead_bytes = if weights_bytes > 0 {
         (128 * MIB).saturating_add(weights_bytes / 20)
@@ -834,16 +1469,42 @@ pub fn estimate_gguf_vram_footprint(
         runtime_overhead_bytes,
         total_estimated_bytes,
         effective_context_length,
+        kv_cache_quant,
+        parallel_slots,
+        per_slot_kv_cache_bytes,
     }
 }
 
-/// Classifies a parsed GGUF model against `budget` into [`VramFitStatus`].
+/// Estimates weights, FP16 KV cache (1 slot), and runtime scratchpad memory required by a GGUF model.
+#[must_use]
+pub fn estimate_gguf_vram_footprint(
+    metadata: &GgufMetadata,
+    target_context_length: Option<u64>,
+) -> VramFootprintEstimate {
+    estimate_gguf_vram_footprint_with_options(
+        metadata,
+        VramCalculationOptions {
+            context_length: target_context_length,
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    )
+}
+
+/// Classifies a parsed GGUF or MLX model against `budget` into [`VramFitStatus`].
 #[must_use]
 pub fn classify_gguf_vram_fit(
     metadata: &GgufMetadata,
     budget: &HostMemoryBudget,
 ) -> (VramFootprintEstimate, VramFitStatus, String) {
-    let footprint = estimate_gguf_vram_footprint(metadata, budget.target_context_length);
+    let footprint = estimate_gguf_vram_footprint_with_options(
+        metadata,
+        VramCalculationOptions {
+            context_length: budget.target_context_length,
+            kv_cache_quant: budget.kv_cache_quant,
+            parallel_slots: budget.effective_parallel_slots(),
+        },
+    );
     let Some(effective_vram) = budget.effective_vram_bytes() else {
         return (
             footprint,
@@ -880,24 +1541,26 @@ pub fn classify_gguf_vram_fit(
     };
 
     let summary = format!(
-        "{}: est. {} MiB total ({} MiB weights + {} MiB KV @ {} ctx) vs {} MiB VRAM budget",
+        "{}: est. {} MiB total ({} MiB weights + {} MiB {} KV @ {} ctx × {} slots) vs {} MiB VRAM budget",
         status.display_name(),
         footprint.total_estimated_bytes / MIB,
         footprint.weights_bytes / MIB,
         footprint.kv_cache_bytes / MIB,
+        footprint.kv_cache_quant.display_name(),
         footprint.effective_context_length,
+        footprint.parallel_slots,
         effective_vram / MIB
     );
 
     (footprint, status, summary)
 }
 
-/// Parses a GGUF file and evaluates its VRAM footprint against `budget`.
+/// Parses a GGUF file, Safetensors file, or MLX model directory and evaluates its VRAM footprint.
 pub fn assess_gguf_file(
     path: &Path,
     budget: &HostMemoryBudget,
 ) -> Result<GgufVramAssessment, GgufError> {
-    let metadata = parse_gguf_header(path)?;
+    let metadata = parse_model_metadata_path(path)?;
     let (footprint, fit_status, summary) = classify_gguf_vram_fit(&metadata, budget);
     Ok(GgufVramAssessment {
         path: path.to_path_buf(),
@@ -908,8 +1571,8 @@ pub fn assess_gguf_file(
     })
 }
 
-/// Evaluates all GGUF files (including extensionless Ollama / Docker Model Runner GGUF blobs)
-/// in `models` against `budget`.
+/// Evaluates all GGUF and Apple Silicon MLX / Safetensors models (including extensionless Ollama /
+/// Docker Model Runner GGUF blobs) in `models` against `budget`.
 #[must_use]
 pub fn assess_gguf_inventory(
     models: &[AiModelEntry],
@@ -928,6 +1591,32 @@ pub fn assess_gguf_inventory(
             model.blob_paths.iter().collect()
         };
 
+        // Detect MLX / Safetensors directory (all shards in a directory containing `config.json`)
+        let mlx_parent_dir = candidates.first().and_then(|c| c.parent()).filter(|dir| {
+            dir.join("config.json").is_file()
+                && candidates.iter().any(|c| {
+                    c.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+                })
+        });
+        if let Some(mlx_dir) = mlx_parent_dir
+            && seen_paths.insert(mlx_dir.to_path_buf())
+            && let Ok(mut assessment) = assess_gguf_file(mlx_dir, budget)
+        {
+            if assessment.metadata.model_name.is_none() {
+                assessment.metadata.model_name = Some(model.model_name.clone());
+            }
+            if assessment.metadata.quantization.is_none() {
+                assessment.metadata.quantization = model
+                    .quant
+                    .clone()
+                    .or_else(|| extract_quant_hint(&model.model_name));
+            }
+            assessments.push(assessment);
+            continue;
+        }
+
         for candidate in candidates {
             if !seen_paths.insert(candidate.clone()) {
                 continue;
@@ -937,7 +1626,8 @@ pub fn assess_gguf_inventory(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
                 || is_gguf_file(candidate);
-            if !looks_gguf {
+            let looks_safetensors = is_safetensors_file(candidate);
+            if !looks_gguf && !looks_safetensors {
                 continue;
             }
             if let Ok(mut assessment) = assess_gguf_file(candidate, budget) {

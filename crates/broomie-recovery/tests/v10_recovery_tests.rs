@@ -192,6 +192,7 @@ fn vault_uses_blake3_enforces_same_fs_and_evicts_only_after_clone_sync() -> Test
         max_total_bytes: 250,
         retention_days: 14,
         vault_root: vault_root.clone(),
+        allow_hardlink_mode: false,
     };
 
     let r1 = vault_protect_file_with_total(&f1, &watched, &cfg, 0, &[])?;
@@ -264,6 +265,7 @@ fn vault_uses_blake3_enforces_same_fs_and_evicts_only_after_clone_sync() -> Test
                 max_total_bytes: 250,
                 retention_days: 14,
                 vault_root,
+                allow_hardlink_mode: false,
             };
             let xfs_err = vault_protect_file_with_total(
                 &shm_file,

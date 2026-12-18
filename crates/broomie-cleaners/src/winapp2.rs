@@ -22,6 +22,15 @@ use crate::fs_util::has_glob_meta;
 use crate::rule_engine::{RuleDefinition, RuleTarget};
 use crate::traits::{CleanerCategory, RiskLevel};
 
+/// Options controlling `Winapp2.ini` transpilation and `winapp2ool`-style auto-trimming.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Winapp2ImportOptions {
+    /// When `true`, keep only sections whose `DetectFile#` or `FileKey#` app paths exist on the
+    /// host (`winapp2ool`-style auto-trimming) while preserving the zero-`RegKey#` invariant.
+    #[serde(default)]
+    pub trim_installed: bool,
+}
+
 /// Result of parsing, transpiling, and statically linting a `Winapp2.ini` rule pack.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Winapp2ImportReport {
@@ -29,6 +38,8 @@ pub struct Winapp2ImportReport {
     pub sha256: String,
     pub imported_rules: Vec<RuleDefinition>,
     pub skipped_regkeys_count: usize,
+    #[serde(default)]
+    pub trimmed_not_installed_count: usize,
     pub warnings: Vec<String>,
     pub rejected_entries: Vec<String>,
 }
@@ -77,6 +88,22 @@ pub fn validate_winapp2_target_pattern(raw_pattern: &str) -> Result<(), String> 
 /// Pure-Rust `Winapp2.ini` parser and transpiler converting safe `FileKey#` sections into
 /// Broomie [`RuleDefinition`]s while rejecting unsafe targets and skipping all `RegKey#` entries.
 pub fn transpile_winapp2_ini(source_label: &str, ini_content: &str) -> Winapp2ImportReport {
+    transpile_winapp2_ini_with_options(
+        source_label,
+        ini_content,
+        None,
+        &Winapp2ImportOptions::default(),
+    )
+}
+
+/// Pure-Rust `Winapp2.ini` parser and transpiler with optional `winapp2ool`-style
+/// `--trim-installed` filtering against `paths`.
+pub fn transpile_winapp2_ini_with_options(
+    source_label: &str,
+    ini_content: &str,
+    paths: Option<&StandardPaths>,
+    options: &Winapp2ImportOptions,
+) -> Winapp2ImportReport {
     let sha256 = sha256_hex(ini_content.as_bytes());
     let mut report = Winapp2ImportReport {
         source_label: source_label.to_string(),
@@ -88,7 +115,7 @@ pub fn transpile_winapp2_ini(source_label: &str, ini_content: &str) -> Winapp2Im
     let mut used_ids = BTreeSet::new();
 
     for section in sections {
-        transpile_single_section(&section, &mut used_ids, &mut report);
+        transpile_single_section(&section, paths, options, &mut used_ids, &mut report);
     }
 
     report
@@ -103,11 +130,30 @@ pub fn verify_and_install_winapp2_pack(
     expected_sha256: Option<&str>,
     dry_run: bool,
 ) -> Result<Winapp2ImportReport, CleanerError> {
+    verify_and_install_winapp2_pack_with_options(
+        paths,
+        ini_content,
+        expected_sha256,
+        dry_run,
+        &Winapp2ImportOptions::default(),
+    )
+}
+
+/// Option-aware variant of [`verify_and_install_winapp2_pack`] supporting `winapp2ool`-style
+/// `trim_installed` filtering while preserving the strict zero-`RegKey#` invariant.
+pub fn verify_and_install_winapp2_pack_with_options(
+    paths: &StandardPaths,
+    ini_content: &str,
+    expected_sha256: Option<&str>,
+    dry_run: bool,
+    options: &Winapp2ImportOptions,
+) -> Result<Winapp2ImportReport, CleanerError> {
     if let Some(expected) = expected_sha256 {
         verify_sha256_bytes(ini_content.as_bytes(), expected)?;
     }
 
-    let report = transpile_winapp2_ini("Winapp2.ini", ini_content);
+    let report =
+        transpile_winapp2_ini_with_options("Winapp2.ini", ini_content, Some(paths), options);
     if dry_run {
         return Ok(report);
     }
@@ -217,6 +263,8 @@ fn is_numbered_key(key_lower: &str, prefix: &str) -> bool {
 
 fn transpile_single_section(
     section: &IniSection,
+    paths: Option<&StandardPaths>,
+    options: &Winapp2ImportOptions,
     used_ids: &mut BTreeSet<String>,
     report: &mut Winapp2ImportReport,
 ) {
@@ -232,6 +280,17 @@ fn transpile_single_section(
         report.warnings.push(format!(
             "[{sec_name}] skipped {reg_key_name} ({reg_val}): Broomie never generates Windows Registry cleaners (anti-scope)"
         ));
+    }
+
+    if options.trim_installed
+        && let Some(host_paths) = paths
+        && !is_winapp2_section_installed(section, host_paths)
+    {
+        report.trimmed_not_installed_count += 1;
+        report.warnings.push(format!(
+            "[{sec_name}] trimmed (--trim-installed): no matching installed paths detected"
+        ));
+        return;
     }
 
     if let Some(reason) = detect_shell_command_injection(sec_name) {
@@ -1033,4 +1092,145 @@ pub fn index_winapp2_rules(report: &Winapp2ImportReport) -> BTreeMap<String, Rul
         .cloned()
         .map(|r| (r.id.clone(), r))
         .collect()
+}
+
+fn expand_winapp2_probe_path(
+    paths: &StandardPaths,
+    raw_template: &str,
+) -> Option<std::path::PathBuf> {
+    let norm = normalize_template_curdir_and_slashes(raw_template)
+        .map(|n| normalize_winapp2_vars(&n))
+        .unwrap_or_else(|_| normalize_winapp2_vars(&raw_template.replace('\\', "/")));
+    if detect_shell_command_injection(&norm).is_some() {
+        return None;
+    }
+    if let Some(expanded) = paths.expand_template(&norm) {
+        return Some(expanded);
+    }
+    if broomie_platform::is_real_home_dir(&paths.home) {
+        let upper = norm.to_ascii_uppercase();
+        for (token, env_key, default_sub) in [
+            ("%PROGRAMFILES%", "ProgramFiles", "Program Files"),
+            (
+                "%PROGRAMFILES(X86)%",
+                "ProgramFiles(x86)",
+                "Program Files (x86)",
+            ),
+            ("%PROGRAMDATA%", "ProgramData", "ProgramData"),
+        ] {
+            if upper == token || upper.starts_with(&format!("{token}/")) {
+                let base = std::env::var_os(env_key)
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from(format!("C:\\{default_sub}")));
+                let rest = norm[token.len()..].trim_start_matches('/');
+                return Some(if rest.is_empty() {
+                    base
+                } else {
+                    base.join(rest)
+                });
+            }
+        }
+    }
+    None
+}
+
+fn winapp2_probe_exists(paths: &StandardPaths, raw_template: &str) -> bool {
+    let Some(expanded) = expand_winapp2_probe_path(paths, raw_template) else {
+        return false;
+    };
+    let s = expanded.to_string_lossy();
+    if !s.contains('*') && !s.contains('?') {
+        return std::fs::symlink_metadata(&expanded).is_ok();
+    }
+    let Some(parent) = expanded.parent() else {
+        return false;
+    };
+    let Some(pat) = expanded.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if parent.to_string_lossy().contains('*') || !parent.is_dir() {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let pat_lower = pat.to_ascii_lowercase();
+    rd.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name_lower = name.to_string_lossy().to_ascii_lowercase();
+        if let Some((pre, suf)) = pat_lower.split_once('*') {
+            !suf.contains('*')
+                && name_lower.len() >= pre.len() + suf.len()
+                && name_lower.starts_with(pre)
+                && name_lower.ends_with(suf)
+        } else {
+            name_lower == pat_lower
+        }
+    })
+}
+
+fn is_winapp2_section_installed(section: &IniSection, paths: &StandardPaths) -> bool {
+    if !section.detect_files.is_empty() {
+        return section
+            .detect_files
+            .iter()
+            .any(|df| winapp2_probe_exists(paths, df));
+    }
+    section.file_keys.iter().any(|(_, fk_val)| {
+        validate_and_parse_file_key(fk_val)
+            .is_ok_and(|parsed| winapp2_probe_exists(paths, &parsed.normalized_base))
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_trim_keeps_installed_sections_trims_uninstalled_and_preserves_zero_regkeys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let installed_cache = paths.home.join("AppData/Local/InstalledApp/Cache");
+        std::fs::create_dir_all(&installed_cache).unwrap();
+        let detect_marker = paths.home.join("AppData/Local/InstalledApp/app.exe");
+        std::fs::write(&detect_marker, b"bin").unwrap();
+
+        let ini = r#"
+[InstalledApp *]
+DetectFile=%LocalAppData%\InstalledApp\app.exe
+FileKey1=%LocalAppData%\InstalledApp\Cache|*.tmp
+RegKey1=HKCU\Software\InstalledApp\History
+
+[MissingApp *]
+DetectFile=%LocalAppData%\MissingApp\missing.exe
+FileKey1=%LocalAppData%\MissingApp\Cache|*.tmp
+RegKey1=HKCU\Software\MissingApp\MRU
+
+[NoDetectFileInstalled *]
+FileKey1=%LocalAppData%\InstalledApp\Cache|*.log
+"#;
+        let opts = Winapp2ImportOptions {
+            trim_installed: true,
+        };
+        let report = transpile_winapp2_ini_with_options("Winapp2.ini", ini, Some(&paths), &opts);
+        assert_eq!(report.trimmed_not_installed_count, 1);
+        assert_eq!(report.skipped_regkeys_count, 2);
+        let names: Vec<&str> = report
+            .imported_rules
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["InstalledApp", "NoDetectFileInstalled"]);
+        for rule in &report.imported_rules {
+            assert!(
+                rule.targets.iter().all(|t| !t
+                    .paths
+                    .iter()
+                    .any(|p| p.contains("HKCU") || p.contains("HKLM"))),
+                "Winapp2 RegKey# invariant must never be violated"
+            );
+        }
+    }
 }

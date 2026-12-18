@@ -11,8 +11,9 @@ use crate::error::StorageError;
 use crate::install_traces::format_utc_rfc3339;
 use crate::migrations::{AUTO_VACUUM_INCREMENTAL, read_auto_vacuum, table_columns};
 use crate::{
-    agent_flights, app_sleep, cleanup_proposals, disk_snapshots, media_cache, network_rollups,
-    quarantine, recovery, smart_samples, snapshots,
+    agent_flights, agent_ingest, app_sleep, app_sleep_units, backup_drills, cleanup_proposals,
+    disk_snapshots, media_cache, network_rollups, quarantine, recovery, smart_history,
+    smart_samples, snapshots,
 };
 
 /// Default retention window (days) for ephemeral telemetry and finished operational records.
@@ -31,6 +32,10 @@ pub const DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS: i64 = 30;
 pub const DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
 /// Default minimum retention window (days) for `smart_samples`.
 pub const DEFAULT_SMART_SAMPLE_RETENTION_DAYS: i64 = 180;
+/// Default minimum retention window (days) for Scrutiny-class `smart_history_samples`.
+pub const DEFAULT_SMART_HISTORY_RETENTION_DAYS: i64 = 365;
+/// Default minimum retention window (days) for `backup_drill_runs`.
+pub const DEFAULT_BACKUP_DRILL_RETENTION_DAYS: i64 = 180;
 /// Default bounded freelist pages reclaimed per `PRAGMA incremental_vacuum(N)` cycle.
 pub const DEFAULT_VACUUM_FREELIST_PAGES: u32 = 4096;
 /// Default maximum number of rows retained in `process_write_samples`.
@@ -38,6 +43,14 @@ pub const DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS: usize = 250_000;
 
 const PROCESS_WRITE_SAMPLES_PRUNE_BATCH_SIZE: usize = 25_000;
 const WAL_CHECKPOINT_BOUNDED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn default_smart_history_days() -> i64 {
+    DEFAULT_SMART_HISTORY_RETENTION_DAYS
+}
+
+fn default_backup_drill_days() -> i64 {
+    DEFAULT_BACKUP_DRILL_RETENTION_DAYS
+}
 
 fn default_max_process_write_samples_rows() -> usize {
     DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS
@@ -63,6 +76,12 @@ pub struct RetentionPolicy {
     pub disk_snapshot_days: i64,
     /// Retention window in days for `smart_samples`.
     pub smart_sample_days: i64,
+    /// Retention window in days for `smart_history_samples`.
+    #[serde(default = "default_smart_history_days")]
+    pub smart_history_days: i64,
+    /// Retention window in days for `backup_drill_runs`.
+    #[serde(default = "default_backup_drill_days")]
+    pub backup_drill_days: i64,
     /// Maximum freelist pages to reclaim via `PRAGMA incremental_vacuum(N)` (`0` disables vacuum).
     pub vacuum_freelist_pages: u32,
     /// Maximum number of rows retained in `process_write_samples` (`0` disables the row cap).
@@ -81,6 +100,8 @@ impl Default for RetentionPolicy {
             agent_usage_offset_days: DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS,
             disk_snapshot_days: DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS,
             smart_sample_days: DEFAULT_SMART_SAMPLE_RETENTION_DAYS,
+            smart_history_days: DEFAULT_SMART_HISTORY_RETENTION_DAYS,
+            backup_drill_days: DEFAULT_BACKUP_DRILL_RETENTION_DAYS,
             vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
             max_process_write_samples_rows: DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS,
         }
@@ -102,14 +123,35 @@ pub struct RetentionPruneReport {
     pub deleted_disk_snapshots: usize,
     /// Deleted rows from `smart_samples`.
     pub deleted_smart_samples: usize,
+    /// Deleted rows from `smart_history_samples`.
+    #[serde(default)]
+    pub deleted_smart_history_samples: usize,
+    /// Deleted rows from `backup_drill_runs`.
+    #[serde(default)]
+    pub deleted_backup_drill_runs: usize,
     /// Deleted non-pending rows from `signed_cleanup_proposals`.
     pub deleted_signed_cleanup_proposals: usize,
     /// Deleted finished rows from `agent_flight_sessions`.
     pub deleted_agent_flight_sessions: usize,
-    /// Deleted rows from `network_flow_rollups`.
+    /// Deleted rows from `network_flow_rollups` (expired beyond 365-day retention).
     pub deleted_network_flow_rollups: usize,
+    /// Fine-grained `network_flow_rollups` rows rolled up into 3600s hourly buckets.
+    #[serde(default)]
+    pub downsampled_network_flow_rollups_3600s: usize,
+    /// Sub-daily `network_flow_rollups` rows rolled up into 86400s daily buckets.
+    #[serde(default)]
+    pub downsampled_network_flow_rollups_86400s: usize,
+    /// Deleted finished rows from `agent_ingest_sessions`.
+    #[serde(default)]
+    pub deleted_agent_ingest_sessions: usize,
+    /// Deleted rows from `agent_ingest_spans` (expired or cascaded from finished sessions).
+    #[serde(default)]
+    pub deleted_agent_ingest_spans: usize,
     /// Deleted woken rows from `app_sleep_state`.
     pub deleted_app_sleep_states: usize,
+    /// Deleted restored rows from `app_sleep_units`.
+    #[serde(default)]
+    pub deleted_app_sleep_units: usize,
     /// Deleted non-quarantined rows from `quarantine_entries`.
     pub deleted_quarantine_entries: usize,
     /// Deleted rows from `audit_logs`.
@@ -134,6 +176,7 @@ pub struct RetentionPruneReport {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RetentionCutoffs {
+    now: DateTime<Utc>,
     telemetry: DateTime<Utc>,
     audit_log: DateTime<Utc>,
     sentinel_event: DateTime<Utc>,
@@ -142,6 +185,8 @@ pub(crate) struct RetentionCutoffs {
     pub(crate) agent_usage_offset: DateTime<Utc>,
     disk_snapshot: DateTime<Utc>,
     smart_sample: DateTime<Utc>,
+    smart_history: DateTime<Utc>,
+    backup_drill: DateTime<Utc>,
     vacuum_freelist_pages: u32,
     max_process_write_samples_rows: usize,
 }
@@ -149,6 +194,7 @@ pub(crate) struct RetentionCutoffs {
 impl RetentionCutoffs {
     pub(crate) fn from_legacy_cutoff(now: DateTime<Utc>, cutoff: DateTime<Utc>) -> Self {
         Self {
+            now,
             telemetry: cutoff,
             audit_log: cutoff.min(now - Duration::days(DEFAULT_AUDIT_LOG_RETENTION_DAYS)),
             sentinel_event: cutoff.min(now - Duration::days(DEFAULT_SENTINEL_EVENT_RETENTION_DAYS)),
@@ -159,6 +205,8 @@ impl RetentionCutoffs {
                 .min(now - Duration::days(DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS)),
             disk_snapshot: cutoff.min(now - Duration::days(DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS)),
             smart_sample: cutoff.min(now - Duration::days(DEFAULT_SMART_SAMPLE_RETENTION_DAYS)),
+            smart_history: cutoff.min(now - Duration::days(DEFAULT_SMART_HISTORY_RETENTION_DAYS)),
+            backup_drill: cutoff.min(now - Duration::days(DEFAULT_BACKUP_DRILL_RETENTION_DAYS)),
             vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
             max_process_write_samples_rows: DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS,
         }
@@ -167,6 +215,7 @@ impl RetentionCutoffs {
     pub(crate) fn from_policy(now: DateTime<Utc>, policy: &RetentionPolicy) -> Self {
         let shift = |days: i64| now - Duration::days(days.max(0));
         Self {
+            now,
             telemetry: shift(policy.telemetry_days),
             audit_log: shift(policy.audit_log_days),
             sentinel_event: shift(policy.sentinel_event_days),
@@ -175,6 +224,8 @@ impl RetentionCutoffs {
             agent_usage_offset: shift(policy.agent_usage_offset_days),
             disk_snapshot: shift(policy.disk_snapshot_days),
             smart_sample: shift(policy.smart_sample_days),
+            smart_history: shift(policy.smart_history_days),
+            backup_drill: shift(policy.backup_drill_days),
             vacuum_freelist_pages: policy.vacuum_freelist_pages,
             max_process_write_samples_rows: policy.max_process_write_samples_rows,
         }
@@ -259,13 +310,48 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
         Err(err) => return Err(err),
     };
+    let del_smart_history_samples = match smart_history::prune_smart_history_samples_older_than(
+        &tx,
+        cutoffs.smart_history.timestamp_millis(),
+    ) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    let del_backup_drill_runs = match backup_drills::prune_backup_drill_runs_older_than(
+        &tx,
+        cutoffs.backup_drill.timestamp_millis(),
+    ) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
     // `mcp_baselines` and `trigger_rules` are user-configured/pinned and must never auto-expire.
     let del_proposals =
         cleanup_proposals::prune_non_pending_proposals_before(&tx, cutoffs.telemetry)?;
     let del_flights = agent_flights::prune_finished_flight_sessions_before(&tx, cutoffs.telemetry)?;
     let telemetry_ms = cutoffs.telemetry.timestamp_millis();
-    let del_net_rollups = network_rollups::prune_network_rollups_before(&tx, telemetry_ms)?;
+    let (del_ingest_sessions, del_ingest_spans) =
+        agent_ingest::prune_agent_ingest_before(&tx, telemetry_ms)?;
+    let raw_rollup_cutoff_ms = (cutoffs.now
+        - Duration::hours(network_rollups::NETWORK_ROLLUP_RAW_RETENTION_HOURS))
+    .timestamp_millis();
+    let hourly_rollup_cutoff_ms = (cutoffs.now
+        - Duration::days(network_rollups::NETWORK_ROLLUP_HOURLY_RETENTION_DAYS))
+    .timestamp_millis();
+    let daily_rollup_cutoff_ms = (cutoffs.now
+        - Duration::days(network_rollups::NETWORK_ROLLUP_DAILY_RETENTION_DAYS))
+    .timestamp_millis();
+    let net_rollup_counts = network_rollups::downsample_and_prune_network_rollups(
+        &tx,
+        raw_rollup_cutoff_ms,
+        hourly_rollup_cutoff_ms,
+        daily_rollup_cutoff_ms,
+    )?;
+    let del_net_rollups = net_rollup_counts.deleted_expired;
     let del_app_sleep = app_sleep::prune_woken_app_sleep_before(&tx, telemetry_ms)?;
+    let del_app_sleep_units =
+        app_sleep_units::prune_restored_app_sleep_units_before(&tx, telemetry_ms)?;
     let del_quarantine = quarantine::prune_non_quarantined_entries_before(&tx, telemetry_ms)?;
 
     let del_audit_logs = prune_audit_logs_before(&tx, cutoffs.audit_log.timestamp_millis())?;
@@ -295,10 +381,15 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         + del_media
         + del_disk_snapshots
         + del_smart_samples
+        + del_smart_history_samples
+        + del_backup_drill_runs
         + del_proposals
         + del_flights
+        + del_ingest_sessions
+        + del_ingest_spans
         + del_net_rollups
         + del_app_sleep
+        + del_app_sleep_units
         + del_quarantine
         + del_audit_logs
         + del_sentinel_events
@@ -316,10 +407,17 @@ pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
         deleted_media_hashes: del_media,
         deleted_disk_snapshots: del_disk_snapshots,
         deleted_smart_samples: del_smart_samples,
+        deleted_smart_history_samples: del_smart_history_samples,
+        deleted_backup_drill_runs: del_backup_drill_runs,
         deleted_signed_cleanup_proposals: del_proposals,
         deleted_agent_flight_sessions: del_flights,
         deleted_network_flow_rollups: del_net_rollups,
+        downsampled_network_flow_rollups_3600s: net_rollup_counts.downsampled_3600s,
+        downsampled_network_flow_rollups_86400s: net_rollup_counts.downsampled_86400s,
+        deleted_agent_ingest_sessions: del_ingest_sessions,
+        deleted_agent_ingest_spans: del_ingest_spans,
         deleted_app_sleep_states: del_app_sleep,
+        deleted_app_sleep_units: del_app_sleep_units,
         deleted_quarantine_entries: del_quarantine,
         deleted_audit_logs: del_audit_logs,
         deleted_sentinel_events: del_sentinel_events,

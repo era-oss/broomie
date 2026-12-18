@@ -164,6 +164,7 @@ pub enum TaskKind {
     EvaluateTriggersNow,
     SleepApp,
     WakeApp,
+    RestoreAllAppSleep,
     ListAppSleepStates,
     RunProBalancePass,
     SampleNetworkTimeline,
@@ -218,6 +219,7 @@ pub enum TaskKind {
     AssessAiModelsVramFit,
     DedupeAiModelWeights,
     EvaluateAgentQuotas,
+    ListAgentIngestSessions,
     ForecastDiskExhaustion,
     InspectStoragePools,
     InspectNixGcRoots,
@@ -242,6 +244,14 @@ pub enum TaskKind {
     SampleSocketInspection,
     SampleBootProfileDeltas,
     ExportBootProfileCsv,
+    RunBackupDrill,
+    ListBackupDrillRuns,
+    AuditBackupCoverage,
+    QuerySmartHistory,
+    RunSmartSurfaceScan,
+    SearchSnapshotHistory,
+    DiffUnifiedSnapshots,
+    PreviewVaultThinning,
 }
 
 impl TaskKind {
@@ -356,7 +366,8 @@ impl TaskKind {
             CoreCommand::InspectVolumeSpaceBreakdown { .. } => Self::InspectVolumeSpaceBreakdown,
             CoreCommand::InspectCollectorBasketRisks { .. } => Self::InspectCollectorBasketRisks,
             CoreCommand::CleanCollectorBasket { .. } => Self::CleanCollectorBasket,
-            CoreCommand::PlanUniversalUpgrade { .. } => Self::PlanUniversalUpgrade,
+            CoreCommand::PlanUniversalUpgrade { .. }
+            | CoreCommand::FetchPackageReleaseNotes { .. } => Self::PlanUniversalUpgrade,
             CoreCommand::ApplyUniversalUpgrade { .. } => Self::ApplyUniversalUpgrade,
             CoreCommand::ExportMachineBundle { .. } => Self::ExportMachineBundle,
             CoreCommand::DiffMachineBundles { .. } => Self::DiffMachineBundles,
@@ -392,6 +403,9 @@ impl TaskKind {
             CoreCommand::AuditSecretHygieneAdvanced { .. } => Self::AuditSecretHygiene,
             CoreCommand::PinMcpBaseline { .. } => Self::PinMcpBaseline,
             CoreCommand::MigrateMcpSecretToKeychain { .. } => Self::MigrateMcpSecret,
+            CoreCommand::DetectMcpClientTargets | CoreCommand::InstallMcpClientConfigs { .. } => {
+                Self::AuditMcpSecurity
+            }
             CoreCommand::SampleMcpFirewall => Self::SampleMcpFirewall,
             CoreCommand::ListAgentFlightSessions { .. } => Self::ListAgentFlightSessions,
             CoreCommand::CaptureAgentFlightCheckpoint { .. } => Self::CaptureAgentFlightCheckpoint,
@@ -412,6 +426,7 @@ impl TaskKind {
             CoreCommand::EvaluateTriggersNow => Self::EvaluateTriggersNow,
             CoreCommand::SleepApp { .. } => Self::SleepApp,
             CoreCommand::WakeApp { .. } => Self::WakeApp,
+            CoreCommand::RestoreAllAppSleep { .. } => Self::RestoreAllAppSleep,
             CoreCommand::ListAppSleepStates => Self::ListAppSleepStates,
             CoreCommand::RunProBalancePass { .. } => Self::RunProBalancePass,
             CoreCommand::SampleNetworkTimeline { .. } => Self::SampleNetworkTimeline,
@@ -455,7 +470,9 @@ impl TaskKind {
             CoreCommand::ExecuteEmergencyEvacuation { .. } => Self::ExecuteEmergencyEvacuation,
             CoreCommand::StitchCameraVideoAcr { .. } => Self::StitchCameraVideoAcr,
             CoreCommand::ScanVirtualRaid { .. } => Self::ScanVirtualRaid,
-            CoreCommand::ScanRemoteDiskSsh { .. } => Self::ScanRemoteDiskSsh,
+            CoreCommand::ScanRemoteDiskSsh { .. } | CoreCommand::ScanRcloneDisk { .. } => {
+                Self::ScanRemoteDiskSsh
+            }
             CoreCommand::PlanRemoteUpgrade { .. } => Self::PlanRemoteUpgrade,
             CoreCommand::ApplyRemoteUpgrade { .. } => Self::ApplyRemoteUpgrade,
             CoreCommand::RunEcmpTraceroute { .. } => Self::RunEcmpTraceroute,
@@ -466,9 +483,14 @@ impl TaskKind {
             CoreCommand::ListLlmModels { .. } => Self::ListLlmModels,
             CoreCommand::VerifyAuditChain => Self::VerifyAuditChain,
             CoreCommand::AuditBackups => Self::AuditBackups,
-            CoreCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
+            CoreCommand::AssessAiModelsVramFit
+            | CoreCommand::AssessAiModelsVramFitWithOptions { .. } => Self::AssessAiModelsVramFit,
+            CoreCommand::InspectLiveLocalLlms | CoreCommand::UnloadLocalLlmModel { .. } => {
+                Self::AssessAiModelsVramFit
+            }
             CoreCommand::DedupeAiModelWeights { .. } => Self::DedupeAiModelWeights,
             CoreCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
+            CoreCommand::ListAgentIngestSessions { .. } => Self::ListAgentIngestSessions,
             CoreCommand::ForecastDiskExhaustion { .. } => Self::ForecastDiskExhaustion,
             CoreCommand::InspectStoragePools => Self::InspectStoragePools,
             CoreCommand::InspectNixGcRoots => Self::InspectNixGcRoots,
@@ -493,6 +515,14 @@ impl TaskKind {
             CoreCommand::SampleSocketInspection => Self::SampleSocketInspection,
             CoreCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
             CoreCommand::ExportBootProfileCsv { .. } => Self::ExportBootProfileCsv,
+            CoreCommand::RunBackupDrill(_) => Self::RunBackupDrill,
+            CoreCommand::ListBackupDrillRuns { .. } => Self::ListBackupDrillRuns,
+            CoreCommand::AuditBackupCoverage => Self::AuditBackupCoverage,
+            CoreCommand::QuerySmartHistory { .. } => Self::QuerySmartHistory,
+            CoreCommand::RunSmartSurfaceScan { .. } => Self::RunSmartSurfaceScan,
+            CoreCommand::SearchSnapshotHistory { .. } => Self::SearchSnapshotHistory,
+            CoreCommand::DiffUnifiedSnapshots { .. } => Self::DiffUnifiedSnapshots,
+            CoreCommand::PreviewVaultThinning { .. } => Self::PreviewVaultThinning,
         }
     }
 
@@ -625,8 +655,16 @@ impl TaskKind {
                 | Self::ListLlmModels
                 | Self::VerifyAuditChain
                 | Self::AuditBackups
+                | Self::ListBackupDrillRuns
+                | Self::AuditBackupCoverage
+                | Self::QuerySmartHistory
+                | Self::RunSmartSurfaceScan
+                | Self::SearchSnapshotHistory
+                | Self::DiffUnifiedSnapshots
+                | Self::PreviewVaultThinning
                 | Self::AssessAiModelsVramFit
                 | Self::EvaluateAgentQuotas
+                | Self::ListAgentIngestSessions
                 | Self::ForecastDiskExhaustion
                 | Self::InspectStoragePools
                 | Self::InspectNixGcRoots
@@ -759,7 +797,10 @@ impl TaskKind {
                 Some(BusyOp::TriggerRules)
             }
             Self::EvaluateTriggersNow => Some(BusyOp::TriggersEvaluate),
-            Self::SleepApp | Self::WakeApp | Self::ListAppSleepStates => Some(BusyOp::AppSleep),
+            Self::SleepApp
+            | Self::WakeApp
+            | Self::RestoreAllAppSleep
+            | Self::ListAppSleepStates => Some(BusyOp::AppSleep),
             Self::RunProBalancePass => Some(BusyOp::ProBalance),
             Self::SampleNetworkTimeline => Some(BusyOp::NetworkTimeline),
             Self::SampleNetworkAnomalies => Some(BusyOp::NetworkAnomalies),
@@ -836,9 +877,18 @@ impl TaskKind {
             | Self::ListLlmModels
             | Self::VerifyAuditChain
             | Self::AuditBackups
+            | Self::RunBackupDrill
+            | Self::ListBackupDrillRuns
+            | Self::AuditBackupCoverage
+            | Self::QuerySmartHistory
+            | Self::RunSmartSurfaceScan
+            | Self::SearchSnapshotHistory
+            | Self::DiffUnifiedSnapshots
+            | Self::PreviewVaultThinning
             | Self::AssessAiModelsVramFit
             | Self::DedupeAiModelWeights
-            | Self::EvaluateAgentQuotas => None,
+            | Self::EvaluateAgentQuotas
+            | Self::ListAgentIngestSessions => None,
             Self::ForecastDiskExhaustion => Some(BusyOp::DiskForecast),
             Self::InspectStoragePools => Some(BusyOp::StoragePools),
             Self::InspectNixGcRoots => Some(BusyOp::NixGcRoots),

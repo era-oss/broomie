@@ -407,6 +407,21 @@ pub(super) fn render_optimize_inspector(
                     tr(state.language, "opt.paccache.explain"),
                     Style::default().fg(palette.info),
                 )));
+            } else if matches!(
+                rec.id.as_str(),
+                "opt.system.apt_cache_clean"
+                    | "opt.system.dnf_cache_clean"
+                    | "opt.system.flatpak_unused_cleanup"
+            ) {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.linux_pkg_cache.explain"),
+                    Style::default().fg(palette.info),
+                )));
+            } else if rec.id == "win.delivery_optimization_cache" {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.win_delivery_optimization.explain"),
+                    Style::default().fg(palette.info),
+                )));
             }
         }
         OptimizationAction::Advisory {
@@ -779,6 +794,18 @@ pub(super) fn render_persistence_inspector(
             vt.undetected
         )));
         lines.push(Line::from(vt.detail.clone()));
+    }
+    if state.last_explanation.is_some() {
+        crate::views::append_explainer_section(&mut lines, state, &palette);
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[N] {}  ·  [Alt+N] {}",
+                tr(state.language, "explainer.explain_btn"),
+                tr(state.language, "explainer.ask_ai_btn"),
+            ),
+            palette.muted_style(),
+        )));
     }
 
     crate::views::render_inspector_paragraph(frame, inner, lines, state, None);

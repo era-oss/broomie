@@ -571,7 +571,39 @@ impl GuiState {
                         ("manual", &plan.manual_only_count.to_string()),
                     ],
                 );
+                for item in &plan.items {
+                    if let Some(notes) = &item.candidate.release_notes
+                        && !notes.is_empty()
+                    {
+                        self.package_release_notes.insert(
+                            (
+                                item.candidate.manager.to_ascii_lowercase(),
+                                item.candidate.name.to_ascii_lowercase(),
+                            ),
+                            notes.clone(),
+                        );
+                    }
+                }
                 self.universal_upgrade_plan = Some(*plan);
+                self.busy = false;
+            }
+            CoreEvent::PackageReleaseNotesReady {
+                manager,
+                name,
+                url: _,
+                notes,
+                error,
+            } => {
+                let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+                self.package_release_notes_loading.remove(&key);
+                if let Some(body) = notes {
+                    self.package_release_notes_errors.remove(&key);
+                    self.package_release_notes.insert(key.clone(), body);
+                    self.expanded_release_notes.insert(key);
+                } else if let Some(err) = error {
+                    self.package_release_notes_errors.insert(key.clone(), err);
+                    self.expanded_release_notes.insert(key);
+                }
                 self.busy = false;
             }
             CoreEvent::UniversalUpgradeApplied(res) => {
@@ -1248,6 +1280,7 @@ impl GuiState {
                 self.recovery.scanning = false;
                 self.recovery.imaging = false;
                 self.recovery.exporting = false;
+                self.mcp_setup_busy = false;
                 let detail = Some(format!(
                     "section={:?}\nbackend={:?}",
                     self.section, self.runtime_info.mode
@@ -1427,6 +1460,69 @@ impl GuiState {
                     None,
                 );
                 self.busy = false;
+            }
+            CoreEvent::McpClientTargetsReady(targets) => {
+                self.mcp_client_targets = targets;
+                self.mcp_client_targets_loaded = true;
+                self.mcp_setup_busy = false;
+            }
+            CoreEvent::McpClientConfigsInstalled(report) => {
+                let lang = self.active_lang();
+                self.mcp_setup_busy = false;
+                if !report.dry_run {
+                    for target_report in &report.targets {
+                        if let Some(existing) = self
+                            .mcp_client_targets
+                            .iter_mut()
+                            .find(|t| t.target_id == target_report.target_id)
+                        {
+                            match target_report.outcome {
+                                broomie_core::McpInstallOutcome::Installed
+                                | broomie_core::McpInstallOutcome::Updated
+                                | broomie_core::McpInstallOutcome::AlreadyUpToDate => {
+                                    existing.broomie_configured = true;
+                                    existing.config_exists = true;
+                                    existing.configured_profile =
+                                        Some(target_report.profile.clone());
+                                }
+                                broomie_core::McpInstallOutcome::Uninstalled
+                                | broomie_core::McpInstallOutcome::NotConfigured => {
+                                    existing.broomie_configured = false;
+                                    existing.configured_profile = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mode_tag = if report.dry_run {
+                    "[dry-run] "
+                } else if report.uninstall {
+                    "[uninstall] "
+                } else {
+                    ""
+                };
+                let msg = tr_fmt(
+                    lang,
+                    "mcp_setup.cli_header",
+                    &[
+                        ("mode_tag", mode_tag),
+                        ("profile", &report.profile),
+                        ("command", &report.command),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.dry_run {
+                        GuiToastLevel::Info
+                    } else {
+                        GuiToastLevel::Success
+                    },
+                    tr(lang, "mcp_setup.title"),
+                    msg,
+                    None,
+                );
+                self.last_mcp_install_report = Some(report);
             }
             CoreEvent::McpSecretMigrated(result) => {
                 let lang = self.active_lang();
@@ -1669,6 +1765,27 @@ impl GuiState {
             }
             CoreEvent::AppSleepStatesReady(states) => {
                 self.app_sleep_states = states;
+                self.busy = false;
+            }
+            CoreEvent::AppSleepRestoreAllReady(report) => {
+                let lang = self.active_lang();
+                for rec in &report.restored_apps {
+                    if let Some(existing) = self
+                        .app_sleep_states
+                        .iter_mut()
+                        .find(|s| s.app_id == rec.app_id)
+                    {
+                        *existing = rec.clone();
+                    }
+                }
+                let msg = format!(
+                    "{}: {} apps · {} units",
+                    tr(lang, "sleep.restore_all_btn"),
+                    report.restored_apps.len(),
+                    report.restored_units.len()
+                );
+                self.status_message = msg.clone();
+                self.push_toast(GuiToastLevel::Success, tr(lang, "sleep.title"), msg, None);
                 self.busy = false;
             }
             CoreEvent::ProBalancePassReady(report) => {
@@ -2344,6 +2461,31 @@ impl GuiState {
                     ],
                 );
                 self.remote_ssh_report = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::RcloneDiskScanReady(report) => {
+                let lang = self.active_lang();
+                let tree = Arc::new(report.tree.clone());
+                let extras = Arc::new(report.extras.clone());
+                self.disk_root = PathBuf::from(&report.target_uri);
+                self.disk_breadcrumb.clear();
+                self.treemap_hovered_path = None;
+                self.disk_selected_path = None;
+                self.disk_children_page = 0;
+                self.disk_flat_files_page = 0;
+                self.disk_is_remote_readonly = true;
+                self.disk_btrfs_compsize = None;
+                self.disk_tree = Some(tree);
+                self.disk_tree_extras = Some(extras);
+                self.disk_rclone_report = Some(report);
+                self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
+                self.refresh_space_lens_filter();
+                self.mark_section_loaded(GuiSection::Disk);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui.disk.rclone_scan_ready",
+                    &[("target", &self.disk_root.display().to_string())],
+                );
                 self.busy = false;
             }
             CoreEvent::RemoteUpgradePlanReady(plan) => {

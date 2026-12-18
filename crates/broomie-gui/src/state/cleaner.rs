@@ -220,7 +220,8 @@ impl DevCachesSubView {
 
     #[must_use]
     pub const fn is_power_only(self) -> bool {
-        matches!(self, Self::GitHygiene | Self::DevInfra)
+        // Git Hygiene is a flagship developer surface promoted into Standard mode (v1.7 IA).
+        matches!(self, Self::DevInfra)
     }
 
     #[must_use]

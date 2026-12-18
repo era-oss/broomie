@@ -260,7 +260,7 @@ gui_p.apps.packages_selected	{count} paquet sélectionné	{count} paquets sélec
 gui_p.apps.ext_flags_a11y	{name} ({browser} {profile}) — {count} indicateur	{name} ({browser} {profile}) — {count} indicateurs
 gui_p.monitor.sockets	{count} sock	{count} socks
 gui_p.monitor.procs_count	{count} proc	{count} procs
-gui_p.monitor.pcap_exported	{count} paquet exporté ({bytes}) vers {path}	{count} paquets exportés ({bytes}) vers {path}
+gui_p.monitor.pcap_exported	{count} entrée synthétique de synthèse de flux exportée ({bytes}) vers {path}	{count} entrées synthétiques de synthèse de flux exportées ({bytes}) vers {path}
 gui_p.monitor.ecmp_paths	{count} chemin distinct détecté	{count} chemins distincts détectés
 gui_p.monitor.tool_flows	{tool} • {count} flux	{tool} • {count} flux
 gui_p.disk.drives_parens	{rma} ({count} lecteur)	{rma} ({count} lecteurs)
@@ -443,7 +443,7 @@ tui_p.applied_signed_proposal	Proposition signée appliquée : {count} élément
 tui_p.locks_holders	{count} détenteur	{count} détenteurs
 tui_p.locks_target_paths	chemin cible	chemins cibles
 tui_p.probalance_status_active	Actif · {count} limitation	Actif · {count} limitations
-tui_p.pcap_exported_status	{count} paquet exporté ({bytes}) vers {path}	{count} paquets exportés ({bytes}) vers {path}
+tui_p.pcap_exported_status	{count} entrée synthétique de synthèse de flux exportée ({bytes}) vers {path}	{count} entrées synthétiques de synthèse de flux exportées ({bytes}) vers {path}
 tui_p.pcap_inspected_status	{count} paquet analysé depuis {path}	{count} paquets analysés depuis {path}
 tui_p.ddrescue_fill_mode_done	{count} plage de secteurs défectueux remplie dans l'image destination	{count} plages de secteurs défectueux remplies dans l'image destination
 tui_p.forensics_keyword_hits	{count} correspondance sur {bytes} analysés	{count} correspondances sur {bytes} analysés

@@ -13,11 +13,12 @@ filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie
 threads-required = "num-cpus"
 
 [[profile.default.overrides]]
-filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test))"
+filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test) | binary(v05_monitor_tests))"
 test-group = "live-os-probes"
 
 [profile.ci]
 fail-fast = false
+failure-output = "immediate-final"
 # Terminate any single hung test after 180s (3 * 60s) so CI prints the exact
 # offending test and continues running the rest of the workspace.
 slow-timeout = { period = "60s", terminate-after = 3 }
@@ -36,7 +37,7 @@ filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie
 threads-required = "num-cpus"
 
 [[profile.ci.overrides]]
-filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test))"
+filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test) | binary(v05_monitor_tests))"
 test-group = "live-os-probes"
 
 # Keep other tests' I/O out of the timed 10,500-file scan and dedupe on Windows CI.

@@ -905,41 +905,7 @@ fn append_explainer_inspector(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let lang = state.language;
-    if !lines.is_empty() {
-        lines.push(Line::from(""));
-    }
-    if let Some(exp) = &state.last_explanation {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} — {} ", tr(lang, "explainer.title"), exp.title),
-                palette.title_style(),
-            ),
-            Span::styled(
-                format!(" {} ", tr(lang, "explainer.offline_badge")),
-                palette.pill_accent_style(),
-            ),
-        ]));
-        lines.push(Line::from(format!(
-            "{}: {}",
-            tr(lang, "explainer.purpose_label"),
-            exp.summary
-        )));
-        lines.push(Line::from(format!(
-            "{}: {}",
-            tr(lang, "explainer.safety_tip_label"),
-            exp.safety_notes
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "[N] {}  ·  {}",
-                tr(lang, "explainer.explain_btn"),
-                tr(lang, "explainer.offline_badge")
-            ),
-            palette.muted_style(),
-        )));
-    }
+    crate::views::append_explainer_section(lines, state, palette);
 }
 
 fn append_v13_cleaner_inspector(

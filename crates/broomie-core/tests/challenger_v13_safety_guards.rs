@@ -188,6 +188,7 @@ async fn read_only_rejects_all_14_mutating_v13_commands_with_zero_side_effects()
             ini_content: "[App *]\nFileKey1=%LocalAppData%\\App\\Cache|*.tmp\n".into(),
             expected_sha256: None,
             dry_run: false,
+            trim_installed: false,
         },
         CoreCommand::RunBatchSilentUninstall {
             items: Vec::new(),
@@ -387,6 +388,7 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
         target_nice: -20,
         require_foreground_pressure: true,
         exempt_process_names: Vec::new(),
+        ..ProBalancePolicy::default()
     };
     assert_eq!(policy.clamped_target_nice(), 5);
 

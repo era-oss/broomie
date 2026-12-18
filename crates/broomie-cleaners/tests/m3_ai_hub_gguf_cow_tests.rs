@@ -637,3 +637,211 @@ fn m3_cow_reflink_model_weight_dedupe_verifies_blake3_supports_dry_run_and_prese
         o.target_path == unique && o.status == AiModelReflinkStatus::SkippedDigestMismatch
     }));
 }
+
+fn build_synthetic_safetensors_bytes(
+    header_json: &serde_json::Value,
+    payload_len: usize,
+) -> Vec<u8> {
+    let header_bytes = serde_json::to_vec(header_json).expect("serialize safetensors header");
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload_len);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.resize(8 + header_bytes.len() + payload_len, 0u8);
+    out
+}
+
+#[test]
+fn m3_kv_cache_gqa_mha_mla_quant_parallel_and_wired_headroom_formulas() {
+    use broomie_cleaners::{
+        GgufMetadata, KvCacheQuant, ModelWeightFormat, VramCalculationOptions,
+        classify_gguf_vram_fit, estimate_gguf_vram_footprint_with_options, parse_mlx_model_dir,
+        parse_safetensors_bytes,
+    };
+
+    // 1. Llama 3 8B (GQA: 32 layers, 8 kv_heads, 128 head_dim) across 8K/32K/128K, FP16/Q8_0/Q4_0, parallel slots
+    let llama3 = GgufMetadata {
+        architecture: Some("llama".into()),
+        block_count: Some(32),
+        head_count: Some(32),
+        head_count_kv: Some(8),
+        key_length: Some(128),
+        value_length: Some(128),
+        tensor_bytes: 4_500_000_000,
+        ..Default::default()
+    };
+    let fp16_8k = estimate_gguf_vram_footprint_with_options(
+        &llama3,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    );
+    // 2 * 32 * 8 * 128 * 8192 * 2 = 1_073_741_824 bytes (exact 1 GiB!)
+    assert_eq!(fp16_8k.kv_cache_bytes, 1_073_741_824);
+
+    let fp16_32k = estimate_gguf_vram_footprint_with_options(
+        &llama3,
+        VramCalculationOptions {
+            context_length: Some(32_768),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    );
+    assert_eq!(fp16_32k.kv_cache_bytes, 4 * 1_073_741_824);
+
+    let fp16_128k_p4 = estimate_gguf_vram_footprint_with_options(
+        &llama3,
+        VramCalculationOptions {
+            context_length: Some(131_072),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 4,
+        },
+    );
+    assert_eq!(fp16_128k_p4.per_slot_kv_cache_bytes, 16 * 1_073_741_824);
+    assert_eq!(fp16_128k_p4.kv_cache_bytes, 64 * 1_073_741_824);
+
+    let q8_8k = estimate_gguf_vram_footprint_with_options(
+        &llama3,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Q8_0,
+            parallel_slots: 1,
+        },
+    );
+    let q4_8k = estimate_gguf_vram_footprint_with_options(
+        &llama3,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Q4_0,
+            parallel_slots: 1,
+        },
+    );
+    assert!(q4_8k.kv_cache_bytes < q8_8k.kv_cache_bytes);
+    assert!(q8_8k.kv_cache_bytes < fp16_8k.kv_cache_bytes);
+
+    // 2. Qwen2.5 7B (GQA: 28 layers, 4 kv_heads, 128 head_dim) -> 2 * 28 * 4 * 128 * 8192 * 2 = 469_762_048
+    let qwen = GgufMetadata {
+        architecture: Some("qwen2".into()),
+        block_count: Some(28),
+        head_count: Some(28),
+        head_count_kv: Some(4),
+        key_length: Some(128),
+        value_length: Some(128),
+        tensor_bytes: 4_200_000_000,
+        ..Default::default()
+    };
+    let qwen_8k = estimate_gguf_vram_footprint_with_options(
+        &qwen,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    );
+    assert_eq!(qwen_8k.kv_cache_bytes, 469_762_048);
+
+    // 3. Mistral 7B (GQA: 32 layers, 8 kv_heads, 128 head_dim) vs MHA fallback (head_count_kv = None -> 32 heads)
+    let mistral_mha = GgufMetadata {
+        architecture: Some("mistral".into()),
+        block_count: Some(32),
+        head_count: Some(32),
+        embedding_length: Some(4096),
+        tensor_bytes: 4_100_000_000,
+        ..Default::default()
+    };
+    let mha_8k = estimate_gguf_vram_footprint_with_options(
+        &mistral_mha,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    );
+    assert_eq!(mha_8k.kv_cache_bytes, 4 * fp16_8k.kv_cache_bytes);
+
+    // 4. DeepSeek MLA (kv_lora_rank = 512, qk_rope_head_dim = 64, 60 layers)
+    let deepseek = GgufMetadata {
+        architecture: Some("deepseek2".into()),
+        block_count: Some(60),
+        kv_lora_rank: Some(512),
+        qk_rope_head_dim: Some(64),
+        tensor_bytes: 12_000_000_000,
+        ..Default::default()
+    };
+    let ds_8k = estimate_gguf_vram_footprint_with_options(
+        &deepseek,
+        VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        },
+    );
+    // 60 * (512 + 64) * 8192 * 2 = 566_231_040
+    assert_eq!(ds_8k.kv_cache_bytes, 566_231_040);
+
+    // 5. Apple Silicon wired unified-memory headroom
+    let gib = 1024 * 1024 * 1024u64;
+    let apple_high_wired = HostMemoryBudget::from_telemetry(Some(16 * gib), Some(16 * gib), true)
+        .with_wired_memory(Some(12 * gib))
+        .with_options(VramCalculationOptions {
+            context_length: Some(8192),
+            kv_cache_quant: KvCacheQuant::Fp16,
+            parallel_slots: 1,
+        });
+    assert_eq!(apple_high_wired.wired_headroom_bytes(), Some(4 * gib));
+    assert_eq!(apple_high_wired.effective_vram_bytes(), Some(4 * gib));
+    let (_, fit, _) = classify_gguf_vram_fit(&llama3, &apple_high_wired);
+    assert_eq!(fit, VramFitStatus::PartialCpuOffload);
+
+    // 6. Apple Silicon MLX directory (config.json + sharded *.safetensors headers)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mlx_dir = tmp.path().join("mlx-qwen2.5-7b-4bit");
+    let cfg = serde_json::json!({
+        "model_type": "qwen2",
+        "num_hidden_layers": 28,
+        "hidden_size": 3584,
+        "num_attention_heads": 28,
+        "num_key_value_heads": 4,
+        "max_position_embeddings": 32768,
+        "quantization": { "bits": 4, "group_size": 64 }
+    });
+    write_bytes(
+        &mlx_dir.join("config.json"),
+        serde_json::to_vec(&cfg).unwrap().as_slice(),
+    );
+    let shard1 = build_synthetic_safetensors_bytes(
+        &serde_json::json!({
+            "__metadata__": { "format": "mlx" },
+            "model.layers.0.self_attn.q_proj.weight": {
+                "dtype": "U32",
+                "shape": [3584, 448],
+                "data_offsets": [0, 4096]
+            }
+        }),
+        4096,
+    );
+    let shard2 = build_synthetic_safetensors_bytes(
+        &serde_json::json!({
+            "model.layers.1.self_attn.q_proj.weight": {
+                "dtype": "U32",
+                "shape": [3584, 448],
+                "data_offsets": [0, 4096]
+            }
+        }),
+        4096,
+    );
+    write_bytes(&mlx_dir.join("model-00001-of-00002.safetensors"), &shard1);
+    write_bytes(&mlx_dir.join("model-00002-of-00002.safetensors"), &shard2);
+
+    let mlx_meta = parse_mlx_model_dir(&mlx_dir).expect("parse mlx dir");
+    assert_eq!(mlx_meta.model_format, ModelWeightFormat::MlxSafetensors);
+    assert_eq!(mlx_meta.architecture.as_deref(), Some("qwen2"));
+    assert_eq!(mlx_meta.quantization.as_deref(), Some("MLX-4bit-g64"));
+    assert_eq!(mlx_meta.shard_count, Some(2));
+    assert_eq!(mlx_meta.tensor_bytes, 8192);
+    assert_eq!(mlx_meta.head_count_kv, Some(4));
+
+    // Bounds rejection on malformed safetensors bytes
+    assert!(parse_safetensors_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff{}").is_err());
+}

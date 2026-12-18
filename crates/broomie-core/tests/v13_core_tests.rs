@@ -127,6 +127,7 @@ async fn read_only_blocks_all_14_mutating_v13_commands_real_and_mock() {
                 "[TestApp *]\nLangSecRef=3021\nFileKey1=%LocalAppData%\\Test\\Cache|*.tmp\n".into(),
             expected_sha256: None,
             dry_run: true,
+            trim_installed: false,
         },
         CoreCommand::RunBatchSilentUninstall {
             items: Vec::new(),
@@ -834,6 +835,7 @@ async fn import_winapp2_and_install_dataset_pack_sha256_verification() {
                 ini_content: ini.into(),
                 expected_sha256: Some("f".repeat(64)),
                 dry_run: true,
+                trim_installed: false,
             },
         )
         .await
@@ -848,6 +850,7 @@ async fn import_winapp2_and_install_dataset_pack_sha256_verification() {
             ini_content: ini.into(),
             expected_sha256: Some(sha.clone()),
             dry_run: true,
+            trim_installed: false,
         },
     )
     .await
@@ -871,6 +874,7 @@ async fn import_winapp2_and_install_dataset_pack_sha256_verification() {
             ini_content: ini.into(),
             expected_sha256: Some(sha.clone()),
             dry_run: false,
+            trim_installed: false,
         },
     )
     .await
@@ -881,6 +885,38 @@ async fn import_winapp2_and_install_dataset_pack_sha256_verification() {
             .any(|ev| matches!(ev, CoreEvent::Winapp2ImportReady(_)))
     );
     assert!(paths.data_dir.join("data/Winapp2.ini").exists());
+
+    // F-05: trim_installed=true trims uninstalled sections while keeping installed ones.
+    let installed_dir = paths.cache_dir.join("PresentApp");
+    fs::create_dir_all(&installed_dir).unwrap();
+    let multi_ini = format!(
+        "[PresentApp *]\nLangSecRef=3021\nDetectFile={}\nFileKey1={}|*.tmp\n[MissingApp *]\nLangSecRef=3021\nDetectFile={}\nFileKey1={}|*.tmp\n",
+        installed_dir.display(),
+        installed_dir.display(),
+        paths.cache_dir.join("MissingAppNotHere").display(),
+        paths.cache_dir.join("MissingAppNotHere").display(),
+    );
+    let trimmed_ev = run_cmd(
+        &backend,
+        CoreCommand::ImportWinapp2Ini {
+            source_label: "Winapp2.ini".into(),
+            ini_content: multi_ini,
+            expected_sha256: None,
+            dry_run: true,
+            trim_installed: true,
+        },
+    )
+    .await
+    .unwrap();
+    let trimmed_report = trimmed_ev
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::Winapp2ImportReady(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(trimmed_report.imported_rules.len(), 1);
+    assert_eq!(trimmed_report.trimmed_not_installed_count, 1);
 
     // InstallDatasetPack requires SHA-256 on URL and verifies SHA-256 on local_path
     let bad_url = run_cmd(
@@ -1258,6 +1294,7 @@ fn daemon_background_job_and_idempotency_classifications() {
             ini_content: String::new(),
             expected_sha256: None,
             dry_run: true,
+            trim_installed: false,
         },
         CoreCommand::RunBatchSilentUninstall {
             items: Vec::new(),

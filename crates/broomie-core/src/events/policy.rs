@@ -208,6 +208,9 @@ impl CoreCommand {
             | Self::BuildRecoveryMacbTimeline { .. }
             | Self::SearchUnallocatedKeywords { .. }
             | Self::DiffSnapperSnapshots { .. }
+            | Self::SearchSnapshotHistory { .. }
+            | Self::DiffUnifiedSnapshots { .. }
+            | Self::PreviewVaultThinning { .. }
             | Self::ReloadExternalCarvingRules { .. }
             | Self::PlanEmergencyEvacuation { .. }
             | Self::ListQuarantineEntries { .. } => {
@@ -237,6 +240,7 @@ impl CoreCommand {
             Self::ScanAgents
             | Self::ScanAgentStorage
             | Self::AuditMcpSecurity { .. }
+            | Self::DetectMcpClientTargets
             | Self::SampleMcpFirewall
             | Self::ListAgentFlightSessions { .. }
             | Self::ListAppSleepStates
@@ -264,6 +268,7 @@ impl CoreCommand {
             | Self::AuditSecretHygiene { .. }
             | Self::AuditPrivacyPermissions
             | Self::PlanUniversalUpgrade { .. }
+            | Self::FetchPackageReleaseNotes { .. }
             | Self::DiffMachineBundles { .. }
             | Self::CaptureInstallBaseline { .. }
             | Self::ListInstallTraces { .. }
@@ -282,17 +287,33 @@ impl CoreCommand {
             | Self::TestLlmProfile { .. }
             | Self::ListLlmModels { .. } => CommandPolicy::credentialed(CommandDomain::System),
             Self::AuditBackups
+            | Self::ListBackupDrillRuns { .. }
+            | Self::AuditBackupCoverage
+            | Self::QuerySmartHistory { .. }
+            | Self::RunSmartSurfaceScan { .. }
             | Self::ForecastDiskExhaustion { .. }
             | Self::InspectStoragePools => CommandPolicy::read_only(CommandDomain::Monitor),
-            Self::AssessAiModelsVramFit | Self::InspectNixGcRoots => {
-                CommandPolicy::read_only(CommandDomain::Disk)
+            Self::RunBackupDrill(req) => {
+                if req.dry_run {
+                    CommandPolicy::read_only(CommandDomain::Monitor)
+                } else {
+                    CommandPolicy::mutating(CommandDomain::Monitor)
+                }
             }
-            Self::EvaluateAgentQuotas => CommandPolicy::read_only(CommandDomain::Agents),
+            Self::AssessAiModelsVramFit
+            | Self::AssessAiModelsVramFitWithOptions { .. }
+            | Self::InspectNixGcRoots => CommandPolicy::read_only(CommandDomain::Disk),
+            Self::InspectLiveLocalLlms => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::UnloadLocalLlmModel { .. } => CommandPolicy::mutating(CommandDomain::Monitor),
+            Self::EvaluateAgentQuotas | Self::ListAgentIngestSessions { .. } => {
+                CommandPolicy::read_only(CommandDomain::Agents)
+            }
             Self::DedupeAiModelWeights { .. } => CommandPolicy::mutating(CommandDomain::Disk),
             Self::RollbackPreMutationSnapshot { .. } => {
                 CommandPolicy::mutating(CommandDomain::Recovery)
             }
             Self::ScanRemoteDiskSsh { .. }
+            | Self::ScanRcloneDisk { .. }
             | Self::PlanRemoteUpgrade { .. }
             | Self::RunEcmpTraceroute { .. }
             | Self::RenderPrometheusMetrics
@@ -324,9 +345,13 @@ impl CoreCommand {
                 elevated_ipc_rejected: false,
                 idempotent_retryable: !*run_scan,
             },
-            Self::CreateDiskImage { .. } | Self::CreateDdrescueImage { .. } => {
-                CommandPolicy::mutating(CommandDomain::Recovery)
-            }
+            Self::CreateDiskImage { .. } | Self::CreateDdrescueImage { .. } => CommandPolicy {
+                domain: CommandDomain::Recovery,
+                access_class: AccessClass::Mutating,
+                background_allowed: true,
+                elevated_ipc_rejected: false,
+                idempotent_retryable: false,
+            },
             Self::GetHelperStatus => CommandPolicy::credentialed_bg(CommandDomain::Agents),
             Self::InstallHelperService { dry_run: true }
             | Self::UninstallHelperService { dry_run: true } => {
@@ -389,6 +414,13 @@ impl CoreCommand {
                     CommandPolicy::read_only(CommandDomain::Agents)
                 } else {
                     CommandPolicy::credentialed(CommandDomain::Agents)
+                }
+            }
+            Self::InstallMcpClientConfigs { request } => {
+                if request.dry_run {
+                    CommandPolicy::read_only(CommandDomain::Agents)
+                } else {
+                    CommandPolicy::mutating(CommandDomain::Agents)
                 }
             }
             Self::ReapAgents { dry_run, .. } => {
@@ -545,6 +577,7 @@ impl CoreCommand {
             | Self::CaptureAgentFlightCheckpoint { .. }
             | Self::SleepApp { .. }
             | Self::WakeApp { .. }
+            | Self::RestoreAllAppSleep { .. }
             | Self::RunProBalancePass { .. } => CommandPolicy::mutating(CommandDomain::Agents),
             Self::ClearDiagnosticLogs { .. }
             | Self::SetStartupEnabled { .. }
@@ -933,6 +966,10 @@ impl CoreCommand {
                 "broomie_analyzer::upgrade",
                 "Apps / Universal Upgrade -> PlanUniversalUpgrade",
             ),
+            Self::FetchPackageReleaseNotes { .. } => (
+                "broomie_analyzer::upgrade",
+                "Apps / Universal Upgrade -> FetchPackageReleaseNotes",
+            ),
             Self::ApplyUniversalUpgrade { .. } => (
                 "broomie_core::upgrade",
                 "Apps / Universal Upgrade -> ApplyUniversalUpgrade",
@@ -1072,6 +1109,14 @@ impl CoreCommand {
                 "broomie_analyzer::mcp_security",
                 "Agents / Security -> MigrateMcpSecretToKeychain",
             ),
+            Self::DetectMcpClientTargets => (
+                "broomie_core::mcp_install",
+                "Agents / MCP Setup -> DetectMcpClientTargets",
+            ),
+            Self::InstallMcpClientConfigs { .. } => (
+                "broomie_core::mcp_install",
+                "Agents / MCP Setup -> InstallMcpClientConfigs",
+            ),
             Self::SampleMcpFirewall => (
                 "broomie_monitor::agents::mcp_firewall",
                 "Agents / Security -> SampleMcpFirewall",
@@ -1146,6 +1191,10 @@ impl CoreCommand {
             ),
             Self::SleepApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> SleepApp"),
             Self::WakeApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> WakeApp"),
+            Self::RestoreAllAppSleep { .. } => (
+                "broomie_core::sleep_mode",
+                "Monitor / Sleep -> RestoreAllAppSleep",
+            ),
             Self::ListAppSleepStates => (
                 "broomie_core::sleep_mode",
                 "Monitor / Sleep -> ListAppSleepStates",
@@ -1306,6 +1355,10 @@ impl CoreCommand {
                 "broomie_analyzer::remote_ssh",
                 "Disk / Remote SSH -> ScanRemoteDiskSsh",
             ),
+            Self::ScanRcloneDisk { .. } => (
+                "broomie_analyzer::rclone_lens",
+                "Disk / Remote rclone -> ScanRcloneDisk",
+            ),
             Self::PlanRemoteUpgrade { .. } => (
                 "broomie_core::remote_upgrade",
                 "Apps / Remote Upgrade -> PlanRemoteUpgrade",
@@ -1338,9 +1391,17 @@ impl CoreCommand {
                 "broomie_monitor::backups",
                 "Monitor / Backups -> AuditBackups",
             ),
-            Self::AssessAiModelsVramFit => (
+            Self::AssessAiModelsVramFit | Self::AssessAiModelsVramFitWithOptions { .. } => (
                 "broomie_cleaners::dev::gguf",
                 "Dev / AI Models -> AssessAiModelsVramFit",
+            ),
+            Self::InspectLiveLocalLlms => (
+                "broomie_monitor::local_llm",
+                "Dev / AI Models -> InspectLiveLocalLlms",
+            ),
+            Self::UnloadLocalLlmModel { .. } => (
+                "broomie_monitor::local_llm",
+                "Dev / AI Models -> UnloadLocalLlmModel",
             ),
             Self::DedupeAiModelWeights { .. } => (
                 "broomie_cleaners::dev::ai_models",
@@ -1353,6 +1414,10 @@ impl CoreCommand {
             Self::EvaluateAgentQuotas => (
                 "broomie_monitor::agent_quota",
                 "Agents / Quotas -> EvaluateAgentQuotas",
+            ),
+            Self::ListAgentIngestSessions { .. } => (
+                "broomie_core::agent_ingest",
+                "Agents / Ingest -> ListAgentIngestSessions",
             ),
             Self::ForecastDiskExhaustion { .. } => (
                 "broomie_monitor::forecast",
@@ -1440,6 +1505,38 @@ impl CoreCommand {
             Self::ExportBootProfileCsv { .. } => (
                 "broomie_monitor::boot_profile",
                 "Monitor -> ExportBootProfileCsv",
+            ),
+            Self::RunBackupDrill(_) => (
+                "broomie_core::backup_drill",
+                "Monitor / Backups -> RunBackupDrill",
+            ),
+            Self::ListBackupDrillRuns { .. } => (
+                "broomie_storage::backup_drills",
+                "Monitor / Backups -> ListBackupDrillRuns",
+            ),
+            Self::AuditBackupCoverage => (
+                "broomie_monitor::backups",
+                "Monitor / Backups -> AuditBackupCoverage",
+            ),
+            Self::QuerySmartHistory { .. } => (
+                "broomie_monitor::hardware",
+                "Monitor / SMART -> QuerySmartHistory",
+            ),
+            Self::RunSmartSurfaceScan { .. } => (
+                "broomie_recovery::surface_scan",
+                "Monitor / SMART -> RunSmartSurfaceScan",
+            ),
+            Self::SearchSnapshotHistory { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> SearchSnapshotHistory",
+            ),
+            Self::DiffUnifiedSnapshots { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> DiffUnifiedSnapshots",
+            ),
+            Self::PreviewVaultThinning { .. } => (
+                "broomie_recovery::vault",
+                "Recovery / Vault -> PreviewVaultThinning",
             ),
         }
     }

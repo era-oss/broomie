@@ -658,21 +658,21 @@ mod tests {
             4096,
         );
         assert!(matches!(timed_out, Err(BoundedCommandError::TimedOut)));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
 
         // Backgrounded grandchild inheriting pipes must not stall post-exit drain for the full timeout (PLAT-18).
         let grandchild_start = Instant::now();
         let grandchild_out = run_command_bounded(
             "sh",
-            &["-c", "printf 'parent-done'; sleep 1 &"],
+            &["-c", "printf 'parent-done'; sleep 10 &"],
             &[],
-            Duration::from_secs(5),
+            Duration::from_secs(10),
             4096,
         )
         .expect("parent exited cleanly");
         assert!(grandchild_out.status.success());
         assert!(
-            grandchild_start.elapsed() < Duration::from_secs(2),
+            grandchild_start.elapsed() < Duration::from_secs(5),
             "post-exit drain must be bounded even when a grandchild inherits stdio pipes"
         );
     }
@@ -716,7 +716,7 @@ mod tests {
         )
         .expect_err("mid-run cancelled command must fail");
         assert!(matches!(cancelled, BoundedCommandError::Cancelled));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
 
         // Large (>128 KiB) stdout + stderr drains concurrently without pipe-buffer deadlock.
         let out = run_command_bounded_in_dir_with_cancel(

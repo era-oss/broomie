@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{
     BatchUninstallItem, DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy,
 };
-use broomie_core::cleaners::RiskLevel;
-use broomie_core::monitor::{ForensicsRemediationAction, ReapAction};
+use broomie_core::cleaners::{KvCacheQuant, RiskLevel};
+use broomie_core::monitor::{ForensicsRemediationAction, LocalLlmRuntimeKind, ReapAction};
 use broomie_core::platform::CloudProvider;
 use broomie_core::recovery::{
     ConflictPolicy, MdatStrategy, MediaCategory, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
@@ -12,12 +12,13 @@ use broomie_core::recovery::{
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::TriggerRuleRecord;
 use broomie_core::{
-    AutoStartMode, DatasetPackKind, DeletionMode, ElevationPreference, ExplainerKind, Language,
-    LlmNetworkPolicy, LlmProtocol, OptimizationCategory, OptimizationSeverity, PreMutationMode,
-    ScanProfile, ThemeKind, UpdateChannel,
+    AutoStartMode, BackupDrillToolKind, DatasetPackKind, DeletionMode, ElevationPreference,
+    ExplainerKind, Language, LlmNetworkPolicy, LlmProtocol, McpClientSelection, OnboardingPersona,
+    OptimizationCategory, OptimizationSeverity, PreMutationMode, ScanProfile, ThemeKind,
+    UpdateChannel,
 };
 
-use super::agents::AgentsSubView;
+use super::agents::{AgentsSubView, McpSetupProfileChoice};
 
 use super::cleaner::{
     AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption,
@@ -42,8 +43,8 @@ use super::tools::{
     AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
 };
 use super::{
-    GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
-    SettingsTab, SocketStateFilter, TaskSlot,
+    GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiSection, GuiUiMode, MonitorChartKind,
+    MonitorSubView, RmaExportFormat, SettingsTab, SocketStateFilter, TaskSlot,
 };
 use broomie_core::monitor::MonitorExportFormat;
 
@@ -52,6 +53,11 @@ use broomie_core::monitor::MonitorExportFormat;
 pub enum GuiAction {
     // Navigation & Shell
     Navigate(GuiSection),
+    NavigateContext {
+        section: GuiSection,
+        context: Box<GuiNavContext>,
+    },
+    RunGuidedRecipe(GuiGuidedRecipe),
     OpenSettingsTab(SettingsTab),
     SetUiMode(GuiUiMode),
     ToggleUiMode,
@@ -116,6 +122,8 @@ pub enum GuiAction {
     SmartCareRunSafeFixes,
     ToggleAutoStart,
     SetAutoStartMode(AutoStartMode),
+    RefreshContextMenus,
+    ToggleContextMenus,
 
     // Cleaner & External Volume
     SetCleanerCategoryFilter(CleanerCategoryFilter),
@@ -229,6 +237,13 @@ pub enum GuiAction {
     RequestCleanLargeFiles,
     RequestCleanSingleLargeFile(PathBuf),
     PreviewLargeFile(PathBuf),
+    SetSpaceLensQuery(String),
+    ClearSpaceLensQuery,
+    SetRcloneTargetInput(String),
+    ScanRcloneDisk(String),
+    OpenQuickLook(PathBuf),
+    CloseQuickLook,
+    ToggleSpacebarQuickLook,
     SetDupesMode(DupesMode),
     ScanExactDuplicates,
     ScanHygiene,
@@ -419,6 +434,22 @@ pub enum GuiAction {
     TogglePackagePin {
         manager: String,
         name: String,
+    },
+    SkipPackageVersion {
+        manager: String,
+        name: String,
+        version: String,
+    },
+    TogglePackageReleaseNotes {
+        manager: String,
+        name: String,
+        url: Option<String>,
+        inline_notes: Option<String>,
+    },
+    FetchPackageReleaseNotes {
+        manager: String,
+        name: String,
+        url: String,
     },
     PlanUniversalUpgrade,
     RequestApplyUniversalUpgrade {
@@ -621,6 +652,15 @@ pub enum GuiAction {
     RequestDeleteRecoverySession(String),
     StepRecoveryHexSector(i64),
     SetRecoveryHexOffset(u64),
+    ToggleRecoveryTriageGuide,
+    SelectRecoveryTriageScenario(u8),
+    ToggleRecoveryHideNoiseAndCorrupt,
+    ToggleRecoveryWriteCustodyManifest,
+    ToggleRecoveryInlineUnlockDrawer,
+    InspectBadSectorHeatmapBin(usize),
+    SetRecoveryHexSearchQuery(String),
+    SetRecoveryHexSearchMode(bool),
+    RunRecoveryHexSearch,
 
     // v0.6.0: F12 Install Trace
     SetInstallTraceAppName(String),
@@ -788,6 +828,14 @@ pub enum GuiAction {
         probe_live_schemas: bool,
     },
     ToggleMcpProbeLive,
+    DetectMcpClientTargets,
+    SetMcpSetupProfile(McpSetupProfileChoice),
+    InstallMcpClientConfigs {
+        selection: McpClientSelection,
+        profile: McpSetupProfileChoice,
+        dry_run: bool,
+        uninstall: bool,
+    },
     PinMcpBaseline {
         server_id: String,
         approve: bool,
@@ -887,7 +935,15 @@ pub enum GuiAction {
         unit_names: Vec<String>,
     },
     WakeApp(String),
+    RestoreAllAppSleep,
     RefreshAppSleepStates,
+    SelectTelemetrySpike {
+        chart: &'static str,
+        window_idx: usize,
+    },
+    ClearTelemetrySpike,
+    JumpSpikeToCausalForensics,
+    SetNetworkGroupBy(broomie_core::monitor::NetworkGroupBy),
     ToggleProBalanceEnabled,
     SetProBalanceThreshold(f32),
     SetProBalanceSustainedSecs(u64),
@@ -915,6 +971,7 @@ pub enum GuiAction {
         format: ScriptFormat,
     },
     ToggleWinapp2Panel(bool),
+    ToggleWinapp2TrimInstalled,
     SetWinapp2IniDraft(String),
     SetWinapp2Sha256Draft(String),
     RequestImportWinapp2Ini {
@@ -940,6 +997,7 @@ pub enum GuiAction {
         detail: Option<String>,
         use_ai_fallback: bool,
     },
+    AskAiForLastExplanation,
     ToggleExplainerAiOptIn,
     PickWindowTarget,
     AddToBatchUninstallQueue(Box<BatchUninstallItem>),
@@ -982,6 +1040,7 @@ pub enum GuiAction {
     SetDatasetUrlDraft(String),
     SetDatasetSha256Draft(String),
     InstallSelectedDatasetPack,
+    SyncCatalogDatasetPack(DatasetPackKind),
 
     // v0.14.0 Recovery Stage A: ddrescue domain mapfile, fill-mode, bad-sector impact & thermal pause
     ToggleDdrescueDomainMapfile,
@@ -1105,8 +1164,17 @@ pub enum GuiAction {
     },
     RefreshBackupAudit,
     AssessAiModelsVramFit,
+    SetVramAdvisorContext(u64),
+    SetVramAdvisorKvQuant(KvCacheQuant),
+    SetVramAdvisorParallel(u64),
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: LocalLlmRuntimeKind,
+        model_name: String,
+    },
     DedupeAllAiModelWeights,
     EvaluateAgentQuotas,
+    RefreshAgentIngestSessions,
 
     // Track C & D Smart Surface-Fit (M4 Wave 4C)
     ForecastDiskExhaustion,
@@ -1115,6 +1183,38 @@ pub enum GuiAction {
     RunFleetStatus,
     RunFleetProposals,
     SetFleetTagFilter(String),
+    ToggleFleetDiskMute {
+        host_id: String,
+        device_id: String,
+    },
+    ToggleFleetDiskArchive {
+        host_id: String,
+        device_id: String,
+    },
+
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    SetSnapshotHistoryPattern(String),
+    ToggleSnapshotHistoryRegex(bool),
+    SearchSnapshotHistory,
+    SetUnifiedDiffBase(String),
+    SetUnifiedDiffTarget(String),
+    DiffUnifiedSnapshots,
+    RestoreSnapshotHistoryItem {
+        snapshot_id: String,
+        rel_path: PathBuf,
+    },
+    RunBackupDrillDryRun {
+        tool: BackupDrillToolKind,
+        repo: String,
+    },
+    RefreshBackupCoverageAndDrills,
+    QuerySmartHistory {
+        device_id: Option<String>,
+    },
+    SetSurfaceScanSourceDraft(String),
+    RunSmartSurfaceScan {
+        source_path: PathBuf,
+    },
 
     // Track E UI Polish (M5 Wave 5A)
     SetUiFontScale(f32),
@@ -1153,6 +1253,36 @@ pub enum GuiAction {
     SetDevPortsFilter(String),
     JumpToProcessPortFilter(u16),
     ExportBootProfileCsv,
+
+    // M2 UX/IA: Onboarding Persona & GUI Parity (Policy-as-Code, Fleet Import, Community Rule Pack)
+    SetOnboardingPersona(OnboardingPersona),
+    SetPolicyCodePath(String),
+    ValidatePolicyCode,
+    DiffPolicyCode,
+    SetPolicyEnvelopeIdDraft(String),
+    SetPolicyEnvelopeCategoriesDraft(String),
+    SetPolicyEnvelopeMaxMbDraft(String),
+    SetPolicyEnvelopeDaysDraft(String),
+    TogglePolicyEnvelopeRequireSnapshot,
+    SignPolicyEnvelopeDraft,
+    ImportFleetTargetsSsh,
+    ImportFleetTargetsTailscale,
+    SetCommunityRulePackSource(String),
+    SetCommunityRulePackPubkey(String),
+    SyncCommunityRulePack {
+        dry_run: bool,
+    },
+}
+
+impl GuiAction {
+    /// Convenience constructor for contextual cross-module deep-link navigation.
+    #[must_use]
+    pub fn navigate_with_context(section: GuiSection, context: GuiNavContext) -> Self {
+        Self::NavigateContext {
+            section,
+            context: Box::new(context),
+        }
+    }
 }
 
 /// View surface supported by SVG & PNG snapshot export.

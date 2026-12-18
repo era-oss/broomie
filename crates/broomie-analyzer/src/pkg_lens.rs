@@ -1,12 +1,16 @@
-//! QDirStat-inspired package-aware Linux disk ownership lens (F22b).
+//! QDirStat-inspired package-aware 3-OS disk ownership lens (F22b / Wave 4B).
 //!
-//! Maps files under an inspected directory tree back to their owning OS packages
-//! (`pacman`, `dpkg`, `rpm`) so users can distinguish distro-managed payloads from
-//! unpackaged caches, builds, manual installs, and remnants.
+//! Maps files under an inspected directory tree back to their owning OS packages across:
+//! - Linux (`pacman`, `dpkg`, `rpm`/`zypper`, `apk`, `xbps`, `flatpak`, `snap`, `nix`)
+//! - macOS (Homebrew `/opt/homebrew` & `/usr/local/Cellar`, `pkgutil`)
+//! - Windows (`WinGet`, `Scoop`, `MSIX` / `WindowsApps`)
+//!
+//! so users can distinguish package-managed payloads from unpackaged caches, builds, manual
+//! installs, and remnants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 
 use broomie_platform::is_cloud_placeholder_metadata;
@@ -15,11 +19,12 @@ use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::disk_tree::DiskTreeNode;
 use crate::error::AnalyzerError;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PKG_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PKG_QUERY_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_TOP_N: usize = 50;
 
@@ -376,9 +381,363 @@ pub fn parse_snap_installed_names(raw: &str) -> Vec<String> {
     names
 }
 
+/// Lexically strips Windows verbatim `\\?\` prefix and normalizes slashes to `/` for
+/// host-independent cross-OS parsing.
+fn lexical_norm_slashes(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(unc) = raw.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('\\', "/")
+}
+
+/// Lexically normalizes macOS firmlink/symlink prefixes (`/private/var` -> `/var`,
+/// `/private/tmp` -> `/tmp`, `/private/etc` -> `/etc`) without filesystem syscalls.
+#[must_use]
+pub fn normalize_macos_private_prefix(path: &Path) -> PathBuf {
+    let norm = lexical_norm_slashes(path);
+    for (src, dst) in [
+        ("/private/var/", "/var/"),
+        ("/private/tmp/", "/tmp/"),
+        ("/private/etc/", "/etc/"),
+    ] {
+        if let Some(rest) = norm.strip_prefix(src) {
+            return PathBuf::from(format!("{dst}{rest}"));
+        }
+    }
+    if norm == "/private/var" {
+        return PathBuf::from("/var");
+    }
+    if norm == "/private/tmp" {
+        return PathBuf::from("/tmp");
+    }
+    if norm == "/private/etc" {
+        return PathBuf::from("/etc");
+    }
+    PathBuf::from(norm)
+}
+
+/// Extracts the owning Homebrew formula or cask name from `/opt/homebrew/Cellar`,
+/// `/usr/local/Cellar`, `/opt/homebrew/Caskroom`, or `/usr/local/Caskroom` paths.
+#[must_use]
+pub fn parse_homebrew_cellar_owner_from_path(path: &Path) -> Option<String> {
+    let norm = lexical_norm_slashes(path);
+    let norm_no_priv = norm.strip_prefix("/private").unwrap_or(&norm);
+    for marker in [
+        "/opt/homebrew/Cellar/",
+        "/usr/local/Cellar/",
+        "/opt/homebrew/Caskroom/",
+        "/usr/local/Caskroom/",
+        "/home/linuxbrew/.linuxbrew/Cellar/",
+    ] {
+        if let Some(rest) = norm_no_priv.split(marker).nth(1) {
+            let pkg = rest.split('/').next().map(str::trim).unwrap_or("");
+            if !pkg.is_empty() && !pkg.starts_with('.') {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses `pkgutil --pkgs` output into installed macOS package receipt IDs.
+#[must_use]
+pub fn parse_pkgutil_pkgs(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Parses `pkgutil --pkg-info <id>` output (`volume:` and `location:`) into an install prefix.
+#[must_use]
+pub fn parse_pkgutil_pkg_info_prefix(raw: &str) -> Option<PathBuf> {
+    let mut volume: Option<String> = None;
+    let mut location: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("volume:") {
+            let val = v.trim();
+            if !val.is_empty() {
+                volume = Some(val.to_string());
+            }
+        } else if let Some(l) = trimmed.strip_prefix("location:") {
+            let val = l.trim();
+            if !val.is_empty() {
+                location = Some(val.to_string());
+            }
+        }
+    }
+    let vol = volume.unwrap_or_else(|| "/".to_string());
+    let vol_clean = if vol == "/" {
+        String::new()
+    } else {
+        vol.trim_end_matches('/').to_string()
+    };
+    let loc = location.unwrap_or_default();
+    let loc_clean = loc.trim_matches('/');
+    if vol_clean.is_empty() && loc_clean.is_empty() {
+        Some(PathBuf::from("/"))
+    } else if loc_clean.is_empty() {
+        Some(PathBuf::from(vol_clean))
+    } else {
+        Some(PathBuf::from(format!("{vol_clean}/{loc_clean}")))
+    }
+}
+
+/// Parses `pkgutil --only-files --files <id>` lines relative to `install_prefix` into a
+/// `path -> pkg_id` ownership map.
+#[must_use]
+pub fn parse_pkgutil_files_map(
+    pkg_id: &str,
+    install_prefix: &Path,
+    raw_files: &str,
+) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    let pkg = pkg_id.trim();
+    if pkg.is_empty() {
+        return map;
+    }
+    let prefix_norm = lexical_norm_slashes(install_prefix);
+    let prefix_trimmed = prefix_norm.trim_end_matches('/');
+
+    for line in raw_files.lines() {
+        let rel = line.trim().trim_start_matches("./");
+        if rel.is_empty() || rel.ends_with('/') {
+            continue;
+        }
+        let rel_clean = rel.trim_start_matches('/');
+        let full = if prefix_trimmed.is_empty() || prefix_trimmed == "/" {
+            format!("/{rel_clean}")
+        } else {
+            format!("{prefix_trimmed}/{rel_clean}")
+        };
+        map.insert(PathBuf::from(full), pkg.to_string());
+    }
+    map
+}
+
+/// Infers macOS package ownership from Homebrew Cellar/Caskroom paths.
+#[must_use]
+pub fn classify_special_macos_path_owner(path: &Path) -> Option<(&'static str, String)> {
+    parse_homebrew_cellar_owner_from_path(path).map(|pkg| ("homebrew", pkg))
+}
+
+/// Extracts the owning Scoop package name from a `.../scoop/apps/<app>/<version>/...` path.
+#[must_use]
+pub fn parse_scoop_owner_from_path(path: &Path) -> Option<String> {
+    let norm = lexical_norm_slashes(path);
+    let lower = norm.to_ascii_lowercase();
+    let marker = "/scoop/apps/";
+    let idx = lower.find(marker)?;
+    let rest = &norm[idx + marker.len()..];
+    let app = rest.split('/').next().map(str::trim).unwrap_or("");
+    if app.is_empty() || app.eq_ignore_ascii_case("scoop") {
+        None
+    } else {
+        Some(app.to_string())
+    }
+}
+
+/// Extracts the owning WinGet package ID from a
+/// `.../AppData/Local/Microsoft/WinGet/Packages/<PackageId>_<Source>/...` path.
+#[must_use]
+pub fn parse_winget_owner_from_path(path: &Path) -> Option<String> {
+    let norm = lexical_norm_slashes(path);
+    let lower = norm.to_ascii_lowercase();
+    let marker = "/microsoft/winget/packages/";
+    let idx = lower.find(marker)?;
+    let rest = &norm[idx + marker.len()..];
+    let pkg_dir = rest.split('/').next().map(str::trim).unwrap_or("");
+    if pkg_dir.is_empty() {
+        return None;
+    }
+    let clean_id = pkg_dir
+        .split("_Microsoft.Winget.Source_")
+        .next()
+        .unwrap_or(pkg_dir)
+        .trim();
+    if clean_id.is_empty() {
+        None
+    } else {
+        Some(clean_id.to_string())
+    }
+}
+
+/// Parses `winget list` tabular stdout into installed WinGet package IDs.
+#[must_use]
+pub fn parse_winget_list_ids(raw: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut id_col_byte: Option<usize> = None;
+    let mut past_sep = false;
+
+    for raw_line in raw.lines() {
+        let untrimmed = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim_end();
+        let trimmed = untrimmed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !past_sep && id_col_byte.is_none() {
+            let lower = untrimmed.to_ascii_lowercase();
+            if lower.contains("name")
+                && let Some(pos) = lower.find(" id ")
+            {
+                id_col_byte = Some(pos + 1);
+                continue;
+            }
+        }
+        if trimmed.len() >= 10 && trimmed.chars().all(|c| c == '-' || c == ' ') {
+            past_sep = true;
+            continue;
+        }
+        if !past_sep {
+            continue;
+        }
+        let candidate_id = if let Some(col_idx) = id_col_byte
+            && untrimmed.len() > col_idx
+        {
+            let mut slice = untrimmed.get(col_idx..).unwrap_or("");
+            if col_idx > 0
+                && untrimmed
+                    .as_bytes()
+                    .get(col_idx - 1)
+                    .is_some_and(|b| !b.is_ascii_whitespace())
+            {
+                // Name overflowed past the `Id` column start; skip remainder of current token.
+                if let Some(ws) = slice.find(char::is_whitespace) {
+                    slice = &slice[ws..];
+                } else {
+                    slice = "";
+                }
+            }
+            slice.split_whitespace().next().unwrap_or("")
+        } else {
+            let cols: Vec<&str> = trimmed
+                .split("  ")
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect();
+            cols.get(1).copied().unwrap_or("")
+        };
+        if !candidate_id.is_empty()
+            && !candidate_id.contains(' ')
+            && seen.insert(candidate_id.to_ascii_lowercase())
+        {
+            ids.push(candidate_id.to_string());
+        }
+    }
+    ids
+}
+
+/// Extracts the owning MSIX/AppX package name from a
+/// `.../Program Files/WindowsApps/<PackageFullName>/...` path.
+#[must_use]
+pub fn parse_msix_owner_from_path(path: &Path) -> Option<String> {
+    let norm = lexical_norm_slashes(path);
+    let lower = norm.to_ascii_lowercase();
+    let marker = "/windowsapps/";
+    let idx = lower.find(marker)?;
+    let rest = &norm[idx + marker.len()..];
+    let folder = rest.split('/').next().map(str::trim).unwrap_or("");
+    if folder.is_empty()
+        || folder.eq_ignore_ascii_case("deleted")
+        || folder.eq_ignore_ascii_case("mutable")
+        || folder.eq_ignore_ascii_case("mutablebackup")
+        || folder.eq_ignore_ascii_case("deletedalluserpackages")
+    {
+        return None;
+    }
+    let name = folder.split('_').next().map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Parses `Get-AppxPackage | Select-Object Name,PackageFullName,InstallLocation | ConvertTo-Json`
+/// output into `(normalized_install_location, package_name)` prefix pairs.
+#[must_use]
+pub fn parse_msix_appx_install_locations(raw: &str) -> Vec<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![&val],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let is_framework = obj
+            .get("IsFramework")
+            .or_else(|| obj.get("isFramework"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if is_framework {
+            continue;
+        }
+        let name = obj
+            .get("Name")
+            .or_else(|| obj.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let loc = obj
+            .get("InstallLocation")
+            .or_else(|| obj.get("installLocation"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || loc.is_empty() {
+            continue;
+        }
+        let norm_loc = lexical_norm_slashes(Path::new(loc))
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !norm_loc.is_empty() {
+            out.push((norm_loc, name.to_string()));
+        }
+    }
+    out
+}
+
+/// Infers Windows package ownership from Scoop, WinGet Packages, or MSIX `WindowsApps` paths.
+#[must_use]
+pub fn classify_special_windows_path_owner(path: &Path) -> Option<(&'static str, String)> {
+    if let Some(pkg) = parse_scoop_owner_from_path(path) {
+        return Some(("scoop", pkg));
+    }
+    if let Some(pkg) = parse_winget_owner_from_path(path) {
+        return Some(("winget", pkg));
+    }
+    if let Some(pkg) = parse_msix_owner_from_path(path) {
+        return Some(("msix", pkg));
+    }
+    None
+}
+
 /// Classifies an arbitrary list of `(path, size_bytes)` entries against a pre-parsed package
-/// `owner_map` (with automatic `usrmerge` `/bin` <-> `/usr/bin` path normalization), returning
-/// top `top_n` package buckets and unpackaged files.
+/// `owner_map` (with automatic `usrmerge` `/bin` <-> `/usr/bin`, macOS `/private/var` <-> `/var`,
+/// and Windows case-insensitive slash normalization), returning top `top_n` package buckets and
+/// unpackaged files.
 #[must_use]
 pub fn classify_tree_package_ownership(
     root: &Path,
@@ -389,10 +748,14 @@ pub fn classify_tree_package_ownership(
 ) -> PackageOwnershipReport {
     let mgr_label = manager_name.unwrap_or("unknown");
     let mut norm_owner_map: HashMap<PathBuf, &str> = HashMap::with_capacity(owner_map.len());
+    let mut win_lower_map: HashMap<String, &str> = HashMap::new();
     for (k, v) in owner_map {
-        norm_owner_map
-            .entry(normalize_usrmerge_path(k))
-            .or_insert(v.as_str());
+        let usr_norm = normalize_usrmerge_path(k);
+        let priv_norm = normalize_macos_private_prefix(&usr_norm);
+        norm_owner_map.entry(usr_norm).or_insert(v.as_str());
+        norm_owner_map.entry(priv_norm).or_insert(v.as_str());
+        let win_key = lexical_norm_slashes(k).to_ascii_lowercase();
+        win_lower_map.entry(win_key).or_insert(v.as_str());
     }
 
     let mut pkg_owned_files = 0u64;
@@ -403,13 +766,23 @@ pub fn classify_tree_package_ownership(
     let mut unpackaged = Vec::new();
 
     for (path, size_bytes) in files {
-        let owner = owner_map.get(path).map(String::as_str).or_else(|| {
-            let norm = normalize_usrmerge_path(path);
-            owner_map
-                .get(&norm)
-                .map(String::as_str)
-                .or_else(|| norm_owner_map.get(&norm).copied())
-        });
+        let owner = owner_map
+            .get(path)
+            .map(String::as_str)
+            .or_else(|| {
+                let norm = normalize_usrmerge_path(path);
+                let priv_norm = normalize_macos_private_prefix(&norm);
+                owner_map
+                    .get(&norm)
+                    .map(String::as_str)
+                    .or_else(|| owner_map.get(&priv_norm).map(String::as_str))
+                    .or_else(|| norm_owner_map.get(&norm).copied())
+                    .or_else(|| norm_owner_map.get(&priv_norm).copied())
+            })
+            .or_else(|| {
+                let win_key = lexical_norm_slashes(path).to_ascii_lowercase();
+                win_lower_map.get(&win_key).copied()
+            });
         if let Some(pkg) = owner {
             pkg_owned_files += 1;
             pkg_owned_bytes = pkg_owned_bytes.saturating_add(*size_bytes);
@@ -464,10 +837,62 @@ pub fn classify_tree_package_ownership(
     }
 }
 
-/// Walks `root` with single-threaded `jwalk` (capped at `max_files`) and classifies file ownership
-/// against the active Linux package database (`pacman`, `dpkg`, or `rpm`).
+/// Collects regular `(path, apparent_bytes)` entries from an already-scanned [`DiskTreeNode`]
+/// without re-walking the filesystem, capped at `max_files`.
+pub fn collect_files_from_disk_tree(
+    tree: &DiskTreeNode,
+    max_files: usize,
+    cancel: &CancellationToken,
+) -> Result<(Vec<(PathBuf, u64)>, bool), AnalyzerError> {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![tree];
+
+    while let Some(node) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        if node.is_dir {
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        } else {
+            if files.len() >= max_files {
+                truncated = true;
+                break;
+            }
+            files.push((node.path.clone(), node.apparent_bytes.max(node.size_bytes)));
+        }
+    }
+
+    Ok((files, truncated))
+}
+
+fn build_pkg_lens_parallelism() -> jwalk::Parallelism {
+    if rayon::current_thread_index().is_some() {
+        return jwalk::Parallelism::Serial;
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("broomie-pkglens-{idx}"))
+        .build()
+    {
+        Ok(pool) => jwalk::Parallelism::RayonExistingPool {
+            pool: std::sync::Arc::new(pool),
+            busy_timeout: None,
+        },
+        Err(_) => jwalk::Parallelism::Serial,
+    }
+}
+
+/// Walks `root` with parallel `jwalk` (capped at `max_files`) and classifies file ownership
+/// against the active OS package database (`pacman`, `dpkg`, `rpm`/`zypper`, `apk`, `xbps`,
+/// `flatpak`, `snap`, `nix` on Linux; Homebrew + `pkgutil` on macOS; `WinGet` / `Scoop` / `MSIX`
+/// on Windows).
 ///
-/// On macOS and Windows, returns a graceful report with an informative note.
+/// Strictly preserves `follow_links(false)` and `is_cloud_placeholder_metadata` checks so
+/// iCloud/OneDrive dataless placeholders are never hydrated.
 pub fn inspect_package_disk_ownership(
     root: &Path,
     max_files: usize,
@@ -492,7 +917,7 @@ pub fn inspect_package_disk_ownership(
     let mut truncated = false;
 
     for item in WalkDir::new(root)
-        .parallelism(jwalk::Parallelism::Serial)
+        .parallelism(build_pkg_lens_parallelism())
         .skip_hidden(false)
         .follow_links(false)
     {
@@ -521,11 +946,51 @@ pub fn inspect_package_disk_ownership(
         files.push((entry.path(), file_meta.len()));
     }
 
+    classify_collected_files_for_host(root, files, max_files, truncated, cancel)
+}
+
+/// Fast path reusing an already-scanned [`DiskTreeNode`] to compute [`PackageOwnershipReport`]
+/// without re-walking the filesystem.
+pub fn inspect_package_disk_ownership_from_tree(
+    tree: &DiskTreeNode,
+    max_files: usize,
+    cancel: &CancellationToken,
+) -> Result<PackageOwnershipReport, AnalyzerError> {
+    let (files, truncated) = collect_files_from_disk_tree(tree, max_files, cancel)?;
+    classify_collected_files_for_host(&tree.path, files, max_files, truncated, cancel)
+}
+
+fn classify_collected_files_for_host(
+    root: &Path,
+    files: Vec<(PathBuf, u64)>,
+    max_files: usize,
+    truncated: bool,
+    cancel: &CancellationToken,
+) -> Result<PackageOwnershipReport, AnalyzerError> {
     let PackageOwnerQuery {
         mut manager_name,
         mut owner_map,
+        prefix_owners,
         mut notes,
     } = query_os_package_owners(cancel)?;
+
+    if !prefix_owners.is_empty() {
+        for (path, _) in &files {
+            if !owner_map.contains_key(path) {
+                let norm_lower = lexical_norm_slashes(path).to_ascii_lowercase();
+                for (prefix, pkg) in &prefix_owners {
+                    if norm_lower == *prefix
+                        || (norm_lower.starts_with(prefix.as_str())
+                            && norm_lower.as_bytes().get(prefix.len()) == Some(&b'/'))
+                    {
+                        owner_map.insert(path.clone(), pkg.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     if cfg!(target_os = "linux") {
         let mut store_mgr: Option<&'static str> = None;
         for (path, _) in &files {
@@ -543,7 +1008,42 @@ pub fn inspect_package_disk_ownership(
         {
             manager_name = Some(mgr.to_string());
         }
+    } else if cfg!(target_os = "macos") {
+        let mut mac_mgr: Option<&'static str> = None;
+        for (path, _) in &files {
+            if !owner_map.contains_key(path)
+                && let Some((mgr, pkg)) = classify_special_macos_path_owner(path)
+            {
+                owner_map.insert(path.clone(), pkg);
+                if mac_mgr.is_none() {
+                    mac_mgr = Some(mgr);
+                }
+            }
+        }
+        if manager_name.is_none()
+            && let Some(mgr) = mac_mgr
+        {
+            manager_name = Some(mgr.to_string());
+        }
+    } else if cfg!(target_os = "windows") {
+        let mut win_mgr: Option<&'static str> = None;
+        for (path, _) in &files {
+            if !owner_map.contains_key(path)
+                && let Some((mgr, pkg)) = classify_special_windows_path_owner(path)
+            {
+                owner_map.insert(path.clone(), pkg);
+                if win_mgr.is_none() {
+                    win_mgr = Some(mgr);
+                }
+            }
+        }
+        if manager_name.is_none()
+            && let Some(mgr) = win_mgr
+        {
+            manager_name = Some(mgr.to_string());
+        }
     }
+
     if truncated {
         notes.push(format!(
             "Scan truncated at max_files limit ({max_files} files)."
@@ -564,6 +1064,7 @@ pub fn inspect_package_disk_ownership(
 struct PackageOwnerQuery {
     manager_name: Option<String>,
     owner_map: HashMap<PathBuf, String>,
+    prefix_owners: Vec<(String, String)>,
     notes: Vec<String>,
 }
 
@@ -652,6 +1153,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
                     return Ok(PackageOwnerQuery {
                         manager_name: Some(effective_name.to_string()),
                         owner_map: map,
+                        prefix_owners: Vec::new(),
                         notes,
                     });
                 }
@@ -667,6 +1169,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
                     fallback_empty = Some(PackageOwnerQuery {
                         manager_name: Some(effective_name.to_string()),
                         owner_map: map,
+                        prefix_owners: Vec::new(),
                         notes,
                     });
                 }
@@ -676,6 +1179,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
                     fallback_empty = Some(PackageOwnerQuery {
                         manager_name: Some(effective_name.to_string()),
                         owner_map: HashMap::new(),
+                        prefix_owners: Vec::new(),
                         notes: vec![format!(
                             "Failed to query {} package database: {err}",
                             probe.bin
@@ -700,6 +1204,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
         return Ok(PackageOwnerQuery {
             manager_name: Some("flatpak".to_string()),
             owner_map: HashMap::new(),
+            prefix_owners: Vec::new(),
             notes: vec![format!(
                 "Detected {} installed Flatpak app(s)/runtime(s).",
                 ids.len()
@@ -721,6 +1226,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
         return Ok(PackageOwnerQuery {
             manager_name: Some("snap".to_string()),
             owner_map: HashMap::new(),
+            prefix_owners: Vec::new(),
             notes: vec![format!(
                 "Detected {} installed Snap package(s).",
                 snaps.len()
@@ -732,6 +1238,7 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
         return Ok(PackageOwnerQuery {
             manager_name: Some("nix".to_string()),
             owner_map: HashMap::new(),
+            prefix_owners: Vec::new(),
             notes: vec!["Using /nix/store path attribution.".to_string()],
         });
     }
@@ -743,21 +1250,135 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
     Ok(PackageOwnerQuery {
         manager_name: None,
         owner_map: HashMap::new(),
+        prefix_owners: Vec::new(),
         notes: vec![
             "No supported Linux package database (pacman, dpkg, rpm/zypper, apk, xbps, flatpak, snap, nix) found; showing files as unpackaged.".to_string(),
         ],
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQuery, AnalyzerError> {
+    let mut owner_map = HashMap::new();
+    let mut notes = Vec::new();
+    let mut manager_name =
+        if Path::new("/opt/homebrew/Cellar").is_dir() || Path::new("/usr/local/Cellar").is_dir() {
+            Some("homebrew".to_string())
+        } else {
+            None
+        };
+
+    if Path::new("/usr/sbin/pkgutil").is_file()
+        && let Ok(out) = broomie_platform::run_command_bounded(
+            "/usr/sbin/pkgutil",
+            &["--pkgs"],
+            &[("LC_ALL", "C")],
+            PKG_QUERY_TIMEOUT,
+            PKG_QUERY_MAX_BYTES,
+        )
+        && out.status.success()
+    {
+        let pkgs = parse_pkgutil_pkgs(&String::from_utf8_lossy(&out.stdout));
+        let mut pkgutil_files_loaded = 0usize;
+        for pkg_id in pkgs.iter().take(64) {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let prefix = broomie_platform::run_command_bounded(
+                "/usr/sbin/pkgutil",
+                &["--pkg-info", pkg_id],
+                &[("LC_ALL", "C")],
+                Duration::from_secs(3),
+                256 * 1024,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_pkgutil_pkg_info_prefix(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+            if let Ok(files_out) = broomie_platform::run_command_bounded(
+                "/usr/sbin/pkgutil",
+                &["--only-files", "--files", pkg_id],
+                &[("LC_ALL", "C")],
+                Duration::from_secs(4),
+                2 * 1024 * 1024,
+            ) && files_out.status.success()
+            {
+                let parsed = parse_pkgutil_files_map(
+                    pkg_id,
+                    &prefix,
+                    &String::from_utf8_lossy(&files_out.stdout),
+                );
+                pkgutil_files_loaded += parsed.len();
+                owner_map.extend(parsed);
+            }
+        }
+        if pkgutil_files_loaded > 0 && manager_name.is_none() {
+            manager_name = Some("pkgutil".to_string());
+        }
+        notes.push(format!(
+            "Queried macOS pkgutil receipts ({} packages, {} files).",
+            pkgs.len(),
+            pkgutil_files_loaded
+        ));
+    }
+
+    Ok(PackageOwnerQuery {
+        manager_name,
+        owner_map,
+        prefix_owners: Vec::new(),
+        notes,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQuery, AnalyzerError> {
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+    let mut prefix_owners = Vec::new();
+    let mut notes = Vec::new();
+    let mut manager_name = None;
+
+    let script = "Get-AppxPackage | Where-Object { -not $_.IsFramework } | Select-Object Name,PackageFullName,InstallLocation,IsFramework | ConvertTo-Json -Compress";
+    if let Ok(out) = broomie_platform::run_command_bounded(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &[],
+        Duration::from_secs(6),
+        4 * 1024 * 1024,
+    ) && out.status.success()
+    {
+        let parsed = parse_msix_appx_install_locations(&String::from_utf8_lossy(&out.stdout));
+        if !parsed.is_empty() {
+            manager_name = Some("msix".to_string());
+            notes.push(format!(
+                "Loaded {} MSIX/AppX package install locations.",
+                parsed.len()
+            ));
+            prefix_owners = parsed;
+        }
+    }
+
+    Ok(PackageOwnerQuery {
+        manager_name,
+        owner_map: HashMap::new(),
+        prefix_owners,
+        notes,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn query_os_package_owners(
     _cancel: &CancellationToken,
 ) -> Result<PackageOwnerQuery, AnalyzerError> {
     Ok(PackageOwnerQuery {
         manager_name: None,
         owner_map: HashMap::new(),
+        prefix_owners: Vec::new(),
         notes: vec![
-            "Linux package ownership lens is only supported on Linux; showing all files as unpackaged.".to_string(),
+            "Package ownership lens is unsupported on this host OS; showing files as unpackaged."
+                .to_string(),
         ],
     })
 }
@@ -831,5 +1452,168 @@ mod tests {
 
         let fp_hdr = "Application\tVersion\norg.gimp.GIMP\t2.10.38\n";
         assert_eq!(parse_flatpak_installed_ids(fp_hdr), vec!["org.gimp.GIMP"]);
+    }
+
+    #[test]
+    fn macos_homebrew_and_pkgutil_parsers_work_cross_platform() {
+        assert_eq!(
+            parse_homebrew_cellar_owner_from_path(Path::new(
+                "/opt/homebrew/Cellar/ripgrep/14.1.0/bin/rg"
+            ))
+            .as_deref(),
+            Some("ripgrep")
+        );
+        assert_eq!(
+            parse_homebrew_cellar_owner_from_path(Path::new("/usr/local/Cellar/jq/1.7.1/bin/jq"))
+                .as_deref(),
+            Some("jq")
+        );
+        assert_eq!(
+            parse_homebrew_cellar_owner_from_path(Path::new(
+                "/opt/homebrew/Caskroom/raycast/1.78.0/Raycast.app/Contents/MacOS/Raycast"
+            ))
+            .as_deref(),
+            Some("raycast")
+        );
+
+        let pkgs = parse_pkgutil_pkgs("com.apple.pkg.CLTools_Executables\norg.mozilla.firefox\n");
+        assert_eq!(
+            pkgs,
+            vec!["com.apple.pkg.CLTools_Executables", "org.mozilla.firefox"]
+        );
+
+        let info = "package-id: com.example.app\nversion: 1.0\nvolume: /\nlocation: Applications\n";
+        let prefix = parse_pkgutil_pkg_info_prefix(info).unwrap();
+        assert_eq!(prefix, PathBuf::from("/Applications"));
+
+        let files_map = parse_pkgutil_files_map(
+            "com.example.app",
+            &prefix,
+            "./Example.app\nExample.app/Contents/MacOS/Example\nExample.app/Contents/\n",
+        );
+        assert_eq!(
+            files_map
+                .get(Path::new(
+                    "/Applications/Example.app/Contents/MacOS/Example"
+                ))
+                .map(String::as_str),
+            Some("com.example.app")
+        );
+
+        // `/private/var/...` normalization works cross-platform on Linux.
+        let mut priv_map = HashMap::new();
+        priv_map.insert(
+            PathBuf::from("/var/folders/xx/abc/T/payload.bin"),
+            "com.example.pkg".to_string(),
+        );
+        let report = classify_tree_package_ownership(
+            Path::new("/private/var/folders/xx"),
+            &[(
+                PathBuf::from("/private/var/folders/xx/abc/T/payload.bin"),
+                4096,
+            )],
+            &priv_map,
+            Some("pkgutil"),
+            10,
+        );
+        assert_eq!(report.pkg_owned_files, 1);
+        assert_eq!(report.pkg_owned_bytes, 4096);
+    }
+
+    #[test]
+    fn windows_winget_scoop_msix_parsers_work_cross_platform() {
+        assert_eq!(
+            parse_scoop_owner_from_path(Path::new(
+                r"C:\Users\Alice\scoop\apps\ripgrep\14.1.0\rg.exe"
+            ))
+            .as_deref(),
+            Some("ripgrep")
+        );
+        assert_eq!(
+            parse_winget_owner_from_path(Path::new(
+                r"C:\Users\Alice\AppData\Local\Microsoft\WinGet\Packages\Git.Git_Microsoft.Winget.Source_8wekyb3d8bbwe\cmd\git.exe"
+            ))
+            .as_deref(),
+            Some("Git.Git")
+        );
+        assert_eq!(
+            parse_msix_owner_from_path(Path::new(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.19.10573.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe"
+            ))
+            .as_deref(),
+            Some("Microsoft.WindowsTerminal")
+        );
+        assert!(
+            parse_msix_owner_from_path(Path::new(r"C:\Program Files\WindowsApps\Deleted\foo.dll"))
+                .is_none()
+        );
+
+        let winget_list = "\
+Name               Id                  Version   Available  Source\n\
+------------------------------------------------------------------\n\
+Git                Git.Git             2.44.0    2.45.0     winget\n\
+Microsoft.PowerShell Microsoft.PowerShell 7.4.1             winget\n";
+        assert_eq!(
+            parse_winget_list_ids(winget_list),
+            vec!["Git.Git", "Microsoft.PowerShell"]
+        );
+
+        let appx_json = serde_json::json!([
+            {
+                "Name": "Microsoft.WindowsTerminal",
+                "PackageFullName": "Microsoft.WindowsTerminal_1.19.0_x64__8wekyb3d8bbwe",
+                "InstallLocation": r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.19.0_x64__8wekyb3d8bbwe",
+                "IsFramework": false
+            },
+            {
+                "Name": "Microsoft.VCLibs.140.00",
+                "InstallLocation": r"C:\Program Files\WindowsApps\Microsoft.VCLibs",
+                "IsFramework": true
+            }
+        ])
+        .to_string();
+        let locs = parse_msix_appx_install_locations(&appx_json);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].1, "Microsoft.WindowsTerminal");
+    }
+
+    #[test]
+    fn fast_path_reuses_disk_tree_node_and_parallel_walk_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_a = tmp.path().join("alpha.bin");
+        std::fs::write(&file_a, vec![1u8; 512]).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file_a, tmp.path().join("link.bin")).unwrap();
+        }
+
+        let cancel = CancellationToken::new();
+        let walk_report = inspect_package_disk_ownership(tmp.path(), 100, &cancel).unwrap();
+        assert_eq!(walk_report.total_files, 1);
+
+        let tree = DiskTreeNode {
+            name: "root".to_string(),
+            path: tmp.path().to_path_buf(),
+            size_bytes: 512,
+            apparent_bytes: 512,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: vec![DiskTreeNode {
+                name: "alpha.bin".to_string(),
+                path: file_a,
+                size_bytes: 512,
+                apparent_bytes: 512,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: None,
+                children: Vec::new(),
+            }],
+        };
+        let tree_report = inspect_package_disk_ownership_from_tree(&tree, 100, &cancel).unwrap();
+        assert_eq!(tree_report.total_files, 1);
+        assert_eq!(tree_report.unpackaged_bytes, 512);
     }
 }

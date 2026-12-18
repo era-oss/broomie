@@ -655,6 +655,8 @@ mod rune_ui_tests {
                 min_rtt_ms: Some(2.1),
                 avg_rtt_ms: Some(3.0),
                 max_rtt_ms: Some(4.2),
+                jitter_ms: Some(0.9),
+                rtt_samples_ms: vec![2.1, 3.0, 4.2],
             }],
             flow_paths: vec![EcmpFlowPath {
                 flow_id: 0,
@@ -743,11 +745,32 @@ mod rune_ui_tests {
             st.disk_subview = broomie_gui::state::DiskSubView::Insights;
             let mut rt = new_headless_runtime(st, (1320.0, 1800.0));
             rt.frame(0.0);
-            assert!(rt.find("disk-smart-story-card").is_some());
+            // Disk -> Insights is unbundled and shows compact canonical jump chips to Monitor SMART & Fleet.
+            assert!(rt.find("disk-smart-jump-btn").is_some());
+            assert!(rt.find("disk-fleet-jump-btn").is_some());
+
+            // Canonical SMART + RMA format controls live under Monitor -> Hardware -> Storage & SMART.
+            rt.update(|s, _tx| {
+                s.section = GuiSection::Monitor;
+                s.monitor_subview = MonitorSubView::Hardware;
+                s.hardware_subtab = broomie_gui::state::HardwareSubTab::StorageSmart;
+            });
+            rt.frame(0.0);
             assert!(rt.find("disk-rma-fmt-zip").is_some());
             assert!(rt.find("disk-rma-fmt-pdf").is_some());
             assert!(rt.find("disk-rma-fmt-md").is_some());
             assert!(rt.find("disk-rma-fmt-json").is_some());
+
+            // Canonical Homelab Fleet & Remote SSH Upgrades live under Monitor -> Automation -> Homelab & Fleet.
+            rt.update(|s, _tx| {
+                s.section = GuiSection::Monitor;
+                s.monitor_subview = MonitorSubView::Automation;
+                s.automation_subtab = broomie_gui::state::AutomationSubTab::FleetRemote;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("monitor-fleet-overview-card").is_some());
+            assert!(rt.find("fleet-import-ssh-btn").is_some());
+            assert!(rt.find("fleet-import-tailscale-btn").is_some());
             assert!(rt.find("disk-remote-ssh-card").is_some());
             assert!(rt.find("disk-remote-upgrade-card").is_some());
             assert!(rt.find("disk-remote-upgrade-plan-btn").is_some());
@@ -764,6 +787,7 @@ mod rune_ui_tests {
             rt.update(|s, _tx| {
                 s.section = GuiSection::Monitor;
                 s.monitor_subview = MonitorSubView::Hardware;
+                s.hardware_subtab = broomie_gui::state::HardwareSubTab::PowerThermals;
             });
             rt.frame(0.0);
             assert!(rt.find("monitor-bluetooth-batteries").is_some());
@@ -1416,12 +1440,13 @@ mod rune_ui_tests {
                             smart_failing_disks: 0,
                             zfs_pools_online: 1,
                             zfs_pools_degraded: 0,
-                            summary_text: None,
+                            ..Default::default()
                         }),
                         backup_freshness: Some(FleetBackupFreshnessSummary {
                             last_backup_age_hours: Some(3.0),
                             is_stale: false,
                             provider: Some("restic".to_string()),
+                            ..Default::default()
                         }),
                         disk_etas: vec![FleetDiskEtaSummary {
                             mount_point: "/tank".to_string(),
@@ -1429,6 +1454,8 @@ mod rune_ui_tests {
                             total_bytes: 1000,
                             days_remaining: Some(14.0),
                         }],
+                        top_containers: Vec::new(),
+                        gpus: Vec::new(),
                         proposals: Vec::new(),
                         remote_scan: None,
                         error: None,
@@ -1444,6 +1471,8 @@ mod rune_ui_tests {
                         smart_zfs: None,
                         backup_freshness: None,
                         disk_etas: Vec::new(),
+                        top_containers: Vec::new(),
+                        gpus: Vec::new(),
                         proposals: Vec::new(),
                         remote_scan: None,
                         error: None,
@@ -1632,14 +1661,35 @@ mod rune_ui_tests {
                 audit.debug_leak_texts
             );
 
-            // 4. Disk Insights (3-OS Space Lens + Forecast + Pools + Fleet)
+            // 4. Disk Insights (3-OS Space Lens + Forecast + jump chips to SMART & Fleet)
             rt.update(|s, _tx| {
                 s.section = GuiSection::Disk;
                 s.disk_subview = broomie_gui::state::DiskSubView::Insights;
             });
             rt.frame(0.0);
             assert!(rt.find("disk-volume-breakdown-card").is_some());
-            assert!(rt.find("disk-fleet-overview-card").is_some());
+            assert!(rt.find("disk-smart-jump-btn").is_some());
+            assert!(rt.find("disk-fleet-jump-btn").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+
+            // 5. Monitor Automation -> Homelab & Fleet (relocated out of Disk Insights)
+            rt.update(|s, _tx| {
+                s.section = GuiSection::Monitor;
+                s.monitor_subview = MonitorSubView::Automation;
+                s.automation_subtab = broomie_gui::state::AutomationSubTab::FleetRemote;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("monitor-fleet-overview-card").is_some());
             assert!(rt.find("fleet-node-0").is_some());
             assert!(rt.find("fleet-node-1").is_some());
             assert!(rt.find("fleet-proposal-0").is_some());

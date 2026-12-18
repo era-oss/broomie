@@ -464,45 +464,93 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                 || opt.id.starts_with("opt.storage.btrfs_health:");
             let is_btrfs_resize = opt.id == "opt.storage.btrfs_resize_max"
                 || opt.id.starts_with("opt.storage.btrfs_resize_max:");
-            if is_btrfs_meta
-                || is_btrfs_health
-                || is_btrfs_resize
-                || opt.id == "opt.system.paccache_keep1"
-                || opt.id == "opt.system.paccache_uninstalled"
-            {
-                let (callout_id, title, explain_key, (fg, bg, border)) = if is_btrfs_meta {
-                    (
-                        "opt-btrfs-balance-explain",
-                        tr(lang, "gui.detail.safe_light_btrfs_metadata_balance"),
-                        "opt.btrfs_metadata_balance.explain",
-                        (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
-                    )
-                } else if is_btrfs_health {
-                    (
-                        "opt-btrfs-health-explain",
-                        tr(lang, "gui.detail.heavy_i_o_filtered_btrfs"),
-                        "opt.btrfs_health.explain",
-                        (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
-                    )
-                } else if is_btrfs_resize {
-                    (
-                        "opt-btrfs-resize-explain",
-                        tr(lang, "gui.detail.online_btrfs_resize_max_optional"),
-                        "opt.btrfs_resize_max.explain",
-                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
-                    )
-                } else {
-                    (
+            let extra_callout = if is_btrfs_meta {
+                Some((
+                    "opt-btrfs-balance-explain",
+                    "gui.detail.safe_light_btrfs_metadata_balance",
+                    "opt.btrfs_metadata_balance.explain",
+                    (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                ))
+            } else if is_btrfs_health {
+                Some((
+                    "opt-btrfs-health-explain",
+                    "gui.detail.heavy_i_o_filtered_btrfs",
+                    "opt.btrfs_health.explain",
+                    (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                ))
+            } else if is_btrfs_resize {
+                Some((
+                    "opt-btrfs-resize-explain",
+                    "gui.detail.online_btrfs_resize_max_optional",
+                    "opt.btrfs_resize_max.explain",
+                    (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                ))
+            } else {
+                match opt.id.as_str() {
+                    "opt.system.paccache_keep1" | "opt.system.paccache_uninstalled" => Some((
                         "opt-paccache-explain",
-                        tr(lang, "gui.detail.safe_pacman_cache_pruning"),
+                        "gui.detail.safe_pacman_cache_pruning",
                         "opt.paccache.explain",
                         (k.c.info.fg, k.c.info.bg, k.c.info.border),
-                    )
-                };
+                    )),
+                    "opt.system.apt_cache_clean"
+                    | "opt.system.dnf_cache_clean"
+                    | "opt.system.flatpak_unused_cleanup" => Some((
+                        "opt-linux-pkg-cache-explain",
+                        "opt.linux_pkg_cache.title",
+                        "opt.linux_pkg_cache.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.delivery_optimization_cache" => Some((
+                        "opt-win-delivery-opt-explain",
+                        "opt.win_delivery_optimization.title",
+                        "opt.win_delivery_optimization.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.crash_dumps_prune" => Some((
+                        "opt-win-crash-dumps-explain",
+                        "opt.win_crash_dumps.title",
+                        "opt.win_crash_dumps.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.wer_queue_cleanup" => Some((
+                        "opt-win-wer-queue-explain",
+                        "opt.win_wer_queue.title",
+                        "opt.win_wer_queue.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.shader_cache_reset" => Some((
+                        "opt-win-shader-cache-explain",
+                        "opt.win_shader_cache.title",
+                        "opt.win_shader_cache.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.update_download_cache" => Some((
+                        "opt-win-update-download-explain",
+                        "opt.win_update_download.title",
+                        "opt.win_update_download.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.storage_sense_advisory" => Some((
+                        "opt-win-storage-sense-explain",
+                        "opt.win_storage_sense.title",
+                        "opt.win_storage_sense.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    "win.defender_scan_cache" => Some((
+                        "opt-win-defender-cache-explain",
+                        "opt.win_defender_cache.title",
+                        "opt.win_defender_cache.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some((callout_id, title_key, explain_key, (fg, bg, border))) = extra_callout {
                 content = content.child(crate::components::inspector::callout_banner(
                     theme,
                     callout_id,
-                    title,
+                    tr(lang, title_key),
                     tr(lang, explain_key),
                     fg,
                     bg,

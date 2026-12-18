@@ -382,7 +382,7 @@ CREATE INDEX IF NOT EXISTS idx_signed_proposals_created
 #[test]
 fn network_flow_rollups_batch_insert_and_query_filters() {
     let db = ok(StorageDb::open_in_memory(), "open in-memory db");
-    assert_eq!(LATEST_SCHEMA_VERSION, 13);
+    assert_eq!(LATEST_SCHEMA_VERSION, 15);
 
     assert_eq!(
         ok(db.insert_network_flow_rollups_batch(&[]), "empty batch"),
@@ -606,13 +606,14 @@ fn v11_retention_pruning_rules_protect_triggers_sleeping_apps_and_quarantined_fi
     let db = ok(StorageDb::open_in_memory(), "open in-memory db");
     let now = utc_ms(Utc::now());
     let old_ms = (now - Duration::days(45)).timestamp_millis();
+    let expired_rollup_ms = (now - Duration::days(400)).timestamp_millis();
     let recent_ms = (now - Duration::days(2)).timestamp_millis();
 
-    // 1. network_flow_rollups: old pruned, recent kept.
+    // 1. network_flow_rollups: >365d expired pruned, 2d row rolled up to 3600s and kept.
     ok(
         db.insert_network_flow_rollups_batch(&[
             make_rollup(
-                old_ms,
+                expired_rollup_ms,
                 10,
                 "old_proc",
                 "1.1.1.1",

@@ -181,6 +181,7 @@ pub struct RealCoreBackend {
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
     pub(super) last_disk_scan_metrics: Mutex<Option<CachedDiskScanMetrics>>,
+    pub(super) last_disk_tree: Mutex<Option<broomie_analyzer::DiskTreeNode>>,
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
     pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
@@ -387,6 +388,7 @@ impl RealCoreBackend {
             registry,
             monitor_tx: Mutex::new(None),
             last_disk_scan_metrics: Mutex::new(None),
+            last_disk_tree: Mutex::new(None),
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
             bandwidth_sampler: Arc::new(Mutex::new(BandwidthSampler::new())),
             inspector: sys.clone(),
@@ -765,6 +767,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanCollectorBasket { .. }
         | CoreCommand::PlanUniversalUpgrade { .. }
         | CoreCommand::ApplyUniversalUpgrade { .. }
+        | CoreCommand::FetchPackageReleaseNotes { .. }
         | CoreCommand::ExportMachineBundle { .. }
         | CoreCommand::DiffMachineBundles { .. }
         | CoreCommand::SampleProcessBandwidth { .. }
@@ -778,6 +781,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListVaultEntries { .. }
         | CoreCommand::RestoreVaultEntry { .. }
         | CoreCommand::PruneVaultExpired
+        | CoreCommand::PreviewVaultThinning { .. }
         | CoreCommand::RepairMp4WithReference { .. } => 2,
 
         CoreCommand::GetSpaceReclaimedAnalytics { .. }
@@ -797,6 +801,8 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AuditSecretHygieneAdvanced { .. }
         | CoreCommand::PinMcpBaseline { .. }
         | CoreCommand::MigrateMcpSecretToKeychain { .. }
+        | CoreCommand::DetectMcpClientTargets
+        | CoreCommand::InstallMcpClientConfigs { .. }
         | CoreCommand::SampleMcpFirewall
         | CoreCommand::ListAgentFlightSessions { .. }
         | CoreCommand::CaptureAgentFlightCheckpoint { .. }
@@ -818,6 +824,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
 
         CoreCommand::SleepApp { .. }
         | CoreCommand::WakeApp { .. }
+        | CoreCommand::RestoreAllAppSleep { .. }
         | CoreCommand::ListAppSleepStates
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
@@ -849,6 +856,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::PlanEmergencyEvacuation { .. }
         | CoreCommand::ExecuteEmergencyEvacuation { .. }
         | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::ScanRcloneDisk { .. }
         | CoreCommand::PlanRemoteUpgrade { .. }
         | CoreCommand::ApplyRemoteUpgrade { .. }
         | CoreCommand::RunEcmpTraceroute { .. }
@@ -858,9 +866,18 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListLlmModels { .. }
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
+        | CoreCommand::RunBackupDrill(_)
+        | CoreCommand::ListBackupDrillRuns { .. }
+        | CoreCommand::AuditBackupCoverage
+        | CoreCommand::QuerySmartHistory { .. }
+        | CoreCommand::RunSmartSurfaceScan { .. }
         | CoreCommand::AssessAiModelsVramFit
+        | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
+        | CoreCommand::InspectLiveLocalLlms
+        | CoreCommand::UnloadLocalLlmModel { .. }
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ListAgentIngestSessions { .. }
         | CoreCommand::ForecastDiskExhaustion { .. }
         | CoreCommand::InspectStoragePools
         | CoreCommand::InspectNixGcRoots
@@ -890,6 +907,8 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListSnapshots
         | CoreCommand::BrowseSnapshotDir { .. }
         | CoreCommand::RestoreSnapshotItems { .. }
+        | CoreCommand::SearchSnapshotHistory { .. }
+        | CoreCommand::DiffUnifiedSnapshots { .. }
         | CoreCommand::ListRecoveryDrives
         | CoreCommand::InspectRecoverySource { .. }
         | CoreCommand::ReadRecoverySourceHex { .. }
@@ -1383,6 +1402,10 @@ impl RealCoreBackend {
                 self.cmd_apply_universal_upgrade(*plan, dry_run, events, cancel)
                     .await
             }
+            CoreCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                self.cmd_fetch_package_release_notes(manager, name, url, events, cancel)
+                    .await
+            }
             CoreCommand::ExportMachineBundle { out_path } => {
                 self.cmd_export_machine_bundle(out_path, events, cancel)
                     .await
@@ -1436,6 +1459,10 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::PruneVaultExpired => self.cmd_prune_vault_expired(events).await,
+            CoreCommand::PreviewVaultThinning { incoming_bytes } => {
+                self.cmd_preview_vault_thinning(incoming_bytes, events)
+                    .await
+            }
             CoreCommand::RepairMp4WithReference {
                 broken_path,
                 reference_path,
@@ -1569,6 +1596,10 @@ impl RealCoreBackend {
                 )
                 .await
             }
+            CoreCommand::DetectMcpClientTargets => self.cmd_detect_mcp_client_targets(events).await,
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                self.cmd_install_mcp_client_configs(request, events).await
+            }
             CoreCommand::SampleMcpFirewall => self.cmd_sample_mcp_firewall(events).await,
             CoreCommand::ListAgentFlightSessions { limit } => {
                 self.cmd_list_agent_flight_sessions(limit, events).await
@@ -1678,6 +1709,9 @@ impl RealCoreBackend {
             CoreCommand::WakeApp { app_id, dry_run } => {
                 self.cmd_wake_app(app_id, dry_run, events).await
             }
+            CoreCommand::RestoreAllAppSleep { dry_run } => {
+                self.cmd_restore_all_app_sleep(dry_run, events).await
+            }
             CoreCommand::ListAppSleepStates => self.cmd_list_app_sleep_states(events).await,
             CoreCommand::RunProBalancePass { dry_run } => {
                 self.cmd_run_probalance_pass(dry_run, events).await
@@ -1716,12 +1750,14 @@ impl RealCoreBackend {
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             } => {
                 self.cmd_import_winapp2_ini(
                     source_label,
                     ini_content,
                     expected_sha256,
                     dry_run,
+                    trim_installed,
                     events,
                 )
                 .await
@@ -1898,6 +1934,9 @@ impl RealCoreBackend {
                 self.cmd_scan_remote_disk_ssh(target_uri, events, cancel)
                     .await
             }
+            CoreCommand::ScanRcloneDisk { target_uri } => {
+                self.cmd_scan_rclone_disk(target_uri, events, cancel).await
+            }
             CoreCommand::PlanRemoteUpgrade {
                 hosts,
                 pre_hook,
@@ -1936,14 +1975,51 @@ impl RealCoreBackend {
             }
             CoreCommand::VerifyAuditChain => self.cmd_verify_audit_chain(events).await,
             CoreCommand::AuditBackups => self.cmd_audit_backups(events).await,
+            CoreCommand::RunBackupDrill(req) => self.cmd_run_backup_drill(req, events).await,
+            CoreCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                self.cmd_list_backup_drill_runs(tool_kind, limit, events)
+                    .await
+            }
+            CoreCommand::AuditBackupCoverage => self.cmd_audit_backup_coverage(events).await,
+            CoreCommand::QuerySmartHistory { device_id, limit } => {
+                self.cmd_query_smart_history(device_id, limit, events).await
+            }
+            CoreCommand::RunSmartSurfaceScan {
+                source_path,
+                options,
+            } => {
+                self.cmd_run_smart_surface_scan(source_path, options, events, cancel)
+                    .await
+            }
             CoreCommand::AssessAiModelsVramFit => {
                 self.cmd_assess_ai_models_vram_fit(events, cancel).await
+            }
+            CoreCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            } => {
+                self.cmd_assess_ai_models_vram_fit_with_options(options, model_path, events, cancel)
+                    .await
+            }
+            CoreCommand::InspectLiveLocalLlms => {
+                self.cmd_inspect_live_local_llms(events, cancel).await
+            }
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => {
+                self.cmd_unload_local_llm_model(runtime, model_name, dry_run, events, cancel)
+                    .await
             }
             CoreCommand::DedupeAiModelWeights { clusters, dry_run } => {
                 self.cmd_dedupe_ai_model_weights(clusters, dry_run, events, cancel)
                     .await
             }
             CoreCommand::EvaluateAgentQuotas => self.cmd_evaluate_agent_quotas(events).await,
+            CoreCommand::ListAgentIngestSessions { limit } => {
+                self.cmd_list_agent_ingest_sessions(limit, events).await
+            }
             CoreCommand::ForecastDiskExhaustion {
                 mount,
                 lookback_days,
@@ -2037,6 +2113,8 @@ impl RealCoreBackend {
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::SearchSnapshotHistory { .. }
+            | CoreCommand::DiffUnifiedSnapshots { .. }
             | CoreCommand::ListRecoveryDrives
             | CoreCommand::InspectRecoverySource { .. }
             | CoreCommand::ReadRecoverySourceHex { .. }

@@ -21,12 +21,14 @@ pub(crate) use linux::btrfs_mount_supports_discard;
 pub use linux::{
     BTRFS_RESIZE_SLACK_THRESHOLD_BYTES, BlockDiscardInfo, BtrfsMountInfo, BtrfsUsageMetrics,
     DiscardableMountInfo, LuksDiscardFinding, PaccacheDryRunSummary,
-    build_fstrim_now_recommendation, build_paccache_recommendations,
-    detect_vm_hypervisor_from_strings, evaluate_btrfs_health_balance,
-    evaluate_btrfs_metadata_balance, evaluate_btrfs_resize_max, evaluate_btrfs_snapshot_advisory,
-    evaluate_btrfs_snapshot_advisory_with_audit, has_journald_size_cap,
-    parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes, parse_btrfs_usage_metadata,
-    parse_desktop_exec_binary, parse_discardable_mounts, parse_failed_systemd_units,
+    build_apt_cache_recommendation, build_dnf_cache_recommendation,
+    build_flatpak_unused_recommendation, build_fstrim_now_recommendation,
+    build_paccache_recommendations, detect_vm_hypervisor_from_strings,
+    evaluate_btrfs_health_balance, evaluate_btrfs_metadata_balance, evaluate_btrfs_resize_max,
+    evaluate_btrfs_snapshot_advisory, evaluate_btrfs_snapshot_advisory_with_audit,
+    has_journald_size_cap, measure_apt_archive_cache, parse_btrfs_mounts_missing_discard,
+    parse_btrfs_usage_bytes, parse_btrfs_usage_metadata, parse_desktop_exec_binary,
+    parse_discardable_mounts, parse_failed_systemd_units, parse_flatpak_unused_runtimes,
     parse_fstrim_timer_needs_enable, parse_fstrim_verbose_summary, parse_luks_missing_discard,
     parse_paccache_dry_run_output, probe_paccache_dry_run_preview, should_recommend_btrfs_balance,
 };
@@ -40,9 +42,13 @@ pub use macos::{
 };
 pub use windows::{
     OsWslVhdxCompactRunner, VssShadowStorageInfo, WslVhdxCompactRunner,
-    build_hibernation_disable_recommendation, build_vm_disk_compaction_recommendation,
-    build_vss_shadowstorage_recommendation, build_winsxs_cleanup_recommendation,
-    build_wsl_vhdx_recommendation, execute_wsl_vhdx_compaction_with_runner,
+    build_crash_dumps_prune_recommendation, build_defender_scan_cache_recommendation,
+    build_delivery_optimization_cache_recommendation, build_hibernation_disable_recommendation,
+    build_shader_cache_reset_recommendation, build_storage_sense_advisory_recommendation,
+    build_update_download_cache_recommendation, build_vm_disk_compaction_recommendation,
+    build_vss_shadowstorage_recommendation, build_wer_queue_cleanup_recommendation,
+    build_winsxs_cleanup_recommendation, build_wsl_vhdx_recommendation,
+    execute_wsl_vhdx_compaction_with_runner, measure_windows_crash_dumps,
     measure_windows_explorer_caches, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
     parse_wslconfig_sparse_vhd, render_diskpart_compact_script, select_wsl_vhdx_compaction_targets,
     upsert_wslconfig_sparse_vhd,
@@ -65,8 +71,11 @@ use macos::{
     MacosSpotlightOrphanRulesRule, MacosSpotlightReindexAdvisoryRule, MacosSystemDbsPruneRule,
 };
 use windows::{
-    WindowsExplorerIconCacheRule, WindowsHibernationDisableRule, WindowsTrimDisabledRule,
-    WindowsVssShadowStorageCapRule, WindowsWinSxSCleanupRule, WslVhdxCompactRule,
+    WindowsCrashDumpsPruneRule, WindowsDefenderScanCacheRule, WindowsDeliveryOptimizationCacheRule,
+    WindowsDirectXShaderCacheRule, WindowsErrorReportingQueueRule, WindowsExplorerIconCacheRule,
+    WindowsHibernationDisableRule, WindowsStorageSenseAdvisoryRule, WindowsTrimDisabledRule,
+    WindowsUpdateDownloadCacheRule, WindowsVssShadowStorageCapRule, WindowsWinSxSCleanupRule,
+    WslVhdxCompactRule,
 };
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -249,6 +258,13 @@ impl OptimizationRegistry {
         reg.register(Box::new(WindowsWinSxSCleanupRule));
         reg.register(Box::new(WindowsVssShadowStorageCapRule));
         reg.register(Box::new(WindowsHibernationDisableRule));
+        reg.register(Box::new(WindowsDeliveryOptimizationCacheRule));
+        reg.register(Box::new(WindowsCrashDumpsPruneRule));
+        reg.register(Box::new(WindowsErrorReportingQueueRule));
+        reg.register(Box::new(WindowsDirectXShaderCacheRule));
+        reg.register(Box::new(WindowsUpdateDownloadCacheRule));
+        reg.register(Box::new(WindowsStorageSenseAdvisoryRule));
+        reg.register(Box::new(WindowsDefenderScanCacheRule));
         reg.register(Box::new(WslVhdxCompactRule));
         reg
     }

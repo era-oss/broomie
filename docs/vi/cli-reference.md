@@ -26,7 +26,7 @@ broomie [--standalone] [--json] [-q|--quiet] [-v...] [--no-color] [LỆNH]
 | `--paths-from <FILE\|->` | *(Lệnh nhận danh sách đường dẫn)* Đọc danh sách tệp/thư mục mục tiêu từ `FILE` hoặc `-` (stdin); kết hợp với `-0`/`--null` cho đường dẫn phân tách bằng byte NUL (`\0`). |
 | `--emit-script <PATH>` | *(Quy ước lệnh con)* Ghi kịch bản `.sh` hoặc `.ps1` có thể kiểm toán mà không thực hiện xóa (`clean`, `dupes`). |
 | `--detach` | *(Quy ước lệnh con)* Đẩy tác vụ quét/tạo ảnh đĩa chạy lâu (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) sang daemon nền và trả về ngay ID `job-N`. |
-| `-h`, `--help` | In hướng dẫn sử dụng của lệnh. |
+| `-h`, `--help` | In hướng dẫn sử dụng của lệnh (các lệnh con cấp cao nhất được phân thành 7 nhóm: **Clean & Storage**, **Apps & Tune**, **Safety & Recovery**, **Monitor & AI Agents**, **Homelab & Fleet**, **Policy & Automation**, và **System & Config**). |
 | `-V`, `--version` | In phiên bản `broomie` (`broomie 1.1.0`). |
 
 ### Mã Thoát Ngữ nghĩa & Phong bì Lỗi JSON
@@ -58,7 +58,7 @@ Khi `--json` được bật và bất kỳ lệnh nào thất bại (kể cả l
 | `BROOMIE_NO_UPDATE_CHECK` | Tắt kiểm tra phát hành GitHub nền và thông báo cập nhật trên stderr khi mang giá trị đúng. |
 | `RUST_LOG` | Điều khiển mức chi tiết log `tracing` ghi vào `broomie.log` hoặc stderr. |
 
-> **Lệnh Tiền-Runtime:** `broomie completions`, `broomie manpage`, và `broomie secret-run` chạy trước khi khởi tạo daemon/telemetry/tracing, không bao giờ phát thông báo cập nhật hay ghi `telemetry.db` (`secret-run` chỉ dựng một Tokio runtime `current_thread` nhẹ để chuyển tiếp tín hiệu).
+> **Lệnh Tiền-Runtime:** `broomie completions`, `broomie manpage`, `broomie sandbox-run`, và `broomie secret-run` chạy trước khi khởi tạo daemon/telemetry/tracing, không bao giờ phát thông báo cập nhật hay ghi `telemetry.db` mặc định (`sandbox-run` và `secret-run` chỉ dựng một Tokio runtime `current_thread` nhẹ để chuyển tiếp tín hiệu, và chỉ ghi `flight_vault`/`telemetry.db` khi bật tường minh `--flight`).
 
 ---
 
@@ -81,7 +81,7 @@ Quản lý các hồ sơ tự động vệ sinh định kỳ (`daily-safe`, `wee
 Nhập định nghĩa CleanerML XML, gói TOML cộng đồng hoặc gói `Winapp2.ini`.
 - `broomie rules import-cleanerml <XML_FILE>` — Chỉ phân tích tĩnh + xem trước kiểm lỗi an toàn.
 - `broomie rules install <TOML_FILE> [--dry-run] [-y]` — Kiểm tra & cài đặt gói quy tắc TOML cộng đồng.
-- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [-y]` — Chuyển đổi & kiểm lỗi nghiêm ngặt `Winapp2.ini` (chặn mẫu glob thư mục người dùng quá rộng, đường dẫn UNC, `CurDir`, và trình dọn registry `RegKey#`).
+- `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [--trim-installed] [-y]` — Chuyển đổi & kiểm lỗi nghiêm ngặt `Winapp2.ini` (chặn mẫu glob thư mục người dùng quá rộng, đường dẫn UNC, `CurDir`, và trình dọn registry `RegKey#`; `--trim-installed` tự động lọc các mục theo ứng dụng đã cài trên máy).
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
@@ -115,6 +115,9 @@ Quét và dọn dẹp toolchain lập trình, build artifact dự án trong `$HO
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — Khử trùng lặp bằng CoW-reflink cho `node_modules`, `.venv`, và `target` giống nhau giữa các worktree anh em (không bao giờ hạ cấp sang hardlink).
 - `broomie dev worktree-create <REPO> <BRANCH> [--path <DIR>] [--base <REF>] [--existing-branch] [--no-cow]` — Tạo Git worktree cô lập cho AI agent có gieo phụ thuộc qua CoW.
 - `broomie dev worktree-prune <REPO> [--dry-run] [-y]` — Dọn an toàn worktree cũ/mồ côi (bảo vệ worktree chính, bị khóa, có thay đổi chưa commit, chưa push hoặc đang hoạt động).
+- `broomie dev llm-status [--json]` — Kiểm tra theo yêu cầu các mô hình LLM cục bộ đang nạp (`ollama ps`, `lms ps`, `docker model ps`, `llama-server`, `vllm`, `mlx_lm.server`): VRAM đang giữ, tỉ lệ GPU/CPU, `keep_alive` TTL và thời gian rảnh.
+- `broomie dev llm-unload <ollama|lms> <MODEL> [--dry-run]` — Gỡ nạp an toàn mô hình LLM đang nạp (`ollama stop` / `lms unload`) với kiểm tra tên mô hình chặt chẽ, không qua shell.
+- `broomie dev vram-advisor <PATH> [--ctx 8192|32768|131072] [--kv-quant fp16|q8_0|q4_0] [--parallel <N>] [--json]` — Ước tính mức VRAM cho GGUF v2/v3 hoặc Apple Silicon MLX (`config.json` + `*.safetensors`) theo ngữ cảnh, lượng tử hóa KV-cache, số luồng song song và dư địa unified wired.
 
 ### `broomie hygiene-deep`
 Gói vệ sinh chuyên sâu cho lập trình viên và media.
@@ -129,7 +132,7 @@ Gói vệ sinh chuyên sâu cho lập trình viên và media.
 ### `broomie analyze`
 Phân tích cây dung lượng ổ đĩa, phân bổ dung lượng volume, bản chụp, `ncdu2`, Btrfs, gói phần mềm Linux hoặc mục tiêu SSH từ xa.
 - `broomie analyze [PATH_OR_SSH_URI] [OPTIONS]`
-  - Chấp nhận đường dẫn cục bộ hoặc `ssh://[user@]host[:port]/remote/path` (`ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes` không qua shell, kiểm tra chặt chẽ host key).
+  - Chấp nhận đường dẫn cục bộ, `ssh://[user@]host[:port]/remote/path` (`ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes` không qua shell, kiểm tra chặt chẽ host key), hoặc `rclone:<remote>/<path>` chỉ đọc (`rclone lsjson --recursive --no-mimetype --fast-list` không qua shell, không lưu token OAuth, không ghi/xóa từ xa).
   - `--top <N>` (mặc định `20`), `--large <SIZE>` (mặc định `100M`), `--age-days <DAYS>`, `--depth <N>` (`0` là không giới hạn; mặc định `3`), `--basis <allocated|apparent>` (mặc định `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown`, `--color-by <type|age|size>` *(hiển thị nhãn văn bản trong ngoặc)*.
   - Bản chụp: `--save-snapshot [LABEL]`, `--list-snapshots`, `--diff <BEFORE_ID> [--after <AFTER_ID>]`, `--delete-snapshot <ID>`.
   - Xuất/nhập `ncdu`: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>`.
@@ -147,7 +150,7 @@ Tìm tệp trùng lặp BLAKE3 chính xác, trùng lặp media cảm nhận, t�
 ### `broomie status` & `broomie telemetry`
 - `broomie status [--json] [--watch [--interval <SECS>] [--count <N>]] [--bandwidth [--packet-probe]] [--sensors] [--boot] [--prometheus [ADDR]]`
   - `--prometheus [ADDR]`: Chạy máy chủ HTTP OpenMetrics `/metrics` chỉ đọc ở tiền cảnh (`:9100` hoặc `9100` được chuẩn hóa chặt thành `127.0.0.1:9100`). Chấp nhận `--interval`, và xung đột với `--json`, `--watch`, `--count`, `--bandwidth`, `--packet-probe`, `--sensors`, và `--boot`.
-- `broomie telemetry bandwidth [--packet-probe]`
+- `broomie telemetry bandwidth [--packet-probe]` — Lấy mẫu bộ đếm socket theo tiến trình và máy chủ (Linux dùng trực tiếp `NETLINK_SOCK_DIAG` cho IPv4/IPv6 TCP + UDP kèm dự phòng `ss -tinp`, macOS dùng `nettop` + `libproc`, Windows dùng IP Helper EStats); `--packet-probe` bổ sung ghi chú chẩn đoán xác nhận chế độ đếm socket nhân không cần driver (không bắt gói thô trên dây).
 - `broomie telemetry sensors` — Cảm biến không cần root trên Apple Silicon, Linux PSI, GPU/VRAM, NPU.
 - `broomie telemetry boot` — Biểu đồ pha thời gian khởi động OS và đường găng tới hạn.
 
@@ -156,17 +159,18 @@ Mở trực tiếp TUI tại tab `[8] Monitor`, hoặc kiểm tra các tay cầm
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`
-Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/kiểm tra `.pcap` có giới hạn và traceroute đa luồng ECMP.
+Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/kiểm tra `.pcap` tóm tắt luồng tổng hợp có giới hạn và traceroute đa luồng ECMP.
 - `broomie network timeline [--since <DUR>] [--country <CC>] [--process <NAME>] [--bucket-secs <SECS>]`
 - `broomie network anomalies` — Cảnh báo nhị phân xuất ngoại lần đầu, Wi-Fi Evil-Twin/hạ cấp bảo mật và thiết bị LAN mới.
-- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Xuất ảnh chụp `.pcap` giới hạn kích thước mà không dùng raw socket.
+- `broomie network pcap-export <OUT_PATH> [--max-packets <N>]` — Xuất tệp **`.pcap` tóm tắt luồng tổng hợp** có giới hạn từ siêu dữ liệu socket (không phải bắt gói thô trên dây).
 - `broomie network pcap-inspect <PATH> [--limit <N>]`
-- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Thăm dò phân kỳ đường đi đa luồng ECMP.
+- `broomie network ecmp <TARGET> [--max-hops <N>] [--flows <N>] [--timeout-ms <MS>]` — Thăm dò phân kỳ đường đi đa luồng ECMP (`paris-traceroute`/`traceroute`/`mtr`/`tracert`), hoặc tự lùi trung thực về `SingleHopTcpFallback` (chỉ đo RTT TCP trực tiếp tới đích) khi thiếu công cụ traceroute ngoài.
 
 ### `broomie sleep` & `broomie triggers`
 - `broomie sleep [--dry-run] [-y] list`
-- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]`
+- `broomie sleep [--dry-run] [-y] sleep <APP_ID> [--pid <PID>...] [--name <NAME>] [--unit <UNIT>...]` — Tạm dừng các PID và/hoặc dịch vụ nền OS không thiết yếu (`systemd --user`, `launchd` user agent, dịch vụ Windows) với danh sách chặn dịch vụ hệ thống nghiêm ngặt và lưu trạng thái `app_sleep_units`.
 - `broomie sleep [--dry-run] [-y] wake <APP_ID>`
+- `broomie sleep [--dry-run] [-y] restore-all` — Khôi phục tất cả ứng dụng và dịch vụ nền OS đang ngủ ngay cả sau khi khởi động lại.
 ### `broomie triggers`
 - `broomie triggers list`
 - `broomie triggers evaluate`
@@ -193,6 +197,10 @@ Tổng hợp Network Time Machine, phát hiện bất thường mạng, xuất/k
 - `broomie agents reap [PID] [--dry-run] [--force] [--tree] [--allow-non-agent] [-y]`
 - `broomie agents usage [--statusline] [--harness <ID>]` — Telemetry tăng dần `ccusage` về token, tỷ lệ trúng cache, tốc độ tiêu thụ 5 giờ và chi phí USD.
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Kiểm tra hoặc tua lại điểm khôi phục CoW trong `flight_vault`.
+- `broomie agents quotas` — Đánh giá chỉ đọc hạn mức lưu trữ coding agent, ứng viên worktree nhàn rỗi và bảo vệ PID hoạt động/Git bẩn.
+- `broomie agents firewall` — Lấy mẫu chỉ đọc tường lửa hành vi thời gian chạy MCP (đọc thông tin xác thực nhạy cảm, socket ra ngoài công khai bất thường và khởi chạy shell bất thường; hỗ trợ `--json`).
+- `broomie agents ingest [--port 43180] [--bind 127.0.0.1]` — Máy chủ thu nhận OTLP JSON (`/v1/traces`) & hook vòng đời (`/v1/hooks`) tùy chọn chỉ gắn loopback (`127.0.0.1` / `::1`), giới hạn thân `<= 2 MiB`, giới hạn tần suất và phát hiện vòng lặp Agent bị kẹt.
+- `broomie agents sessions [--limit 25]` — Kiểm tra phiên telemetry agent đã lưu, phân bổ USD theo repo/nhánh, bão hòa cửa sổ ngữ cảnh và cảnh báo vòng lặp kẹt (`--json`).
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -231,7 +239,7 @@ Trình quét điểm nóng PUP/adware cục bộ và kho cách ly mã hóa ChaCh
 - `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y]`
 - `broomie uninstall trace {start <LABEL> [--root <DIR>...] [--out <FILE>] | diff <APP_NAME> --baseline <FILE> | list [--limit 25] | delete <ID>}`
 - `broomie outdated [--exit-code]`
-- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
+- `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--skip-version <PKG@VER>...] [--include-skipped] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
 - `broomie bundle {export [--out <FILE>] | diff <BASELINE_FILE> | verify <BASELINE_JSON>}`
 - `broomie startup {list | enable <ID> [--dry-run] [-y] | disable <ID> [--dry-run] [-y]}`
 - `broomie autostart {status | enable [--mode daemon|gui|sentinel] [--dry-run] [-y] | disable [--dry-run] [-y]}`
@@ -253,6 +261,9 @@ Trình quét điểm nóng PUP/adware cục bộ và kho cách ly mã hóa ChaCh
 - `broomie smart trim-bench [--device <DEVICE>] [--benchmark-dir <DIR>]` — Thăm dò TRIM/discard + benchmark tuần tự chỉ chạy trên ổ khỏe mạnh.
 - `broomie smart rma-bundle <OUT_PATH> [--device <DEVICE>]` — Xuất gói chẩn đoán RMA (`.zip`, `.pdf` 1.4, `.md`, hoặc `.json`).
 - `broomie smart evacuate --source <DIR> --dest <DIR> [--device <DEVICE>] [--allow-unknown-dest] [--include-disk-image-fallback] [--dry-run] [-y]` — Di tản nguồn tuyệt đối `O_RDONLY` sang một ổ đĩa riêng biệt.
+- `broomie smart history [--device <DEVICE>] [--limit 90]` — Truy vấn lịch sử chuỗi thời gian S.M.A.R.T., tốc độ hao mòn, ước lượng tuổi thọ còn lại (ngày), nhật ký `smartctl -l error` / `-l selftest` chỉ đọc (NVMe 2.0 / smartmontools 7.5) và chẩn đoán cầu nối USB UASP (`-d sat`).
+- `broomie smart surface-scan <SOURCE> [--chunk-bytes 1048576] [--bins 64] [--max-bytes <B>] [--start-offset 0]` — Đo độ trễ đọc tuần tự bề mặt tuyệt đối `O_RDONLY` (`<50ms` tốt, `50-200ms` trung bình, `200ms-1s` chậm/yếu, `>1s`/EIO nguy cấp) kèm tạm dừng nhiệt bắt buộc (`>55°C` dừng / `<=48°C` tiếp tục).
+- `broomie backups status` *(bí danh `broomie backup`)* / `broomie backup drill --tool <...> --repo <...> [--dry-run] [-y]` / `broomie backup audit` — Kiểm toán sao lưu đa nền tảng, diễn tập khôi phục hộp cát BLAKE3 và kiểm toán độ phủ 3-2-1.
 
 ### `broomie vault`
 - `broomie vault protect <PATH> [--watched-root <DIR>]`
@@ -265,7 +276,8 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 
 | Lệnh con | Mục đích & Cờ Chính |
 | :--- | :--- |
-| `undo` | `[--session <ID>] [--dry-run] [-y]` — Hoàn tác 1-click một phiên kiểm toán Thùng rác của Broomie. |
+| `snapshots` | `{list \| browse <ID> [REL] \| restore <ID> <PATHS...> --dest <DIR>}` — Duyệt & khôi phục ảnh chụp chỉ đọc (Snapper, Timeshift, ZFS, APFS, VSS). |
+| `snapshot-history` | `[PATTERN] [--regex] [--provider snapper\|timeshift\|zfs\|apfs\|vss] [--limit 100] [--diff-base <ID> --diff-target <ID>]` — Tìm lịch sử tệp hợp nhất & so sánh chéo ảnh chụp. |
 | `trash` | `[--search <Q>] [--empty] [--restore <ID,...>] [--dest <DIR>] [--conflict rename\|skip] [--dry-run] [-y]` |
 | `snapshots list` | Liệt kê các bản chụp Btrfs/Snapper/Timeshift, ZFS, APFS (`tmutil`), và VSS. |
 | `snapshots browse` | `<SNAPSHOT_ID> [REL_PATH]` |
@@ -287,18 +299,24 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 | `reload-rules` | `[--path <FILE>]` — Nạp lại quy tắc chữ ký khắc thô tùy chỉnh bên ngoài. |
 | `acr-stitch` | `<SOURCE> --out <DIR> [--include-lrv] [--allow-unknown-dest] [--max-gap-bytes 16M] [--fps 30] [--unlocked-session <ID>] [--dry-run] [-y]` |
 | `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>]` *(`--level` chấp nhận bí danh `0\|1\|5\|6\|10`; `--disk` nhận `none`/`-` cho khe đĩa thiếu)* |
+| `raid-solve` | `--disk <PATH>... [--chunk-sizes 16K,64K,...] [--data-offset 0] [--max-permutations 720] [--top 5] [--sector-size 512]` — Tự động xếp hạng cấu trúc RAID ứng viên (mức, bố cục xoay chẵn lẻ, kích thước khối, thứ tự đĩa) khi siêu khối `mdadm`/LVM đã bị xóa. |
+| `session` | `{export <SESSION_OR_JSON> --out <FILE.bscan> \| import <FILE.bscan> [--out-json <FILE>] [--limit 50]}` — Xuất/nhập gói phiên quét di động `.bscan` có xác thực BLAKE3 (tuyệt đối loại trừ mọi khóa giải mã trong RAM). |
+| `remote-scan` | `<SSH_URI> [--mode unused\|full] [--types ...] [--identity <KEY_FILE>] [--chunk-size 1M] [--connect-timeout 15] [--max-candidates <N>] [--export-to <LOCAL_DIR>] [--save-bscan <FILE.bscan>] [--dry-run] [-y]` — Quét luồng khối NAS từ xa chỉ đọc qua `ssh://` đã tăng cường (`StrictHostKeyChecking=yes`, chỉ cho phép xuất cục bộ). |
 
 ---
 
 ## MCP, Trình bọc Bí mật, Helper, Daemon & Công cụ Shell
 
-- `broomie mcp` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 60 công cụ qua stdio JSON-RPC 2.0.
-- `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua `Command::env` của tiến trình con.
+- `broomie mcp [--profile core|dev|security|recovery|full] [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 66 công cụ qua stdio JSON-RPC 2.0 hoặc Streamable HTTP.
+- `broomie mcp install [--client all|claude|cursor|codex|windsurf|zed|antigravity] [--profile core|dev|security|recovery|full] [--dry-run] [--uninstall]` — Cấu hình hoặc gỡ máy chủ MCP chỉ đọc của Broomie trong các AI coding agent đã phát hiện kèm sao lưu CoW.
+- `broomie sandbox-run [--allow-read <PATH>] [--allow-write <PATH>] [--flight] [--deny-network] [--dry-run] [--json] -- <COMMAND> [ARGS...]` — Chạy lệnh trong hộp cát gốc hệ điều hành không đặc quyền của Broomie (Linux Landlock LSM / dự phòng `bwrap`, macOS Seatbelt SBPL, Windows Restricted Token + Job Object) với cơ chế chặn mặc định tệp khóa nhạy cảm và tùy chọn chụp điểm khôi phục CoW `Agent Flight Recorder` (`--flight`).
+- `broomie secret-run --service <S> --key <K> [--env <VAR>] [--sandbox] [--flight] [--allow-read <PATH>] [--allow-write <PATH>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua biến môi trường tiến trình con, có thể xâu chuỗi với điểm khôi phục CoW `Agent Flight Recorder` (`--flight`) và hộp cát gốc OS (`--sandbox`).
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Quản lý dịch vụ tùy chọn tối giản quyền `broomie-helper`.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(lưu ý: `daemon attach --json` truyền dòng NDJSON tức thì từng sự kiện một)*
+- `broomie integrations context-menu {status | install [--dry-run] | uninstall [--dry-run]}` — Kiểm tra, cài đặt hoặc gỡ bỏ menu ngữ cảnh trình quản lý tệp ở phạm vi người dùng (macOS Finder Quick Actions, Linux Dolphin/Nautilus, Windows Explorer `HKCU`).
 - `broomie completions <bash|zsh|fish|powershell|elvish>` — Sinh script tự động hoàn thành lệnh cho shell.
 - `broomie manpage` — Sinh trang hướng dẫn `man(1)` roff xác định ra stdout.
 
 ## Tài liệu Liên quan
 
-- [Hướng dẫn MCP & Helper](mcp-and-helper-guide.md) · [Hướng dẫn Khôi phục & Homelab](recovery-and-homelab-guide.md) · [Mô hình An toàn](safety-model.md) · [English CLI Reference](../cli-reference.md)
+- [Tích hợp Trình khởi chạy & Menu Ngữ cảnh](integrations.md) · [Hướng dẫn MCP & Helper](mcp-and-helper-guide.md) · [Hướng dẫn Khôi phục & Homelab](recovery-and-homelab-guide.md) · [Mô hình An toàn](safety-model.md) · [English CLI Reference](../cli-reference.md)

@@ -39,8 +39,9 @@ use broomie_cleaners::{
     DomainStorageEntry, GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, HostMemoryBudget,
     ProjectActivityStatus, RiskLevel, ScanFilter, ToolchainInventory, ToolchainStoreEntry,
     ToolchainStoreKind, VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    WipeFreeSpaceReport, XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory,
-    import_cleanerml_xml, transpile_winapp2_ini, validate_community_rule_toml,
+    Winapp2ImportOptions, WipeFreeSpaceReport, XcodeArtifactEntry, XcodeArtifactKind,
+    XcodeInventory, import_cleanerml_xml, transpile_winapp2_ini_with_options,
+    validate_community_rule_toml,
 };
 use broomie_monitor::{
     AgentNode, AgentQuotaReport, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport,
@@ -1427,6 +1428,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanCollectorBasket { .. }
         | CoreCommand::PlanUniversalUpgrade { .. }
         | CoreCommand::ApplyUniversalUpgrade { .. }
+        | CoreCommand::FetchPackageReleaseNotes { .. }
         | CoreCommand::ExportMachineBundle { .. }
         | CoreCommand::DiffMachineBundles { .. }
         | CoreCommand::SampleProcessBandwidth { .. }
@@ -1441,6 +1443,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         CoreCommand::ListVaultEntries { .. }
         | CoreCommand::RestoreVaultEntry { .. }
         | CoreCommand::PruneVaultExpired
+        | CoreCommand::PreviewVaultThinning { .. }
         | CoreCommand::RepairMp4WithReference { .. }
         | CoreCommand::GetSpaceReclaimedAnalytics { .. }
         | CoreCommand::EvaluateSmartCareContext { .. }
@@ -1459,6 +1462,8 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AuditSecretHygieneAdvanced { .. }
         | CoreCommand::PinMcpBaseline { .. }
         | CoreCommand::MigrateMcpSecretToKeychain { .. }
+        | CoreCommand::DetectMcpClientTargets
+        | CoreCommand::InstallMcpClientConfigs { .. }
         | CoreCommand::SampleMcpFirewall
         | CoreCommand::ListAgentFlightSessions { .. }
         | CoreCommand::CaptureAgentFlightCheckpoint { .. }
@@ -1478,6 +1483,8 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListSnapshots
         | CoreCommand::BrowseSnapshotDir { .. }
         | CoreCommand::RestoreSnapshotItems { .. }
+        | CoreCommand::SearchSnapshotHistory { .. }
+        | CoreCommand::DiffUnifiedSnapshots { .. }
         | CoreCommand::ListRecoveryDrives
         | CoreCommand::InspectRecoverySource { .. }
         | CoreCommand::ReadRecoverySourceHex { .. }
@@ -1511,6 +1518,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::EvaluateTriggersNow
         | CoreCommand::SleepApp { .. }
         | CoreCommand::WakeApp { .. }
+        | CoreCommand::RestoreAllAppSleep { .. }
         | CoreCommand::ListAppSleepStates
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
@@ -1542,6 +1550,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::PlanEmergencyEvacuation { .. }
         | CoreCommand::ExecuteEmergencyEvacuation { .. }
         | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::ScanRcloneDisk { .. }
         | CoreCommand::PlanRemoteUpgrade { .. }
         | CoreCommand::ApplyRemoteUpgrade { .. }
         | CoreCommand::RunEcmpTraceroute { .. }
@@ -1551,9 +1560,18 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ListLlmModels { .. }
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
+        | CoreCommand::RunBackupDrill(_)
+        | CoreCommand::ListBackupDrillRuns { .. }
+        | CoreCommand::AuditBackupCoverage
+        | CoreCommand::QuerySmartHistory { .. }
+        | CoreCommand::RunSmartSurfaceScan { .. }
         | CoreCommand::AssessAiModelsVramFit
+        | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
+        | CoreCommand::InspectLiveLocalLlms
+        | CoreCommand::UnloadLocalLlmModel { .. }
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ListAgentIngestSessions { .. }
         | CoreCommand::ForecastDiskExhaustion { .. }
         | CoreCommand::InspectStoragePools
         | CoreCommand::InspectNixGcRoots
@@ -4580,6 +4598,9 @@ impl MockCoreBackend {
                         release_notes_url: Some(
                             "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1".to_string(),
                         ),
+                        release_notes: Some(
+                            "Mock release notes: faster regex engine and bug fixes.".to_string(),
+                        ),
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4596,6 +4617,7 @@ impl MockCoreBackend {
                         ],
                         released_at: Some(now - ChronoDuration::days(1)),
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4609,6 +4631,7 @@ impl MockCoreBackend {
                         argv: Vec::new(),
                         released_at: Some(now - ChronoDuration::days(14)),
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: Default::default(),
                     },
@@ -4707,6 +4730,20 @@ impl MockCoreBackend {
                                 output_snippet: String::new(),
                             });
                         }
+                        UpgradeDecision::SkippedVersion { skipped_version } => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some(format!(
+                                    "Skipped: version {skipped_version} marked as skipped"
+                                )),
+                                output_snippet: String::new(),
+                            });
+                        }
                         UpgradeDecision::SkippedCooldown {
                             age_days,
                             required_days,
@@ -4760,10 +4797,25 @@ impl MockCoreBackend {
                     failed: 0,
                     skipped,
                     outcomes,
+                    lock_diagnostics: Vec::new(),
                 };
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::UniversalUpgradeApplied(Box::new(result)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::FetchPackageReleaseNotes { manager, name, url } => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PackageReleaseNotesReady {
+                        manager,
+                        name,
+                        url,
+                        notes: Some("Mock release notes summary.".to_string()),
+                        error: None,
+                    },
                 )
                 .await;
                 Ok(())
@@ -4828,7 +4880,8 @@ impl MockCoreBackend {
                 enable_packet_probe,
             } => {
                 let fallback_note = enable_packet_probe.unwrap_or(false).then(|| {
-                    "CAP_NET_RAW unavailable; using zero-driver kernel socket counters.".to_string()
+                    "Raw wire packet capture is not active; using zero-driver kernel socket counters."
+                        .to_string()
                 });
                 let snapshot = ProcessBandwidthSnapshot {
                     captured_at: Utc::now(),
@@ -5140,6 +5193,7 @@ impl MockCoreBackend {
                     expires_at: now + ChronoDuration::days(14),
                     watched_root: resolved_root.clone(),
                     used_cow_clone: true,
+                    used_hardlink: false,
                 };
                 if let Ok(mut entries) = self.vault_entries.write() {
                     entries.insert(
@@ -5242,6 +5296,40 @@ impl MockCoreBackend {
                         removed_count,
                         freed_bytes,
                     }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::PreviewVaultThinning { incoming_bytes } => {
+                let entries: Vec<broomie_recovery::VaultSnapshotItem> = self
+                    .vault_entries
+                    .read()
+                    .map(|v| {
+                        v.iter()
+                            .map(|rec| broomie_recovery::VaultSnapshotItem {
+                                id: rec.id.clone(),
+                                original_path: PathBuf::from(&rec.original_path),
+                                vault_path: PathBuf::from(&rec.vault_path),
+                                size_bytes: rec.size_bytes,
+                                content_hash: rec.blake3_hex.clone(),
+                                created_at: rec.created_at,
+                                expires_at: rec.expires_at,
+                                watched_root: PathBuf::from(&rec.watched_root),
+                                used_cow_clone: rec.used_cow_clone,
+                                used_hardlink: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let preview = broomie_recovery::vault_preview_thinning(
+                    &entries,
+                    Utc::now(),
+                    self.config().vault_config.max_total_bytes,
+                    incoming_bytes,
+                );
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::VaultThinningPreviewReady(Box::new(preview)),
                 )
                 .await;
                 Ok(())
@@ -5564,6 +5652,7 @@ impl MockCoreBackend {
                     by_project: Vec::new(),
                     by_day: Vec::new(),
                     mcp_bloat_alerts: Vec::new(),
+                    mcp_context_tax: Vec::new(),
                     unpriced_model_count: 0,
                     files_scanned: 4,
                     files_cache_hit: 4,
@@ -5695,6 +5784,25 @@ impl MockCoreBackend {
                 };
                 RealCoreBackend::emit(&events, CoreEvent::McpSecretMigrated(Box::new(result)))
                     .await;
+                Ok(())
+            }
+            CoreCommand::DetectMcpClientTargets => {
+                let targets =
+                    crate::mcp_install::detect_mcp_client_targets(&self.paths, &self.profile.os);
+                RealCoreBackend::emit(&events, CoreEvent::McpClientTargetsReady(targets)).await;
+                Ok(())
+            }
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                let report = crate::mcp_install::install_mcp_client_configs(
+                    &self.paths,
+                    &self.profile.os,
+                    &request,
+                )?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::McpClientConfigsInstalled(Box::new(report)),
+                )
+                .await;
                 Ok(())
             }
             CoreCommand::SampleMcpFirewall => {
@@ -6106,6 +6214,8 @@ impl MockCoreBackend {
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::SearchSnapshotHistory { .. }
+            | CoreCommand::DiffUnifiedSnapshots { .. }
             | CoreCommand::ListRecoveryDrives
             | CoreCommand::InspectRecoverySource { .. }
             | CoreCommand::ReadRecoverySourceHex { .. }
@@ -6275,6 +6385,20 @@ impl MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::AppSleepStatesReady(Vec::new())).await;
                 Ok(())
             }
+            CoreCommand::RestoreAllAppSleep { dry_run } => {
+                let report = crate::sleep_mode::AppSleepRestoreAllReport {
+                    restored_apps: Vec::new(),
+                    restored_units: Vec::new(),
+                    failures: Vec::new(),
+                    dry_run,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AppSleepRestoreAllReady(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
             CoreCommand::RunProBalancePass { dry_run } => {
                 let report = ProBalancePassReport {
                     evaluated_at: Utc::now(),
@@ -6354,9 +6478,16 @@ impl MockCoreBackend {
             CoreCommand::ImportWinapp2Ini {
                 source_label,
                 ini_content,
+                trim_installed,
                 ..
             } => {
-                let report = transpile_winapp2_ini(&source_label, &ini_content);
+                let opts = Winapp2ImportOptions { trim_installed };
+                let report = transpile_winapp2_ini_with_options(
+                    &source_label,
+                    &ini_content,
+                    Some(&self.paths),
+                    &opts,
+                );
                 RealCoreBackend::emit(&events, CoreEvent::Winapp2ImportReady(Box::new(report)))
                     .await;
                 Ok(())
@@ -6619,6 +6750,24 @@ impl MockCoreBackend {
                         sha256: None,
                         note: None,
                     },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::HomebrewCaskZap,
+                        name: "Homebrew Cask zap App Blueprints".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::PupSignatures,
+                        name: "Offline PUP / Adware Signatures Pack".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
                 ];
                 RealCoreBackend::emit(&events, CoreEvent::DatasetStatusReady(statuses)).await;
                 Ok(())
@@ -6786,6 +6935,34 @@ impl MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::ScanRcloneDisk { target_uri } => {
+                let target = broomie_analyzer::RcloneTarget::parse(&target_uri)?;
+                let spec = target.rclone_spec();
+                let report = broomie_analyzer::RcloneScanReport {
+                    remote_spec: spec.clone(),
+                    target_uri,
+                    tree: DiskTreeNode {
+                        name: spec,
+                        path: PathBuf::from("rclone:mock"),
+                        size_bytes: 2048,
+                        apparent_bytes: 2048,
+                        file_count: 1,
+                        dir_count: 0,
+                        is_dir: true,
+                        children: Vec::new(),
+                        modified_at: None,
+                    },
+                    extras: DiskTreeScanExtras::default(),
+                    total_bytes: 2048,
+                    file_count: 1,
+                    dir_count: 0,
+                    truncated: false,
+                    read_only: true,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::RcloneDiskScanReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
             CoreCommand::PlanRemoteUpgrade {
                 hosts,
                 pre_hook,
@@ -6864,6 +7041,8 @@ impl MockCoreBackend {
                         min_rtt_ms: Some(1.1),
                         avg_rtt_ms: Some(1.4),
                         max_rtt_ms: Some(1.8),
+                        jitter_ms: Some(0.35),
+                        rtt_samples_ms: vec![1.1, 1.4, 1.8, 1.3],
                         lost_flows: 0,
                     }],
                     flow_paths: vec![EcmpFlowPath {
@@ -6985,8 +7164,184 @@ impl MockCoreBackend {
                     oversized_caches: Vec::new(),
                     readiness_score: 96,
                     pre_clean_warning: None,
+                    coverage_audit: Some(mock_backup_coverage_report(&self.paths.home)),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::BackupsAudited(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::RunBackupDrill(req) => {
+                if self.read_only && !req.dry_run {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot run live backup drill in read-only mode".to_string(),
+                    ));
+                }
+                let report = crate::backup_drill::BackupDrillReport {
+                    drill_id: "drill-mock-1".to_string(),
+                    tool: req.tool,
+                    repo_label: req.repo_or_volume,
+                    snapshot_id: req.snapshot_id.or_else(|| Some("latest".to_string())),
+                    started_at: Utc::now(),
+                    duration_ms: 42,
+                    rto_ms: 38,
+                    status: if req.dry_run {
+                        "dry_run".to_string()
+                    } else {
+                        "passed".to_string()
+                    },
+                    decryption_ready: true,
+                    decryption_detail: "0 bytes written to source repository; key verified"
+                        .to_string(),
+                    samples_selected: crate::backup_drill::BackupDrillSampleSelection {
+                        large_file: Some("backups/archive.tar.zst".to_string()),
+                        dotfile: Some(".zshrc".to_string()),
+                        deep_nested_file: Some("src/core/engine/mod.rs".to_string()),
+                    },
+                    files_verified: 3,
+                    blake3_matched: 3,
+                    sandbox_cleaned: true,
+                    dry_run: req.dry_run,
+                    gaps: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BackupDrillCompleted(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                let mut rows = vec![broomie_storage::BackupDrillRunRecord {
+                    drill_id: "drill-mock-1".to_string(),
+                    tool_kind: "restic".to_string(),
+                    repo_label: "/mnt/backups/restic".to_string(),
+                    started_at_ms: Utc::now().timestamp_millis() - 3_600_000,
+                    duration_ms: 42,
+                    status: "passed".to_string(),
+                    files_verified: 3,
+                    blake3_matched: 3,
+                    decryption_ready: true,
+                    rto_ms: 38,
+                    gaps_json: "[]".to_string(),
+                }];
+                if let Some(ref tk) = tool_kind {
+                    rows.retain(|r| r.tool_kind == *tk);
+                }
+                rows.truncate(limit);
+                RealCoreBackend::emit(&events, CoreEvent::BackupDrillRunsListed(rows)).await;
+                Ok(())
+            }
+            CoreCommand::AuditBackupCoverage => {
+                let report = mock_backup_coverage_report(&self.paths.home);
+                RealCoreBackend::emit(&events, CoreEvent::BackupCoverageAudited(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::QuerySmartHistory { device_id, limit } => {
+                let now_ms = Utc::now().timestamp_millis();
+                let target_dev = device_id.unwrap_or_else(|| "/dev/nvme0n1".to_string());
+                let mut samples = vec![
+                    broomie_storage::SmartHistorySampleRecord {
+                        id: Some(1),
+                        device_id: target_dev.clone(),
+                        model: "Samsung SSD 990 PRO 2TB".to_string(),
+                        serial: "S6Z2NJ0T123456".to_string(),
+                        sampled_at_ms: now_ms - 30 * 86_400_000,
+                        temp_c: Some(39),
+                        wear_pct: Some(4),
+                        tbw_bytes: Some(28_000_000_000_000),
+                        reallocated_sectors: Some(0),
+                        pending_sectors: Some(0),
+                        health_grade: "Healthy".to_string(),
+                        metrics_json: "{}".to_string(),
+                    },
+                    broomie_storage::SmartHistorySampleRecord {
+                        id: Some(2),
+                        device_id: target_dev.clone(),
+                        model: "Samsung SSD 990 PRO 2TB".to_string(),
+                        serial: "S6Z2NJ0T123456".to_string(),
+                        sampled_at_ms: now_ms,
+                        temp_c: Some(42),
+                        wear_pct: Some(6),
+                        tbw_bytes: Some(32_000_000_000_000),
+                        reallocated_sectors: Some(0),
+                        pending_sectors: Some(0),
+                        health_grade: "Healthy".to_string(),
+                        metrics_json: "{}".to_string(),
+                    },
+                ];
+                samples.truncate(limit.max(1));
+                let velocities = broomie_monitor::compute_smart_degradation_velocity(&samples)
+                    .into_iter()
+                    .collect();
+                let extended = vec![broomie_monitor::SmartExtendedDiagnostics {
+                    device_id: target_dev,
+                    serial: "S6Z2NJ0T123456".to_string(),
+                    nvme_version: Some("2.0".to_string()),
+                    smartctl_version: Some("7.5".to_string()),
+                    error_log: broomie_monitor::SmartErrorLogSummary {
+                        total_errors: 0,
+                        recent_entries: Vec::new(),
+                    },
+                    self_test_log: vec![broomie_monitor::SmartSelfTestRecord {
+                        test_type: "Short offline".to_string(),
+                        status: "Completed without error".to_string(),
+                        passed: Some(true),
+                        lifetime_hours: Some(1_240),
+                        failing_lba: None,
+                    }],
+                    usb_bridge: None,
+                    report: None,
+                }];
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartHistoryReady {
+                        samples,
+                        velocities,
+                        extended,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RunSmartSurfaceScan {
+                source_path,
+                options: _,
+            } => {
+                let report = broomie_recovery::SurfaceScanReport {
+                    source_label: source_path.display().to_string(),
+                    source_bytes: 64 * 1024 * 1024,
+                    scanned_bytes: 64 * 1024 * 1024,
+                    healthy_bins: 15,
+                    moderate_bins: 1,
+                    slow_weak_bins: 0,
+                    critical_bins: 0,
+                    max_latency_ms: 68.4,
+                    avg_latency_ms: 14.2,
+                    p95_latency_ms: 42.0,
+                    thermal_pauses: 0,
+                    peak_temp_c: Some(43.0),
+                    cancelled: false,
+                    read_only_attested: true,
+                    bins: vec![
+                        broomie_recovery::SurfaceScanBin {
+                            bin_index: 0,
+                            offset: 0,
+                            length: 4 * 1024 * 1024,
+                            avg_latency_ms: 11.2,
+                            max_latency_ms: 18.0,
+                            error_count: 0,
+                            bucket: broomie_recovery::SurfaceLatencyBucket::Healthy,
+                        },
+                        broomie_recovery::SurfaceScanBin {
+                            bin_index: 1,
+                            offset: 4 * 1024 * 1024,
+                            length: 4 * 1024 * 1024,
+                            avg_latency_ms: 58.0,
+                            max_latency_ms: 68.4,
+                            error_count: 0,
+                            bucket: broomie_recovery::SurfaceLatencyBucket::Moderate,
+                        },
+                    ],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::SmartSurfaceScanReady(Box::new(report)))
+                    .await;
                 Ok(())
             }
             CoreCommand::AssessAiModelsVramFit => {
@@ -7000,6 +7355,89 @@ impl MockCoreBackend {
                     redundant_groups: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path: _,
+            } => {
+                let report = AiModelsVramReport {
+                    budget: HostMemoryBudget::from_telemetry(
+                        Some(24 * 1024 * 1024 * 1024),
+                        Some(64 * 1024 * 1024 * 1024),
+                        false,
+                    )
+                    .with_options(options),
+                    assessments: Vec::new(),
+                    redundant_groups: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InspectLiveLocalLlms => {
+                let snap = broomie_monitor::LiveLocalLlmSnapshot {
+                    captured_at: Utc::now(),
+                    models: vec![broomie_monitor::ResidentLlmModel {
+                        runtime: broomie_monitor::LocalLlmRuntimeKind::Ollama,
+                        model_name: "llama3.1:8b-instruct-q4_K_M".to_string(),
+                        model_id: Some("421824199950".to_string()),
+                        resident_vram_bytes: Some(5_200_000_000),
+                        resident_ram_bytes: Some(0),
+                        total_size_bytes: 5_200_000_000,
+                        gpu_layer_percent: Some(100),
+                        cpu_layer_percent: Some(0),
+                        layer_split_label: Some("100% GPU".to_string()),
+                        keep_alive_ttl: Some("4 minutes from now".to_string()),
+                        keep_alive_remaining_secs: Some(240),
+                        idle_duration_secs: Some(60),
+                        context_length: Some(8192),
+                        pid: None,
+                        unload_supported: true,
+                    }],
+                    total_resident_vram_bytes: 5_200_000_000,
+                    total_resident_ram_bytes: 0,
+                    idle_models_count: 1,
+                    runtimes_probed: vec!["ollama".to_string()],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::LiveLocalLlmsReady(Box::new(snap))).await;
+                Ok(())
+            }
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot unload resident LLM models in read-only mode".to_string(),
+                    ));
+                }
+                let sanitized = broomie_monitor::validate_unload_model_name(&model_name)
+                    .map_err(|e| BroomieError::Other(e.to_string()))?;
+                let outcome = broomie_monitor::LlmUnloadOutcome {
+                    runtime,
+                    model_name: sanitized.clone(),
+                    dry_run,
+                    unloaded: !dry_run,
+                    command_preview: format!(
+                        "{} {} {sanitized}",
+                        runtime.as_str(),
+                        if runtime == broomie_monitor::LocalLlmRuntimeKind::LmStudio {
+                            "unload"
+                        } else {
+                            "stop"
+                        }
+                    ),
+                    detail: if dry_run {
+                        "Dry-run mock unload validated".to_string()
+                    } else {
+                        "Mock model unloaded".to_string()
+                    },
+                };
+                RealCoreBackend::emit(&events, CoreEvent::LocalLlmModelUnloaded(Box::new(outcome)))
                     .await;
                 Ok(())
             }
@@ -7025,6 +7463,77 @@ impl MockCoreBackend {
                 };
                 RealCoreBackend::emit(&events, CoreEvent::AgentQuotasEvaluated(Box::new(report)))
                     .await;
+                Ok(())
+            }
+            CoreCommand::ListAgentIngestSessions { .. } => {
+                let report = crate::agent_ingest::AgentIngestReport {
+                    sessions: vec![crate::agent_ingest::AgentIngestSessionSummary {
+                        session_id: "ingest-claude-mock-1".to_string(),
+                        harness_id: "claude".to_string(),
+                        source: "otlp_http".to_string(),
+                        repo: Some("broomie".to_string()),
+                        branch: Some("main".to_string()),
+                        cwd: Some("/workspace/broomie".to_string()),
+                        model: Some("claude-sonnet-4-5".to_string()),
+                        pid: Some(41002),
+                        flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                        started_at_ms: 1_730_000_000_000,
+                        ended_at_ms: None,
+                        updated_at_ms: 1_730_000_060_000,
+                        status: "active".to_string(),
+                        total_tokens: 184_500,
+                        tokens_in: 170_000,
+                        tokens_out: 14_500,
+                        estimated_usd: 0.728,
+                        span_count: 18,
+                        error_span_count: 3,
+                        latest_context_tokens: 176_000,
+                        context_window_tokens: 200_000,
+                        context_saturation_pct: 88.0,
+                        compaction_count: 1,
+                        context_saturation_level:
+                            crate::agent_ingest::ContextSaturationLevel::Critical,
+                    }],
+                    repo_attribution: vec![crate::agent_ingest::RepoBranchAttribution {
+                        repo: "broomie".to_string(),
+                        branch: "main".to_string(),
+                        session_count: 1,
+                        total_tokens: 184_500,
+                        estimated_usd: 0.728,
+                        harnesses: vec!["claude".to_string()],
+                    }],
+                    stuck_loop_alerts: vec![crate::agent_ingest::StuckLoopAlert {
+                        alert_id: "stuck-loop:ingest-claude-mock-1:cargo test:3".to_string(),
+                        session_id: "ingest-claude-mock-1".to_string(),
+                        harness_id: "claude".to_string(),
+                        repo: Some("broomie".to_string()),
+                        branch: Some("main".to_string()),
+                        tool_name: "cargo test".to_string(),
+                        repeated_failures: 3,
+                        tokens_burned: 14_200,
+                        usd_burned: 0.085,
+                        duration_ms: 42_000,
+                        detected_at_ms: 1_730_000_060_000,
+                        detail: "claude repeated `cargo test` failure 3x (14200 tokens, $0.0850, 42000ms) · Flight Recorder: flight-claude-41002-1700000000".to_string(),
+                        pid: Some(41002),
+                        flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                        recommended_actions: vec![
+                            crate::agent_ingest::StuckLoopSafeAction::PauseProcess { pid: 41002 },
+                            crate::agent_ingest::StuckLoopSafeAction::RewindFlightRecorder {
+                                flight_session_id: "flight-claude-41002-1700000000".to_string(),
+                            },
+                        ],
+                    }],
+                    total_tokens: 184_500,
+                    total_estimated_usd: 0.728,
+                    active_sessions: 1,
+                    compacted_sessions: 1,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AgentIngestSessionsReady(Box::new(report)),
+                )
+                .await;
                 Ok(())
             }
             CoreCommand::ForecastDiskExhaustion { mount, .. } => {
@@ -7084,12 +7593,100 @@ impl MockCoreBackend {
             CoreCommand::RunFleetStatus { .. } => {
                 let report = broomie_analyzer::FleetStatusReport {
                     generated_at: Utc::now(),
-                    total_hosts: 0,
-                    reachable_hosts: 0,
-                    structured_json_hosts: 0,
+                    total_hosts: 1,
+                    reachable_hosts: 1,
+                    structured_json_hosts: 1,
                     agentless_fallback_hosts: 0,
                     unreachable_hosts: 0,
-                    nodes: Vec::new(),
+                    nodes: vec![broomie_analyzer::FleetNodeStatus {
+                        host_id: "nas-box".to_string(),
+                        ssh_target: "ops@nas-box.local".to_string(),
+                        tags: vec!["storage".to_string(), "zfs".to_string()],
+                        reachable: true,
+                        transport_mode: broomie_analyzer::FleetTransportMode::StructuredJson,
+                        health_score: Some(92),
+                        smart_zfs: Some(broomie_analyzer::FleetSmartZfsSummary {
+                            smart_healthy_disks: 2,
+                            smart_failing_disks: 0,
+                            zfs_pools_online: 1,
+                            zfs_pools_degraded: 0,
+                            btrfs_pools_online: 1,
+                            btrfs_pools_degraded: 0,
+                            disks: vec![
+                                broomie_analyzer::FleetRemoteDiskSummary {
+                                    device_id: "/dev/nvme0n1".to_string(),
+                                    model: "Samsung 990 PRO 2TB".to_string(),
+                                    temp_c: Some(41),
+                                    wear_pct: Some(5),
+                                    grade: "Healthy".to_string(),
+                                },
+                                broomie_analyzer::FleetRemoteDiskSummary {
+                                    device_id: "/dev/sda".to_string(),
+                                    model: "WD Red Pro 8TB".to_string(),
+                                    temp_c: Some(36),
+                                    wear_pct: None,
+                                    grade: "Healthy".to_string(),
+                                },
+                            ],
+                            pools: vec![
+                                broomie_analyzer::FleetStoragePoolSummary {
+                                    name: "tank".to_string(),
+                                    kind: "zfs".to_string(),
+                                    state: "ONLINE".to_string(),
+                                    capacity_pct: Some(58),
+                                    scrub_age_days: Some(6),
+                                },
+                                broomie_analyzer::FleetStoragePoolSummary {
+                                    name: "media-btrfs".to_string(),
+                                    kind: "btrfs".to_string(),
+                                    state: "OK".to_string(),
+                                    capacity_pct: Some(44),
+                                    scrub_age_days: Some(11),
+                                },
+                            ],
+                            summary_text: Some("2 disks Healthy · tank ONLINE (58%)".to_string()),
+                        }),
+                        backup_freshness: Some(broomie_analyzer::FleetBackupFreshnessSummary {
+                            last_backup_age_hours: Some(3.0),
+                            is_stale: false,
+                            provider: Some("restic".to_string()),
+                            last_drill: Some(broomie_analyzer::FleetBackupDrillSummary {
+                                last_status: "passed".to_string(),
+                                rto_ms: Some(48),
+                                blake3_matched: 3,
+                                decryption_ready: true,
+                            }),
+                        }),
+                        disk_etas: vec![broomie_analyzer::FleetDiskEtaSummary {
+                            mount_point: "/mnt/tank".to_string(),
+                            used_bytes: 580 * 1024 * 1024 * 1024,
+                            total_bytes: 1000 * 1024 * 1024 * 1024,
+                            days_remaining: Some(42.0),
+                        }],
+                        top_containers: vec![
+                            broomie_analyzer::FleetContainerStat {
+                                name: "postgres-16".to_string(),
+                                cpu_percent: 4.2,
+                                mem_bytes: 1536 * 1024 * 1024,
+                            },
+                            broomie_analyzer::FleetContainerStat {
+                                name: "ollama-serve".to_string(),
+                                cpu_percent: 12.8,
+                                mem_bytes: 6144 * 1024 * 1024,
+                            },
+                        ],
+                        gpus: vec![broomie_analyzer::FleetGpuStat {
+                            name: "NVIDIA RTX 4070".to_string(),
+                            utilization_percent: Some(38.0),
+                            vram_used_bytes: Some(5 * 1024 * 1024 * 1024),
+                            vram_total_bytes: Some(12 * 1024 * 1024 * 1024),
+                            temp_celsius: Some(54.0),
+                        }],
+                        proposals: Vec::new(),
+                        remote_scan: None,
+                        error: None,
+                        duration_ms: 85,
+                    }],
                     proposals: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::FleetStatusReady(Box::new(report))).await;
@@ -7768,6 +8365,34 @@ impl MockCoreBackend {
     }
 }
 
+fn mock_backup_coverage_report(home: &Path) -> broomie_monitor::BackupCoverageAuditReport {
+    broomie_monitor::BackupCoverageAuditReport {
+        audited_at: Utc::now(),
+        three_two_one: broomie_monitor::ThreeTwoOneSummary {
+            total_copies: 2,
+            distinct_media_types: 2,
+            offsite_copies: 1,
+            has_three_copies: false,
+            has_two_media_types: true,
+            has_one_offsite: true,
+            compliant: false,
+        },
+        discovered_crown_jewels: 3,
+        unprotected_count: 1,
+        exclude_rules_checked: 2,
+        gaps: vec![broomie_monitor::BackupCoverageGap {
+            kind: broomie_monitor::CrownJewelAssetKind::SshKeys,
+            asset_path: home.join(".ssh"),
+            severity: broomie_monitor::BackupGapSeverity::Critical,
+            excluded_by: vec!["restic".to_string()],
+            reason: "Critical SSH identity directory is matched by a backup exclude pattern"
+                .to_string(),
+            remediation: "Remove `.ssh` from exclude patterns or add encrypted offsite key backup"
+                .to_string(),
+        }],
+    }
+}
+
 fn mock_network_context() -> crate::events::NetworkContextSnapshot {
     crate::events::NetworkContextSnapshot {
         wifi: vec![WifiConnectionObservation {
@@ -7794,6 +8419,20 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             link_speed_mbps: Some(866),
             is_up: true,
             is_wifi: true,
+        }],
+        dns_posture: Some(broomie_monitor::audit_dns_posture_from_config(
+            Some("nameserver 1.1.1.1\nnameserver 9.9.9.9\n"),
+            Some(
+                "Global\n  Protocols: +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        )),
+        tailscale_exposures: vec![broomie_monitor::TailscaleServeExposure {
+            local_port: 3000,
+            exposure: broomie_monitor::ListeningPortExposure::TailscaleServe,
+            public_url: Some("https://devbox.tail.ts.net/".to_string()),
         }],
         sampled_at: Utc::now(),
     }

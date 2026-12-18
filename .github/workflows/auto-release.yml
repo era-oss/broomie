@@ -19,9 +19,9 @@ on:
     branches: [main]
 
 env:
-  # Same variable as `.github/workflows/release.yml`. `required` fails before tagging when a
-  # credential is missing; unset publishes unsigned artifacts and the release job says so.
-  BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+  # Same variable as `.github/workflows/release.yml`. Defaults to `required` (fail-closed) when
+  # unset so tagged releases never silently degrade.
+  BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY || 'required' }}
 
 permissions:
   contents: read
@@ -112,12 +112,27 @@ jobs:
           steps.plan.outputs.tag != '' && env.BROOMIE_SIGNING_POLICY == 'required' &&
           !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
         env:
+          WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE || 'auto' }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_CODE_SIGNING_ACCOUNT_NAME || secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ vars.AZURE_CERT_PROFILE_NAME || secrets.AZURE_CERT_PROFILE_NAME }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE || 'developer-id' }}
+          BROOMIE_REQUIRE_NOTARIZATION: ${{ vars.BROOMIE_REQUIRE_NOTARIZATION || '1' }}
           MACOS_SELF_SIGNED_CERT_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_BASE64 }}
           MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}

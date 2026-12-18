@@ -613,7 +613,33 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
                     msg,
                     None,
                 );
+            } else {
+                gui.open_quick_look_for_path(&path);
             }
+        }
+        GuiAction::OpenQuickLook(path) => {
+            gui.open_quick_look_for_path(&path);
+        }
+        GuiAction::CloseQuickLook => {
+            gui.close_quick_look();
+        }
+        GuiAction::ToggleSpacebarQuickLook => {
+            if gui.quick_look.is_some() {
+                gui.close_quick_look();
+            } else if let Some(target) = gui.quick_look_target_for_current_view() {
+                gui.open_quick_look_for_path(&target);
+            }
+        }
+        GuiAction::SetSpaceLensQuery(query) => {
+            gui.set_space_lens_query(query.clone());
+        }
+        GuiAction::ClearSpaceLensQuery => {
+            gui.set_space_lens_query(String::new());
+            #[cfg(feature = "rune-ui")]
+            gui.widgets.space_lens_query_edit.clear();
+        }
+        GuiAction::SetRcloneTargetInput(val) => {
+            gui.rclone_target_input = val.clone();
         }
         GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
             if let Err(msg) = gui.request_clean_hidden_space_insight(idx) {
@@ -821,7 +847,62 @@ pub(super) fn try_dispatch_live(
             }
         }
         GuiAction::PreviewLargeFile(path) => {
-            spawn_preview_file_safe(&mut s.gui, path);
+            if !s
+                .gui
+                .large_files
+                .iter()
+                .any(|e| e.path == path && e.is_cloud_placeholder)
+            {
+                s.gui.open_quick_look_for_path(&path);
+            }
+        }
+        GuiAction::OpenQuickLook(path) => {
+            s.gui.open_quick_look_for_path(&path);
+        }
+        GuiAction::CloseQuickLook => {
+            s.gui.close_quick_look();
+        }
+        GuiAction::ToggleSpacebarQuickLook => {}
+        GuiAction::SetSpaceLensQuery(_)
+        | GuiAction::ClearSpaceLensQuery
+        | GuiAction::SetRcloneTargetInput(_) => {}
+        GuiAction::ScanRcloneDisk(target_uri) => {
+            let trimmed = target_uri.trim().to_string();
+            let normalized = if trimmed.starts_with("rclone:") {
+                trimmed
+            } else {
+                format!("rclone:{trimmed}")
+            };
+            match broomie_core::analyzer::RcloneTarget::parse(&normalized) {
+                Ok(_) => {
+                    if s.try_spawn_scan_cmd(
+                        TaskSlot::DiskTree,
+                        CoreCommand::ScanRcloneDisk {
+                            target_uri: normalized.clone(),
+                        },
+                        true,
+                    ) == SpawnOutcome::Spawned
+                    {
+                        s.gui.busy = true;
+                        s.gui.status_message = tr_fmt(
+                            s.gui.active_lang(),
+                            "gui.disk.rclone_scanning",
+                            &[("target", &normalized)],
+                        );
+                    }
+                    s.gui.active_slot_count = s.tasks.active_count();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    s.gui.status_message = msg.clone();
+                    s.gui.push_toast(
+                        GuiToastLevel::Warn,
+                        tr(s.gui.active_lang(), "gui.disk.rclone_title"),
+                        msg,
+                        None,
+                    );
+                }
+            }
         }
         GuiAction::RequestCleanLargeFiles => {
             let lang = s.gui.active_lang();

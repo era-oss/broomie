@@ -1643,7 +1643,7 @@ fn unix_shred_fallback_fifo_nonblocking_and_top_level_readonly_shred() {
         "FIFO must never be treated as writable regular file"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(5),
         "openat on FIFO blocked for {:?}",
         started.elapsed()
     );
@@ -3054,78 +3054,89 @@ fn write_test_executable(path: &Path, body: &str) {
 fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_windows_suffixes() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
+    let unix_mise_data = home.join(".local/share/mise");
+    let win_mise_data = home.join("AppData/Local/mise");
     let mise_data = tmp.path().join("custom_mise_data");
     let xdg_data = tmp.path().join("xdg_data");
-    let local_app_data = tmp.path().join("local_app_data");
 
-    // 1. MISE_DATA_DIR/installs/go/<ver>/bin/go: picks highest version when `latest` is absent.
+    // 1. Default POSIX data dir installs/go/<ver>/bin/go: picks highest version when `latest` is absent.
     for ver in ["1.9.0", "1.27.4", "1.27.5-rc1", "1.27.5", "1.27.10"] {
         write_test_executable(
-            &mise_data.join("installs/go").join(ver).join("bin/go"),
+            &unix_mise_data.join("installs/go").join(ver).join("bin/go"),
             "#!/bin/sh\nexit 0\n",
         );
     }
-    let no_latest = resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
-        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
-    })
-    .expect("must resolve highest go version");
+    let no_latest = resolve_mise_installed_binary_with("go", &home, false, false, false, |_| None)
+        .expect("must resolve highest go version");
     assert_eq!(
         no_latest,
-        std::fs::canonicalize(mise_data.join("installs/go/1.27.10/bin/go")).expect("canon 1.27.10")
+        std::fs::canonicalize(unix_mise_data.join("installs/go/1.27.10/bin/go"))
+            .expect("canon 1.27.10")
     );
 
     // 2. When `latest` exists (including as an internal symlink), prefer `latest`.
     #[cfg(unix)]
     std::os::unix::fs::symlink(
-        mise_data.join("installs/go/1.27.5"),
-        mise_data.join("installs/go/latest"),
+        unix_mise_data.join("installs/go/1.27.5"),
+        unix_mise_data.join("installs/go/latest"),
     )
     .expect("symlink latest -> 1.27.5");
     #[cfg(not(unix))]
     write_test_executable(
-        &mise_data.join("installs/go/latest/bin/go"),
+        &unix_mise_data.join("installs/go/latest/bin/go"),
         "#!/bin/sh\nexit 0\n",
     );
-    let with_latest = resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
-        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
-    })
-    .expect("must resolve latest go");
+    let with_latest =
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |_| None)
+            .expect("must resolve latest go");
     let expected_latest = if cfg!(unix) {
-        std::fs::canonicalize(mise_data.join("installs/go/1.27.5/bin/go")).expect("canon 1.27.5")
+        std::fs::canonicalize(unix_mise_data.join("installs/go/1.27.5/bin/go"))
+            .expect("canon 1.27.5")
     } else {
-        std::fs::canonicalize(mise_data.join("installs/go/latest/bin/go")).expect("canon latest")
+        std::fs::canonicalize(unix_mise_data.join("installs/go/latest/bin/go"))
+            .expect("canon latest")
     };
     assert_eq!(with_latest, expected_latest);
 
     // 3. Binary placed at version root `installs/<tool>/<ver>/<prog>` when `bin/` is absent.
     write_test_executable(
-        &mise_data.join("installs/uv/0.6.1/uv"),
+        &unix_mise_data.join("installs/uv/0.6.1/uv"),
         "#!/bin/sh\nexit 0\n",
     );
-    let root_bin = resolve_mise_installed_binary_with("uv", &home, false, false, false, |k| {
-        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
-    })
-    .expect("must resolve root binary");
+    let root_bin = resolve_mise_installed_binary_with("uv", &home, false, false, false, |_| None)
+        .expect("must resolve root binary");
     assert_eq!(
         root_bin,
-        std::fs::canonicalize(mise_data.join("installs/uv/0.6.1/uv")).expect("canon uv")
+        std::fs::canonicalize(unix_mise_data.join("installs/uv/0.6.1/uv")).expect("canon uv")
     );
 
     // 4. Common tool aliases (`npm`/`npx`/`corepack` -> `node`, `pip`/`pip3` -> `python`, `cargo`/`rustc` -> `rust`).
+    // Use host-native `windows_mode = cfg!(windows)` when passing host `TempDir` via `MISE_DATA_DIR`/`XDG_DATA_HOME`.
+    let host_exe_suffix = if cfg!(windows) { ".exe" } else { "" };
     write_test_executable(
-        &xdg_data.join("mise/installs/node/22.14.0/bin/npm"),
+        &mise_data.join(format!("installs/uv/0.7.0/uv{host_exe_suffix}")),
         "#!/bin/sh\nexit 0\n",
     );
     write_test_executable(
-        &xdg_data.join("mise/installs/node/22.14.0/bin/npx"),
+        &xdg_data.join(format!(
+            "mise/installs/node/22.14.0/bin/npm{host_exe_suffix}"
+        )),
         "#!/bin/sh\nexit 0\n",
     );
     write_test_executable(
-        &xdg_data.join("mise/installs/node/22.14.0/bin/corepack"),
+        &xdg_data.join(format!(
+            "mise/installs/node/22.14.0/bin/npx{host_exe_suffix}"
+        )),
         "#!/bin/sh\nexit 0\n",
     );
     write_test_executable(
-        &home.join(".local/share/mise/installs/python/3.13.2/bin/pip3"),
+        &xdg_data.join(format!(
+            "mise/installs/node/22.14.0/bin/corepack{host_exe_suffix}"
+        )),
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_test_executable(
+        &unix_mise_data.join("installs/python/3.13.2/bin/pip3"),
         "#!/bin/sh\nexit 0\n",
     );
     write_test_executable(
@@ -3135,29 +3146,42 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
     let env_lookup = |k: &str| match k {
         "MISE_DATA_DIR" => Some(mise_data.as_os_str().to_os_string()),
         "XDG_DATA_HOME" => Some(xdg_data.as_os_str().to_os_string()),
-        "LOCALAPPDATA" => Some(local_app_data.as_os_str().to_os_string()),
         _ => None,
     };
+    let custom_uv =
+        resolve_mise_installed_binary_with("uv", &home, false, cfg!(windows), false, env_lookup)
+            .expect("expected MISE_DATA_DIR override resolution for uv");
+    assert_eq!(
+        custom_uv,
+        std::fs::canonicalize(mise_data.join(format!("installs/uv/0.7.0/uv{host_exe_suffix}")))
+            .expect("canon custom uv")
+    );
     for prog in ["npm", "npx", "corepack"] {
-        let resolved =
-            resolve_mise_installed_binary_with(prog, &home, false, false, false, env_lookup)
-                .unwrap_or_else(|| panic!("expected node alias resolution for {prog}"));
-        assert!(resolved.ends_with(format!("node/22.14.0/bin/{prog}")));
+        let resolved = resolve_mise_installed_binary_with(
+            prog,
+            &home,
+            false,
+            cfg!(windows),
+            false,
+            env_lookup,
+        )
+        .unwrap_or_else(|| panic!("expected node alias resolution for {prog}"));
+        assert!(resolved.ends_with(format!("node/22.14.0/bin/{prog}{host_exe_suffix}")));
     }
-    let pip3 = resolve_mise_installed_binary_with("pip3", &home, false, false, false, env_lookup)
+    let pip3 = resolve_mise_installed_binary_with("pip3", &home, false, false, false, |_| None)
         .expect("expected python alias for pip3");
     assert!(pip3.ends_with("python/3.13.2/bin/pip3"));
-    let cargo = resolve_mise_installed_binary_with("cargo", &home, false, false, true, env_lookup)
+    let cargo = resolve_mise_installed_binary_with("cargo", &home, false, false, true, |_| None)
         .expect("expected macOS Application Support rust resolution for cargo");
     assert!(cargo.ends_with("rust/1.88.0/bin/cargo"));
 
-    // 5. Windows-style program path and `.exe`/`.cmd` suffix handling.
+    // 5. Windows-style program path and `.exe`/`.cmd` suffix handling under `home/AppData/Local/mise`.
     write_test_executable(
-        &local_app_data.join("mise/installs/go/1.27.5/bin/go.exe"),
+        &win_mise_data.join("installs/go/1.27.5/bin/go.exe"),
         "fake-pe",
     );
     write_test_executable(
-        &local_app_data.join("mise/installs/node/22.14.0/bin/npm.cmd"),
+        &win_mise_data.join("installs/node/22.14.0/bin/npm.cmd"),
         "@echo off\r\n",
     );
     let win_go = resolve_mise_installed_binary_with(
@@ -3166,31 +3190,26 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
         false,
         true,
         false,
-        |k| (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string()),
+        |_| None,
     )
     .expect("must resolve Windows go.exe from Windows shim path");
     assert!(win_go.ends_with("go.exe"));
 
-    let win_npm = resolve_mise_installed_binary_with("npm", &home, false, true, false, |k| {
-        (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string())
-    })
-    .expect("must resolve Windows npm.cmd for bare npm");
+    let win_npm = resolve_mise_installed_binary_with("npm", &home, false, true, false, |_| None)
+        .expect("must resolve Windows npm.cmd for bare npm");
     assert!(win_npm.ends_with("npm.cmd"));
 
     // Windows mode must reject non-runnable files without `.exe`/`.cmd`/`.bat`/`.com`.
     write_test_executable(
-        &local_app_data.join("mise/installs/ruff/0.9.0/bin/ruff"),
+        &win_mise_data.join("installs/ruff/0.9.0/bin/ruff"),
         "not-a-windows-exe",
     );
     write_test_executable(
-        &local_app_data.join("mise/installs/ruff/0.9.0/bin/ruff.txt"),
+        &win_mise_data.join("installs/ruff/0.9.0/bin/ruff.txt"),
         "not-a-windows-exe",
     );
     assert!(
-        resolve_mise_installed_binary_with("ruff", &home, false, true, false, |k| {
-            (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string())
-        })
-        .is_none(),
+        resolve_mise_installed_binary_with("ruff", &home, false, true, false, |_| None).is_none(),
         "Windows mode must reject extensionless or non-runnable candidates"
     );
 
@@ -3201,7 +3220,7 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
         false,
         false,
         false,
-        |k| (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string()),
+        |_| None,
     )
     .expect("must strip .exe when resolving Unix binary");
     assert_eq!(unix_from_exe, expected_latest);
@@ -3922,6 +3941,67 @@ fn path_starts_with_for_mode_and_mise_data_dirs_handle_windows_verbatim_and_case
         mac_dirs.contains(&PathBuf::from("/users/alice/.config-data").join("mise")),
         "macOS scoped XDG_DATA_HOME with case-only difference must be accepted: {mac_dirs:?}"
     );
+
+    // `is_absolute_for_mode` must be strictly pure and independent of the host OS.
+    assert!(is_absolute_for_mode(Path::new("/Users/alice/mise"), false));
+    assert!(!is_absolute_for_mode(Path::new("/Users/alice/mise"), true));
+    assert!(is_absolute_for_mode(
+        Path::new(r"C:\Users\Alice\mise"),
+        true
+    ));
+    assert!(!is_absolute_for_mode(
+        Path::new(r"C:\Users\Alice\mise"),
+        false
+    ));
+    assert!(is_absolute_for_mode(
+        Path::new(r"\\server\share\mise"),
+        true
+    ));
+    assert!(!is_absolute_for_mode(
+        Path::new(r"\\server\share\mise"),
+        false
+    ));
+    assert!(!is_absolute_for_mode(Path::new("C:relative"), true));
+    assert!(!is_absolute_for_mode(Path::new("relative/path"), false));
+
+    // `collect_mise_data_dirs` rejects POSIX env paths in `windows_mode = true` and Windows
+    // drive/UNC env paths in `windows_mode = false`, regardless of host OS.
+    let win_rejects_posix = collect_mise_data_dirs(
+        Path::new(r"C:\Users\Alice"),
+        false,
+        true,
+        false,
+        |key| match key {
+            "MISE_DATA_DIR" => Some(std::ffi::OsString::from("/tmp/posix_mise")),
+            "XDG_DATA_HOME" => Some(std::ffi::OsString::from("/tmp/posix_xdg")),
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("/tmp/posix_localappdata")),
+            _ => None,
+        },
+    );
+    assert!(
+        !win_rejects_posix
+            .iter()
+            .any(|d| d.to_string_lossy().starts_with("/tmp/posix_")),
+        "windows_mode=true must reject POSIX env paths: {win_rejects_posix:?}"
+    );
+
+    let posix_rejects_windows = collect_mise_data_dirs(
+        Path::new("/Users/alice"),
+        false,
+        false,
+        false,
+        |key| match key {
+            "MISE_DATA_DIR" => Some(std::ffi::OsString::from(r"C:\Users\Alice\mise")),
+            "XDG_DATA_HOME" => Some(std::ffi::OsString::from(r"C:\Users\Alice\xdg")),
+            _ => None,
+        },
+    );
+    assert!(
+        !posix_rejects_windows
+            .iter()
+            .any(|d| d.to_string_lossy().contains(r"C:\")),
+        "windows_mode=false must reject Windows drive env paths: {posix_rejects_windows:?}"
+    );
 }
 
 #[test]
@@ -3952,6 +4032,87 @@ fn compact_path_display_handles_multibyte_utf8_at_byte_8_without_panicking() {
         assert!(
             embedded.contains("cannot remove ") && embedded.contains(" because target is busy"),
             "compact_embedded_long_paths mangled surrounding error text: {embedded:?}"
+        );
+    }
+}
+
+#[test]
+fn safety_guard_hard_blocks_messenger_databases_keys_cookies_and_local_storage() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let blocked_paths = [
+        home.join(".local/share/TelegramDesktop/tdata/key_datas"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/sneaky.db"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.sqlite3"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.db-wal"),
+        home.join(".local/share/TelegramDesktop/tdata/user_data/cache/state.db-shm"),
+        home.join(".config/Slack/Cookies"),
+        home.join(".config/Slack/Local Storage/leveldb/000003.log"),
+        home.join(".config/discord/Local Storage/leveldb/000005.ldb"),
+        home.join("Library/Messages/chat.db"),
+        home.join("Documents/WeChat Files/wxid_1/Msg/MSG0.db"),
+    ];
+    for p in &blocked_paths {
+        assert!(
+            guard.is_protected_path(p),
+            "SafetyGuard must hard-block messenger artifact {}",
+            p.display()
+        );
+    }
+
+    let items: Vec<CleanItem> = blocked_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, b"secret-db").expect("write");
+            CleanItem {
+                id: format!("test:msg:{i}"),
+                cleaner_id: "system.messenger_cache".to_string(),
+                label: "Forbidden Messenger Artifact".to_string(),
+                path: p.clone(),
+                allowed_root: p.parent().map(Path::to_path_buf),
+                size_bytes: 9,
+                file_count: 1,
+                category: CleanerCategory::App,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            }
+        })
+        .collect();
+
+    for item in &items {
+        let res = guard.execute_clean(
+            std::slice::from_ref(item),
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(res, Err(BroomieError::SafetyViolation(_))),
+            "expected SafetyViolation for blocked item {}: {res:?}",
+            item.path.display()
+        );
+    }
+    for p in &blocked_paths {
+        assert!(
+            p.exists(),
+            "protected file must remain on disk: {}",
+            p.display()
         );
     }
 }

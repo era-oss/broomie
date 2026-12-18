@@ -2,6 +2,7 @@
 //! when the `rune-ui` feature is enabled.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::PathBuf;
 
 use broomie_core::Language;
@@ -78,6 +79,8 @@ pub struct GuiWidgets {
     pub disk_children_table: TableState,
     pub disk_hook_label_edit: TextEdit,
     pub disk_hook_template_edit: TextEdit,
+    pub space_lens_query_edit: TextEdit,
+    pub rclone_target_edit: TextEdit,
     pub large_search_edit: TextEdit,
     pub search_edit: TextEdit,
     pub apps_search_edit: TextEdit,
@@ -92,6 +95,7 @@ pub struct GuiWidgets {
     pub recovery_trash_search_edit: TextEdit,
     pub recovery_cand_search_edit: TextEdit,
     pub recovery_hex_offset_edit: TextEdit,
+    pub recovery_hex_search_edit: TextEdit,
     pub recovery_export_dest_edit: TextEdit,
     pub recovery_image_dest_edit: TextEdit,
     pub install_trace_app_edit: TextEdit,
@@ -120,6 +124,7 @@ pub struct GuiWidgets {
     pub recovery_tree_shown_nodes: usize,
     pub recovery_tree_shown_candidates: usize,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
+    pub quick_look_pixels: Option<(PathBuf, Pixels)>,
     pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
     pub media_thumbnail_pixels_lru: VecDeque<PathBuf>,
     pub app_icons: AppIconCache,
@@ -150,6 +155,8 @@ impl Default for GuiWidgets {
             disk_children_table: TableState::new(),
             disk_hook_label_edit: TextEdit::default(),
             disk_hook_template_edit: TextEdit::default(),
+            space_lens_query_edit: TextEdit::default(),
+            rclone_target_edit: TextEdit::default(),
             large_search_edit: TextEdit::default(),
             search_edit: TextEdit::default(),
             apps_search_edit: TextEdit::default(),
@@ -164,6 +171,7 @@ impl Default for GuiWidgets {
             recovery_trash_search_edit: TextEdit::default(),
             recovery_cand_search_edit: TextEdit::default(),
             recovery_hex_offset_edit: TextEdit::default(),
+            recovery_hex_search_edit: TextEdit::default(),
             recovery_export_dest_edit: TextEdit::default(),
             recovery_image_dest_edit: TextEdit::default(),
             install_trace_app_edit: TextEdit::default(),
@@ -188,6 +196,7 @@ impl Default for GuiWidgets {
             recovery_tree_shown_nodes: 0,
             recovery_tree_shown_candidates: 0,
             recovery_preview_pixels: None,
+            quick_look_pixels: None,
             media_thumbnail_pixels: HashMap::new(),
             media_thumbnail_pixels_lru: VecDeque::new(),
             app_icons: AppIconCache::default(),
@@ -218,6 +227,8 @@ impl Clone for GuiWidgets {
             disk_children_table: TableState::new(),
             disk_hook_label_edit: TextEdit::default(),
             disk_hook_template_edit: TextEdit::default(),
+            space_lens_query_edit: self.space_lens_query_edit.clone(),
+            rclone_target_edit: self.rclone_target_edit.clone(),
             large_search_edit: self.large_search_edit.clone(),
             search_edit: self.search_edit.clone(),
             apps_search_edit: self.apps_search_edit.clone(),
@@ -232,6 +243,7 @@ impl Clone for GuiWidgets {
             recovery_trash_search_edit: self.recovery_trash_search_edit.clone(),
             recovery_cand_search_edit: self.recovery_cand_search_edit.clone(),
             recovery_hex_offset_edit: self.recovery_hex_offset_edit.clone(),
+            recovery_hex_search_edit: self.recovery_hex_search_edit.clone(),
             recovery_export_dest_edit: self.recovery_export_dest_edit.clone(),
             recovery_image_dest_edit: self.recovery_image_dest_edit.clone(),
             install_trace_app_edit: self.install_trace_app_edit.clone(),
@@ -256,6 +268,7 @@ impl Clone for GuiWidgets {
             recovery_tree_shown_nodes: 0,
             recovery_tree_shown_candidates: 0,
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
+            quick_look_pixels: self.quick_look_pixels.clone(),
             media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
             media_thumbnail_pixels_lru: self.media_thumbnail_pixels_lru.clone(),
             app_icons: self.app_icons.clone(),
@@ -360,6 +373,58 @@ impl GuiWidgets {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             self.insert_media_thumbnail_rgba(path, w, h, rgba.into_raw());
+        }
+    }
+
+    /// Clears any cached Quick Look image texture.
+    pub fn clear_quick_look_pixels(&mut self) {
+        self.quick_look_pixels = None;
+    }
+
+    /// Decodes a bounded (`<= 16 MiB`) local image file into [`Self::quick_look_pixels`] strictly read-only.
+    pub fn sync_quick_look_image_from_path(&mut self, path: &std::path::Path) {
+        const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+        if self
+            .quick_look_pixels
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == path)
+        {
+            return;
+        }
+        self.quick_look_pixels = None;
+        if let Some(cached_thumb) = self.media_thumbnail_pixels.get(path) {
+            self.quick_look_pixels = Some((path.to_path_buf(), cached_thumb.clone()));
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file()
+            || broomie_core::platform::is_cloud_placeholder_metadata(&meta)
+        {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > MAX_PREVIEW_BYTES
+            || buf.is_empty()
+        {
+            return;
+        }
+        if let Ok(img) = image::load_from_memory(&buf) {
+            let thumb = img.thumbnail(480, 360);
+            let rgba = thumb.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w > 0 && h > 0 {
+                self.quick_look_pixels =
+                    Some((path.to_path_buf(), Pixels::from_rgba(w, h, rgba.into_raw())));
+            }
         }
     }
 

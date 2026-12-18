@@ -11,10 +11,13 @@ pub mod dir_tree;
 pub mod exfat;
 pub mod ext_indirect;
 pub mod ext_journal;
+pub mod f2fs_meta;
 pub mod fat;
 pub mod hfs;
 pub mod ntfs;
+pub mod refs_meta;
 pub mod xfs;
+pub mod zfs_meta;
 
 use std::fmt;
 
@@ -60,8 +63,12 @@ pub enum FilesystemKind {
     Btrfs,
     /// SGI / Linux XFS (`XFSB`).
     Xfs,
-    /// Microsoft ReFS (explicitly unsupported; rejected cleanly).
+    /// Microsoft ReFS v3.x (`ReFS\0\0\0\0`).
     Refs,
+    /// Linux F2FS (`0xF2F52010`).
+    F2fs,
+    /// OpenZFS / ZFS raw vdev pool (`0x00bab10c`).
+    Zfs,
     /// Unrecognized or raw partitionless data.
     Unknown,
 }
@@ -82,6 +89,8 @@ impl fmt::Display for FilesystemKind {
             Self::Btrfs => "Btrfs",
             Self::Xfs => "XFS",
             Self::Refs => "ReFS",
+            Self::F2fs => "F2FS",
+            Self::Zfs => "ZFS",
             Self::Unknown => "Unknown",
         };
         f.write_str(name)
@@ -372,6 +381,12 @@ pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, Recovery
     if head.len() >= 36 && &head[32..36] == b"NXSB" {
         return Ok(FilesystemKind::Apfs);
     }
+    if head.len() >= 1028
+        && u32::from_le_bytes([head[1024], head[1025], head[1026], head[1027]])
+            == f2fs_meta::F2FS_SUPER_MAGIC
+    {
+        return Ok(FilesystemKind::F2fs);
+    }
     if head.len() >= 1024 + 0x64 && head[1024 + 0x38] == 0x53 && head[1024 + 0x39] == 0xEF {
         let sb = &head[1024..];
         let compat = u32::from_le_bytes([sb[0x5C], sb[0x5D], sb[0x5E], sb[0x5F]]);
@@ -388,15 +403,33 @@ pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, Recovery
         return Ok(FilesystemKind::HfsPlus);
     }
 
+    // F2FS backup superblock sits at block 1 + 1024 (`0x1400`).
+    let source_len = reader.len()?;
+    if source_len >= 0x1404 {
+        let mut f2fs_bak = [0u8; 4];
+        if reader.read_exact_or_eof(0x1400, &mut f2fs_bak)? == 4
+            && u32::from_le_bytes(f2fs_bak) == f2fs_meta::F2FS_SUPER_MAGIC
+        {
+            return Ok(FilesystemKind::F2fs);
+        }
+    }
+
     // Btrfs primary superblock sits at 0x10000 with magic `_BHRfS_M` at +0x40 (0x10040).
     // Gracefully skip the probe on sources shorter than 0x10050 bytes.
-    if reader.len()? >= 0x10050 {
+    if source_len >= 0x10050 {
         let mut btrfs_sb = [0u8; 0x50];
         if reader.read_exact_or_eof(0x10000, &mut btrfs_sb)? >= 0x48
             && &btrfs_sb[0x40..0x48] == b"_BHRfS_M"
         {
             return Ok(FilesystemKind::Btrfs);
         }
+    }
+
+    // ZFS vdev label uberblock array starts at 128 KiB (`0x20000`).
+    if source_len >= zfs_meta::ZFS_UBERBLOCK_ARRAY_OFFSET + 1024
+        && zfs_meta::is_zfs_volume(reader).unwrap_or(false)
+    {
+        return Ok(FilesystemKind::Zfs);
     }
     if head.len() >= 512 && head[510] == 0x55 && head[511] == 0xAA {
         let bps = u16::from_le_bytes([head[11], head[12]]);
@@ -460,9 +493,9 @@ pub fn scan_filesystem_metadata(
 ) -> Result<FsMetadataScan, RecoveryError> {
     let fs_kind = detect_filesystem(reader)?;
     match fs_kind {
-        FilesystemKind::Refs => Err(RecoveryError::UnsupportedFilesystem(
-            "ReFS volumes are not supported for unused-space or metadata recovery".to_string(),
-        )),
+        FilesystemKind::Refs => refs_meta::scan_refs(reader, next_candidate_id, cancel),
+        FilesystemKind::F2fs => f2fs_meta::scan_f2fs(reader, next_candidate_id, cancel),
+        FilesystemKind::Zfs => zfs_meta::scan_zfs(reader, next_candidate_id, cancel),
         FilesystemKind::Ntfs => {
             ntfs::scan_ntfs(reader, next_candidate_id, include_resident_data, cancel)
         }

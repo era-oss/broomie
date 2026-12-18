@@ -23,7 +23,10 @@ pub mod forensics;
 pub mod helper;
 pub mod history;
 pub mod hygiene_deep;
+pub mod integrations;
 pub mod manpage;
+pub mod mcp;
+pub mod mcp_guard;
 pub mod monitor;
 pub mod network;
 pub mod optimize;
@@ -36,6 +39,7 @@ pub mod quarantine;
 pub mod radar;
 pub mod recover;
 pub mod rules;
+pub mod sandbox_run;
 pub mod scan_clean;
 pub mod secret_run;
 pub mod sentinel;
@@ -72,7 +76,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cli::{Cli, Commands, DaemonSubcommand, McpTransportArg, ReportFormatArg};
+use crate::cli::{Cli, Commands, DaemonSubcommand, ReportFormatArg};
 use crate::output::{
     CLI_LANG, CliExitError, CliRuntimeOptions, cli_tr, cli_tr_fmt, effective_no_color,
     resolve_cli_language,
@@ -542,9 +546,11 @@ pub(crate) fn command_supports_update_notice(cli: &Cli) -> bool {
         return false;
     }
     match &cli.command {
-        None
-        | Some(
-            Commands::Mcp(_)
+        None => false,
+        Some(Commands::Mcp(m)) if m.command.is_none() => false,
+        Some(
+            Commands::SandboxRun(_)
+            | Commands::McpGuard(_)
             | Commands::SecretRun(_)
             | Commands::Completions(_)
             | Commands::Manpage
@@ -752,35 +758,36 @@ async fn execute_cli_with_policies_inner(
             Box::pin(ci_clean::run_ci_clean(args, json, &backend, out)).await
         }
         Some(Commands::Fleet(args)) => Box::pin(fleet::run_fleet(args, json, &backend, out)).await,
-        Some(Commands::Mcp(args)) => match args.transport {
-            McpTransportArg::Stdio => broomie_mcp::run_stdio_server(backend)
-                .await
-                .map_err(|e| miette!("{e}")),
-            McpTransportArg::StreamableHttp => {
-                let bind_addr =
-                    args.bind
-                        .trim()
-                        .parse::<std::net::SocketAddr>()
-                        .map_err(|err| {
-                            CliExitError::usage(
-                                "invalid_mcp_bind",
-                                cli_tr_fmt(
-                                    "cli.mcp.invalid_bind",
-                                    &[("bind", &args.bind), ("err", &err.to_string())],
-                                ),
-                            )
-                        })?;
-                let http_cfg = broomie_mcp::StreamableHttpConfig::from_env(
-                    bind_addr,
-                    &args.bearer_token_env,
-                    args.allowed_origins,
-                )
-                .map_err(|e| miette!("{e}"))?;
-                broomie_mcp::run_streamable_http_server(backend, http_cfg)
-                    .await
-                    .map_err(|e| miette!("{e}"))
+        Some(Commands::Mcp(args)) => Box::pin(mcp::run_mcp(args, json, &backend, out)).await,
+        Some(Commands::SandboxRun(args)) => {
+            let status = sandbox_run::run_sandbox_run(args, json, out)?;
+            if status.success() {
+                Ok(())
+            } else {
+                let status_str = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| cli_tr("cli.common.signal").to_string());
+                Err(miette!(
+                    "{}",
+                    cli_tr_fmt("cli.mod.wrapped_cmd_exited", &[("status", &status_str)])
+                ))
             }
-        },
+        }
+        Some(Commands::McpGuard(args)) => {
+            let code = mcp_guard::run_mcp_guard_cli(args)?;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.mod.wrapped_cmd_exited",
+                        &[("status", &code.to_string())],
+                    )
+                ))
+            }
+        }
         Some(Commands::SecretRun(args)) => {
             let status = secret_run::run_secret_run(args)?;
             if status.success() {
@@ -948,9 +955,12 @@ async fn execute_cli_with_policies_inner(
             Box::pin(vault::run_vault(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Backups(args)) => {
-            Box::pin(backups::run_backups(args, json, &backend, out)).await
+            Box::pin(backups::run_backups(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Skill(args)) => Box::pin(skill::run_skill(args, json, &backend, out)).await,
+        Some(Commands::Integrations(args)) => {
+            Box::pin(integrations::run_integrations(args, json, &backend, out)).await
+        }
         Some(Commands::Recover(args)) => {
             Box::pin(recover::run_recover(
                 args, json, &backend, standalone, confirm, password, out,

@@ -7382,12 +7382,12 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
     assert!(bw1_txt.contains("firefox"));
     assert!(bw1_txt.contains("151.101.1.69:443"));
 
-    // Also test CAP_NET_RAW PacketProbe badge rendering.
-    let mut bw_probe = state.process_bandwidth.clone().unwrap();
-    bw_probe.capture_mode = BandwidthCaptureMode::LinuxPacketCapNetRaw;
-    state.apply_event(CoreEvent::ProcessBandwidthReady(Box::new(bw_probe)));
+    // Also test Unavailable badge rendering when socket stats are inaccessible.
+    let mut bw_unavail = state.process_bandwidth.clone().unwrap();
+    bw_unavail.capture_mode = BandwidthCaptureMode::Unavailable;
+    state.apply_event(CoreEvent::ProcessBandwidthReady(Box::new(bw_unavail)));
     let (_b_bw2, bw2_txt) = draw_to_string(&mut state, 120, 32);
-    assert!(bw2_txt.contains("Packet Probe (CAP_NET_RAW)"));
+    assert!(bw2_txt.contains("Unavailable"));
 
     // 2. Deep Sensors view: Linux PSI + GPU/VRAM AND Apple Silicon rootless branch.
     state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
@@ -11849,6 +11849,7 @@ async fn space_lens_volume_switcher_age_mime_hooks_btrfs_ncdu2_and_recovery_virt
                 detect_registry: Vec::new(),
             }],
             skipped_regkeys_count: 0,
+            trimmed_not_installed_count: 0,
             warnings: Vec::new(),
             rejected_entries: Vec::new(),
         },

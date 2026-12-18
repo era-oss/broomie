@@ -269,21 +269,33 @@ fn live_linux_sigstop_sigcont_and_unprivileged_renice_on_child() {
     backend
         .send_signal(pid, SignalKind::SigStop)
         .expect("SigStop child");
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    let stopped_info = backend
-        .inspect_process_light(pid)
-        .expect("inspect")
-        .expect("child present");
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let stopped_info = loop {
+        let info = backend
+            .inspect_process_light(pid)
+            .expect("inspect")
+            .expect("child present");
+        if info.status == ProcessStatus::Stopped || std::time::Instant::now() >= stop_deadline {
+            break info;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert_eq!(stopped_info.status, ProcessStatus::Stopped);
 
     backend
         .send_signal(pid, SignalKind::SigCont)
         .expect("SigCont child");
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    let resumed_info = backend
-        .inspect_process_light(pid)
-        .expect("inspect")
-        .expect("child present");
+    let cont_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let resumed_info = loop {
+        let info = backend
+            .inspect_process_light(pid)
+            .expect("inspect")
+            .expect("child present");
+        if info.status != ProcessStatus::Stopped || std::time::Instant::now() >= cont_deadline {
+            break info;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert_ne!(resumed_info.status, ProcessStatus::Stopped);
 
     // Live resolve_process_app_group & window fallback on child.

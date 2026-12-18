@@ -927,11 +927,12 @@ pub(super) fn render_remnants_pane(
         }
     }
     lines.push(Line::from(format!(
-        "[H] {}  ·  [z] {}  ·  [Z] {}  ·  [N] {}",
+        "[H] {}  ·  [z] {}  ·  [Z] {}  ·  [N] {}  ·  [Alt+N] {}",
         tr(state.language, "uninstaller.hunter_btn"),
         tr(state.language, "sleep.sleep_btn"),
         tr(state.language, "sleep.wake_btn"),
         tr(state.language, "explainer.explain_btn"),
+        tr(state.language, "explainer.ask_ai_btn"),
     )));
     if let Some(picked) = &state.last_picked_window {
         lines.push(Line::from(Span::styled(
@@ -946,13 +947,8 @@ pub(super) fn render_remnants_pane(
             Style::default().fg(palette.success),
         )));
     }
-    if let Some(exp) = &state.last_explanation {
-        lines.push(Line::from(format!(
-            "{}: {} — {}",
-            tr(state.language, "explainer.title"),
-            exp.title,
-            exp.summary
-        )));
+    if state.last_explanation.is_some() {
+        crate::views::append_explainer_section(&mut lines, state, &palette);
     }
     lines.push(Line::from(""));
 

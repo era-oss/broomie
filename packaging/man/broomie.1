@@ -1,5 +1,5 @@
 .\" Generated deterministically by `broomie manpage`
-.TH BROOMIE 1 "" "broomie 1.6.1" "User Commands"
+.TH BROOMIE 1 "" "broomie 2.0.0" "User Commands"
 .SH NAME
 broomie \- Cross\-platform system/dev cleaner, resource monitor, agent reaper, and junk radar
 .SH SYNOPSIS
@@ -166,6 +166,9 @@ Optional expected 64\-hex SHA\-256 digest to pin and verify
 .TP
 \fB\-\-dry\-run\fR
 Transpile and lint rules without installing to Broomie's data directory
+.TP
+\fB\-\-trim\-installed\fR
+Auto\-trim Winapp2.ini sections to applications detected on this host
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when installing
@@ -404,6 +407,40 @@ Skip interactive confirmation prompt
 .TP
 \fBbroomie dev nix\-pins\fR
 Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
+.TP
+\fBbroomie dev llm\-status\fR
+Opt\-in live inspection of currently loaded local LLM models (ollama ps, lms ps, docker model ps, llama\-server, vllm, mlx_lm.server)
+.TP
+\fBbroomie dev llm\-unload\fR
+Safely unload a resident local LLM model via non\-shell CLI (`ollama stop` / `lms unload`)
+.RS
+.TP
+\fIRUNTIME\fR
+Local LLM runtime (`ollama` or `lms`)
+.TP
+\fIMODEL\fR
+Model name/identifier to unload (strictly sanitized; never passed to a shell)
+.TP
+\fB\-\-dry\-run\fR
+Validate the unload command without executing it
+.RE
+.TP
+\fBbroomie dev vram\-advisor\fR
+Estimate GGUF / Apple Silicon MLX model VRAM footprint across context windows, KV\-cache quantizations, and parallel slots
+.RS
+.TP
+\fIPATH\fR
+Path to a GGUF file, .safetensors file, or Apple Silicon MLX model directory
+.TP
+\fB\-\-ctx\fR \fITOKENS\fR
+Target context window in tokens (`8192`, `32768`, `131072`)
+.TP
+\fB\-\-kv\-quant\fR \fIKV_QUANT\fR
+KV\-cache quantization format (`fp16`, `q8_0`, `q4_0`)
+.TP
+\fB\-\-parallel\fR \fIPARALLEL\fR
+Concurrent inference request slots (`OLLAMA_NUM_PARALLEL`)
+.RE
 .RE
 .TP
 \fBbroomie audit\fR
@@ -641,7 +678,7 @@ Analyze disk usage tree and find large/old files
 .RS
 .TP
 \fIPATH\fR
-Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
+Target directory, file path, remote `ssh://[user@]host[:port]/path`, or read\-only `rclone:<remote>/<path>` URI to analyze (defaults to current working directory)
 .TP
 \fB\-\-top\fR \fITOP\fR
 Maximum number of top entries and large files to display
@@ -808,14 +845,14 @@ Time bucket width in seconds (minimum 60)
 Sample first\-seen outbound binary, Wi\-Fi Evil\-Twin, and new LAN device anomaly alerts
 .TP
 \fBbroomie network pcap\-export\fR
-Export a bounded libpcap (.pcap) snapshot of active flows without raw sockets
+Export a bounded Synthetic Flow\-Summary libpcap (.pcap) snapshot of active flows (flow telemetry metadata, not raw wire capture)
 .RS
 .TP
 \fIOUT_PATH\fR
 Destination .pcap file path
 .TP
 \fB\-\-max\-packets\fR \fIN\fR
-Maximum number of packet records to write
+Maximum number of synthetic flow\-summary records to write
 .RE
 .TP
 \fBbroomie network pcap\-inspect\fR
@@ -830,7 +867,7 @@ Maximum number of packet records to decode
 .RE
 .TP
 \fBbroomie network ecmp\fR
-Run an ECMP multi\-flow traceroute to detect divergent network paths
+Run an ECMP multi\-flow traceroute (or honest SingleHopTcpFallback RTT probe if traceroute tools are absent)
 .RS
 .TP
 \fITARGET\fR
@@ -958,12 +995,15 @@ Optional background unit/service name(s) associated with the application
 .RE
 .TP
 \fBbroomie sleep wake\fR
-Resume a previously slept application (SIGCONT / NtResumeProcess)
+Resume a previously slept application (SIGCONT / NtResumeProcess) and its OS service units
 .RS
 .TP
 \fIAPP_ID\fR
 Application group ID
 .RE
+.TP
+\fBbroomie sleep restore\-all\fR
+Restore all currently slept applications and persisted OS background service units
 .RE
 .TP
 \fBbroomie triggers\fR
@@ -1166,6 +1206,28 @@ Skip interactive confirmation prompt
 .TP
 \fBbroomie agents quotas\fR
 Evaluate coding\-agent storage quotas and protected worktrees/active sessions (read\-only)
+.TP
+\fBbroomie agents firewall\fR
+Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read\-only)
+.TP
+\fBbroomie agents ingest\fR
+Start the opt\-in localhost\-only (127.0.0.1 / ::1) OTLP JSON & lifecycle hook ingest server
+.RS
+.TP
+\fB\-\-port\fR \fIPORT\fR
+Loopback port to listen on
+.TP
+\fB\-\-bind\fR \fIBIND\fR
+Loopback bind address (127.0.0.1 or ::1; non\-loopback addresses are rejected)
+.RE
+.TP
+\fBbroomie agents sessions\fR
+Inspect ingested agent telemetry sessions, per\-repo USD attribution, and stuck\-loop alerts
+.RS
+.TP
+\fB\-\-limit\fR \fILIMIT\fR
+Maximum number of ingested sessions to display
+.RE
 .RE
 .TP
 \fBbroomie report\fR
@@ -1444,7 +1506,7 @@ Optional maximum number of ticks to emit in \-\-watch mode
 Include live per\-process and per\-host network bandwidth telemetry
 .TP
 \fB\-\-packet\-probe\fR
-Opt\-in packet\-capable probe when sampling bandwidth (falls back safely if unavailable)
+Include an explicit diagnostic note confirming zero\-driver kernel socket counters are active (no raw wire packet capture)
 .TP
 \fB\-\-sensors\fR
 Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
@@ -1465,7 +1527,7 @@ Sample live per\-process and per\-host network bandwidth
 .RS
 .TP
 \fB\-\-packet\-probe\fR
-Opt\-in packet\-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
+Include an explicit diagnostic note confirming zero\-driver kernel socket counters are active (no raw wire packet capture)
 .RE
 .TP
 \fBbroomie telemetry sensors\fR
@@ -1533,6 +1595,37 @@ Preview evacuation plan without copying files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie smart history\fR
+Query Scrutiny\-class S.M.A.R.T. time\-series history, velocity, NVMe 2.0 logs, and USB bridge diagnostics
+.RS
+.TP
+\fB\-\-device\fR \fIDEVICE\fR
+Optional device ID filter (e.g. /dev/nvme0n1)
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum number of history samples to retrieve
+.RE
+.TP
+\fBbroomie smart surface\-scan\fR
+Strictly read\-only (O_RDONLY) sequential surface read\-latency profiler with thermal pause
+.RS
+.TP
+\fISOURCE\fR
+Block device or disk image path (strictly O_RDONLY, zero writes)
+.TP
+\fB\-\-chunk\-bytes\fR \fIBYTES\fR
+Read chunk size in bytes (4 KiB .. 16 MiB)
+.TP
+\fB\-\-bins\fR \fIBINS\fR
+Target heatmap resolution bins (1 .. 512)
+.TP
+\fB\-\-max\-bytes\fR \fIBYTES\fR
+Optional maximum byte span to sample
+.TP
+\fB\-\-start\-offset\fR \fIBYTES\fR
+Starting byte offset
 .RE
 .RE
 .TP
@@ -1640,6 +1733,12 @@ Exclude these package manager IDs (repeatable)
 .TP
 \fB\-\-pin\fR \fIPKG\fR
 Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
+.TP
+\fB\-\-skip\-version\fR \fIPKG@VER\fR
+Skip a specific `package@version` or `manager:package@version` persistently in config
+.TP
+\fB\-\-include\-skipped\fR
+Include previously skipped package versions during this upgrade run
 .TP
 \fB\-\-min\-age\-days\fR \fIN\fR
 Minimum release age in days required before upgrading (supply\-chain cooldown)
@@ -1977,6 +2076,9 @@ Explicitly allow export when backing physical drive relationship is Unknown (Sam
 .TP
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
+.TP
+\fB\-\-manifest\fR
+Write chain\-of\-custody recovery_manifest.json (BLAKE3 digests, offsets, O_RDONLY attestation) alongside exported files
 .TP
 \fB\-\-dry\-run\fR
 Preview export without writing files
@@ -2428,6 +2530,87 @@ Optional partition byte offset for inline encrypted volume unlock
 Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
+\fBbroomie recover hex\-inspect\fR
+Interactive read\-only hex/structure inspector with entropy sparkline, MBR/GPT/MFT/ext4/ZIP/MP4/SQLite overlays, and bounded hex/ASCII search
+.RS
+.TP
+\fISOURCE\fR
+Read\-only source file, block device, disk image, or virtual disk (VHD/VHDX/QCOW2/VMDK/DMG/E01)
+.TP
+\fB\-\-offset\fR \fIOFFSET\fR
+Byte offset to inspect (supports human sizes like 512, 4K, 1M)
+.TP
+\fB\-\-length\fR \fILENGTH\fR
+Window length in bytes (16..=65536)
+.TP
+\fB\-\-search\-hex\fR \fIHEX\fR
+Optional hex byte pattern to search for (e.g., "50 4B 03 04")
+.TP
+\fB\-\-search\-ascii\fR \fITEXT\fR
+Optional ASCII/UTF\-8 substring to search for
+.TP
+\fB\-i\fR, \fB\-\-ignore\-case\fR
+Case\-insensitive matching for \-\-search\-ascii
+.TP
+\fB\-\-entropy\-bins\fR \fIENTROPY_BINS\fR
+Number of byte\-entropy sparkline bins across the source (1..=64)
+.TP
+\fB\-\-max\-scan\-bytes\fR \fIBYTES\fR
+Maximum byte span to scan during search (default: 16M, max: 64M)
+.RE
+.TP
+\fBbroomie recover sqlite\fR
+Pure\-Rust O_RDONLY SQLite forensic salvage (B\-tree, freelist, companion \-wal/\-shm \-> new .sqlite or .sql on another drive)
+.RS
+.TP
+\fISOURCE\fR
+Source SQLite database path (opened strictly O_RDONLY; companion \-wal/\-shm inspected read\-only)
+.TP
+\fB\-\-out\fR \fIFILE\fR
+Output .sqlite or .sql file path (must reside on a separate physical drive)
+.TP
+\fB\-\-format\fR \fIFORMAT\fR
+Explicit output format (auto\-inferred from \-\-out extension if omitted)
+.TP
+\fB\-\-conflict\fR \fICONFLICT\fR
+File collision policy when destination already exists
+.TP
+\fB\-\-allow\-unknown\-dest\fR
+Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+.TP
+\fB\-\-dry\-run\fR
+Preview salvaged tables/rows without writing output file
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie recover git\-salvage\fR
+Pure\-Rust O_RDONLY Git loose object & .pack stream forensic salvage onto a separate drive
+.RS
+.TP
+\fISOURCE\fR
+Source deleted/damaged .git directory, raw disk image, or virtual disk (opened strictly O_RDONLY)
+.TP
+\fB\-\-out\fR \fIDIR\fR
+Destination directory on a separate physical drive for salvaged Git objects & reconstructed trees
+.TP
+\fB\-\-conflict\fR \fICONFLICT\fR
+File collision policy when destination files already exist
+.TP
+\fB\-\-allow\-unknown\-dest\fR
+Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+.TP
+\fB\-\-max\-scan\-bytes\fR \fIBYTES\fR
+Maximum byte span to scan when SOURCE is a raw disk image (default: 256M)
+.TP
+\fB\-\-dry\-run\fR
+Preview salvaged Git objects without writing output files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
 \fBbroomie recover check\-dest\fR
 Check whether a destination directory resides on a physically separate drive from SOURCE
 .RS
@@ -2538,6 +2721,97 @@ Inspect RAID geometry and parity health only without scanning filesystems
 Optional explicit in\-RAM RAID session ID
 .RE
 .TP
+\fBbroomie recover raid\-solve\fR
+Automatically rank candidate RAID geometries when mdadm/LVM superblocks are wiped
+.RS
+.TP
+\fB\-\-disk\fR \fIPATH\fR
+Member disk or image paths to analyze read\-only (repeatable, at least 2)
+.TP
+\fB\-\-chunk\-sizes\fR \fIBYTES\fR
+Candidate stripe chunk sizes to probe (comma\-separated, e.g. 16K,64K,128K; default: 16K..1M)
+.TP
+\fB\-\-data\-offset\fR \fIBYTES\fR
+Candidate member data start offset in bytes (repeatable, default: 0)
+.TP
+\fB\-\-max\-permutations\fR \fIN\fR
+Maximum disk\-ordering permutations to evaluate (capped at 720)
+.TP
+\fB\-\-top\fR \fIN\fR
+Number of top ranked candidate geometries to report
+.TP
+\fB\-\-sector\-size\fR \fIBYTES\fR
+Logical sector size in bytes
+.RE
+.TP
+\fBbroomie recover session\fR
+Export or import deterministic, BLAKE3\-verified portable .bscan scan sessions
+.RS
+.TP
+\fBbroomie recover session export\fR
+Export a recovery session (or @summary.json) into a deterministic, BLAKE3\-verified .bscan bundle
+.RS
+.TP
+\fISESSION_OR_JSON\fR
+Saved recovery session ID or `@FILE` path to a JSON scan summary
+.TP
+\fB\-\-out\fR \fIFILE\fR
+Output path for the portable .bscan bundle (written atomically with 0o600 permissions)
+.RE
+.TP
+\fBbroomie recover session import\fR
+Verify BLAKE3 integrity and inspect/import a portable .bscan session bundle
+.RS
+.TP
+\fIFILE\fR
+Path to the portable .bscan file
+.TP
+\fB\-\-out\-json\fR \fIFILE\fR
+Optional path to write the verified decoded JSON bundle (0o600 no\-clobber)
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum candidate rows displayed in table output
+.RE
+.RE
+.TP
+\fBbroomie recover remote\-scan\fR
+Scan and optionally extract locally from a remote NAS disk/image over hardened read\-only SSH
+.RS
+.TP
+\fISSH_URI\fR
+Remote SSH NAS source URI (`ssh://[user@]host[:port]/abs/path`)
+.TP
+\fB\-\-mode\fR \fIMODE\fR
+Scan mode (unused\-space metadata + carving, or full raw carving)
+.TP
+\fB\-\-types\fR \fITYPES\fR
+Comma\-separated media categories to include
+.TP
+\fB\-\-identity\fR \fIKEY_FILE\fR
+Optional SSH private key identity file (`\-i`)
+.TP
+\fB\-\-chunk\-size\fR \fIBYTES\fR
+Bounded SSH block read window size (e.g. 64K, 1M; max 4M)
+.TP
+\fB\-\-connect\-timeout\fR \fISECS\fR
+SSH connection timeout in seconds
+.TP
+\fB\-\-max\-candidates\fR \fIN\fR
+Optional cap on total recovery candidates collected
+.TP
+\fB\-\-export\-to\fR \fILOCAL_DIR\fR
+Optional local directory to extract recovered candidates (remote destinations are blocked)
+.TP
+\fB\-\-save\-bscan\fR \fIFILE\fR
+Optional path to save scan results as a portable .bscan bundle
+.TP
+\fB\-\-dry\-run\fR
+Simulate local extraction without writing recovered files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt when extracting files locally
+.RE
+.TP
 \fBbroomie recover rollback\-snapshot\fR
 Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or \-)
 .RS
@@ -2548,11 +2822,37 @@ SnapshotRef JSON payload, `@FILE` / path to a JSON file, or `\-` for stdin
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
 .RE
+.TP
+\fBbroomie recover snapshot\-history\fR
+Search unified point\-in\-time file history across Snapper/ZFS/APFS/VSS/Timeshift or diff two snapshots
+.RS
+.TP
+\fIPATTERN\fR
+Glob or regex pattern matching file paths across snapshots (default `*`)
+.TP
+\fB\-\-regex\fR
+Treat PATTERN as a regular expression instead of a glob
+.TP
+\fB\-\-provider\fR \fIPROVIDER\fR
+Filter snapshots by provider
+.TP
+\fB\-\-limit\fR \fIN\fR
+Maximum file versions to return
+.TP
+\fB\-\-diff\-base\fR \fIBASE_ID\fR
+Base snapshot ID for unified cross\-snapshot diff
+.TP
+\fB\-\-diff\-target\fR \fITARGET_ID\fR
+Target snapshot ID for unified cross\-snapshot diff
+.RE
 .RE
 .TP
 \fBbroomie mcp\fR
 Run the read\-only MCP server over stdio or opt\-in authenticated Streamable HTTP (JSON\-RPC 2.0)
 .RS
+.TP
+\fB\-\-profile\fR \fIPROFILE\fR
+Curated read\-only MCP toolset profile (`core`, `dev`, `security`, `recovery`, or `full`)
 .TP
 \fB\-\-transport\fR \fITRANSPORT\fR
 MCP server transport (`stdio` or opt\-in `streamable\-http`)
@@ -2565,6 +2865,71 @@ Environment variable holding the required Bearer token for `\-\-transport stream
 .TP
 \fB\-\-allowed\-origin\fR \fIORIGIN\fR
 Explicit allowed HTTP Origin header value(s) for DNS\-rebinding protection (repeatable)
+.RE
+.RS
+.TP
+\fBbroomie mcp install\fR
+Configure installed AI coding\-agent clients to launch Broomie's read\-only MCP server (with CoW backup)
+.RS
+.TP
+\fB\-\-client\fR \fICLIENT\fR
+Target AI coding\-agent client (`claude`, `cursor`, `codex`, `windsurf`, `zed`, `antigravity`, or `all`)
+.TP
+\fB\-\-profile\fR \fIPROFILE\fR
+Curated MCP toolset profile written into client configs (`core`, `dev`, `security`, `recovery`, or `full`)
+.TP
+\fB\-\-dry\-run\fR
+Preview config changes without modifying any files or creating backups
+.TP
+\fB\-\-uninstall\fR
+Remove Broomie's MCP server entry from client configs (creating CoW backups first)
+.RE
+.RE
+.TP
+\fBbroomie sandbox\-run\fR
+Execute a command inside Broomie's unprivileged OS\-native sandbox (Landlock/bwrap, Seatbelt, Restricted Token + Job Object)
+.RS
+.TP
+\fB\-\-allow\-read\fR \fIPATH\fR
+Additional read\-only path(s) allowed inside the sandbox (repeatable)
+.TP
+\fB\-\-allow\-write\fR \fIPATH\fR
+Additional read\-write path(s) allowed inside the sandbox (repeatable)
+.TP
+\fB\-\-flight\fR
+Capture a pre\-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+.TP
+\fB\-\-deny\-network\fR
+Disable network access inside the sandbox where supported by the OS backend
+.TP
+\fB\-\-dry\-run\fR
+Print the validated sandbox execution plan (backend, paths, profile) without spawning the command
+.TP
+\fICOMMAND\fR
+Command and arguments to execute inside the sandbox (passed after `\-\-`)
+.RE
+.TP
+\fBbroomie mcp\-guard\fR
+Wrap a third\-party stdio MCP server with BLAKE3 schema\-pinning, injection/stego scanning, and toxic\-flow defense
+.RS
+.TP
+\fB\-\-pin\fR \fIID\fR
+Server baseline ID, server name, or 64\-char BLAKE3 schema digest to pin against
+.TP
+\fB\-\-pin\-file\fR \fIPATH\fR
+Optional JSON pin file mapping server IDs to pinned BLAKE3 schema digests
+.TP
+\fB\-\-block\-toxic\-flow\fR
+Block dangerous\-sink / sensitive\-read tool calls after untrusted input or poisoned responses
+.TP
+\fB\-\-audit\fR
+Record metadata\-only guard block events to telemetry.db
+.TP
+\fB\-\-dry\-run\fR
+Log alerts to stderr without blocking frames or writing to telemetry.db
+.TP
+\fICOMMAND\fR
+Wrapped stdio MCP server command and arguments (passed after `\-\-`)
 .RE
 .TP
 \fBbroomie secret\-run\fR
@@ -2579,6 +2944,21 @@ Keychain key identifier (1..=128 ASCII [A\-Za\-z0\-9._:/\-])
 .TP
 \fB\-\-env\fR \fIVAR\fR
 Environment variable name to inject (must match [A\-Za\-z_][A\-Za\-z0\-9_]*; defaults to \-\-key)
+.TP
+\fB\-\-sandbox\fR
+Run the wrapped command inside Broomie's unprivileged OS\-native sandbox
+.TP
+\fB\-\-flight\fR
+Capture a pre\-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+.TP
+\fB\-\-allow\-read\fR \fIPATH\fR
+Additional read\-only path(s) allowed when `\-\-sandbox` is enabled (repeatable)
+.TP
+\fB\-\-allow\-write\fR \fIPATH\fR
+Additional read\-write path(s) allowed when `\-\-sandbox` is enabled (repeatable)
+.TP
+\fB\-\-redact\-output\fR
+Redact injected secret values (raw, Base64, URL\-encoded) from child stdout and stderr streams
 .TP
 \fICOMMAND\fR
 Command and arguments to execute (passed after `\-\-`)
@@ -3164,11 +3544,34 @@ Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
 .RE
 .TP
 \fBbroomie backups\fR
-Inspect local backup freshness, stale locks, and restore readiness (read\-only)
+Inspect local backup freshness, run opt\-in restore drills, and audit 3\-2\-1 coverage
 .RS
 .TP
 \fBbroomie backups status\fR
 Audit local backup freshness, stale repository locks, and restore readiness (read\-only)
+.TP
+\fBbroomie backups drill\fR
+Execute an opt\-in sandboxed restore drill (3 sample files, BLAKE3 verified, auto\-cleaned)
+.RS
+.TP
+\fB\-\-tool\fR \fITOOL\fR
+Backup tool to drill
+.TP
+\fB\-\-repo\fR \fIREPO_OR_VOLUME\fR
+Repository URL/path or local snapshot root/dataset
+.TP
+\fB\-\-snapshot\fR \fIID\fR
+Optional explicit snapshot identifier (defaults to latest)
+.TP
+\fB\-\-dry\-run\fR
+Preview sample selection and key readiness without executing a restore
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie backups audit\fR
+Audit 3\-2\-1 backup posture and check exclude rules against developer crown jewels (read\-only)
 .RE
 .TP
 \fBbroomie skill\fR
@@ -3187,6 +3590,35 @@ Install directly into a custom skills directory instead of standard harness loca
 .TP
 \fB\-\-dry\-run\fR
 Preview destination paths without writing files
+.RE
+.RE
+.TP
+\fBbroomie integrations\fR
+Manage opt\-in user\-scope OS integrations (file\-manager context menus)
+.RS
+.TP
+\fBbroomie integrations context\-menu\fR
+Manage strictly user\-scope file\-manager context menus (Finder Quick Actions, Dolphin/Nautilus, Explorer HKCU)
+.RS
+.TP
+\fBbroomie integrations context\-menu install\fR
+Install opt\-in user\-scope file\-manager context menus (Deep Uninstall, Space Lens, Dedupe Folder)
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview targets and locations without writing files or registry keys
+.RE
+.TP
+\fBbroomie integrations context\-menu uninstall\fR
+Remove Broomie user\-scope file\-manager context menus
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview removals without deleting files or registry keys
+.RE
+.TP
+\fBbroomie integrations context\-menu status\fR
+Inspect user\-scope file\-manager context menu installation status
 .RE
 .RE
 .TP

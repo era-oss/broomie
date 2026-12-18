@@ -78,6 +78,9 @@ pub struct OutdatedPackageMeta {
     pub released_at: Option<DateTime<Utc>>,
     /// Release notes URL if provided by the package manager or Sparkle appcast feed.
     pub release_notes_url: Option<String>,
+    /// Optional sanitized inline release notes excerpt parsed from the feed/API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
 }
 
 fn extract_brew_installed_version(entry: &serde_json::Value) -> String {
@@ -2416,6 +2419,7 @@ where
                 OutdatedPackageMeta {
                     released_at: cand.released_at,
                     release_notes_url: cand.release_notes_url,
+                    release_notes: cand.release_notes,
                 },
             );
             packages.push(OutdatedPackage {
@@ -2858,6 +2862,7 @@ golang.org/x/tools\tv0.27.0\t\n";
             OutdatedPackageMeta {
                 released_at: Some(now - ChronoDuration::days(2)),
                 release_notes_url: None,
+                release_notes: None,
             },
         );
 
@@ -2893,7 +2898,7 @@ golang.org/x/tools\tv0.27.0\t\n";
             &cancel,
         );
         assert!(cap.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

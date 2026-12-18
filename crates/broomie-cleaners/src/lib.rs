@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod dev;
 pub mod error;
 pub mod fs_util;
+pub mod messenger;
 pub mod privacy;
 pub mod registry;
 pub mod rule_engine;
@@ -69,11 +70,13 @@ pub use dev::docker::{
     probe_container_inventory, reconcile_docker_volumes,
 };
 pub use dev::gguf::{
-    GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, RedundantQuantEntry,
-    RedundantQuantGroup, VramFitStatus, VramFootprintEstimate, assess_gguf_file,
-    assess_gguf_inventory, classify_gguf_vram_fit, detect_redundant_quantizations,
-    estimate_gguf_vram_footprint, is_gguf_file, normalize_base_model_key, parse_gguf_bytes,
-    parse_gguf_header,
+    GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, KvCacheQuant, ModelWeightFormat,
+    RedundantQuantEntry, RedundantQuantGroup, VramCalculationOptions, VramFitStatus,
+    VramFootprintEstimate, apply_mlx_config_json, assess_gguf_file, assess_gguf_inventory,
+    classify_gguf_vram_fit, detect_redundant_quantizations, estimate_gguf_vram_footprint,
+    estimate_gguf_vram_footprint_with_options, is_gguf_file, is_safetensors_file,
+    normalize_base_model_key, parse_gguf_bytes, parse_gguf_header, parse_mlx_model_dir,
+    parse_model_metadata_path, parse_safetensors_bytes, parse_safetensors_header,
 };
 pub use dev::git_hygiene::{
     GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
@@ -109,10 +112,11 @@ pub use error::CleanerError;
 pub use fs_util::{
     active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
     is_active_service_working_dir_or_cloud_mount, is_cloud_sync_mount_path,
-    load_plain_whitelist_file, matching_process_pids, measure_path_dedup_inodes,
-    measure_path_with_progress, merge_whitelist_excludes, parse_launchd_working_dirs,
-    parse_systemd_service_working_dirs,
+    is_protected_messenger_artifact, load_plain_whitelist_file, matching_process_pids,
+    measure_path_dedup_inodes, measure_path_with_progress, merge_whitelist_excludes,
+    parse_launchd_working_dirs, parse_systemd_service_working_dirs,
 };
+pub use messenger::{MessengerCacheCleaner, is_forbidden_messenger_artifact};
 pub use privacy::{
     BrowserPrivacyCleaner, DomainStorageEntry, OsTracesCleaner, SUGGESTED_LOGIN_DOMAINS,
     SqliteVacuumCleaner, execute_sqlite_domain_prune, execute_sqlite_vacuum,
@@ -140,8 +144,9 @@ pub use traits::{
     ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter,
 };
 pub use winapp2::{
-    Winapp2ImportReport, index_winapp2_rules, transpile_winapp2_ini,
-    validate_winapp2_target_pattern, verify_and_install_winapp2_pack,
+    Winapp2ImportOptions, Winapp2ImportReport, index_winapp2_rules, transpile_winapp2_ini,
+    transpile_winapp2_ini_with_options, validate_winapp2_target_pattern,
+    verify_and_install_winapp2_pack, verify_and_install_winapp2_pack_with_options,
 };
 pub use wipe_free::{
     DEFAULT_WIPE_RESERVE_FREE_BYTES, WipeFreeSpaceOptions, WipeFreeSpaceReport,

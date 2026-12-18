@@ -296,6 +296,9 @@ impl AppState {
             }
             Action::DismissToasts => {
                 self.dismiss_toasts();
+                if self.show_first_run_hint {
+                    self.dismiss_first_run_hint();
+                }
             }
             Action::CancelSelectedDaemonJob => {
                 if self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Jobs {
@@ -343,6 +346,7 @@ impl AppState {
             }
             Action::ExplainSelectedItem => {
                 if let Some((kind, identifier)) = self.selected_explainer_target() {
+                    self.last_explainer_request = Some((kind, identifier.clone(), None));
                     self.start_busy(
                         BusyOp::ExplainEntity,
                         Some(tr(self.language, "explainer.loading").to_string()),
@@ -353,6 +357,43 @@ impl AppState {
                         detail: None,
                         use_ai_fallback: false,
                     }));
+                } else {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "explainer.unavailable"),
+                    );
+                }
+            }
+            Action::ExplainSelectedItemWithAi => {
+                let target = if self.last_explanation.is_some() {
+                    self.last_explainer_request.clone().or_else(|| {
+                        self.last_explanation
+                            .as_ref()
+                            .map(|e| (e.kind, e.identifier.clone(), None))
+                    })
+                } else {
+                    self.selected_explainer_target()
+                        .map(|(k, id)| (k, id, None))
+                };
+                if let Some((kind, identifier, detail)) = target {
+                    self.last_explainer_request = Some((kind, identifier.clone(), detail.clone()));
+                    if self.config.explainer_ai_opt_in || self.config.llm.enabled {
+                        self.start_busy(
+                            BusyOp::ExplainEntity,
+                            Some(tr(self.language, "explainer.loading").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ExplainEntity {
+                            kind,
+                            identifier,
+                            detail,
+                            use_ai_fallback: true,
+                        }));
+                    } else {
+                        self.set_banner(
+                            StatusLevel::Info,
+                            tr(self.language, "explainer.ai_not_configured_hint"),
+                        );
+                    }
                 } else {
                     self.set_banner(
                         StatusLevel::Info,

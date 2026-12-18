@@ -571,6 +571,8 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
                 min_rtt_ms: Some(1.1),
                 avg_rtt_ms: Some(1.5),
                 max_rtt_ms: Some(2.0),
+                jitter_ms: Some(0.45),
+                rtt_samples_ms: vec![1.1, 1.5, 2.0],
                 lost_flows: 0,
             }],
             flow_paths: Vec::new(),
@@ -1073,6 +1075,8 @@ fn phase3_monitor_surfaces_otlp_alert_sinks_wifi_energy_and_sys_spec() {
                 is_up: true,
                 is_wifi: true,
             }],
+            dns_posture: None,
+            tailscale_exposures: Vec::new(),
             sampled_at: Utc::now(),
         },
     )));

@@ -180,6 +180,302 @@ pub fn map_windows_priority_class(cls: u32) -> Result<(i8, bool), (HelperRejectC
     }
 }
 
+/// macOS `setiopolicy_np` disk throttle policy (`IOPOL_THROTTLE`).
+pub const MACOS_IOPOL_THROTTLE: i32 = 3;
+/// macOS `setiopolicy_np` disk utility policy (`IOPOL_UTILITY`).
+pub const MACOS_IOPOL_UTILITY: i32 = 4;
+
+/// Maps [`SafeIoPriority`] to a strictly lower-only macOS `setiopolicy_np` policy.
+///
+/// Never maps to `IOPOL_IMPORTANT` (`1`), `IOPOL_STANDARD` (`5`), or `IOPOL_DEFAULT` (`0`).
+#[must_use]
+pub const fn map_macos_io_priority(io_class: SafeIoPriority) -> Option<i32> {
+    match io_class {
+        SafeIoPriority::Unchanged => None,
+        SafeIoPriority::BestEffortLow => Some(MACOS_IOPOL_UTILITY),
+        SafeIoPriority::Idle => Some(MACOS_IOPOL_THROTTLE),
+    }
+}
+
+/// Returns relative priority rank for a macOS `IOPOL_*` policy (higher rank = higher priority).
+#[must_use]
+pub const fn macos_iopol_rank(policy: i32) -> u8 {
+    match policy {
+        1 => 4,     // IOPOL_IMPORTANT
+        0 | 5 => 3, // IOPOL_DEFAULT / IOPOL_STANDARD
+        2 => 2,     // IOPOL_PASSIVE
+        4 => 1,     // IOPOL_UTILITY
+        3 => 0,     // IOPOL_THROTTLE
+        _ => 3,
+    }
+}
+
+/// Verifies that applying `requested_policy` over `current_policy` on macOS is strictly
+/// lower-or-equal (never boosting e.g. `IOPOL_THROTTLE` up to `IOPOL_UTILITY`).
+#[must_use]
+pub const fn macos_iopol_allows_lowering(current_policy: i32, requested_policy: i32) -> bool {
+    let is_safe_target =
+        requested_policy == MACOS_IOPOL_UTILITY || requested_policy == MACOS_IOPOL_THROTTLE;
+    is_safe_target && macos_iopol_rank(requested_policy) <= macos_iopol_rank(current_policy)
+}
+
+/// Strictly lower-only OS mechanism selected for soft E-core / QoS / CPU-set restraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftCoreRestraintMode {
+    /// No additional CPU-set or QoS restraint applied.
+    None,
+    /// Linux `sched_setaffinity` restricted to detected efficiency (E) cores.
+    LinuxEfficiencyCpuAffinity,
+    /// macOS Darwin `PRIO_DARWIN_BG` / background QoS tier (lower-only).
+    MacOsBackgroundQos,
+    /// Windows `SetProcessDefaultCpuSets` (efficiency class 0) + EcoQoS throttling.
+    WindowsEfficiencyCpuSetsEcoQos,
+}
+
+/// Pure, cross-platform plan describing soft E-core / QoS restraint for a validated PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftCoreRestraintPlan {
+    /// Selected OS restraint mechanism.
+    pub mode: SoftCoreRestraintMode,
+    /// Efficiency logical CPU IDs targeted when pinning on hybrid CPUs.
+    pub target_cpu_ids: Vec<usize>,
+    /// Always `true` for any active plan (never elevates priority or targets protected PIDs).
+    pub lower_only_verified: bool,
+    /// Human-readable summary of the restraint plan.
+    pub detail: String,
+}
+
+/// Identifies efficiency (E) core logical CPU IDs from `(cpu_id, cpu_capacity)` pairs.
+///
+/// Returns an empty list on homogeneous CPUs where every core reports the same capacity.
+#[must_use]
+pub fn parse_linux_efficiency_core_ids(capacities: &[(usize, u32)]) -> Vec<usize> {
+    if capacities.len() < 2 {
+        return Vec::new();
+    }
+    let max_cap = capacities.iter().map(|&(_, c)| c).max().unwrap_or(0);
+    let min_cap = capacities.iter().map(|&(_, c)| c).min().unwrap_or(0);
+    if max_cap == 0 || max_cap == min_cap {
+        return Vec::new();
+    }
+    let mut e_cores: Vec<usize> = capacities
+        .iter()
+        .filter(|&&(_, cap)| cap > 0 && cap < max_cap)
+        .map(|&(id, _)| id)
+        .collect();
+    e_cores.sort_unstable();
+    e_cores.dedup();
+    e_cores
+}
+
+/// Pure, strictly lower-only planner for soft E-core / QoS / CPU-set restraint.
+///
+/// Refuses protected processes and any request with `cpu_nice < 5` so interactive foreground
+/// workloads are never constrained to efficiency cores.
+#[must_use]
+pub fn plan_soft_ecore_restraint(
+    platform: &str,
+    cpu_nice: i8,
+    io_class: SafeIoPriority,
+    e_core_ids: &[usize],
+    is_protected: bool,
+) -> SoftCoreRestraintPlan {
+    if is_protected || cpu_nice < 5 || matches!(io_class, SafeIoPriority::Unchanged) {
+        return SoftCoreRestraintPlan {
+            mode: SoftCoreRestraintMode::None,
+            target_cpu_ids: Vec::new(),
+            lower_only_verified: true,
+            detail: "no soft E-core restraint required".to_string(),
+        };
+    }
+
+    match platform {
+        "linux" => {
+            if e_core_ids.is_empty() {
+                SoftCoreRestraintPlan {
+                    mode: SoftCoreRestraintMode::None,
+                    target_cpu_ids: Vec::new(),
+                    lower_only_verified: true,
+                    detail: "homogeneous Linux CPU topology: nice/ioprio restraint only"
+                        .to_string(),
+                }
+            } else {
+                SoftCoreRestraintPlan {
+                    mode: SoftCoreRestraintMode::LinuxEfficiencyCpuAffinity,
+                    target_cpu_ids: e_core_ids.to_vec(),
+                    lower_only_verified: true,
+                    detail: format!(
+                        "Linux sched_setaffinity soft pin to {} E-core(s)",
+                        e_core_ids.len()
+                    ),
+                }
+            }
+        }
+        "macos" => SoftCoreRestraintPlan {
+            mode: SoftCoreRestraintMode::MacOsBackgroundQos,
+            target_cpu_ids: Vec::new(),
+            lower_only_verified: true,
+            detail: "macOS PRIO_DARWIN_BG / QoS BACKGROUND lower-only restraint".to_string(),
+        },
+        "windows" => SoftCoreRestraintPlan {
+            mode: SoftCoreRestraintMode::WindowsEfficiencyCpuSetsEcoQos,
+            target_cpu_ids: e_core_ids.to_vec(),
+            lower_only_verified: true,
+            detail: if e_core_ids.is_empty() {
+                "Windows EcoQoS lower-only restraint".to_string()
+            } else {
+                format!(
+                    "Windows SetProcessDefaultCpuSets ({} E-core ID(s)) + EcoQoS",
+                    e_core_ids.len()
+                )
+            },
+        },
+        _ => SoftCoreRestraintPlan {
+            mode: SoftCoreRestraintMode::None,
+            target_cpu_ids: Vec::new(),
+            lower_only_verified: true,
+            detail: "soft E-core restraint unsupported on this platform".to_string(),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_efficiency_core_ids() -> Vec<usize> {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    let mut capacities = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(idx_str) = s.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        if let Ok(raw) = std::fs::read_to_string(entry.path().join("cpu_capacity"))
+            && let Ok(cap) = raw.trim().parse::<u32>()
+        {
+            capacities.push((cpu_id, cap));
+        }
+    }
+    parse_linux_efficiency_core_ids(&capacities)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_ecore_affinity(pid: u32, e_core_ids: &[usize]) -> bool {
+    if e_core_ids.is_empty() {
+        return false;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `libc::cpu_set_t` is a C POD bitset initialized with `CPU_ZERO`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: Initializes `set` before adding validated CPU IDs.
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+    }
+    let mut added = 0usize;
+    for &cpu in e_core_ids {
+        if cpu < libc::CPU_SETSIZE as usize {
+            // SAFETY: `cpu` is strictly `< CPU_SETSIZE`.
+            unsafe {
+                libc::CPU_SET(cpu, &mut set);
+            }
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return false;
+    }
+    // SAFETY: `sched_setaffinity` restricts `raw_pid` to the non-empty E-core bitmask.
+    let rc =
+        unsafe { libc::sched_setaffinity(raw_pid, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    rc == 0
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_default_cpu_sets(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    cpu_set_ids: &[u32],
+) -> bool {
+    if cpu_set_ids.is_empty() {
+        return false;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    type SetProcessDefaultCpuSetsFn =
+        unsafe extern "system" fn(windows_sys::Win32::Foundation::HANDLE, *const u32, u32) -> i32;
+
+    // SAFETY: `kernel32.dll` is always loaded in every Win32 process; symbol name is NUL-terminated.
+    let hmod = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
+    if hmod.is_null() {
+        return false;
+    }
+    // SAFETY: Resolves `SetProcessDefaultCpuSets` dynamically (Windows 10+).
+    let proc = unsafe { GetProcAddress(hmod, c"SetProcessDefaultCpuSets".as_ptr().cast()) };
+    let Some(func) = proc else {
+        return false;
+    };
+    // SAFETY: Function pointer signature matches Win32 `SetProcessDefaultCpuSets`.
+    let set_cpu_sets: SetProcessDefaultCpuSetsFn = unsafe { std::mem::transmute(func) };
+    let count = u32::try_from(cpu_set_ids.len()).unwrap_or(0);
+    if count == 0 {
+        return false;
+    }
+    // SAFETY: `handle` has `PROCESS_SET_INFORMATION` and `cpu_set_ids` has `count` elements.
+    unsafe { set_cpu_sets(handle, cpu_set_ids.as_ptr(), count) != 0 }
+}
+
+/// Strictly lower-only Windows background I/O & EcoQoS throttling plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsIoThrottlePlan {
+    /// Enable EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) via `SetProcessInformation`.
+    pub enable_eco_qos: bool,
+    /// Apply `PROCESS_MODE_BACKGROUND_BEGIN` via `SetPriorityClass` (only valid on current PID).
+    pub use_background_mode_for_self: bool,
+    /// Ensure process priority class is at least `IDLE_PRIORITY_CLASS` (strictly lower-only).
+    pub downgrade_to_idle_class: bool,
+    /// Expected resulting [`SafeIoPriority`] when throttling succeeds.
+    pub applied_class: SafeIoPriority,
+}
+
+/// Computes the strictly lower-only Windows I/O throttling plan for `(io_class, cpu_nice, is_self_pid)`.
+#[must_use]
+pub const fn plan_windows_io_priority(
+    io_class: SafeIoPriority,
+    cpu_nice: i8,
+    is_self_pid: bool,
+) -> WindowsIoThrottlePlan {
+    match io_class {
+        SafeIoPriority::Unchanged => WindowsIoThrottlePlan {
+            enable_eco_qos: false,
+            use_background_mode_for_self: false,
+            downgrade_to_idle_class: false,
+            applied_class: SafeIoPriority::Unchanged,
+        },
+        SafeIoPriority::BestEffortLow => WindowsIoThrottlePlan {
+            enable_eco_qos: true,
+            use_background_mode_for_self: false,
+            downgrade_to_idle_class: false,
+            applied_class: SafeIoPriority::BestEffortLow,
+        },
+        SafeIoPriority::Idle => WindowsIoThrottlePlan {
+            enable_eco_qos: true,
+            use_background_mode_for_self: is_self_pid,
+            downgrade_to_idle_class: cpu_nice < 10,
+            applied_class: SafeIoPriority::Idle,
+        },
+    }
+}
+
 /// Executes a strictly guarded `AdjustPrioritySafe` request against a live OS process.
 pub fn adjust_priority_safe(
     pid: u32,
@@ -493,12 +789,20 @@ fn apply_priority_os(
         return Err((code, format!("setpriority failed for PID {pid}: {err}")));
     }
 
-    let applied_io = apply_linux_ioprio(pid, io_class);
+    let applied_io = apply_unix_ioprio(pid, io_class);
+    #[cfg(target_os = "linux")]
+    if cpu_nice >= 10 && matches!(io_class, SafeIoPriority::Idle) {
+        let e_cores = detect_linux_efficiency_core_ids();
+        let plan = plan_soft_ecore_restraint("linux", cpu_nice, io_class, &e_cores, false);
+        if plan.mode == SoftCoreRestraintMode::LinuxEfficiencyCpuAffinity {
+            let _ = apply_linux_ecore_affinity(pid, &plan.target_cpu_ids);
+        }
+    }
     Ok((cpu_nice, applied_io))
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
+fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
     const IOPRIO_CLASS_BE: i32 = 2;
     const IOPRIO_CLASS_IDLE: i32 = 3;
@@ -525,8 +829,62 @@ fn apply_linux_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn apply_linux_ioprio(_pid: u32, _io_class: SafeIoPriority) -> SafeIoPriority {
+#[cfg(target_os = "macos")]
+fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
+    const IOPOL_TYPE_DISK: libc::c_int = 0;
+    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+    const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+
+    unsafe extern "C" {
+        fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    let Some(target_policy) = map_macos_io_priority(io_class) else {
+        return SafeIoPriority::Unchanged;
+    };
+
+    if pid == std::process::id() {
+        // SAFETY: Queries current process disk I/O policy (`IOPOL_TYPE_DISK`, `IOPOL_SCOPE_PROCESS`).
+        let current = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
+        if current >= 0 && !macos_iopol_allows_lowering(current, target_policy) {
+            return SafeIoPriority::Unchanged;
+        }
+        // SAFETY: Applies strictly lower-only `IOPOL_UTILITY` / `IOPOL_THROTTLE` to current process.
+        let rc = unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, target_policy) };
+        return if rc == 0 {
+            io_class
+        } else {
+            SafeIoPriority::Unchanged
+        };
+    }
+
+    // For a target PID other than self, `setiopolicy_np` only accepts current process/thread scope.
+    // XNU's `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` applies strictly lower-only
+    // background throttling (including `IOPOL_THROTTLE` disk I/O) to the target process.
+    set_errno(0);
+    // SAFETY: Queries whether `pid` is already in Darwin background state.
+    let current_bg = unsafe { libc::getpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t) };
+    let err = std::io::Error::last_os_error();
+    if !(current_bg == -1 && err.raw_os_error().unwrap_or(0) != 0) && current_bg >= PRIO_DARWIN_BG {
+        return io_class;
+    }
+    // SAFETY: Lower-only `PRIO_DARWIN_BG` transition for validated non-protected `pid`.
+    let rc = unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t, PRIO_DARWIN_BG) };
+    if rc == 0 {
+        io_class
+    } else {
+        SafeIoPriority::Unchanged
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn apply_unix_ioprio(_pid: u32, _io_class: SafeIoPriority) -> SafeIoPriority {
     SafeIoPriority::Unchanged
 }
 
@@ -536,11 +894,26 @@ fn apply_priority_os(
     cpu_nice: i8,
     io_class: SafeIoPriority,
 ) -> Result<(i8, SafeIoPriority), (HelperRejectCode, String)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-        PROCESS_SET_INFORMATION, SetPriorityClass,
+        PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_SET_INFORMATION, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
     };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened via `OpenProcess`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     let target_class = if cpu_nice >= 10 {
         IDLE_PRIORITY_CLASS
     } else if cpu_nice > 0 {
@@ -559,12 +932,10 @@ fn apply_priority_os(
             ),
         ));
     }
+    let _guard = HandleGuard(handle);
+
     // SAFETY: `handle` is a valid process handle and `target_class` is non-realtime.
     let ok = unsafe { SetPriorityClass(handle, target_class) };
-    // SAFETY: Close the opened process handle.
-    unsafe {
-        CloseHandle(handle);
-    }
     if ok == 0 {
         return Err((
             HelperRejectCode::InternalError,
@@ -574,8 +945,56 @@ fn apply_priority_os(
             ),
         ));
     }
-    let _ = io_class;
-    Ok((cpu_nice, SafeIoPriority::Unchanged))
+
+    let plan = plan_windows_io_priority(io_class, cpu_nice, pid == std::process::id());
+    if plan.applied_class == SafeIoPriority::Unchanged {
+        return Ok((cpu_nice, SafeIoPriority::Unchanged));
+    }
+
+    let mut applied_any = false;
+    if plan.enable_eco_qos {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            // Strictly lower-only: enables EcoQoS throttling (`StateMask == ControlMask`).
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        // SAFETY: `handle` has `PROCESS_SET_INFORMATION` and `state` matches `ProcessPowerThrottling`.
+        let qos_ok = unsafe {
+            SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                u32::try_from(std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0),
+            )
+        };
+        if qos_ok != 0 {
+            applied_any = true;
+        }
+    }
+    if plan.use_background_mode_for_self {
+        // SAFETY: `PROCESS_MODE_BACKGROUND_BEGIN` is valid on the current process handle.
+        if unsafe { SetPriorityClass(handle, PROCESS_MODE_BACKGROUND_BEGIN) } != 0 {
+            applied_any = true;
+        }
+    }
+    if plan.downgrade_to_idle_class {
+        // SAFETY: Lower-only transition to `IDLE_PRIORITY_CLASS`.
+        if unsafe { SetPriorityClass(handle, IDLE_PRIORITY_CLASS) } != 0 {
+            applied_any = true;
+        }
+    }
+    if cpu_nice >= 10 && matches!(io_class, SafeIoPriority::Idle) {
+        // Best-effort efficiency CPU-set hint (empty list safely skips when topology is uniform).
+        let _ = apply_windows_default_cpu_sets(handle, &[]);
+    }
+
+    let applied_io = if applied_any {
+        plan.applied_class
+    } else {
+        SafeIoPriority::Unchanged
+    };
+    Ok((cpu_nice, applied_io))
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
@@ -613,5 +1032,103 @@ mod tests {
             validate_windows_sid_match("", "S-1-5-21-100-1002"),
             Err((HelperRejectCode::CrossUidDenied, _))
         ));
+    }
+
+    #[test]
+    fn macos_and_windows_io_priority_plans_preserve_lower_only_guarantees() {
+        // macOS mapping and lower-only policy ordering
+        assert_eq!(map_macos_io_priority(SafeIoPriority::Unchanged), None);
+        assert_eq!(
+            map_macos_io_priority(SafeIoPriority::BestEffortLow),
+            Some(MACOS_IOPOL_UTILITY)
+        );
+        assert_eq!(
+            map_macos_io_priority(SafeIoPriority::Idle),
+            Some(MACOS_IOPOL_THROTTLE)
+        );
+
+        assert!(macos_iopol_allows_lowering(0, MACOS_IOPOL_UTILITY)); // DEFAULT -> UTILITY
+        assert!(macos_iopol_allows_lowering(1, MACOS_IOPOL_THROTTLE)); // IMPORTANT -> THROTTLE
+        assert!(macos_iopol_allows_lowering(
+            MACOS_IOPOL_UTILITY,
+            MACOS_IOPOL_THROTTLE
+        )); // UTILITY -> THROTTLE
+        assert!(
+            !macos_iopol_allows_lowering(MACOS_IOPOL_THROTTLE, MACOS_IOPOL_UTILITY),
+            "must NEVER boost IOPOL_THROTTLE up to IOPOL_UTILITY"
+        );
+        assert!(
+            !macos_iopol_allows_lowering(0, 1),
+            "must NEVER allow IOPOL_IMPORTANT"
+        );
+        assert!(
+            !macos_iopol_allows_lowering(0, 5),
+            "must NEVER allow IOPOL_STANDARD"
+        );
+
+        // Windows EcoQoS + background mode plans
+        let unchanged = plan_windows_io_priority(SafeIoPriority::Unchanged, 5, false);
+        assert!(!unchanged.enable_eco_qos);
+        assert!(!unchanged.use_background_mode_for_self);
+        assert!(!unchanged.downgrade_to_idle_class);
+        assert_eq!(unchanged.applied_class, SafeIoPriority::Unchanged);
+
+        let be_low = plan_windows_io_priority(SafeIoPriority::BestEffortLow, 5, false);
+        assert!(be_low.enable_eco_qos);
+        assert!(!be_low.use_background_mode_for_self);
+        assert!(!be_low.downgrade_to_idle_class);
+        assert_eq!(be_low.applied_class, SafeIoPriority::BestEffortLow);
+
+        let idle_remote = plan_windows_io_priority(SafeIoPriority::Idle, 5, false);
+        assert!(idle_remote.enable_eco_qos);
+        assert!(!idle_remote.use_background_mode_for_self);
+        assert!(idle_remote.downgrade_to_idle_class);
+        assert_eq!(idle_remote.applied_class, SafeIoPriority::Idle);
+
+        let idle_self = plan_windows_io_priority(SafeIoPriority::Idle, 15, true);
+        assert!(idle_self.enable_eco_qos);
+        assert!(idle_self.use_background_mode_for_self);
+        assert!(!idle_self.downgrade_to_idle_class);
+        assert_eq!(idle_self.applied_class, SafeIoPriority::Idle);
+    }
+
+    #[test]
+    fn soft_ecore_restraint_plans_are_strictly_lower_only_across_os() {
+        // Homogeneous CPUs yield no E-cores.
+        assert!(parse_linux_efficiency_core_ids(&[(0, 1024), (1, 1024)]).is_empty());
+        // Hybrid P/E topology extracts only efficiency cores.
+        assert_eq!(
+            parse_linux_efficiency_core_ids(&[(0, 1024), (1, 1024), (2, 512), (3, 512)]),
+            vec![2, 3]
+        );
+
+        let linux_plan =
+            plan_soft_ecore_restraint("linux", 10, SafeIoPriority::Idle, &[2, 3], false);
+        assert_eq!(
+            linux_plan.mode,
+            SoftCoreRestraintMode::LinuxEfficiencyCpuAffinity
+        );
+        assert_eq!(linux_plan.target_cpu_ids, vec![2, 3]);
+        assert!(linux_plan.lower_only_verified);
+
+        let mac_plan = plan_soft_ecore_restraint("macos", 10, SafeIoPriority::Idle, &[], false);
+        assert_eq!(mac_plan.mode, SoftCoreRestraintMode::MacOsBackgroundQos);
+
+        let win_plan =
+            plan_soft_ecore_restraint("windows", 10, SafeIoPriority::Idle, &[8, 9], false);
+        assert_eq!(
+            win_plan.mode,
+            SoftCoreRestraintMode::WindowsEfficiencyCpuSetsEcoQos
+        );
+
+        // Protected process or low nice (< 5) is strictly refused.
+        assert_eq!(
+            plan_soft_ecore_restraint("linux", 10, SafeIoPriority::Idle, &[2, 3], true).mode,
+            SoftCoreRestraintMode::None
+        );
+        assert_eq!(
+            plan_soft_ecore_restraint("linux", 0, SafeIoPriority::Idle, &[2, 3], false).mode,
+            SoftCoreRestraintMode::None
+        );
     }
 }

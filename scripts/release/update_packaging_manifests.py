@@ -475,7 +475,7 @@ def backfill_checksums(
     return updated
 
 
-def check_manifests(root: Path) -> None:
+def check_manifests(root: Path, require_real_checksums: bool = False) -> None:
     version = read_workspace_version(root)
     tag = f"v{version}"
     errors: list[str] = []
@@ -625,6 +625,24 @@ def check_manifests(root: Path) -> None:
     require(wxs, "Name='BroomieHelper'" in wxs_text and "ServiceInstall" in wxs_text and "ServiceControl" in wxs_text, "WiX main.wxs must register BroomieHelper service")
     require(wxs, "WixUILicenseRtf" in wxs_text and (root / "crates/broomie-gui/wix/License.rtf").is_file(), "WiX main.wxs must wire License.rtf via WixUILicenseRtf")
 
+    if require_real_checksums:
+        for rel_manifest in (
+            "packaging/linux/aur/PKGBUILD",
+            "packaging/linux/aur/.SRCINFO",
+            "packaging/linux/flatpak/dev.broomie.app.yml",
+            "packaging/macos/Formula/broomie.rb",
+            "packaging/macos/Casks/broomie.rb",
+            "packaging/windows/scoop/broomie.json",
+            "packaging/windows/winget/EraOss.Broomie.installer.yaml",
+        ):
+            mpath = root / rel_manifest
+            require(mpath, ZERO_SHA256 not in mpath.read_text(encoding="utf-8"), "contains placeholder all-zero SHA-256 checksum")
+        require(
+            wg_inst,
+            wg_inst_text.count("ProductCode:") >= 4,
+            "WinGet installer manifest must populate ProductCode for both x64 and arm64 MSIs",
+        )
+
     if errors:
         raise SystemExit("Manifest validation failed:\n- " + "\n- ".join(errors))
     print(f"All packaging manifests validated cleanly for version {version}.")
@@ -640,6 +658,7 @@ def main() -> None:
     parser.add_argument("--source-tarball", type=Path, help="Path to downloaded GitHub tag source tarball")
     parser.add_argument("--msi-product-code-file", type=Path, help="File containing built MSI ProductCode GUID")
     parser.add_argument("--check", action="store_true", help="Validate all packaging manifests match Cargo.toml")
+    parser.add_argument("--require-real-checksums", action="store_true", help="Fail if any manifest contains placeholder all-zero SHA-256 checksums or lacks MSI ProductCode")
     args = parser.parse_args()
 
     root = repo_root()
@@ -651,8 +670,8 @@ def main() -> None:
             raise SystemExit("--backfill-checksums requires --tag and --distrib-dir")
         updated = backfill_checksums(root, args.tag, args.distrib_dir, args.source_tarball, args.msi_product_code_file)
         print("Backfilled manifests:", ", ".join(updated) if updated else "(none)")
-    if args.check or (not args.bump and not args.backfill_checksums):
-        check_manifests(root)
+    if args.check or args.require_real_checksums or (not args.bump and not args.backfill_checksums):
+        check_manifests(root, require_real_checksums=args.require_real_checksums)
 
 
 if __name__ == "__main__":

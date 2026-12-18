@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod protocol;
+pub mod pubsub;
 pub mod server;
 pub mod transport;
 
@@ -14,13 +15,20 @@ pub use client::{
     RecoveryTimings, check_daemon_busy_for_self_update, connect_existing, connect_gui_or_fallback,
     connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped,
     evaluate_gui_daemon_teardown_policy, force_stop_running_daemon,
-    is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_spawn_exe,
-    resolve_daemon_spawn_exe_with, shutdown_gui_managed_daemon_on_quit,
+    forward_stuck_loop_alerts_to_daemon, is_idempotent_retryable_command,
+    prepare_daemon_for_self_update, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    shutdown_gui_managed_daemon_on_quit,
 };
 pub use protocol::{
-    BackgroundJobInfo, BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
-    DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES, SafeNdjsonEnvelope, ServerFrame,
-    daemon_protocol_schema, extract_safe_ndjson_envelope,
+    AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BackgroundJobInfo, BackgroundJobState,
+    BurnThreshold, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonEvent, DaemonPushEvent,
+    DaemonStatusInfo, DaemonTopic, DaemonTopicSet, MAX_DAEMON_FRAME_BYTES,
+    MAX_PENDING_UPDATE_SAMPLE_NAMES, SafeNdjsonEnvelope, ServerFrame, daemon_protocol_schema,
+    extract_safe_ndjson_envelope,
+};
+pub use pubsub::{
+    DAEMON_EVENT_BUS_CAPACITY, DaemonEventBus, DaemonEventEnvelope, is_safe_update,
+    pending_safe_updates_event, resource_tick_event, smart_grade_label,
 };
 pub use server::{DaemonServer, DaemonServerConfig};
 pub use transport::{

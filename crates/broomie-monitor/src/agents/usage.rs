@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+pub use super::mcp_context_tax::McpServerContextTax;
+use super::mcp_context_tax::{HarnessWeeklyObservation, compute_mcp_server_context_tax};
 use crate::error::MonitorError;
 
 const EMBEDDED_PRICING_TOML: &str = include_str!("../../../../rules/agents/pricing.toml");
@@ -341,6 +343,9 @@ pub struct AgentUsageReport {
     pub by_day: Vec<DailyUsageSummary>,
     /// Sessions flagged for excessive MCP/initial context bloat.
     pub mcp_bloat_alerts: Vec<McpContextBloatAlert>,
+    /// Per-installed-MCP-server Turn-1 schema token overhead and estimated weekly USD spend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_context_tax: Vec<McpServerContextTax>,
     /// Count of turns with non-zero tokens whose model lacked a pricing entry.
     pub unpriced_model_count: u64,
     /// Total number of log/DB files inspected.
@@ -611,6 +616,11 @@ pub fn scan_agent_usage_at(
     let mut rolling_buckets: BTreeMap<i64, CachedBucketTotals> = BTreeMap::new();
     let mut mcp_bloat_alerts: Vec<McpContextBloatAlert> = Vec::new();
     let mut records_to_persist: Vec<AgentUsageOffsetRecord> = Vec::new();
+    let seven_days_ago_date = (now - chrono::Duration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+    let seven_days_ago_ms = (now - chrono::Duration::days(7)).timestamp_millis();
+    let mut harness_weekly: HashMap<String, HarnessWeeklyObservation> = HashMap::new();
 
     for file in &discovered {
         let Ok(meta) = std::fs::symlink_metadata(&file.path) else {
@@ -712,6 +722,27 @@ pub fn scan_agent_usage_at(
             h_entry.3 = Some(h_entry.3.map_or(ts_ms, |prev| prev.max(ts_ms)));
         }
 
+        let mut file_weekly_usd = 0.0_f64;
+        let mut file_has_weekly_day = false;
+        for (day, bucket) in &agg.by_day {
+            if day.as_str() >= seven_days_ago_date.as_str() {
+                file_weekly_usd += bucket.estimated_usd;
+                file_has_weekly_day = true;
+            }
+        }
+        if file_has_weekly_day || effective_last_ms.is_some_and(|ms| ms >= seven_days_ago_ms) {
+            let hw = harness_weekly
+                .entry(file.harness_id.to_string())
+                .or_default();
+            let sess_cnt = agg
+                .seen_session_hashes
+                .len()
+                .max(agg.seen_sessions.len())
+                .max(1) as u64;
+            hw.weekly_sessions = hw.weekly_sessions.saturating_add(sess_cnt);
+            hw.weekly_usd += file_weekly_usd;
+        }
+
         for (project_path, bucket) in &agg.by_project {
             project_acc
                 .entry((project_path.clone(), file.harness_id.to_string()))
@@ -755,6 +786,11 @@ pub fn scan_agent_usage_at(
             },
         )
         .collect();
+    for h in &by_harness {
+        if let Some(hw) = harness_weekly.get_mut(&h.harness_id) {
+            hw.prompt_cache_hit_ratio_pct = h.totals.prompt_cache_hit_ratio_pct;
+        }
+    }
     by_harness.sort_by(|a, b| {
         b.totals
             .estimated_usd
@@ -795,6 +831,7 @@ pub fn scan_agent_usage_at(
     });
 
     let statusline_compact = format_statusline_compact(&totals, &rolling_window);
+    let mcp_context_tax = compute_mcp_server_context_tax(paths, storage, &harness_weekly);
 
     Ok(AgentUsageReport {
         generated_at: now,
@@ -804,6 +841,7 @@ pub fn scan_agent_usage_at(
         by_project,
         by_day,
         mcp_bloat_alerts,
+        mcp_context_tax,
         unpriced_model_count,
         files_scanned: discovered.len(),
         files_cache_hit,

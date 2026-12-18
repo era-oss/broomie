@@ -105,7 +105,7 @@ tui_p.applied_signed_proposal	已应用签名提案：{count} 项，回收 {free
 tui_p.locks_holders	{count} 个持有进程	{count} 个持有进程
 tui_p.locks_target_paths	目标路径	目标路径
 tui_p.probalance_status_active	已激活 · {count} 项限流约束	已激活 · {count} 项限流约束
-tui_p.pcap_exported_status	已将 {count} 个数据包（{bytes}）导出至 {path}	已将 {count} 个数据包（{bytes}）导出至 {path}
+tui_p.pcap_exported_status	已将 {count} 条合成流量摘要记录（{bytes}）导出至 {path}	已将 {count} 条合成流量摘要记录（{bytes}）导出至 {path}
 tui_p.pcap_inspected_status	已从 {path} 解析 {count} 个数据包	已从 {path} 解析 {count} 个数据包
 tui_p.ddrescue_fill_mode_done	已在目标镜像中填充 {count} 个坏道区间	已在目标镜像中填充 {count} 个坏道区间
 tui_p.forensics_keyword_hits	在已搜索的 {bytes} 中命中 {count} 次	在已搜索的 {bytes} 中命中 {count} 次
@@ -340,7 +340,7 @@ gui_p.apps.packages_selected	已选 {count} 个软件包	已选 {count} 个软�
 gui_p.apps.ext_flags_a11y	{name}（{browser} {profile}）— {count} 个标志	{name}（{browser} {profile}）— {count} 个标志
 gui_p.monitor.sockets	{count} 个套接字	{count} 个套接字
 gui_p.monitor.procs_count	{count} 个进程	{count} 个进程
-gui_p.monitor.pcap_exported	已将 {count} 个数据包（{bytes}）导出至 {path}	已将 {count} 个数据包（{bytes}）导出至 {path}
+gui_p.monitor.pcap_exported	已将 {count} 条合成流量摘要记录（{bytes}）导出至 {path}	已将 {count} 条合成流量摘要记录（{bytes}）导出至 {path}
 gui_p.monitor.ecmp_paths	检测到 {count} 条不同路径	检测到 {count} 条不同路径
 gui_p.monitor.tool_flows	{tool} • {count} 条流	{tool} • {count} 条流
 gui_p.disk.drives_parens	{rma}（{count} 个驱动器）	{rma}（{count} 个驱动器）

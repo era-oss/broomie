@@ -318,6 +318,8 @@ impl GuiState {
                     self.settings_draft.pinned_packages = config.pinned_packages.clone();
                     self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
                     self.settings_draft.onboarding_completed = config.onboarding_completed;
+                    self.settings_draft.gui_onboarding_completed = config.gui_onboarding_completed;
+                    self.settings_draft.onboarding_persona = config.onboarding_persona;
                     self.settings_draft.skipped_update_version =
                         config.skipped_update_version.clone();
                     for builtin in &config.hygiene_profiles {
@@ -425,12 +427,15 @@ impl GuiState {
                 self.disk_flat_files_page = 0;
                 self.disk_tree_extras = None;
                 self.disk_btrfs_compsize = None;
+                self.disk_is_remote_readonly = false;
+                self.disk_rclone_report = None;
                 self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
                 self.treemap_cache.invalidate();
                 self.space_lens_cache.invalidate();
                 let tree = Arc::new(tree);
                 self.push_disk_session_cache(Arc::clone(&tree), None);
                 self.disk_tree = Some(tree);
+                self.refresh_space_lens_filter();
                 self.pending_volume_reconcile_after_root_scan = true;
                 self.mark_section_loaded(GuiSection::Disk);
                 #[cfg(feature = "rune-ui")]
@@ -1442,6 +1447,29 @@ impl GuiState {
                         ("video", &report.scanned_video.to_string()),
                     ],
                 );
+                self.media_quality_by_path.clear();
+                let mut inspected = 0usize;
+                for grp in &report.groups {
+                    for item in &grp.items {
+                        if inspected >= 64 {
+                            break;
+                        }
+                        if item.kind == broomie_core::analyzer::MediaKind::Image
+                            && std::fs::symlink_metadata(&item.path).is_ok_and(|m| {
+                                !broomie_core::platform::is_cloud_placeholder_metadata(&m)
+                            })
+                            && let Some(metrics) =
+                                broomie_core::analyzer::analyze_image_quality_from_path(&item.path)
+                        {
+                            self.media_quality_by_path
+                                .insert(item.path.clone(), metrics);
+                            inspected += 1;
+                        }
+                    }
+                    if inspected >= 64 {
+                        break;
+                    }
+                }
                 self.media_duplicates = Some(report);
                 self.reset_list_page(GuiListKind::DiskMediaDupes);
                 self.media_thumbnails_requested.clear();
@@ -1948,6 +1976,7 @@ impl GuiState {
                 self.recovery.selected_source_path = Some(source_path);
                 self.recovery.sector_hex_offset = offset;
                 self.recovery.sector_hex_bytes = bytes;
+                self.recovery.refresh_hex_overlays_from_bytes();
                 self.busy = false;
             }
             CoreEvent::RecoveryDestinationChecked {
@@ -2102,6 +2131,35 @@ impl GuiState {
             CoreEvent::RecoveryExportCompleted(summary) => {
                 let lang = self.active_lang();
                 self.recovery.exporting = false;
+                if self.recovery.write_custody_manifest
+                    && !summary.dry_run
+                    && summary.succeeded > 0
+                    && let (Some(src), Some(dest)) = (
+                        self.recovery.selected_source_path.as_deref(),
+                        self.recovery.export_dest_dir.as_deref(),
+                    )
+                    && let Ok((mpath, _)) = broomie_core::recovery::write_recovery_custody_manifest(
+                        src,
+                        None,
+                        dest,
+                        &self.recovery.candidates,
+                        &summary,
+                        &[],
+                    )
+                {
+                    self.recovery.last_custody_manifest_path = Some(mpath.clone());
+                    let msg = tr_fmt(
+                        lang,
+                        "recovery.export.manifest_written",
+                        &[("path", &mpath.display().to_string())],
+                    );
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "nav.section.recovery"),
+                        msg,
+                        None,
+                    );
+                }
                 let level = if summary.failed > 0 {
                     GuiToastLevel::Warn
                 } else {

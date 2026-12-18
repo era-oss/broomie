@@ -104,7 +104,7 @@ tui_p.applied_signed_proposal	署名済み提案を適用しました: {count} �
 tui_p.locks_holders	{count} 件の保持プロセス	{count} 件の保持プロセス
 tui_p.locks_target_paths	対象パス	対象パス
 tui_p.probalance_status_active	有効 · {count} 件の抑制	有効 · {count} 件の抑制
-tui_p.pcap_exported_status	{count} パケット（{bytes}）を {path} にエクスポートしました	{count} パケット（{bytes}）を {path} にエクスポートしました
+tui_p.pcap_exported_status	{count} 件の合成フローサマリーレコード（{bytes}）を {path} にエクスポートしました	{count} 件の合成フローサマリーレコード（{bytes}）を {path} にエクスポートしました
 tui_p.pcap_inspected_status	{path} から {count} パケットを解析しました	{path} から {count} パケットを解析しました
 tui_p.ddrescue_fill_mode_done	出力先イメージの {count} 件の不良セクタ範囲を埋めました	出力先イメージの {count} 件の不良セクタ範囲を埋めました
 tui_p.forensics_keyword_hits	{bytes} 検索して {count} 件ヒット	{bytes} 検索して {count} 件ヒット
@@ -339,7 +339,7 @@ gui_p.apps.packages_selected	{count} 個のパッケージを選択中	{count} �
 gui_p.apps.ext_flags_a11y	{name}（{browser} {profile}）— {count} 件のフラグ	{name}（{browser} {profile}）— {count} 件のフラグ
 gui_p.monitor.sockets	{count} ソケット	{count} ソケット
 gui_p.monitor.procs_count	{count} プロセス	{count} プロセス
-gui_p.monitor.pcap_exported	{count} パケット（{bytes}）を {path} にエクスポートしました	{count} パケット（{bytes}）を {path} にエクスポートしました
+gui_p.monitor.pcap_exported	{count} 件の合成フローサマリーレコード（{bytes}）を {path} にエクスポートしました	{count} 件の合成フローサマリーレコード（{bytes}）を {path} にエクスポートしました
 gui_p.monitor.ecmp_paths	{count} 本の異なる経路を検出	{count} 本の異なる経路を検出
 gui_p.monitor.tool_flows	{tool} • {count} フロー	{tool} • {count} フロー
 gui_p.disk.drives_parens	{rma}（{count} ドライブ）	{rma}（{count} ドライブ）

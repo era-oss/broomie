@@ -1172,7 +1172,7 @@ smart.image_first_cta	Crear imagen de disco primero
 smart.override_failing	Continuar de todos modos (Anulación insegura)
 telemetry.bandwidth.title	Ancho de banda de red por proceso y host
 telemetry.bandwidth.zero_driver	Modo kernel sin controladores
-telemetry.bandwidth.cap_net_raw	Sonda de paquetes (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	Nota diagnóstica de estadísticas de sockets (sin controladores)
 telemetry.bandwidth.empty	Aún no se observa tráfico de red activo por proceso.
 telemetry.sensors.title	Sensores profundos de hardware y presión
 telemetry.sensors.apple_silicon	Sensores sin root de Apple Silicon
@@ -1266,11 +1266,11 @@ anomalies.silent_mode_desc	Suprime ventanas emergentes de anomalías no crítica
 anomalies.suppressed_badge	Suprimido (Modo silencioso)
 anomalies.scan_btn	Comprobar anomalías
 anomalies.empty	No se detectaron anomalías de red.
-pcap.title	Exportación e inspector acotado de PCAP
-pcap.export_btn	Exportar .pcap acotado
+pcap.title	Exportación e inspector PCAP de resumen de flujos sintético
+pcap.export_btn	Exportar .pcap de resumen de flujos
 pcap.inspect_btn	Inspeccionar archivo .pcap
-pcap.max_bounds_note	Limitado limpiamente a {max_packets} paquetes / {max_mib} MiB en formato libpcap estándar.
-pcap.empty	Aún no se cargaron tramas PCAP. Exporta o elige un archivo .pcap para inspeccionar.
+pcap.max_bounds_note	Exporta metadatos sintéticos de resumen de flujos (no captura de paquetes en bruto), limitado a {max_packets} registros / {max_mib} MiB en formato libpcap estándar.
+pcap.empty	Aún no se cargaron registros PCAP. Exporta un .pcap de resumen de flujos sintético o elige un archivo .pcap para inspeccionar.
 pup.title	Escáner local sin conexión de adware y PUP
 pup.scan_btn	Escanear zonas de alto riesgo
 pup.ondemand_note	Escaneo estrictamente bajo demanda sobre Descargas, extensiones, elementos de persistencia y carpetas temporales (sin hooks de kernel).
@@ -1487,6 +1487,9 @@ explainer.offline_badge	BD de reglas sin conexión (Cero red)
 explainer.ai_opt_in_badge	Respaldo IA opcional (Ollama / BYOK)
 explainer.ai_opt_in_notice	Las explicaciones sin conexión usan el diccionario de reglas integrado por defecto. Las llamadas a Ollama o API BYOK solo se ejecutan si se activan explícitamente.
 explainer.explain_btn	Explicar elemento
+explainer.ask_ai_btn	Preguntar a la IA
+explainer.configure_ai_btn	Configurar IA
+explainer.ai_not_configured_hint	Active IA externa / LLM (BYOK u Ollama) en Configuración -> Daemon e inicio antes de usar Preguntar a la IA.
 explainer.loading	Buscando explicación...
 explainer.unavailable	No se encontró una explicación detallada para este elemento.
 agents.inspector.harness	Entorno
@@ -2041,14 +2044,14 @@ helper.uninstall_btn	Desinstalar servicio asistente
 helper.refresh_btn	Actualizar estado del asistente
 helper.dry_run_btn	Previsualizar plan de instalación (Simulación)
 helper.capabilities_title	Capacidades RPC mínimas y acotadas
-helper.cap_ebpf	StreamEbpfEvents (puntos de traza de solo lectura con UserSpaceFallback)
+helper.cap_ebpf	StreamEbpfEvents (solo verificación de sonda + /proc UserSpaceFallback)
 helper.cap_locks	InspectSystemLocks (inspección de solo lectura de bloqueos FD/handle)
 helper.cap_priority	AdjustPrioritySafe (solo reduce nice, nunca sube prioridad ni toca PIDs protegidos)
 helper.cap_sensors	ReadPrivilegedSensors (telemetría SMART / NVMe / térmica)
 helper.peer_auth_label	Autenticación de pares
 helper.peer_auth_desc	Exige coincidencia de UID Unix SO_PEERCRED o verificación SID SDDL en Named Pipe de Windows.
 helper.zero_destructive_guarantee	Cero RPC destructivo de archivos y cero ejecución arbitraria de shell garantizados por protocolo.
-helper.ebpf_fallback_note	Modo eBPF: recurre limpiamente a UserSpaceFallback cuando faltan BTF del kernel o CAP_BPF.
+helper.ebpf_fallback_note	Modo eBPF: actualmente solo verificación de sonda; los eventos en vivo se recopilan vía /proc UserSpaceFallback (recolector ringbuf CO-RE planificado).
 helper.install_confirm	¿Instalar el servicio del sistema opcional de privilegios mínimos `broomie-helper`?
 helper.uninstall_confirm	¿Desinstalar el servicio del sistema `broomie-helper`?
 tray.popover.title	Monitor en vivo de Broomie
@@ -2067,6 +2070,17 @@ tray.popover.smart_care_btn	Smart Care en 1 clic
 tray.popover.floating_toggle	Miniwidget flotante
 tray.popover.screen_clean_btn	Limpieza de pantalla 15s
 tray.popover.open_main_btn	Abrir ventana principal
+tray.popover.ai_burn_title	Consumo IA 5h
+tray.popover.ai_agents_active	{count} activos
+tray.popover.ai_burn_metrics	{usd} / {quota} · {tokens} tok
+tray.popover.ai_quota_warn80	Cuota 80%
+tray.popover.ai_quota_crit95	Crítico 95%
+tray.popover.ai_inspect_btn	Agentes
+tray.popover.sentinel_trashed	{app} en la papelera · {count} restos ({size})
+tray.popover.sentinel_inspect_btn	Revisar y limpiar
+tray.popover.dismiss_btn	Descartar
+tray.popover.safe_updates_ready	{count} actualizaciones seguras listas
+tray.popover.safe_updates_btn	Abrir actualizaciones
 tray.floating.title	Mini telemetría de Broomie
 tray.floating.click_hint	Haz clic para abrir el panel en vivo
 tray.floating.strip_fmt	CPU {cpu}% · RAM {ram}% · ↓{rx} ↑{tx}
@@ -2279,7 +2293,7 @@ tui.tools.low_disk_alert_free	% libre alerta disco bajo
 tui.tools.defer_schedule_on_battery	Posponer programación con batería
 tui.tools.defer_when_agents_active	Posponer si hay agentes activos
 tui.tools.upgrade_release_cooldown	Enfriamiento de lanzamientos
-tui.tools.packet_bandwidth_probe	Sonda de ancho de banda de paquetes
+tui.tools.packet_bandwidth_probe	Nota diagnóstica de estadísticas de sockets
 tui.tools.virustotal_v3_api_key	Clave API v3 de VirusTotal
 tui.tools.configured_masked	Configurada (oculta)
 tui.tools.not_set_enter_edit	Sin definir ([Enter] editar)
@@ -4100,7 +4114,7 @@ gui_m.dialog.filter_mp4_mov	Vídeo MP4 / MOV
 gui_m.dialog.filter_cleanerml	XML CleanerML
 gui_m.dialog.filter_winapp2	INI Winapp2
 gui_m.dialog.filter_dataset	Paquete de datos
-gui_m.dialog.filter_pcap	Captura PCAP
+gui_m.dialog.filter_pcap	Archivo PCAP / Resumen de flujos
 gui_m.dialog.filter_ddrescue_map	Archivo de mapa ddrescue
 gui_m.dialog.filter_carver_rules	Reglas de tallado TOML
 gui_m.dialog.filter_rma_bundle	Paquete de diagnóstico RMA
@@ -5084,7 +5098,6 @@ cli.quarantine.col_path	RUTA
 cli.quarantine.finding_detail	  Motivo: {reason} | Acción: {action}
 cli.telemetry.missing_trim_report	el motor no emitió informe de TRIM/prueba de SSD
 cli.telemetry.mode_kernel	Modo kernel sin controladores
-cli.telemetry.mode_cap_net_raw	Captura de paquetes Linux (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	No disponible
 cli.telemetry.bandwidth_title	Ancho de banda por proceso en vivo ({ts} | modo: {mode})
 cli.telemetry.throughput_line	Rendimiento total: RX {rx}/s | TX {tx}/s
@@ -5139,7 +5152,7 @@ cli.telemetry.boot_gantt_heading	\n== Gantt de fases de arranque ==
 cli.telemetry.slowest_services_heading	\n== Servicios más lentos ({count}) ==
 cli.telemetry.boot_critical_tag	 [crítico]
 cli.telemetry.critical_chain_heading	\n== Cadena crítica ==
-cli.network.pcap_exported	PCAP exportado: {path} (paquetes: {packets}, bytes: {bytes})
+cli.network.pcap_exported	PCAP sintético de resumen de flujos exportado: {path} (registros: {packets}, bytes: {bytes})
 cli.network.ecmp_header	Traceroute multicamino ECMP: {target} (herram.: {tool}, flujos: {flows}, rutas distintas: {paths}, ECMP detectado: {detected})
 cli.network.divergent_hops	Saltos divergentes (TTL): {hops}
 cli.network.no_hops	(no se registraron respuestas de saltos)
@@ -6818,6 +6831,7 @@ monitor.view_tree	Árbol de procesos
 monitor.window_hint	Ventana
 key.hw_net	HW/Red
 ecmp.status_divergent	Divergente
+ecmp.status_fallback	Alternativa TCP de un salto
 ecmp.status_single	Ruta única
 ecmp.target_placeholder	IP o host destino (ej. 1.1.1.1)
 locks.col_handle	Manejador / FD
@@ -6930,3 +6944,386 @@ agent_storage.custom_days_hint	Introduce los días mínimos (ej. 15, o 0 para To
 agent_storage.custom_days_invalid	Introduce un número entero de días válido (ej. 15, o 0 para Todos).
 agent_storage.none_cleanable_filtered	Ningún dato de Agent limpiable coincide con el filtro activo.
 agent_storage.filter_empty	Ningún dato de Agent coincide con el filtro de antigüedad o búsqueda actual.
+opt.linux_pkg_cache.title	Limpieza segura de caché de paquetes Linux
+opt.linux_pkg_cache.explain	Recupera de forma segura cachés de APT (.deb), DNF/libdnf5 (.rpm + metadatos) y runtimes/SDK de Flatpak sin usar. Los paquetes instalados permanecen intactos y los metadatos se descargan automáticamente cuando se necesitan.
+opt.win_delivery_optimization.title	Caché de Optimización de entrega de Windows
+opt.win_delivery_optimization.explain	Usa el cmdlet integrado de Microsoft Delete-DeliveryOptimizationCache para vaciar con seguridad la caché P2P de Windows Update; Windows Update vuelve a descargar los archivos necesarios bajo demanda.
+opt.win_crash_dumps.title	Depuración de volcados de fallos de Windows
+opt.win_crash_dumps.explain	Recomendación para recuperar espacio de archivos MEMORY.DMP, Minidump y CrashDumps obsoletos tras finalizar la depuración.
+opt.win_wer_queue.title	Cola de Informes de errores de Windows (WER)
+opt.win_wer_queue.explain	Recomendación para vaciar paquetes archivados de Informes de errores de Windows sin desactivar los diagnósticos del sistema.
+opt.win_shader_cache.title	Restablecimiento de caché de shaders DirectX y GPU
+opt.win_shader_cache.explain	Limpieza reversible de cachés de shaders de DirectX y GPU sobredimensionadas; las aplicaciones 3D y juegos recompilan los shaders automáticamente en el próximo inicio.
+opt.win_update_download.title	Caché de descargas de Windows Update
+opt.win_update_download.explain	Recomendación para limpiar instaladores sobrantes en SoftwareDistribution\Download mediante Liberador de espacio sin interrumpir actualizaciones activas.
+opt.win_storage_sense.title	Sensor de almacenamiento y recorte de Temp
+opt.win_storage_sense.explain	Recomienda habilitar el Sensor de almacenamiento de Windows cuando las carpetas Temp superan 1 GiB para depurar archivos temporales antiguos automáticamente.
+opt.win_defender_cache.title	Historial de análisis y registros de Defender
+opt.win_defender_cache.explain	Recomendación para limpiar historiales de análisis y registros de soporte de Defender sobredimensionados sin tocar la protección en tiempo real ni la cuarentena.
+# M2 ux-ia
+ui_mode.show_power_tools_chip	Ver herramientas Pro (+{count})
+monitor.auto_tab.fleet_remote	Homelab y Flota
+gui.deeplink.open_space_lens	Abrir en Space Lens
+gui.deeplink.filter_in_cleaner	Inspeccionar en Limpiador
+gui.deeplink.open_in_agents	Abrir en árbol de Agentes
+gui.jump.privacy_hint	Gestionado de forma centralizada en Limpieza → Privacidad e Higiene.
+gui.jump.open_privacy_cleaner	Abrir Privacidad
+gui.jump.probalance_hint	Gestionado de forma centralizada en Monitor → Automatización y Arranque.
+gui.jump.open_probalance_monitor	Abrir ProBalance
+gui.jump.audit_chain_hint	La verificación de cadena BLAKE3 está en Radar → Registro de auditoría.
+gui.jump.open_audit_radar	Abrir cadena de auditoría
+gui.jump.smart_hint	Telemetría SMART, pruebas TRIM, exportación RMA y pools están en Monitor → Hardware.
+gui.jump.open_smart_monitor	Abrir Almacenamiento y SMART
+gui.jump.fleet_hint	Flota Homelab, análisis SSH y actualizaciones remotas están en Monitor → Automatización.
+gui.jump.open_fleet_monitor	Abrir Homelab y Flota
+gui_m.audit.chain_title	Cadena de auditoría BLAKE3
+gui.palette.cat_recipes	Recetas guiadas
+gui.recipe.section_title	Recetas guiadas
+gui.recipe.section_subtitle	Flujos guiados por tarea que abren las herramientas exactas con análisis en vivo.
+gui.recipe.launch_cta	Iniciar flujo →
+gui.recipe.reclaim_dev_title	Recuperar espacio Dev / Docker / IA
+gui.recipe.reclaim_dev_desc	Limpia cachés de compilación, capas Docker y modelos IA con seguridad.
+gui.recipe.harden_mcp_title	Asegurar agentes de código y MCP
+gui.recipe.harden_mcp_desc	Audita secretos MCP, flujos tóxicos y alertas del cortafuegos en vivo.
+gui.recipe.diagnose_growth_title	Diagnosticar crecimiento rápido del disco
+gui.recipe.diagnose_growth_desc	Detecta procesos que llenan el disco y su ETA, luego abre Space Lens.
+gui.recipe.evacuate_drive_title	Evacuación preventiva de disco
+gui.recipe.evacuate_drive_desc	Revisa SMART y abre el asistente de imagen y evacuación en solo lectura.
+gui.recipe.audit_fleet_title	Auditar flota Homelab
+gui.recipe.audit_fleet_desc	Revisa salud de nodos remotos, estado SMART/ZFS y propuestas firmadas.
+gui.onboarding.persona_heading	Elige tu enfoque de trabajo
+gui.onboarding.persona_subtitle	Los perfiles ajustan el nivel inicial y el orden de recetas; cámbialo cuando quieras.
+gui.onboarding.persona_dev_title	Desarrollador
+gui.onboarding.persona_dev_desc	Cachés dev, Docker, higiene Git y modo Estándar limpio.
+gui.onboarding.persona_ai_title	Operaciones IA
+gui.onboarding.persona_ai_desc	Agentes de código, seguridad MCP, propuestas firmadas y modelos locales.
+gui.onboarding.persona_homelab_title	Homelab
+gui.onboarding.persona_homelab_desc	Modo Pro con vista de flota, SMART/ZFS y SSH remoto.
+gui.onboarding.persona_full_title	Completo (Pro)
+gui.onboarding.persona_full_desc	Desbloquea todas las herramientas forenses, de red, recuperación y automatización.
+gui_m.fleet.import_ssh_btn	Importar config SSH
+gui_m.fleet.import_tailscale_btn	Importar Tailscale
+gui_m.fleet.import_done	Importados {imported} nodos ({total} en total)
+gui_m.policy_code.title	Política como código
+gui_m.policy_code.subtitle	Valida `.broomie-policy.toml` o compara diferencias con la configuración activa.
+gui_m.policy_code.path_label	Ruta del archivo de política
+gui_m.policy_code.path_placeholder	.broomie-policy.toml
+gui_m.policy_code.validate_btn	Validar política
+gui_m.policy_code.diff_btn	Comparar con activa
+gui_m.policy_code.status_valid	Política válida
+gui_m.policy_code.status_invalid	Política inválida
+gui_m.policy_code.valid_ok	Política válida: {path}
+gui_m.policy_code.valid_err	Errores de validación de política: {count}
+gui_m.policy_code.diff_done	Cambios de política detectados: {count}
+gui_m.envelope.sign_title	Firmar sobre de política
+gui_m.envelope.sign_subtitle	Crea un sobre autónomo firmado localmente (solo Seguro, límite diario y caducidad).
+gui_m.envelope.sign_id_label	ID del sobre
+gui_m.envelope.sign_id_placeholder	daily-safe-caches
+gui_m.envelope.sign_cats_label	Categorías permitidas
+gui_m.envelope.sign_cats_placeholder	system_cache,dev_global
+gui_m.envelope.sign_max_mb_label	Máx. MiB/día
+gui_m.envelope.sign_days_label	Días de vigencia
+gui_m.envelope.sign_require_snap	Exigir instantánea CoW
+gui_m.envelope.sign_btn	Firmar sobre
+gui_m.envelope.signed_status	Sobre de política `{id}` firmado
+gui_m.rules_pack.title	Sincronizar paquete de reglas comunitarias
+gui_m.rules_pack.subtitle	Verifica la firma Ed25519 y SHA-256 antes de instalar un paquete de reglas.
+gui_m.rules_pack.source_label	Archivo o URL del paquete
+gui_m.rules_pack.source_placeholder	/ruta/pack.tar.gz o https://...
+gui_m.rules_pack.pubkey_label	Clave pública Ed25519 (opcional)
+gui_m.rules_pack.pubkey_placeholder	Clave hex de 64 caracteres
+gui_m.rules_pack.dry_run_btn	Verificar (Simulacro)
+gui_m.rules_pack.sync_btn	Verificar e instalar
+gui_m.rules_pack.sync_done	Paquete `{name}` sincronizado ({count} reglas)
+# M2 cli-tui
+cli.agents.firewall_header	Cortafuegos en tiempo de ejecución MCP (servidores MCP inspeccionados: {inspected}, alertas: {alerts}, telemetría: {mode})
+cli.agents.firewall_no_alerts	No se detectaron infracciones de comportamiento MCP.
+cli.agents.firewall_alert_row	[{severity}] {server} (pid {pid}, pid infractor {offending}, entorno {harness}) {violation}: {target}
+cli.agents.firewall_alert_detail	{detail} | sugerencia: {hint} | fuente: {source}
+cli.agents.firewall_kind_credential_read	Lectura de credenciales sensibles
+cli.agents.firewall_kind_public_socket	Socket saliente público inesperado
+cli.agents.firewall_kind_shell_spawn	Ejecución de shell inesperada
+tui.first_run.title	Bienvenido a Broomie
+tui.first_run.hint	Tab/1-9 cambiar sección · ↑↓ mover · Space seleccionar · s escanear · Ctrl+P paleta de comandos · ? ayuda · q salir
+tui.first_run.dismiss	[Esc/d] Ocultar
+
+# M2 mcp-ergo
+mcp_setup.title	Configuración MCP en 1 clic
+mcp_setup.subtitle	Configura agentes de código IA para conectarse al servidor MCP de solo lectura de Broomie con respaldo CoW automático.
+mcp_setup.profile_label	Perfil de herramientas
+mcp_setup.profile_core	Básico (12)
+mcp_setup.profile_dev	Desarrollo (15)
+mcp_setup.profile_security	Seguridad (14)
+mcp_setup.profile_recovery	Recuperación (12)
+mcp_setup.profile_full	Completo (66)
+mcp_setup.status_configured	Configurado
+mcp_setup.status_detected	Detectado
+mcp_setup.status_not_detected	No detectado
+mcp_setup.install_btn	Instalar
+mcp_setup.update_btn	Actualizar
+mcp_setup.uninstall_btn	Desinstalar
+mcp_setup.dry_run_btn	Vista previa (Simulacro)
+mcp_setup.install_all_btn	Instalar en todos los detectados
+mcp_setup.cow_backup_note	Cada cambio de configuración crea primero una copia de seguridad Copy-on-Write con marca de tiempo.
+mcp_setup.active_profile_badge	Perfil: {profile}
+mcp_setup.cli_header	{mode_tag}Configuración de cliente MCP (--profile {profile}, comando: {command})
+mcp_setup.cli_backup_dir	Directorio de respaldo: {path}
+mcp_setup.cli_target_line	  [{outcome}] {client} ({path})
+mcp_setup.cli_backup_note	    respaldo: {path} ({kind})
+mcp_setup.cli_cow_kind	reflink CoW
+mcp_setup.cli_copy_kind	copia con marca de tiempo
+mcp_setup.cli_outcome_would_install	se instalaría
+mcp_setup.cli_outcome_installed	instalado
+mcp_setup.cli_outcome_updated	actualizado
+mcp_setup.cli_outcome_up_to_date	al día
+mcp_setup.cli_outcome_would_uninstall	se desinstalaría
+mcp_setup.cli_outcome_uninstalled	desinstalado
+mcp_setup.cli_outcome_not_configured	no configurado
+mcp_setup.cli_outcome_skipped	omitido (no detectado)
+explainer.trust.why_safe	Por qué es seguro
+explainer.trust.why_not_safe	Precaución
+explainer.trust.rebuild_cost	Coste de reconstrucción
+explainer.trust.never_touches	Nunca toca
+explainer.trust.provenance	Procedencia
+explainer.provenance.os_standard	Estándar del SO
+explainer.provenance.vendor_docs	Docs del fabricante
+explainer.provenance.broomie_rule	Regla de Broomie
+explainer.provenance.app_blueprint	Plano de aplicación
+explainer.provenance.community_dataset	Paquete comunitario
+explainer.provenance.local_override	Anulación local
+explainer.provenance.heuristic	Heurística sin conexión
+explainer.provenance.ai_assisted	Asistido por IA
+explainer.badge.safe_yes	Seguro de limpiar / desactivar
+explainer.badge.safe_no	Mantener activo / verificar antes
+datasets.pack_homebrew_zap	Planos de apps Homebrew Cask zap
+datasets.catalog_title	Catálogo firmado curado (Opt-In en 1 clic)
+datasets.catalog_desc	Las descargas solo se ejecutan al pulsar explícitamente y se verifican con Minisign + SHA-256.
+datasets.sync_btn	Sincronizar paquete firmado
+datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	error al capturar el punto de control previo Agent Flight Recorder: {error}
+cli.sandbox_run.missing_command	sandbox-run requiere un comando objetivo después de `--`
+cli.sandbox_run.cwd_failed	error al resolver el directorio de trabajo actual para sandbox-run: {error}
+cli.sandbox_run.paths_failed	error al resolver las rutas estándar de usuario para sandbox-run: {error}
+cli.sandbox_run.policy_failed	política de sandbox rechazada: {error}
+cli.sandbox_run.flight_failed	error al capturar el punto de control previo Agent Flight Recorder: {error}
+cli.sandbox_run.spawn_failed	error al lanzar el comando en sandbox '{program}': {error}
+cli.sandbox_run.wait_panicked	la tarea de espera sandbox-run falló con pánico: {error}
+cli.sandbox_run.dry_run_header	Plan de simulación Sandbox ({backend} en {os})
+cli.sandbox_run.dry_run_cwd	  Directorio (RW)  : {cwd}
+cli.sandbox_run.dry_run_worktree	  Worktree Git (RW): {path}
+cli.sandbox_run.dry_run_write_paths	  Escritura        : {count}
+cli.sandbox_run.dry_run_read_paths	  Lectura          : {count} explícito (+ runtime del sistema)
+cli.sandbox_run.dry_run_denied_paths	  Sensibles negados: {count} protegido
+cli.sandbox_run.dry_run_flight	  Punto Flight     : activado (captura previa al lanzamiento)
+cli.sandbox_run.dry_run_command	  Comando          : {command}
+cli.agents.usage_mcp_tax_header	== Coste de contexto MCP en Turno 1 por servidor ==
+mcp_tax.empty	No se detectaron servidores MCP instalados en las configuraciones de Claude, Cursor, Zed, Codex, Windsurf o Antigravity.
+mcp_tax.observed_badge	{sessions} sesiones/7d
+mcp_tax.projected_badge	Proyectado
+mcp_tax.row_metrics	{tools} herram. · {tokens} tok ({share}%) · ${usd}/sem
+mcp_tax.source_baseline	Esquema fijado
+mcp_tax.source_heuristic	Heurística
+mcp_tax.source_profile	Perfil
+mcp_tax.subtitle	Tokens estimados de esquema en Turno 1 y gasto semanal en USD por servidor MCP instalado.
+mcp_tax.summary_badge	{servers} servidores · {tokens} tok T1 · ${usd}/sem
+mcp_tax.title	Coste de contexto MCP (Turno 1)
+agent_ingest.title	Telemetría de Agentes Local y Guardia de Bucles
+agent_ingest.subtitle	Ingesta opt-in OTLP/hooks en 127.0.0.1, atribución USD por repo, saturación de contexto y detector de bucles atascados.
+agent_ingest.refresh_btn	Actualizar sesiones
+agent_ingest.endpoint_badge	API loopback: {addr}
+agent_ingest.empty	Aún no hay sesiones OTLP/hook registradas. Ejecuta `broomie agents ingest` para registrar spans locales.
+agent_ingest.loops_title	Alertas de bucle atascado
+agent_ingest.loops_none	No se detectaron bucles de fallo repetidos.
+agent_ingest.pause_btn	Pausar Agente
+agent_ingest.rewind_btn	Rebobinar en Flight Recorder
+agent_ingest.inspect_flight_btn	Abrir Flight Recorder
+agent_ingest.repo_usd_title	Atribución USD por Repo / Rama
+agent_ingest.sessions_title	Sesiones ingeridas y Saturación de contexto
+agent_ingest.ctx_normal	Contexto {pct}%
+agent_ingest.ctx_warning	Contexto {pct}% (Alto)
+agent_ingest.ctx_critical	Contexto {pct}% (Crítico)
+agent_ingest.compacted_badge	Compactado x{count}
+cli.agents.ingest_readonly_blocked	La ingesta de telemetría de agentes está desactivada en modo solo lectura
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest escuchando en loopback http://{addr}
+cli.agents.ingest_endpoints	  Endpoints: POST /v1/traces (OTLP JSON), POST /v1/hooks (hooks de ciclo de vida), GET /healthz
+cli.agents.sessions_header	Sesiones de agente ingeridas ({sessions}) — {tokens} tokens, ${usd}, alertas de bucle: {alerts}
+cli.agents.sessions_empty	(aún no hay sesiones de telemetría de agente registradas)
+cli.agents.sessions_repo_header	Atribución USD por Repo / Rama:
+cli.agents.sessions_alerts_header	Alertas activas de bucle atascado:
+settings.context_menus_section	Menús contextuales del gestor de archivos
+settings.context_menus_toggle	Menús contextuales a nivel de usuario
+settings.context_menus_desc	Acciones opcionales de clic derecho (Desinstalación profunda, Inspeccionar en Space Lens, Deduplicar carpeta) sin privilegios root ni de administrador.
+settings.context_menus_actions_label	Acciones
+settings.context_menus_actions_value	Desinstalación profunda · Inspeccionar en Space Lens · Deduplicar carpeta
+settings.context_menus_status_installed	Instalado (ámbito de usuario)
+settings.context_menus_status_partial	Parcialmente instalado
+settings.context_menus_status_disabled	No instalado
+settings.context_menus_installed_toast	Menús contextuales de archivos instalados a nivel de usuario.
+settings.context_menus_uninstalled_toast	Menús contextuales de archivos eliminados.
+cli.integrations.title	Menús contextuales del gestor de archivos (usuario){mode_tag}
+cli.integrations.field_os	  SO:       {value}
+cli.integrations.field_status	  Estado:   {value}
+cli.integrations.field_exe	  Binario:  {value}
+cli.integrations.field_detail	  Detalle:  {value}
+cli.integrations.status_installed	instalado
+cli.integrations.status_partial	parcialmente instalado
+cli.integrations.status_disabled	no instalado
+cli.integrations.read_only_refused	no se pueden modificar los menús contextuales en modo de solo lectura (vuelva a ejecutar con --dry-run)
+
+gui_m.ai.live_llm_title	Entornos LLM locales activos
+gui_m.ai.live_llm_probe_btn	Inspeccionar entornos activos
+gui_m.ai.live_llm_opt_in_hint	Solo inspección local opcional (sin sondeos al inicio): comprueba ollama ps, lms ps, docker model ps, llama-server, vllm y mlx_lm.server.
+gui_m.ai.live_llm_empty	No se detectaron modelos LLM locales cargados en este momento.
+gui_m.ai.live_llm_summary	{count} residentes · {idle} inactivos · VRAM {vram} · RAM {ram}
+gui_m.ai.live_llm_unload_btn	Descargar
+gui_m.ai.live_llm_unloaded	Modelo {model} ({runtime}) descargado
+gui_m.ai.vram_advisor_title	Calculadora VRAM KV-Cache y MLX
+gui_m.ai.vram_ctx_label	Contexto
+gui_m.ai.vram_kv_quant_label	Cuantización KV
+gui_m.ai.vram_parallel_label	Ranuras paralelas
+gui_m.ai.wired_headroom_pill	Margen Unified Wired: {bytes}
+gui_m.triggers.metric_idle_llm_vram	Presión VRAM de LLM inactivo (%)
+datasets.winapp2_trim_installed_label	Recortar automáticamente Winapp2.ini a apps instaladas
+datasets.winapp2_trim_installed_hint	Omitir secciones de Winapp2.ini cuyo DetectFile o rutas objetivo no existan en este equipo.
+cli.rules.winapp2_trimmed	recortadas (no instaladas en el equipo): {count}
+
+cli.backups.drill_prompt	¿Ejecutar simulacro de restauración aislado con {tool} en {repo} (0 escrituras al origen)? [y/N]: 
+cli.backups.drill_aborted	Simulacro de restauración abortado
+cli.backups.drill_header	Simulacro de restauración{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, verificados={verified}, blake3={blake3})
+cli.backups.key_ready	Clave de descifrado lista
+cli.backups.key_not_ready	Clave de descifrado NO lista
+cli.backups.coverage_header	Auditoría de cobertura 3-2-1: {status} · copias={copies} · medios={media} · externo={offsite} · brechas={gaps}
+cli.backups.compliant	CUMPLE
+cli.backups.non_compliant	NO CUMPLE
+cli.smart.history_header	Historial temporal S.M.A.R.T.: muestras={samples}, unidades={drives}, extendidos={extended}
+cli.smart.surface_header	Latencia de superficie O_RDONLY [{source}]: {scanned}/{total} · sanos={healthy} · moderados={moderate} · lentos={slow} · críticos={critical} · máx={max_ms}ms · pausas térmicas={pauses}
+cli.recover.snapshot_history_header	Historial unificado de instantáneas "{pattern}": versiones={versions}, instantáneas={snapshots}
+recovery.snapshots.history_title	Historial unificado y Diff entre instantáneas
+recovery.snapshots.history_placeholder	Filtro de ruta glob o regex (ej. *.rs, .ssh/*)...
+recovery.snapshots.history_regex	Regex
+recovery.snapshots.history_search_btn	Buscar historial
+recovery.snapshots.history_empty	Introduce un patrón glob o regex para buscar en instantáneas Snapper, ZFS, APFS, VSS y Timeshift.
+recovery.snapshots.diff_base_placeholder	ID instantánea base
+recovery.snapshots.diff_target_placeholder	ID instantánea destino
+recovery.snapshots.unified_diff_btn	Diff unificado
+recovery.snapshots.restore_one_btn	Restaurar
+gui_m.backup.coverage_btn	Auditoría 3-2-1
+gui_m.backup.drill_dry_btn	Simulacro (Prueba)
+gui_m.backup.drill_repo_placeholder	Ruta del repositorio / conjunto de copias...
+gui_m.backup.compliant	Cumple 3-2-1 ({copies} copias, {media} medios, {offsite} externo)
+gui_m.backup.non_compliant	Brecha 3-2-1 ({copies} copias, {media} medios, {offsite} externo)
+gui_m.backup.drill_summary	Último simulacro [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	Historial y registros SMART
+monitor.smart.surface_scan_btn	Escaneo de superficie O_RDONLY
+monitor.smart.surface_placeholder	Ruta de dispositivo o .img para escaneo de latencia O_RDONLY...
+monitor.smart.velocity_label	Velocidad de desgaste y ETA
+monitor.smart.velocity_fmt	{samples} muestras ({days}d) · {wear_rate}%/30d · ETA {eta}
+monitor.smart.extended_label	NVMe 2.0 / Autopruebas
+monitor.smart.extended_fmt	Errores: {errors} · Autopruebas: {tests}
+monitor.smart.usb_bridge_hint	Puente USB UASP detectado: reintentar con {flag}
+monitor.smart.surface_title	Mapa de calor de latencia de lectura O_RDONLY
+monitor.smart.surface_summary	{scanned} / {total} · máx {max_ms}ms · p95 {p95_ms}ms · pausas térmicas {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	Matriz de almacenamiento y pools
+gui_m.fleet.disk_mute	Silenciar
+gui_m.fleet.disk_unmute	Activar
+gui_m.fleet.disk_archive	Archivar
+gui_m.fleet.disk_unarchive	Restaurar
+gui_m.fleet.drill_ready	Simulacro {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	¿Qué ocurrió?
+recovery.triage.subtitle	Elija su escenario para ir directamente al flujo de solo lectura (O_RDONLY) más seguro.
+recovery.triage.deleted_title	Archivos eliminados por error
+recovery.triage.deleted_desc	Revisar Papelera, Deshacer en 1 clic, Bóveda CoW o recuperar espacio libre.
+recovery.triage.formatted_title	Partición formateada / perdida
+recovery.triage.formatted_desc	Buscar tablas GPT/MBR y superbloques perdidos sin modificar el disco.
+recovery.triage.failing_title	Unidad con fallos / lenta
+recovery.triage.failing_desc	Crear una imagen .img ddrescue de 4 fases resistente antes de escanear.
+recovery.triage.corrupted_title	Video, BD o disco virtual dañado
+recovery.triage.corrupted_desc	Reparar MP4/MOV, rescatar SQLite/Git o escanear VHD/VHDX/QCOW2/VMDK/DMG/E01.
+recovery.triage.toggle_hide	Ocultar guía
+recovery.triage.toggle_show	¿Qué ocurrió?
+recovery.filter.hide_noise_corrupt	Ocultar ruido OS/NSRL y <50% intactos
+recovery.export.custody_manifest	Exportar manifiesto de custodia recovery_manifest.json (BLAKE3, extents, O_RDONLY)
+recovery.export.manifest_written	Manifiesto de custodia escrito: {path}
+recovery.preview.live_badge	Vista previa en vivo
+recovery.unlock.inline_drawer_title	Desbloquear volumen cifrado en RAM (Cero escrituras en disco)
+recovery.unlock.inline_drawer_btn	Desbloquear en RAM
+recovery.heatmap.click_hint	Haz clic en cualquier bloque de sectores para ver archivos afectados
+recovery.heatmap.bin_selected	Bloque #{bin} (0x{start}..0x{end}): {bad} dañados — {count} archivos afectados
+recovery.heatmap.no_affected	Ningún candidato escaneado cruza este rango de sectores.
+recovery.hex.search_placeholder	Buscar hex (50 4B 03 04) o ASCII...
+recovery.hex.search_btn	Buscar
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	Entropía:
+recovery.hex.overlays_title	Superposiciones de estructura decodificadas
+recovery.hex.no_overlays	No hay encabezado MBR, GPT, NTFS MFT, ext4, ZIP, MP4 o SQLite en este desplazamiento.
+recovery.hex.hits_label	Coincidencias ({count}):
+cli.recover.raid_solve_header	Solucionador RAID ciego [SOLO LECTURA]: discos={disks} | evaluados={evaluated} | mejores={shown}
+cli.recover.raid_solve_empty	No se pudieron clasificar geometrías RAID candidatas.
+cli.recover.raid_solve_row	  #{rank} [{conf}%] nivel={level} disposición={layout} bloque={chunk} orden={order} paridad={parity}% continuidad={cont}% fs={fs}
+cli.recover.raid_solve_cmd	      ejecutar: {cmd}
+cli.recover.bscan_exported	Paquete .bscan portátil exportado [0o600]: {path} | candidatos={count} | desplazamiento={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  Aviso: se excluyeron las claves de descifrado en RAM del paquete .bscan portátil.
+cli.recover.bscan_imported	Paquete .bscan portátil verificado [BLAKE3 OK]: sesión={session} | fs={fs} | candidatos={count} | escaneado={scanned}/{total} | desplazamiento={offset}
+cli.recover.remote_scan_header	Escaneo NAS SSH remoto [SOLO LECTURA]: uri={uri} | fs={fs} | tamaño={size} | candidatos={count}
+cli.recover.remote_export_done	Extracción local por SSH remoto: exportados={ok} omitidos={skip} fallidos={fail} bytes={bytes} -> {dest}
+gui_m.fleet.containers	Contenedores principales
+gui_m.fleet.gpus	GPUs
+monitor.spike.title	Reproducción de procesos por pico
+monitor.spike.inspect_btn	Pico
+monitor.spike.clear_btn	Limpiar
+monitor.spike.jump_forensics	Abrir Forense Causal
+monitor.spike.empty	No se capturaron procesos en esta muestra.
+monitor.media.title	Indicador activo de cámara y micrófono
+monitor.media.camera_active	Cámara activa
+monitor.media.mic_active	Micrófono activo
+monitor.media.idle	Cámara y micrófono inactivos
+monitor.mad.badge	Anomalía MAD
+network.group.title	Agrupar por
+network.group.app	Aplicación
+network.group.domain	Dominio
+network.group.asn	ASN
+network.group.country	País
+network.dns_posture.title	Estado de cifrado DNS
+network.dns_posture.encrypted	Cifrado (DoH/DoT)
+network.dns_posture.plaintext	Texto plano UDP:53
+network.dns_posture.stub	Stub local
+network.col_exposure	Exposición
+network.exposure.loopback	Loopback
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	Funnel público
+ecmp.jitter_label	Jitter
+sleep.restore_all_btn	Restaurar todo
+cli.sleep.restore_all_prompt	¿Restaurar todas las aplicaciones y servicios del SO suspendidos?
+cli.sleep.restore_all_action	restaurar todas las apps suspendidas
+cli.sleep.restore_all_aborted	Restauración total cancelada por el usuario.
+cli.sleep.restore_all_summary	App Sleep restaurar todo: apps={apps} unidades={units} fallos={failures}
+cli.analyze.rclone_conflict	El análisis rclone: remoto no puede combinarse con instantáneas locales, --packages, --breakdown ni --btrfs-*
+cli.analyze.rclone_header	Análisis rclone remoto (solo lectura): {uri} (total: {total}, aparente: {apparent}, base: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	Advertencia: la salida de rclone lsjson alcanzó el límite de seguridad {limit} y se truncó.
+cli.upgrade.dec_skipped_version	Omitida ({version})
+cli.upgrade.skipped_version_saved	Versión de paquete omitida guardada: {spec}
+cli.upgrade.invalid_skip_spec	Especificación --skip-version '{spec}' no válida; se esperaba <pkg>@<version> o <manager>:<pkg>@<version>
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] bloqueado por: {holders}
+cli.upgrade.release_notes_line	  Notas de la versión: {notes}
+space_lens.query_placeholder	Filtro en vivo: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	{files} archivos coinciden ({bytes})
+media_dupes.badge_sharpest	Más nítida
+media_dupes.badge_blurry	Borrosa
+media_dupes.badge_overexposed	Sobreexpuesta
+media_dupes.badge_underexposed	Subexpuesta
+gui.apps.skip_this_version	Omitir esta versión
+gui.apps.skipped_version_badge	Omitida {version}
+gui.apps.skipped_version_status	Omitida {manager}:{name}@{version}
+gui.apps.release_notes_btn	Notas de la versión
+gui.apps.release_notes_loading	Cargando notas de la versión...
+gui.apps.release_notes_empty	No hay notas de la versión disponibles.
+gui.disk.quick_look_readonly	Vista previa sin escritura
+gui.disk.rclone_placeholder	rclone:remote/prefix (solo lectura)
+gui.disk.rclone_scan_btn	Analizar remoto
+gui.disk.rclone_scanning	Calculando tamaños remotos mediante {target}...
+gui.disk.rclone_scan_ready	Árbol remoto de solo lectura listo: {target}
+gui.disk.rclone_title	Tamaño remoto (rclone)
+gui.disk.rclone_readonly_badge	Remoto solo lectura (rclone)

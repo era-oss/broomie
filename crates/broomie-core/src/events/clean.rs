@@ -218,6 +218,8 @@ pub enum CleanCommand {
         ini_content: String,
         expected_sha256: Option<String>,
         dry_run: bool,
+        #[serde(default)]
+        trim_installed: bool,
     },
     GetSpaceReclaimedAnalytics {
         days: i64,
@@ -367,11 +369,13 @@ impl From<CleanCommand> for CoreCommand {
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             } => Self::ImportWinapp2Ini {
                 source_label,
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             },
             CleanCommand::GetSpaceReclaimedAnalytics { days } => {
                 Self::GetSpaceReclaimedAnalytics { days }
@@ -525,11 +529,13 @@ impl TryFrom<CoreCommand> for CleanCommand {
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             } => Ok(Self::ImportWinapp2Ini {
                 source_label,
                 ini_content,
                 expected_sha256,
                 dry_run,
+                trim_installed,
             }),
             CoreCommand::GetSpaceReclaimedAnalytics { days } => {
                 Ok(Self::GetSpaceReclaimedAnalytics { days })
@@ -804,9 +810,11 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::InspectPackageDiskOwnership { .. } => Some("scan.pkg_ownership"),
         CoreCommand::InspectBtrfsCompsize { .. } => Some("scan.btrfs_compsize"),
         CoreCommand::ScanRemoteDiskSsh { .. } => Some("scan.remote_disk_ssh"),
+        CoreCommand::ScanRcloneDisk { .. } => Some("scan.rclone_disk"),
         // Recovery (scans/audits only — exports/imaging/empty-trash are mutations)
         CoreCommand::ScanTrashAndAuditUndo => Some("scan.recovery_trash"),
         CoreCommand::ListSnapshots => Some("scan.recovery_snapshots"),
+        CoreCommand::SearchSnapshotHistory { .. } => Some("scan.snapshot_history"),
         CoreCommand::ListRecoveryDrives => Some("scan.recovery_drives"),
         CoreCommand::StartRecoveryScan { .. } | CoreCommand::ScanLostPartition { .. } => {
             Some("scan.recovery_deep")
@@ -824,6 +832,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::ScanOrphanedAppData => Some("scan.orphans"),
         CoreCommand::ScanOutdatedPackages => Some("scan.outdated"),
         CoreCommand::PlanUniversalUpgrade { .. } => Some("scan.upgrade_plan"),
+        CoreCommand::FetchPackageReleaseNotes { .. } => Some("scan.release_notes"),
         CoreCommand::PlanRemoteUpgrade { .. } => Some("scan.remote_upgrade_plan"),
         CoreCommand::ListStartup => Some("scan.startup"),
         CoreCommand::ListBrowserExtensions => Some("scan.browser_extensions"),
@@ -864,9 +873,12 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::RunEcmpTraceroute { .. } => Some("scan.ecmp_traceroute"),
         CoreCommand::CheckUpdate { .. } => Some("scan.update_check"),
         CoreCommand::AuditBackups => Some("audit.backups"),
+        CoreCommand::AuditBackupCoverage => Some("audit.backup_coverage"),
         CoreCommand::AssessAiModelsVramFit => Some("scan.ai_models_vram"),
+        CoreCommand::InspectLiveLocalLlms => Some("scan.live_local_llms"),
         CoreCommand::VerifyAuditChain => Some("verify.audit_chain"),
         CoreCommand::EvaluateAgentQuotas => Some("scan.agent_quotas"),
+        CoreCommand::ListAgentIngestSessions { .. } => Some("scan.agent_ingest_sessions"),
         CoreCommand::InspectStoragePools => Some("scan.storage_pools"),
         CoreCommand::InspectNixGcRoots => Some("scan.nix_gcroots"),
         // Mutations, writes, and interactive point-queries are NEVER deduplicated.

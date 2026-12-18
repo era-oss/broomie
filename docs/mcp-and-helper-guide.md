@@ -14,7 +14,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 - **MCP Spec `2025-06-18` Protocol Negotiation & Capabilities**:
   - `initialize` advertises `protocolVersion: "2025-06-18"` (echoing `"2024-11-05"` for backward-compatible clients) and `serverInfo: { "name": "broomie", "version": "1.1.0" }`.
   - Advertises `capabilities: { "tools": {}, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } }`.
-- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **60 canonical tools** declares:
+- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **66 canonical tools** declares:
   - `readOnlyHint: true`
   - `destructiveHint: false`
   - `idempotentHint: true`
@@ -30,6 +30,29 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
   - **Per-Tool Execution Timeout**: `60s` default wall-clock timeout per tool/resource execution (`DEFAULT_MCP_TOOL_TIMEOUT_SECS = 60`, overridable via `BROOMIE_MCP_TOOL_TIMEOUT_SECS`; `0` disables timeouts).
 - **Fail-Closed Validation**: Unknown fields, unknown tool names, malformed resource/template URIs, non-string prompt arguments, or disallowed parameters (`deletion_mode: "permanent"` or `"shred"`, `verify_live`, `probe_live_schemas: true`, etc.) return JSON-RPC `-32602` (`InvalidParams`), `-32002` (`ResourceNotFound`), or explicit error results without mutating state.
 
+### Curated Toolset Profiles (`--profile`) & 1-Click Setup (`broomie mcp install`)
+
+To keep AI agent context windows lean and task-scoped, `broomie mcp` supports `--profile <core|dev|security|recovery|full>` across both stdio and Streamable HTTP transports (defaulting to `full` for 100% backward compatibility):
+
+| Profile | Tools | Focus |
+| :--- |---:| :--- |
+| `core` | 12 | Health, junk/smart care, cleanup planning, disk tree, large files, optimizations, offline entity explanation, single-PID inspection, sleep blockers |
+| `dev` | 15 | Coding agents, token/storage/quotas, Git worktrees, dev infra, AI models/VRAM, Nix GC roots, active sockets/dev ports, file locks, universal upgrade preview |
+| `security` | 14 | Persistence, secret hygiene, privacy permissions, MCP security & firewall, quarantine metadata, audit chain, causal forensics, network timeline, policy validation, PUP scan, startup entries |
+| `recovery` | 12 | OS Trash, CoW snapshots & diffs, Recovery Vault, lost partitions, SMART story, backup health, ZFS/Btrfs pools, disk forecast, volume space breakdown, broken files, install traces |
+| `full` | 66 | All strictly read-only MCP tools (default) |
+
+Configure supported AI coding agents in one command with automatic `SafetyGuard` validation and Copy-on-Write timestamped backups:
+
+```bash
+broomie mcp install --dry-run                             # Preview changes across detected clients
+broomie mcp install --client cursor --profile dev         # Install dev profile for Cursor
+broomie mcp install --client all --profile core           # Install core profile for all detected clients
+broomie mcp install --client cursor --uninstall           # Cleanly remove Broomie entry (with CoW backup)
+```
+
+Supported `--client` targets: `claude` (`~/.claude.json` & Claude Desktop), `cursor` (`~/.cursor/mcp.json`), `codex` (`~/.codex/config.toml`), `windsurf` (`~/.codeium/windsurf/mcp_config.json`), `zed` (`~/.config/zed/settings.json`), `antigravity` (`~/.gemini/antigravity/mcp_config.json`), and `all`.
+
 ### Client Configuration Example (`.mcp.json` / Claude / Cursor / Zed)
 
 ```json
@@ -37,13 +60,13 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
   "mcpServers": {
     "broomie": {
       "command": "broomie",
-      "args": ["mcp"]
+      "args": ["mcp", "--profile", "full"]
     }
   }
 }
 ```
 
-### Complete Catalog of All 60 Read-Only MCP Tools
+### Complete Catalog of All 66 Read-Only MCP Tools
 
 All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed tools (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) keep their canonical names in `tools/list` and also accept `broomie_`-prefixed aliases (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) in `tools/call`:
 
@@ -109,6 +132,12 @@ All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed t
 | 58 | `broomie_policy_validate` | Homelab & Policy | Secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) validator (`path` required, `repo_root` optional). |
 | 59 | `broomie_nix_gcroots` | Coding Agents | Read-only Nix `/nix/var/nix/gcroots/auto` GC-root pin attribution (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & store sizes. |
 | 60 | `broomie_list_policy_envelopes` | Homelab & Policy | Read-only inspector listing locally signed Two-Tier policy envelopes, Ed25519 verification/expiry/revocation status, allowed categories, and daily reclaimed budget usage. |
+| 61 | `broomie_list_startup` | Apps, Net & Locks | Read-only inventory of OS login startup items and user background services (`limit`/`offset`, `total`/`has_more`). |
+| 62 | `broomie_sample_sockets` | Coding Agents | Live active TCP/UDP sockets, listening dev ports, and optional local network interface/WiFi/neighbor context (`include_network_context`, `limit`/`offset`). |
+| 63 | `broomie_sample_sleep_blockers` | Health & Telemetry | Active OS sleep/idle power assertions blocking system sleep (`limit`/`offset`, `total`/`has_more`). |
+| 64 | `broomie_inspect_process` | Apps, Net & Locks | Deep single-PID process inspection (`pid` required: cmdline, exe, cwd, CPU/RAM/disk I/O, listening ports, enriched remotes). |
+| 65 | `broomie_explain_entity` | Cleaning & Rules | Strictly offline `explainer.toml` plain-English dictionary lookup (`kind`: `process\|persistence\|cleaner`, `identifier` required; zero network/LLM calls). |
+| 66 | `broomie_scan_pup` | Security & Quarantine | Offline local PUP/adware hotspot & browser extension scan (`custom_roots` optional, `limit`/`offset`, `total`/`has_more`). |
 
 ### Read-Only MCP Resources & Resource Templates
 
@@ -142,14 +171,30 @@ Four read-only workflows guide AI assistants using strictly string-typed optiona
 Never store plaintext API keys inside `.mcp.json` or agent config files. Instead, migrate secrets into your OS Keychain and wrap MCP servers with `broomie secret-run`:
 
 ```bash
-broomie secret-run --service broomie.mcp.github --key GITHUB_TOKEN --env GITHUB_PERSONAL_ACCESS_TOKEN -- npx -y @modelcontextprotocol/server-github
+broomie secret-run --service broomie.mcp.github --key GITHUB_TOKEN --env GITHUB_PERSONAL_ACCESS_TOKEN --redact-output -- npx -y @modelcontextprotocol/server-github
 ```
 
 ### Security & Execution Guarantees
 - **Pre-Runtime Bypass**: Runs directly in `main()` before Tokio/daemon startup — never spawns the daemon, never writes `telemetry.db` or `broomie.log`, and never emits update notices on stdout/stderr.
 - **Strict Identifier & Env Validation**: `--service` and `--key` must be `1..=128` ASCII `[A-Za-z0-9._:/-]`; `--env` (defaults to `--key`) must match `^[A-Za-z_][A-Za-z0-9_]*$`; secrets containing `\0` fail closed before spawning.
 - **Zero Argv/Disk Leakage**: Fetches secrets via `OsKeychainBackend` (`security -i` stdin on macOS, `secret-tool` stdin on Linux, native Win32 `CredReadW` on Windows) into `zeroize::Zeroizing<String>`, injects strictly via child `Command::env`, and drops/zeroizes the buffer immediately after `spawn()`.
-- **Raw Stdio Pass-Through**: Inherits raw stdin/stdout/stderr untouched so binary and JSON-RPC 2.0 MCP streams remain uncorrupted.
+- **Streaming Output Redaction (`--redact-output`)**: Optional pure-Rust `aho-corasick` + `zeroize` sliding tail-overlap redactor scrubs raw, Base64, and URL-encoded secret variants (4+ bytes) across arbitrary chunk boundaries on stdout/stderr to `[REDACTED]`. Without `--redact-output`, raw stdin/stdout/stderr are inherited untouched.
+
+---
+
+## 2a. Opt-In Inline Stdio MCP Security Shim (`broomie mcp-guard`) & Context-Tax Profiler
+
+Wrap third-party stdio MCP servers transparently without touching `broomie mcp`'s read-only boundary:
+
+```bash
+broomie mcp-guard --pin github --block-toxic-flow --audit -- npx -y @modelcontextprotocol/server-github
+broomie mcp-guard --pin custom-srv --pin-file ~/.config/broomie/mcp_pins.json --dry-run -- node server.js
+```
+
+- **Live BLAKE3 Rug-Pull Defense**: Canonicalizes `tools/list` on handshake against `--pin-file`, `telemetry.db` `mcp_baselines`, or a 64-hex BLAKE3 digest (latching TOFU within a session if unpinned) and blocks drifted schemas with JSON-RPC `-32001`.
+- **Injection & Unicode Steganography Filter**: Scans `tools/call` results and manifests using `McpPoisoningRuleset` and `detect_unicode_steganography`, blocking poisoned frames with JSON-RPC `-32002`.
+- **Toxic Data-Flow Block (`--block-toxic-flow`) & Metadata Audit (`--audit`)**: Blocks `DangerousSink`/`SensitiveRead` calls after untrusted or poisoned session input (`-32003`) and writes metadata-only `AuditRecord` entries to `telemetry.db` (skipped in `--dry-run`).
+- **Turn-1 MCP Context-Tax Profiler**: `broomie agents usage` (and the Agents GUI/TUI hub) attributes Turn-1 tool-schema token overhead and estimated weekly USD spend per installed MCP server across Claude, Cursor, Zed, Codex, Windsurf, and Antigravity configs.
 
 ---
 
@@ -184,7 +229,10 @@ AI assistants can propose safe cleanups without ever gaining delete authority:
   - **Windows**: Named Pipe (`\\.\pipe\broomie-helper`) secured with an explicit user-SID + `SY` SDDL DACL (`build_helper_pipe_sddl`) and client token SID verification.
 - **Strictly 4 Operational RPCs + `Ping`** (`#[serde(tag = "op", deny_unknown_fields)]`):
   1. `Ping` — liveness & capability handshake (`HELPER_PROTOCOL_VERSION = 1`).
-  2. `StreamEbpfEvents` — bounded Linux CO-RE eBPF (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) or `UserSpaceFallback` (`max_events <= 4096`, `timeout_ms <= 30_000`).
+  2. `StreamEbpfEvents` — bounded read-only runtime telemetry (`ProcessExec`, `FileOpen`, `SocketConnect`; `max_events <= 4096`, `timeout_ms <= 30_000`):
+     - **Linux (`>= 5.8` + BTF + `CAP_BPF`/`CAP_PERFMON` or `CAP_SYS_ADMIN`)**: pure-Rust CO-RE `BPF_PROG_TYPE_TRACEPOINT` programs (`sched:sched_process_exec`, `syscalls:sys_enter_openat`, `sock:inet_sock_set_state`) backed by `BPF_MAP_TYPE_RINGBUF` (`bpf(BPF_MAP_CREATE)` + `BPF_PROG_LOAD` + `perf_event_open` / `BPF_LINK_CREATE` / `PERF_EVENT_IOC_SET_BPF`) and non-blocking `poll` + `mmap` ringbuf polling (`EbpfProbeMode::CoreEbpfActive`).
+     - **Windows (Elevated / Service Context)**: opt-in read-only real-time ETW consumer (`StartTraceW` / `EnableTraceEx2` / `OpenTraceW` / `ProcessTrace`, stopping cleanly via `ControlTraceW(EVENT_TRACE_CONTROL_STOP)` on drop) subscribing to `Microsoft-Windows-Kernel-Network` and `Microsoft-Windows-Kernel-File` (`EbpfProbeMode::CoreEbpfActive`), also feeding transient file-open and network observations into MCP Runtime Behavioral Firewall and Network telemetry.
+     - **Automatic `UserSpaceFallback`**: seamlessly degrades without errors to `/proc` + `NETLINK_SOCK_DIAG` (Linux), `libproc`/`lsof` (macOS), or IP Helper / handle inspection (unprivileged Windows) when `CAP_BPF`/`CAP_PERFMON`, kernel `>= 5.8`, tracepoint attach, or Admin ETW privileges are unavailable.
   3. `InspectSystemLocks` — read-only open file handles/locks (`target_paths.len() <= 256`).
   4. `AdjustPrioritySafe` — lowers priority only (`cpu_nice` in `0..=19`, `cpu_nice >= current_nice` — **never boosts**), verifies `start_time_secs` against PID reuse, enforces `target_uid == peer_uid`, and blocks PID `<= 1`, self, ancestor, realtime, audio, and compositor processes.
   5. `ReadPrivilegedSensors` — read-only hardware/NVMe/thermal sensor inspection (`device_paths.len() <= 256`).

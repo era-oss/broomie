@@ -45,6 +45,8 @@ const MAX_XFS_BTREE_NODES: usize = 200_000;
 const MAX_XFS_INODES: usize = 500_000;
 const MAX_XFS_EXTENTS: usize = 65_536;
 const XFS_DIFLAG2_BIGTIME: u64 = 1 << 3;
+const XFS_DIFLAG2_NREXT64: u64 = 1 << 4;
+const XFS_SB_FEAT_INCOMPAT_NREXT64: u32 = 1 << 4;
 const XFS_BIGTIME_EPOCH_SEC: i64 = 2_147_483_648;
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,7 @@ struct XfsSuperblock {
     agblklog: u8,
     is_v5: bool,
     has_ftype: bool,
+    has_nrext64: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +308,7 @@ fn parse_xfs_superblock(
         0
     };
     let has_ftype = is_v5 || (features_incompat & 0x0001) != 0;
+    let has_nrext64 = is_v5 && (features_incompat & XFS_SB_FEAT_INCOMPAT_NREXT64) != 0;
 
     Ok(XfsSuperblock {
         block_size,
@@ -319,6 +323,7 @@ fn parse_xfs_superblock(
         agblklog,
         is_v5,
         has_ftype,
+        has_nrext64,
     })
 }
 
@@ -473,7 +478,7 @@ fn process_xfs_dinode(
         return;
     }
     let size_bytes = di_size as u64;
-    let di_nextents = u32::from_be_bytes([raw[76], raw[77], raw[78], raw[79]]) as usize;
+    let di_nextents = read_xfs_data_nextents(sb, version, raw);
     let mut extents = extract_xfs_file_extents(reader, sb, format, di_nextents, data_fork, true);
     clamp_extents_to_size(&mut extents, size_bytes);
     if extents.is_empty() {
@@ -712,18 +717,38 @@ fn assemble_xfs_extents(
     out
 }
 
+fn read_xfs_data_nextents(sb: &XfsSuperblock, version: u8, raw: &[u8]) -> u64 {
+    if version >= 3 && raw.len() >= 128 {
+        let flags2 = u64::from_be_bytes(arr8(raw, 120));
+        if (flags2 & XFS_DIFLAG2_NREXT64) != 0 {
+            // Under XFS_DIFLAG2_NREXT64 (Linux 5.19+), data-fork extent count is a 48-bit
+            // unsigned integer stored big-endian at offset 0x70 (`di_big_nextents`, replacing
+            // `di_pad2`), while offset 0x4C holds the 32-bit attribute-fork extent count.
+            let _ = sb.has_nrext64;
+            return u64::from_be_bytes(arr8(raw, 112)) & 0x0000_FFFF_FFFF_FFFF;
+        }
+    }
+    if raw.len() >= 80 {
+        u64::from(u32::from_be_bytes([raw[76], raw[77], raw[78], raw[79]]))
+    } else {
+        0
+    }
+}
+
 fn extract_xfs_file_extents(
     reader: &dyn ReadAt,
     sb: &XfsSuperblock,
     format: u8,
-    di_nextents: usize,
+    di_nextents: u64,
     data_fork: &[u8],
     fill_sparse_holes: bool,
 ) -> Vec<Extent> {
     match format {
         XFS_DINODE_FMT_EXTENTS => {
             let max_in_fork = data_fork.len() / 16;
-            let count = di_nextents.min(max_in_fork).min(MAX_XFS_EXTENTS);
+            let capped =
+                usize::try_from(di_nextents.min(MAX_XFS_EXTENTS as u64)).unwrap_or(MAX_XFS_EXTENTS);
+            let count = capped.min(max_in_fork).min(MAX_XFS_EXTENTS);
             let mut recs = Vec::with_capacity(count);
             for i in 0..count {
                 if let Some(rec) = decode_bmbt_rec(sb, &data_fork[i * 16..(i + 1) * 16]) {
@@ -824,12 +849,8 @@ fn parse_xfs_directory(
     if format == XFS_DINODE_FMT_LOCAL {
         return parse_xfs_sfdir(data_fork, sb.is_v5 || sb.has_ftype);
     }
-    let di_nextents = u32::from_be_bytes([
-        raw_dinode[76],
-        raw_dinode[77],
-        raw_dinode[78],
-        raw_dinode[79],
-    ]) as usize;
+    let version = raw_dinode.get(4).copied().unwrap_or(0);
+    let di_nextents = read_xfs_data_nextents(sb, version, raw_dinode);
     let exts = extract_xfs_file_extents(reader, sb, format, di_nextents, data_fork, false);
     let mut entries = Vec::new();
     if blk_buf.len() < sb.block_size as usize {

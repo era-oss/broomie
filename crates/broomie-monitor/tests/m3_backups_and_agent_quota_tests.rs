@@ -7,9 +7,10 @@ use std::time::{Duration as StdDuration, SystemTime};
 
 use broomie_monitor::{
     AgentQuotaPolicy, AgentQuotaResourceKind, AlertNotification, BackupAuditPolicy,
-    BackupAuditRoots, BackupHealthReport, BackupProviderKind, DiskStats, GuardExclusionReason,
-    HarnessQuotaRule, HealthGrade, ResourceSnapshot, TriggerActionKind, TriggerComparator,
-    TriggerEvaluationContext, TriggerEvaluator, TriggerMetric, apply_backup_health_report,
+    BackupAuditRoots, BackupGapSeverity, BackupHealthReport, BackupProviderKind,
+    CrownJewelAssetKind, DiskStats, GuardExclusionReason, HarnessQuotaRule, HealthGrade,
+    ResourceSnapshot, TriggerActionKind, TriggerComparator, TriggerEvaluationContext,
+    TriggerEvaluator, TriggerMetric, apply_backup_health_report, audit_backup_coverage_with,
     audit_backups, audit_backups_with, compute_health_score, compute_health_score_with_backups,
     evaluate_agent_quotas_with_processes, parse_tmutil_timestamps,
 };
@@ -512,4 +513,145 @@ fn m3_agent_quota_guard_enforces_active_pid_and_dirty_unpushed_git_guards_withou
     assert!(tr_old.exists());
     assert!(sbx_stopped.exists());
     assert!(fv_old.exists());
+}
+
+#[test]
+fn m4_expanded_backup_providers_and_321_coverage_gap_audit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let now = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+        .expect("ts")
+        .with_timezone(&Utc);
+
+    // 1. Timeshift
+    let ts_cfg = root.join("timeshift/timeshift.json");
+    write_bytes(&ts_cfg, br#"{"exclude":["/home/**/.ssh","*.sqlite"]}"#);
+    let ts_snap_dir = root.join("timeshift/snapshots");
+    fs::create_dir_all(ts_snap_dir.join("2026-12-09_08-00-00")).expect("mkdir ts snap");
+
+    // 2. Carbon Copy Cloner
+    let ccc_dir = root.join("ccc");
+    write_bytes(
+        &ccc_dir.join("task.log"),
+        b"2026-12-09T10:00:00Z CCC clone completed\n",
+    );
+
+    // 3. Duplicacy (offsite s3)
+    let dup_dir = root.join("duplicacy");
+    write_bytes(
+        &dup_dir.join("preferences"),
+        br#"{"storage":"s3://bucket"}"#,
+    );
+    write_bytes(
+        &dup_dir.join("backup.log"),
+        b"2026-12-09T11:00:00Z Backup finished\n",
+    );
+
+    // 4. Duplicati
+    let dupli_dir = root.join("duplicati");
+    write_bytes(
+        &dupli_dir.join("backup.json"),
+        br#"{"last_run":"2026-12-09T09:00:00Z"}"#,
+    );
+
+    // 5. Windows File History
+    let wfh_dir = root.join("filehistory");
+    write_bytes(
+        &wfh_dir.join("Catalog1.log"),
+        b"2026-12-09T07:00:00Z FileHistory OK\n",
+    );
+
+    // 6. Backblaze (offsite)
+    let bz_dir = root.join("backblaze");
+    write_bytes(
+        &bz_dir.join("bzstat.log"),
+        b"2026-12-09T11:30:00Z uploaded\n",
+    );
+
+    // Dev crown jewels
+    let ssh_dir = root.join("home/.ssh");
+    write_bytes(&ssh_dir.join("id_ed25519"), b"PRIVATE KEY");
+    let gpg_dir = root.join("home/.gnupg");
+    write_bytes(&gpg_dir.join("secring.kbx"), b"GPG");
+    let docker_dir = root.join("home/.docker");
+    write_bytes(&docker_dir.join("config.json"), b"{}");
+    let projects_dir = root.join("home/projects");
+    let dirty_repo = projects_dir.join("app");
+    fs::create_dir_all(&dirty_repo).expect("mkdir repo");
+    run_git(&dirty_repo, &["init"]);
+    write_bytes(&dirty_repo.join("uncommitted.rs"), b"fn main() {}");
+    let db_file = projects_dir.join("local_dev.sqlite");
+    write_bytes(&db_file, b"SQLite format 3\0");
+
+    let roots = BackupAuditRoots {
+        timeshift_config_paths: vec![ts_cfg],
+        timeshift_snapshot_dirs: vec![ts_snap_dir],
+        ccc_dirs: vec![ccc_dir],
+        duplicacy_dirs: vec![dup_dir],
+        duplicati_dirs: vec![dupli_dir],
+        windows_file_history_dirs: vec![wfh_dir],
+        backblaze_dirs: vec![bz_dir],
+        crown_jewel_roots: vec![ssh_dir.clone(), gpg_dir.clone(), docker_dir, projects_dir],
+        ..Default::default()
+    };
+
+    let health = audit_backups_with(&roots, &BackupAuditPolicy::default(), now);
+    assert_eq!(health.providers.len(), 6);
+    for expected in [
+        BackupProviderKind::Timeshift,
+        BackupProviderKind::CarbonCopyCloner,
+        BackupProviderKind::Duplicacy,
+        BackupProviderKind::Duplicati,
+        BackupProviderKind::WindowsFileHistory,
+        BackupProviderKind::Backblaze,
+    ] {
+        assert!(
+            health.providers.iter().any(|p| p.provider == expected),
+            "missing provider {expected:?}"
+        );
+    }
+
+    let cov = health.coverage_audit.expect("coverage audit present");
+    assert!(cov.three_two_one.compliant);
+    assert!(cov.three_two_one.has_three_copies);
+    assert!(cov.three_two_one.has_two_media_types);
+    assert!(cov.three_two_one.has_one_offsite);
+    assert!(cov.discovered_crown_jewels >= 5);
+    assert!(cov.exclude_rules_checked >= 2);
+    // `.ssh` and `.sqlite` were explicitly excluded in timeshift.json -> flagged as Critical gaps.
+    assert!(cov.gaps.iter().any(|g| {
+        g.kind == CrownJewelAssetKind::SshKeys && g.severity == BackupGapSeverity::Critical
+    }));
+    assert!(cov.gaps.iter().any(|g| {
+        g.kind == CrownJewelAssetKind::LocalSqliteDb && g.severity == BackupGapSeverity::Critical
+    }));
+
+    // With zero providers configured, dirty git repo + GPG + SSH are all flagged Critical.
+    let no_backup_cov = audit_backup_coverage_with(
+        &BackupAuditRoots {
+            crown_jewel_roots: roots.crown_jewel_roots.clone(),
+            ..Default::default()
+        },
+        &[],
+        now,
+    );
+    assert!(!no_backup_cov.three_two_one.compliant);
+    assert!(
+        no_backup_cov
+            .gaps
+            .iter()
+            .any(|g| g.kind == CrownJewelAssetKind::DirtyGitRepo)
+    );
+    assert!(
+        no_backup_cov
+            .gaps
+            .iter()
+            .any(|g| g.kind == CrownJewelAssetKind::GpgKeys)
+    );
+    assert!(
+        no_backup_cov
+            .gaps
+            .iter()
+            .any(|g| g.kind == CrownJewelAssetKind::DockerVolume)
+    );
 }

@@ -603,6 +603,19 @@ crate::i18n_table! {
     "cli.sleep.col_state" => { en: "STATE", vi: "TRẠNG THÁI" },
     "cli.sleep.col_est_ram" => { en: "EST RAM", vi: "RAM ƯỚC TÍNH" },
     "cli.sleep.col_pids" => { en: "PIDS", vi: "PIDS" },
+    "cli.sleep.restore_all_prompt" => {
+        en: "Restore all slept apps and OS background services?",
+        vi: "Khôi phục tất cả ứng dụng và dịch vụ nền OS đang ngủ?"
+    },
+    "cli.sleep.restore_all_action" => { en: "restore all slept apps", vi: "khôi phục toàn bộ ứng dụng ngủ" },
+    "cli.sleep.restore_all_aborted" => {
+        en: "Restore-all aborted by user.",
+        vi: "Người dùng đã hủy khôi phục tất cả."
+    },
+    "cli.sleep.restore_all_summary" => {
+        en: "App Sleep Restore All: apps={apps} units={units} failures={failures}",
+        vi: "Khôi phục App Sleep: ứng dụng={apps} dịch vụ={units} lỗi={failures}"
+    },
 
     // ── CoW Vault ──
     "cli.vault.cow_reflink" => { en: "[CoW Reflink]", vi: "[Liên kết CoW]" },
@@ -923,6 +936,10 @@ crate::i18n_table! {
         en: "Winapp2.ini Import ({source}){mode_tag}: rules={rules}, skipped_regkeys={skipped}, warnings={warnings}, rejected={rejected}",
         vi: "Winapp2.ini Import ({source}){mode_tag}: quy tắc={rules}, khóa reg bỏ qua={skipped}, cảnh báo={warnings}, bị từ chối={rejected}"
     },
+    "cli.rules.winapp2_trimmed" => {
+        en: "trimmed (not installed on host): {count}",
+        vi: "đã lọc bỏ (không cài trên máy): {count}"
+    },
     "cli.rules.cleanerml_header" => {
         en: "CleanerML Import ({source}): parsed={parsed}, warnings={warnings}, rejected={rejected}",
         vi: "CleanerML Import ({source}): đã phân tích={parsed}, cảnh báo={warnings}, bị từ chối={rejected}"
@@ -1144,6 +1161,72 @@ crate::i18n_table! {
         en: "failed to spawn wrapped command '{program}': {error}",
         vi: "không khởi chạy được lệnh được bọc '{program}': {error}"
     },
+    "cli.secret_run.flight_failed" => {
+        en: "failed to capture pre-session Agent Flight Recorder checkpoint: {error}",
+        vi: "không chụp được điểm khôi phục Agent Flight Recorder trước phiên: {error}"
+    },
+
+    // ── Sandbox Run ──
+    "cli.sandbox_run.missing_command" => {
+        en: "sandbox-run requires a target command after `--`",
+        vi: "sandbox-run yêu cầu lệnh đích sau `--`"
+    },
+    "cli.sandbox_run.cwd_failed" => {
+        en: "failed to resolve current working directory for sandbox-run: {error}",
+        vi: "không xác định được thư mục làm việc hiện tại cho sandbox-run: {error}"
+    },
+    "cli.sandbox_run.paths_failed" => {
+        en: "failed to resolve user home/standard paths for sandbox-run: {error}",
+        vi: "không xác định được đường dẫn chuẩn của người dùng cho sandbox-run: {error}"
+    },
+    "cli.sandbox_run.policy_failed" => {
+        en: "sandbox policy rejected: {error}",
+        vi: "chính sách sandbox bị từ chối: {error}"
+    },
+    "cli.sandbox_run.flight_failed" => {
+        en: "failed to capture pre-session Agent Flight Recorder checkpoint: {error}",
+        vi: "không chụp được điểm khôi phục Agent Flight Recorder trước phiên: {error}"
+    },
+    "cli.sandbox_run.spawn_failed" => {
+        en: "failed to spawn sandboxed command '{program}': {error}",
+        vi: "không khởi chạy được lệnh trong sandbox '{program}': {error}"
+    },
+    "cli.sandbox_run.wait_panicked" => {
+        en: "sandbox-run wait task panicked: {error}",
+        vi: "tác vụ chờ của sandbox-run gặp sự cố panic: {error}"
+    },
+    "cli.sandbox_run.dry_run_header" => {
+        en: "Sandbox Dry-Run Plan ({backend} on {os})",
+        vi: "Kế hoạch Chạy thử Sandbox ({backend} trên {os})"
+    },
+    "cli.sandbox_run.dry_run_cwd" => {
+        en: "  Working dir (RW) : {cwd}",
+        vi: "  Thư mục làm việc (Đọc/Ghi) : {cwd}"
+    },
+    "cli.sandbox_run.dry_run_worktree" => {
+        en: "  Git worktree (RW): {path}",
+        vi: "  Git worktree (Đọc/Ghi)     : {path}"
+    },
+    "cli.sandbox_run.dry_run_write_paths" => {
+        en: "  Allowed write    : {count}",
+        vi: "  Cho phép ghi     : {count}"
+    },
+    "cli.sandbox_run.dry_run_read_paths" => {
+        en: "  Allowed read     : {count} explicit (+ system runtime)",
+        vi: "  Cho phép đọc     : {count} tường minh (+ runtime hệ thống)"
+    },
+    "cli.sandbox_run.dry_run_denied_paths" => {
+        en: "  Denied sensitive : {count} protected",
+        vi: "  Chặn nhạy cảm    : {count} được bảo vệ"
+    },
+    "cli.sandbox_run.dry_run_flight" => {
+        en: "  Flight checkpoint: enabled (would snapshot workspace before spawn)",
+        vi: "  Hộp đen (Flight) : đã bật (sẽ chụp điểm khôi phục thư mục trước khi chạy)"
+    },
+    "cli.sandbox_run.dry_run_command" => {
+        en: "  Command          : {command}",
+        vi: "  Lệnh thực thi    : {command}"
+    },
 
     // ── Touch ID (macOS sudo) ──
     "cli.touchid.unsupported_note" => {
@@ -1317,10 +1400,6 @@ crate::i18n_table! {
         en: "Zero-Driver Kernel Mode",
         vi: "Chế độ Kernel không cần Driver"
     },
-    "cli.telemetry.mode_cap_net_raw" => {
-        en: "Linux Packet Capture (CAP_NET_RAW)",
-        vi: "Bắt gói Linux (CAP_NET_RAW)"
-    },
     "cli.telemetry.mode_unavailable" => { en: "Unavailable", vi: "Không khả dụng" },
     "cli.telemetry.bandwidth_title" => {
         en: "Live Process Bandwidth ({ts} | mode: {mode})",
@@ -1447,8 +1526,8 @@ crate::i18n_table! {
 
     // ── Network ──
     "cli.network.pcap_exported" => {
-        en: "Exported PCAP: {path} (packets: {packets}, bytes: {bytes})",
-        vi: "Đã xuất tệp PCAP: {path} (gói tin: {packets}, dung lượng: {bytes})"
+        en: "Exported Synthetic Flow-Summary PCAP: {path} (records: {packets}, bytes: {bytes})",
+        vi: "Đã xuất tệp PCAP Tóm tắt Luồng Tổng hợp: {path} (bản ghi: {packets}, dung lượng: {bytes})"
     },
     "cli.network.ecmp_header" => {
         en: "ECMP Multi-Path Traceroute: {target} (tool: {tool}, flows: {flows}, distinct paths: {paths}, ECMP detected: {detected})",
@@ -2202,6 +2281,7 @@ crate::i18n_table! {
         vi: "Chờ({age}n/{req}n)"
     },
     "cli.upgrade.dec_filtered" => { en: "Filtered", vi: "Đã lọc" },
+    "cli.upgrade.dec_skipped_version" => { en: "Skipped ({version})", vi: "Đã bỏ qua ({version})" },
     "cli.upgrade.dec_manual" => { en: "ManualOnly", vi: "Chỉ thủ công" },
     "cli.upgrade.plan_header" => {
         en: "Universal Upgrade {mode}: {items} (ready={ready}, pinned={pinned}, cooldown={cooldown}, manual_only={manual})",
@@ -2234,6 +2314,22 @@ crate::i18n_table! {
     "cli.upgrade.pre_snapshot_line" => {
         en: "Pre-upgrade snapshot ({provider}): attempted={attempted}, succeeded={succeeded} — {detail}",
         vi: "Bản chụp trước nâng cấp ({provider}): đã thử={attempted}, thành công={succeeded} — {detail}"
+    },
+    "cli.upgrade.skipped_version_saved" => {
+        en: "Persisted skipped package version: {spec}",
+        vi: "Đã lưu phiên bản gói bị bỏ qua: {spec}"
+    },
+    "cli.upgrade.invalid_skip_spec" => {
+        en: "invalid --skip-version spec '{spec}'; expected <pkg>@<version> or <manager>:<pkg>@<version>",
+        vi: "tham số --skip-version '{spec}' không hợp lệ; cần dạng <pkg>@<version> hoặc <manager>:<pkg>@<version>"
+    },
+    "cli.upgrade.locksmith_line" => {
+        en: "  Locksmith [{manager}:{name}] locked by: {holders}",
+        vi: "  Locksmith [{manager}:{name}] đang bị khóa bởi: {holders}"
+    },
+    "cli.upgrade.release_notes_line" => {
+        en: "  Release notes: {notes}",
+        vi: "  Ghi chú phát hành: {notes}"
     },
     "cli.bundle.drift_err" => {
         en: "machine bundle drift detected: {added} added, {removed} removed, {changed} changed",
@@ -2750,6 +2846,10 @@ crate::i18n_table! {
         en: "  [BLOAT] {harness} session={session} context={ctx} cache_create={cc} — {reason}",
         vi: "  [PHÌNH] {harness} phiên={session} ngữ_cảnh={ctx} tạo_cache={cc} — {reason}"
     },
+    "cli.agents.usage_mcp_tax_header" => {
+        en: "== Per-Server Turn-1 MCP Context Tax ==",
+        vi: "== Chi phí ngữ cảnh MCP Lượt 1 theo Server =="
+    },
     "cli.agents.flight_terminate_note" => {
         en: " and terminate agent subtree",
         vi: " và kết thúc cây tiến trình tác tử"
@@ -2797,6 +2897,34 @@ crate::i18n_table! {
     "cli.agents.flight_note_line" => {
         en: "  note: {note}",
         vi: "  ghi chú: {note}"
+    },
+    "cli.agents.ingest_readonly_blocked" => {
+        en: "agent telemetry ingest is disabled in read-only mode",
+        vi: "thu nhận telemetry tác tử bị tắt ở chế độ chỉ đọc"
+    },
+    "cli.agents.ingest_listening" => {
+        en: "Broomie Agent Telemetry Ingest listening on loopback http://{addr}",
+        vi: "Broomie Agent Telemetry Ingest đang lắng nghe trên loopback http://{addr}"
+    },
+    "cli.agents.ingest_endpoints" => {
+        en: "  Endpoints: POST /v1/traces (OTLP JSON), POST /v1/hooks (lifecycle hooks), GET /healthz",
+        vi: "  Điểm cuối: POST /v1/traces (OTLP JSON), POST /v1/hooks (hook vòng đời), GET /healthz"
+    },
+    "cli.agents.sessions_header" => {
+        en: "Ingested Agent Sessions ({sessions}) — {tokens} tokens, ${usd}, stuck-loop alerts: {alerts}",
+        vi: "Phiên Agent đã thu nhận ({sessions}) — {tokens} token, ${usd}, cảnh báo kẹt vòng lặp: {alerts}"
+    },
+    "cli.agents.sessions_empty" => {
+        en: "(no ingested agent telemetry sessions recorded yet)",
+        vi: "(chưa có phiên telemetry agent nào được ghi nhận)"
+    },
+    "cli.agents.sessions_repo_header" => {
+        en: "Per-Repo / Branch USD Attribution:",
+        vi: "Phân bổ USD theo Repo / Nhánh:"
+    },
+    "cli.agents.sessions_alerts_header" => {
+        en: "Active Stuck-Agent Loop Alerts:",
+        vi: "Cảnh báo vòng lặp Agent bị kẹt:"
     },
     "cli.config.invalid_key" => {
         en: "invalid config key '{key}'",
@@ -4031,6 +4159,18 @@ crate::i18n_table! {
         en: "Remote SSH Analysis: {uri} (entries: {entries}, total: {total}, apparent: {apparent}, basis: {basis}, {files}, {dirs})",
         vi: "Phân tích SSH từ xa: {uri} (mục: {entries}, tổng: {total}, biểu kiến: {apparent}, cơ sở: {basis}, {files}, {dirs})"
     },
+    "cli.analyze.rclone_conflict" => {
+        en: "remote rclone: analysis cannot be combined with local snapshot, --packages, --breakdown, or --btrfs-* flags",
+        vi: "phân tích rclone: từ xa không thể dùng chung với snapshot cục bộ, --packages, --breakdown hoặc --btrfs-*"
+    },
+    "cli.analyze.rclone_header" => {
+        en: "Remote rclone Analysis (read-only): {uri} (total: {total}, apparent: {apparent}, basis: {basis}, {files}, {dirs})",
+        vi: "Phân tích rclone từ xa (chỉ đọc): {uri} (tổng: {total}, biểu kiến: {apparent}, cơ sở: {basis}, {files}, {dirs})"
+    },
+    "cli.analyze.rclone_truncated" => {
+        en: "Warning: rclone lsjson output reached the {limit} safety cap and was truncated.",
+        vi: "Cảnh báo: đầu ra rclone lsjson đã chạm ngưỡng an toàn {limit} và bị cắt bớt."
+    },
     "cli.analyze.vis_media" => { en: "Media", vi: "Đa phương tiện" },
     "cli.analyze.vis_archive" => { en: "Archive", vi: "Nén" },
     "cli.analyze.vis_code" => { en: "Code", vi: "Mã nguồn" },
@@ -4809,6 +4949,42 @@ crate::i18n_table! {
         en: "  Missing slots: {slots}",
         vi: "  Khe thiếu: {slots}"
     },
+    "cli.recover.raid_solve_header" => {
+        en: "Blind RAID Solver [READ-ONLY]: disks={disks} | evaluated={evaluated} | top={shown}",
+        vi: "Giải mã RAID mù [CHỈ ĐỌC]: ổ đĩa={disks} | đã thử={evaluated} | hàng đầu={shown}"
+    },
+    "cli.recover.raid_solve_empty" => {
+        en: "No candidate RAID geometries could be ranked.",
+        vi: "Không xếp hạng được cấu trúc RAID ứng viên nào."
+    },
+    "cli.recover.raid_solve_row" => {
+        en: "  #{rank} [{conf}%] level={level} layout={layout} chunk={chunk} order={order} parity={parity}% continuity={cont}% fs={fs}",
+        vi: "  #{rank} [{conf}%] mức={level} bố cục={layout} khối={chunk} thứ tự={order} chẵn lẻ={parity}% liên tục={cont}% fs={fs}"
+    },
+    "cli.recover.raid_solve_cmd" => {
+        en: "      run: {cmd}",
+        vi: "      chạy: {cmd}"
+    },
+    "cli.recover.bscan_exported" => {
+        en: "Portable .bscan exported [0o600]: {path} | candidates={count} | resume_offset={offset} | blake3={blake3}",
+        vi: "Đã xuất tệp .bscan di động [0o600]: {path} | ứng viên={count} | vị trí tiếp tục={offset} | blake3={blake3}"
+    },
+    "cli.recover.bscan_redacted" => {
+        en: "  Notice: sensitive in-RAM unlock/key fields were excluded from the portable .bscan bundle.",
+        vi: "  Lưu ý: các trường khóa/mở khóa nhạy cảm trong RAM đã được loại bỏ khỏi gói .bscan di động."
+    },
+    "cli.recover.bscan_imported" => {
+        en: "Portable .bscan verified [BLAKE3 OK]: session={session} | fs={fs} | candidates={count} | scanned={scanned}/{total} | resume_offset={offset}",
+        vi: "Đã xác minh .bscan di động [BLAKE3 OK]: phiên={session} | fs={fs} | ứng viên={count} | đã quét={scanned}/{total} | vị trí tiếp tục={offset}"
+    },
+    "cli.recover.remote_scan_header" => {
+        en: "Remote SSH NAS Scan [READ-ONLY]: uri={uri} | fs={fs} | size={size} | candidates={count}",
+        vi: "Quét NAS SSH từ xa [CHỈ ĐỌC]: uri={uri} | fs={fs} | kích thước={size} | ứng viên={count}"
+    },
+    "cli.recover.remote_export_done" => {
+        en: "Remote SSH Local Extraction: exported={ok} skipped={skip} failed={fail} bytes={bytes} -> {dest}",
+        vi: "Xuất cục bộ từ SSH từ xa: thành công={ok} bỏ qua={skip} thất bại={fail} dung lượng={bytes} -> {dest}"
+    },
     "cli.recover.mp4_header" => {
         en: "MP4 Repair{mode_tag}: {broken} -> {out}",
         vi: "Sửa MP4{mode_tag}: {broken} -> {out}"
@@ -5011,6 +5187,44 @@ crate::i18n_table! {
         en: "Stale Backup Locks ({count}):",
         vi: "Các tệp khóa sao lưu bị kẹt ({count}):"
     },
+    "cli.backups.drill_prompt" => {
+        en: "Run sandboxed restore drill via {tool} on {repo} (0 writes to source)? [y/N]: ",
+        vi: "Chạy diễn tập khôi phục hộp cát qua {tool} trên {repo} (0 ghi vào nguồn)? [y/N]: "
+    },
+    "cli.backups.drill_aborted" => {
+        en: "backup restore drill aborted",
+        vi: "đã hủy diễn tập khôi phục sao lưu"
+    },
+    "cli.backups.drill_header" => {
+        en: "Backup Restore Drill{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, verified={verified}, blake3={blake3})",
+        vi: "Diễn tập khôi phục sao lưu{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, đã xác minh={verified}, blake3={blake3})"
+    },
+    "cli.backups.key_ready" => {
+        en: "Decryption key ready",
+        vi: "Khóa giải mã đã sẵn sàng"
+    },
+    "cli.backups.key_not_ready" => {
+        en: "Decryption key NOT ready",
+        vi: "Khóa giải mã CHƯA sẵn sàng"
+    },
+    "cli.backups.coverage_header" => {
+        en: "3-2-1 Coverage Audit: {status} · copies={copies} · media_types={media} · offsite={offsite} · gaps={gaps}",
+        vi: "Kiểm toán độ phủ 3-2-1: {status} · bản sao={copies} · loại lưu trữ={media} · ngoài vị trí={offsite} · lỗ hổng={gaps}"
+    },
+    "cli.backups.compliant" => { en: "COMPLIANT", vi: "TUÂN THỦ" },
+    "cli.backups.non_compliant" => { en: "NON-COMPLIANT", vi: "CHƯA TUÂN THỦ" },
+    "cli.smart.history_header" => {
+        en: "S.M.A.R.T. Time-Series History: samples={samples}, drives={drives}, extended={extended}",
+        vi: "Lịch sử chuỗi thời gian S.M.A.R.T.: mẫu={samples}, ổ đĩa={drives}, mở rộng={extended}"
+    },
+    "cli.smart.surface_header" => {
+        en: "O_RDONLY Surface Latency [{source}]: {scanned}/{total} · healthy={healthy} · moderate={moderate} · slow={slow} · critical={critical} · max={max_ms}ms · thermal_pauses={pauses}",
+        vi: "Độ trễ bề mặt O_RDONLY [{source}]: {scanned}/{total} · tốt={healthy} · trung bình={moderate} · chậm={slow} · nguy cấp={critical} · tối đa={max_ms}ms · tạm dừng nhiệt={pauses}"
+    },
+    "cli.recover.snapshot_history_header" => {
+        en: "Unified Snapshot History \"{pattern}\": versions={versions}, snapshots={snapshots}",
+        vi: "Lịch sử ảnh chụp hợp nhất \"{pattern}\": phiên bản={versions}, ảnh chụp={snapshots}"
+    },
 
     // ── M3 History Chain Verification ──
     "cli.history.chain_valid" => { en: "VALID", vi: "HỢP LỆ" },
@@ -5095,6 +5309,36 @@ crate::i18n_table! {
     "cli.agents.quotas_violations_header" => {
         en: "Quota Violations ({count}):",
         vi: "Các vi phạm hạn mức ({count}):"
+    },
+
+    // ── M2 MCP Runtime Firewall (`broomie agents firewall`) ──
+    "cli.agents.firewall_header" => {
+        en: "MCP Runtime Firewall (inspected MCP servers: {inspected}, alerts: {alerts}, telemetry: {mode})",
+        vi: "Tường lửa hành vi MCP (máy chủ MCP đã kiểm: {inspected}, cảnh báo: {alerts}, nguồn đo: {mode})"
+    },
+    "cli.agents.firewall_no_alerts" => {
+        en: "No MCP behavioral violations detected.",
+        vi: "Không phát hiện vi phạm hành vi MCP nào."
+    },
+    "cli.agents.firewall_alert_row" => {
+        en: "[{severity}] {server} (pid {pid}, offending pid {offending}, harness {harness}) {violation}: {target}",
+        vi: "[{severity}] {server} (pid {pid}, pid vi phạm {offending}, nền tảng {harness}) {violation}: {target}"
+    },
+    "cli.agents.firewall_alert_detail" => {
+        en: "{detail} | hint: {hint} | source: {source}",
+        vi: "{detail} | gợi ý: {hint} | nguồn: {source}"
+    },
+    "cli.agents.firewall_kind_credential_read" => {
+        en: "Sensitive credential read",
+        vi: "Đọc thông tin xác thực nhạy cảm"
+    },
+    "cli.agents.firewall_kind_public_socket" => {
+        en: "Unexpected public outbound socket",
+        vi: "Kết nối ra ngoài công khai bất thường"
+    },
+    "cli.agents.firewall_kind_shell_spawn" => {
+        en: "Unexpected shell spawn",
+        vi: "Khởi chạy shell bất thường"
     },
 
     // ── M3 Pre-Mutation Snapshot Rollback ──
@@ -5410,6 +5654,33 @@ crate::i18n_table! {
     "cli.envelope.revoked" => {
         en: "Revoked policy envelope '{id}'.",
         vi: "Đã thu hồi phong bì chính sách '{id}'."
+    },
+    "cli.integrations.title" => {
+        en: "User-Scope File-Manager Context Menus{mode_tag}",
+        vi: "Menu ngữ cảnh trình quản lý tệp (Phạm vi người dùng){mode_tag}"
+    },
+    "cli.integrations.field_os" => {
+        en: "  OS:       {value}",
+        vi: "  HĐH:      {value}"
+    },
+    "cli.integrations.field_status" => {
+        en: "  Status:   {value}",
+        vi: "  Trạng thái: {value}"
+    },
+    "cli.integrations.field_exe" => {
+        en: "  Binary:   {value}",
+        vi: "  Tệp chạy: {value}"
+    },
+    "cli.integrations.field_detail" => {
+        en: "  Detail:   {value}",
+        vi: "  Chi tiết: {value}"
+    },
+    "cli.integrations.status_installed" => { en: "installed", vi: "đã cài đặt" },
+    "cli.integrations.status_partial" => { en: "partially installed", vi: "cài đặt một phần" },
+    "cli.integrations.status_disabled" => { en: "not installed", vi: "chưa cài đặt" },
+    "cli.integrations.read_only_refused" => {
+        en: "cannot modify context menus in read-only mode (re-run with --dry-run)",
+        vi: "không thể chỉnh sửa menu ngữ cảnh ở chế độ chỉ đọc (hãy chạy lại với --dry-run)"
     }
 }
 

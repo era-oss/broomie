@@ -223,6 +223,7 @@ fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
                     ],
                     SettingsTab::DaemonStartup => &[
                         "settings-autostart-box",
+                        "settings-context-menus-box",
                         "settings-daemon-tray",
                         "settings-daemon-control",
                     ],
@@ -4250,6 +4251,8 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 min_rtt_ms: Some(1.2),
                 avg_rtt_ms: Some(1.4),
                 max_rtt_ms: Some(1.8),
+                jitter_ms: Some(0.25),
+                rtt_samples_ms: vec![1.2, 1.4, 1.8, 1.3],
                 lost_flows: 0,
             },
             EcmpHopSummary {
@@ -4261,6 +4264,8 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 min_rtt_ms: Some(7.8),
                 avg_rtt_ms: Some(9.2),
                 max_rtt_ms: Some(11.4),
+                jitter_ms: Some(1.6),
+                rtt_samples_ms: vec![7.8, 9.2, 11.4, 8.9],
                 lost_flows: 1,
             },
         ],
@@ -4306,6 +4311,7 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             process_name: "cargo-rustc-very-long-compiler-invocation".to_string(),
             applied: false,
             applied_nice: Some(10),
+            soft_ecore_hint: true,
             dry_run: true,
             note: "Dry-run preview: would renice sustained background build worker cleanly without affecting foreground audio or UI compositor responsiveness.".to_string(),
         }],
@@ -4478,8 +4484,36 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 is_wifi: false,
             },
         ],
+        dns_posture: Some(broomie_core::monitor::audit_dns_posture_from_config(
+            Some("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"),
+            Some(
+                "Global\n  Protocols: +DNSOverTLS\n  Current DNS Server: 1.1.1.1#cloudflare-dns.com\n",
+            ),
+            None,
+            None,
+            &[],
+        )),
+        tailscale_exposures: vec![broomie_core::monitor::TailscaleServeExposure {
+            local_port: 3000,
+            exposure: broomie_core::monitor::ListeningPortExposure::PublicFunnel,
+            public_url: Some("https://studio.tail.ts.net/".to_string()),
+        }],
         sampled_at: now,
     }));
+    base.camera_mic = Some(broomie_core::monitor::CameraMicSnapshot {
+        active_accesses: vec![broomie_core::monitor::MediaDeviceAccess {
+            kind: broomie_core::monitor::MediaDeviceKind::Microphone,
+            pid: Some(4201),
+            process_name: "zoom".to_string(),
+            binary_path: None,
+            device_label: "USB Studio Mic".to_string(),
+            backend: "pipewire".to_string(),
+        }],
+        camera_active: false,
+        mic_active: true,
+        probe_backend: "pipewire".to_string(),
+        notes: Vec::new(),
+    });
     base.sleep_blockers = vec![SleepBlockerEntry {
         pid: Some(4201),
         process_name: "vite-dev-server-long-child-worker".to_string(),
@@ -5174,6 +5208,879 @@ fn font_scale_115_narrow_apps_and_settings() {
                     lang,
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_explainer_cards_across_views() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{ExplainerKind, Language, PlainEnglishExplanation};
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{AppsSubView, MonitorSubView, OptimizeSubView};
+
+        let base = build_rich_mock_state().await;
+        let sample_exp = PlainEnglishExplanation {
+            kind: ExplainerKind::Cleaner,
+            identifier: "unlisted.custom.cache".to_string(),
+            title: "Custom Build Cache & Diagnostic Archive".to_string(),
+            summary: "Stores incremental compiler intermediates and diagnostic telemetry."
+                .to_string(),
+            category: "dev_cleaner".to_string(),
+            safe_to_disable_or_clean: false,
+            safety_notes: "Review active workspace locks before deleting.".to_string(),
+            source: "heuristic".to_string(),
+            used_network: false,
+            ai_note: None,
+            trust: Default::default(),
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            for ai_on in [false, true] {
+                let mut cleaner = base.clone();
+                apply_scene_preset(&mut cleaner, "cleaner");
+                cleaner.ui_mode = GuiUiMode::Power;
+                cleaner.config.llm.enabled = ai_on;
+                cleaner.last_explanation = Some(Box::new(sample_exp.clone()));
+                cleaner.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-cleaner-ai{ai_on}-{lang:?}"),
+                    cleaner,
+                    lang,
+                );
+
+                let mut opt = base.clone();
+                apply_scene_preset(&mut opt, "optimize");
+                opt.ui_mode = GuiUiMode::Power;
+                opt.optimize_subview = OptimizeSubView::Rules;
+                opt.config.llm.enabled = ai_on;
+                opt.last_explanation = Some(Box::new(sample_exp.clone()));
+                opt.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-opt-ai{ai_on}-{lang:?}"),
+                    opt,
+                    lang,
+                );
+
+                let mut apps = base.clone();
+                apply_scene_preset(&mut apps, "apps");
+                apps.ui_mode = GuiUiMode::Power;
+                apps.apps_subview = AppsSubView::Uninstaller;
+                apps.config.llm.enabled = ai_on;
+                apps.last_explanation = Some(Box::new(sample_exp.clone()));
+                apps.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-apps-ai{ai_on}-{lang:?}"),
+                    apps,
+                    lang,
+                );
+
+                let mut mon = base.clone();
+                apply_scene_preset(&mut mon, "monitor");
+                mon.ui_mode = GuiUiMode::Power;
+                mon.monitor_subview = MonitorSubView::Processes;
+                mon.config.llm.enabled = ai_on;
+                mon.last_explanation = Some(Box::new(sample_exp.clone()));
+                mon.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-explainer-monitor-ai{ai_on}-{lang:?}"),
+                    mon,
+                    lang,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_agents_mcp_setup_card() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{
+            Language, McpClientKind, McpClientTargetStatus, McpConfigFormat, McpInstallAction,
+            McpInstallOutcome, McpInstallReport, McpInstallTargetReport,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::AgentsSubView;
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+        let sample_targets = vec![
+            McpClientTargetStatus {
+                client: McpClientKind::Claude,
+                target_id: "claude_code".to_string(),
+                display_name: "Claude Code".to_string(),
+                config_path: PathBuf::from("/Users/developer/.claude.json"),
+                format: McpConfigFormat::Json,
+                client_detected: true,
+                config_exists: true,
+                broomie_configured: true,
+                configured_profile: Some("security".to_string()),
+            },
+            McpClientTargetStatus {
+                client: McpClientKind::Cursor,
+                target_id: "cursor".to_string(),
+                display_name: "Cursor".to_string(),
+                config_path: PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                format: McpConfigFormat::Json,
+                client_detected: true,
+                config_exists: true,
+                broomie_configured: false,
+                configured_profile: None,
+            },
+            McpClientTargetStatus {
+                client: McpClientKind::Codex,
+                target_id: "codex".to_string(),
+                display_name: "OpenAI Codex".to_string(),
+                config_path: PathBuf::from("/Users/developer/.codex/config.toml"),
+                format: McpConfigFormat::Toml,
+                client_detected: false,
+                config_exists: false,
+                broomie_configured: false,
+                configured_profile: None,
+            },
+        ];
+        let sample_report = McpInstallReport {
+            dry_run: true,
+            uninstall: false,
+            profile: "security".to_string(),
+            command: "/usr/local/bin/broomie".to_string(),
+            args: vec![
+                "mcp".to_string(),
+                "--profile".to_string(),
+                "security".to_string(),
+            ],
+            backup_dir: PathBuf::from("/tmp/broomie-backups"),
+            targets: vec![McpInstallTargetReport {
+                client: McpClientKind::Cursor,
+                target_id: "cursor".to_string(),
+                display_name: "Cursor".to_string(),
+                config_path: PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                action: McpInstallAction::Install,
+                outcome: McpInstallOutcome::WouldInstall,
+                profile: "security".to_string(),
+                backup_path: None,
+                used_cow_backup: false,
+                preview_snippet: None,
+            }],
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "agents");
+            st.ui_mode = GuiUiMode::Power;
+            st.agents_subview = AgentsSubView::McpSecurity;
+            st.mcp_client_targets = sample_targets.clone();
+            st.mcp_client_targets_loaded = true;
+            st.last_mcp_install_report = Some(Box::new(sample_report.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-agents-mcp-setup-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_agents_ingest_panel() {
+    run_with_large_stack(|| async move {
+        use broomie_core::{
+            AgentIngestReport, AgentIngestSessionSummary, ContextSaturationLevel, Language,
+            RepoBranchAttribution, StuckLoopAlert, StuckLoopSafeAction,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::AgentsSubView;
+
+        let base = build_rich_mock_state().await;
+        let sample_ingest = AgentIngestReport {
+            sessions: vec![
+                AgentIngestSessionSummary {
+                    session_id: "ingest-claude-audit-session-01".to_string(),
+                    harness_id: "claude".to_string(),
+                    source: "otlp_http".to_string(),
+                    repo: Some("broomie-desktop-monorepo".to_string()),
+                    branch: Some("feat/agent-ingest-otel-loop-guard".to_string()),
+                    cwd: Some("/Users/developer/src/broomie".to_string()),
+                    model: Some("claude-sonnet-4-5".to_string()),
+                    pid: Some(41002),
+                    flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                    started_at_ms: 1_730_000_000_000,
+                    ended_at_ms: None,
+                    updated_at_ms: 1_730_000_060_000,
+                    status: "active".to_string(),
+                    total_tokens: 184_500,
+                    tokens_in: 170_000,
+                    tokens_out: 14_500,
+                    estimated_usd: 0.728,
+                    span_count: 18,
+                    error_span_count: 3,
+                    latest_context_tokens: 186_000,
+                    context_window_tokens: 200_000,
+                    context_saturation_pct: 93.0,
+                    compaction_count: 1,
+                    context_saturation_level: ContextSaturationLevel::Critical,
+                },
+                AgentIngestSessionSummary {
+                    session_id: "ingest-codex-audit-session-02".to_string(),
+                    harness_id: "codex".to_string(),
+                    source: "hook".to_string(),
+                    repo: Some("broomie".to_string()),
+                    branch: Some("main".to_string()),
+                    cwd: Some("/Users/developer/src/broomie".to_string()),
+                    model: Some("gpt-5".to_string()),
+                    pid: Some(42009),
+                    flight_session_id: None,
+                    started_at_ms: 1_730_000_010_000,
+                    ended_at_ms: None,
+                    updated_at_ms: 1_730_000_050_000,
+                    status: "active".to_string(),
+                    total_tokens: 65_000,
+                    tokens_in: 58_000,
+                    tokens_out: 7_000,
+                    estimated_usd: 0.215,
+                    span_count: 9,
+                    error_span_count: 0,
+                    latest_context_tokens: 102_400,
+                    context_window_tokens: 128_000,
+                    context_saturation_pct: 80.0,
+                    compaction_count: 0,
+                    context_saturation_level: ContextSaturationLevel::Warning,
+                },
+            ],
+            repo_attribution: vec![RepoBranchAttribution {
+                repo: "broomie-desktop-monorepo".to_string(),
+                branch: "feat/agent-ingest-otel-loop-guard".to_string(),
+                session_count: 2,
+                total_tokens: 249_500,
+                estimated_usd: 0.943,
+                harnesses: vec!["claude".to_string(), "codex".to_string()],
+            }],
+            stuck_loop_alerts: vec![StuckLoopAlert {
+                alert_id: "stuck-loop:ingest-claude-audit-session-01:cargo test:4".to_string(),
+                session_id: "ingest-claude-audit-session-01".to_string(),
+                harness_id: "claude".to_string(),
+                repo: Some("broomie-desktop-monorepo".to_string()),
+                branch: Some("feat/agent-ingest-otel-loop-guard".to_string()),
+                tool_name: "cargo test --workspace".to_string(),
+                repeated_failures: 4,
+                tokens_burned: 22_400,
+                usd_burned: 0.142,
+                duration_ms: 64_000,
+                detected_at_ms: 1_730_000_060_000,
+                detail: "claude repeated `cargo test --workspace` failure 4x (22400 tokens, $0.1420, 64000ms) · Flight Recorder: flight-claude-41002-1700000000".to_string(),
+                pid: Some(41002),
+                flight_session_id: Some("flight-claude-41002-1700000000".to_string()),
+                recommended_actions: vec![
+                    StuckLoopSafeAction::PauseProcess { pid: 41002 },
+                    StuckLoopSafeAction::RewindFlightRecorder {
+                        flight_session_id: "flight-claude-41002-1700000000".to_string(),
+                    },
+                ],
+            }],
+            total_tokens: 249_500,
+            total_estimated_usd: 0.943,
+            active_sessions: 2,
+            compacted_sessions: 1,
+        };
+
+        let sample_usage = broomie_core::monitor::AgentUsageReport {
+            mcp_context_tax: vec![
+                broomie_core::monitor::McpServerContextTax {
+                    harness_id: "claude".to_string(),
+                    server_name: "broomie-full-toolset".to_string(),
+                    config_path: std::path::PathBuf::from("/Users/developer/.claude.json"),
+                    transport: "stdio".to_string(),
+                    tools_count: 55,
+                    turn1_schema_tokens: 16_500,
+                    share_of_harness_pct: 68.4,
+                    estimated_weekly_usd: 1.98,
+                    weekly_sessions_observed: 42,
+                    is_projected: false,
+                    attribution_source: "broomie_profile".to_string(),
+                    recommendation: Some(
+                        "Switch to `broomie mcp --profile core|dev|security` to cut Turn-1 schema tokens by ~75%".to_string(),
+                    ),
+                },
+                broomie_core::monitor::McpServerContextTax {
+                    harness_id: "cursor".to_string(),
+                    server_name: "github".to_string(),
+                    config_path: std::path::PathBuf::from("/Users/developer/.cursor/mcp.json"),
+                    transport: "stdio".to_string(),
+                    tools_count: 26,
+                    turn1_schema_tokens: 7_800,
+                    share_of_harness_pct: 100.0,
+                    estimated_weekly_usd: 0.46,
+                    weekly_sessions_observed: 0,
+                    is_projected: true,
+                    attribution_source: "baseline_manifest".to_string(),
+                    recommendation: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "agents");
+            st.ui_mode = GuiUiMode::Power;
+            st.agents_subview = AgentsSubView::UsageCost;
+            st.agent_ingest = Some(Box::new(sample_ingest.clone()));
+            st.agent_usage = Some(Box::new(sample_usage.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-agents-ingest-panel-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_settings_context_menus() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::platform::context_menus::{
+            ContextMenuOs, ContextMenuStatus, ContextMenuTargetStatus,
+        };
+        use broomie_gui::{GuiUiMode, SettingsTab};
+
+        let base = build_rich_mock_state().await;
+        let sample_status = ContextMenuStatus {
+            os: ContextMenuOs::Linux,
+            installed: true,
+            partially_installed: false,
+            dry_run: false,
+            broomie_exe: "/home/developer/Applications/Broomie/broomie".to_string(),
+            targets: vec![
+                ContextMenuTargetStatus {
+                    backend: "linux_dolphin".to_string(),
+                    action: "all".to_string(),
+                    location: "/home/developer/.local/share/kio/servicemenus/broomie.desktop"
+                        .to_string(),
+                    installed: true,
+                },
+                ContextMenuTargetStatus {
+                    backend: "linux_nautilus".to_string(),
+                    action: "deep_uninstall".to_string(),
+                    location:
+                        "/home/developer/.local/share/nautilus/scripts/Broomie-Deep-Uninstall"
+                            .to_string(),
+                    installed: true,
+                },
+            ],
+            detail: "installed: 2/2 user-scope context menu targets installed".to_string(),
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.ui_mode = GuiUiMode::Power;
+            st.settings_tab = SettingsTab::DaemonStartup;
+            st.context_menu_status = Some(sample_status.clone());
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-settings-context-menus-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_dev_ai_live_llm_and_vram_panel() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::cleaners::{
+            GgufMetadata, GgufVramAssessment, HostMemoryBudget, KvCacheQuant, ModelWeightFormat,
+            VramCalculationOptions, VramFitStatus, VramFootprintEstimate,
+        };
+        use broomie_core::monitor::{LiveLocalLlmSnapshot, LocalLlmRuntimeKind, ResidentLlmModel};
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::DevCachesSubView;
+
+        let base = build_rich_mock_state().await;
+        let live_snap = LiveLocalLlmSnapshot {
+            captured_at: chrono::Utc::now(),
+            models: vec![
+                ResidentLlmModel {
+                    runtime: LocalLlmRuntimeKind::Ollama,
+                    model_name: "llama3.1:8b-instruct-q4_K_M".into(),
+                    model_id: Some("421824199950".into()),
+                    resident_vram_bytes: Some(5_200_000_000),
+                    resident_ram_bytes: Some(0),
+                    total_size_bytes: 5_200_000_000,
+                    gpu_layer_percent: Some(100),
+                    cpu_layer_percent: Some(0),
+                    layer_split_label: Some("100% GPU".into()),
+                    keep_alive_ttl: Some("4 minutes from now".into()),
+                    keep_alive_remaining_secs: Some(240),
+                    idle_duration_secs: Some(120),
+                    context_length: Some(8192),
+                    pid: None,
+                    unload_supported: true,
+                },
+                ResidentLlmModel {
+                    runtime: LocalLlmRuntimeKind::LmStudio,
+                    model_name: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit".into(),
+                    model_id: None,
+                    resident_vram_bytes: Some(4_300_000_000),
+                    resident_ram_bytes: Some(0),
+                    total_size_bytes: 4_300_000_000,
+                    gpu_layer_percent: Some(100),
+                    cpu_layer_percent: Some(0),
+                    layer_split_label: Some("100% GPU".into()),
+                    keep_alive_ttl: Some("1800s".into()),
+                    keep_alive_remaining_secs: Some(1800),
+                    idle_duration_secs: Some(300),
+                    context_length: Some(32768),
+                    pid: None,
+                    unload_supported: true,
+                },
+            ],
+            total_resident_vram_bytes: 9_500_000_000,
+            total_resident_ram_bytes: 0,
+            idle_models_count: 2,
+            runtimes_probed: vec!["ollama".into(), "lms".into()],
+            notes: Vec::new(),
+        };
+
+        let gib = 1024 * 1024 * 1024u64;
+        let budget = HostMemoryBudget::from_telemetry(Some(16 * gib), Some(16 * gib), true)
+            .with_wired_memory(Some(3 * gib))
+            .with_options(VramCalculationOptions {
+                context_length: Some(32768),
+                kv_cache_quant: KvCacheQuant::Q8_0,
+                parallel_slots: 2,
+            });
+        let vram_rep = broomie_core::AiModelsVramReport {
+            budget,
+            assessments: vec![GgufVramAssessment {
+                path: std::path::PathBuf::from("/Users/dev/.cache/mlx/Qwen2.5-Coder-7B-4bit"),
+                metadata: GgufMetadata {
+                    model_format: ModelWeightFormat::MlxSafetensors,
+                    model_name: Some("Qwen2.5-Coder-7B-Instruct-4bit".into()),
+                    quantization: Some("MLX-4bit-g64".into()),
+                    ..Default::default()
+                },
+                footprint: VramFootprintEstimate {
+                    weights_bytes: 4 * gib,
+                    kv_cache_bytes: gib,
+                    runtime_overhead_bytes: 320 * 1024 * 1024,
+                    total_estimated_bytes: 5 * gib + 320 * 1024 * 1024,
+                    effective_context_length: 32768,
+                    kv_cache_quant: KvCacheQuant::Q8_0,
+                    parallel_slots: 2,
+                    per_slot_kv_cache_bytes: 512 * 1024 * 1024,
+                },
+                fit_status: VramFitStatus::FitsInVram,
+                summary: "Fits in VRAM: est. 5440 MiB total (4096 MiB weights + 1024 MiB Q8_0 KV @ 32768 ctx × 2 slots) vs 13312 MiB VRAM budget".into(),
+            }],
+            redundant_groups: Vec::new(),
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "dev-caches");
+            st.ui_mode = GuiUiMode::Power;
+            st.dev_caches_subview = DevCachesSubView::AiModels;
+            st.vram_advisor_ctx = 32768;
+            st.vram_advisor_kv_quant = KvCacheQuant::Q8_0;
+            st.vram_advisor_parallel = 2;
+            st.live_local_llms = Some(Box::new(live_snap.clone()));
+            st.ai_models_vram = Some(Box::new(vram_rep.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-dev-ai-live-llm-vram-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_recovery_triage_hex_heatmap_unlock_en_vi() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::recovery::{
+            BadSectorHeatmap, DdrescuePhase, DdrescueSummary, DriveEntry, EncryptionStatus, Extent,
+            HeatmapBin, HexSearchHit, MediaCategory, PartitionScheme, PreviewKind, PreviewPayload,
+            Recoverability, RecoveryCandidate, RecoveryTier, RecoveryTimestamps, ValidationLevel,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{RecoveryInspectorTarget, RecoveryViewMode};
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+
+        for lang in [Language::En, Language::Vi] {
+            // 1. Deep Scan with Triage strip + inline encrypted unlock drawer + Hide noise filter + Live Preview + custody manifest
+            let mut ds = base.clone();
+            apply_scene_preset(&mut ds, "recovery");
+            ds.ui_mode = GuiUiMode::Power;
+            ds.recovery.sub_tab = RecoverySubTab::DeepScan;
+            ds.recovery.view_mode = RecoveryViewMode::TypeList;
+            ds.recovery.triage_guide_open = true;
+            ds.recovery.scanning = true;
+            ds.recovery.hide_noise_and_corrupt = true;
+            ds.recovery.write_custody_manifest = true;
+            ds.recovery.inline_unlock_drawer_open = true;
+            ds.recovery.selected_source_path = Some(PathBuf::from("/dev/nvme0n1p3"));
+            ds.recovery.drives.push(DriveEntry {
+                id: "nvme0n1p3".into(),
+                name: "Encrypted Data".into(),
+                device_path: PathBuf::from("/dev/nvme0n1p3"),
+                mount_points: Vec::new(),
+                total_bytes: 512 * 1024 * 1024 * 1024,
+                sector_size: 4096,
+                filesystem: None,
+                removable: false,
+                is_ssd: Some(true),
+                is_system_volume: false,
+                encryption: EncryptionStatus::Luks { version: 2 },
+                scheme: PartitionScheme::Gpt,
+            });
+            ds.recovery.set_candidates(vec![RecoveryCandidate {
+                id: 501,
+                tier: RecoveryTier::RawCarving,
+                kind: "SQLite".into(),
+                category: MediaCategory::Database,
+                extension: "sqlite".into(),
+                original_name: Some("ledger.sqlite".into()),
+                virtual_path: Some("<Carved>/ledger.sqlite".into()),
+                offset: 4096,
+                extents: vec![Extent {
+                    offset: 4096,
+                    length: 8192,
+                }],
+                size_bytes: 8192,
+                validation: ValidationLevel::Validated,
+                recoverability: Recoverability::High,
+                timestamps: RecoveryTimestamps::default(),
+                resident_data: None,
+            }]);
+            ds.recovery.focused_candidate_id = Some(501);
+            ds.selected_recovery_inspector_target =
+                Some(RecoveryInspectorTarget::DeepScanCandidate(501));
+            ds.recovery.preview = Some(PreviewPayload {
+                candidate_id: 501,
+                kind: PreviewKind::TextSnippet,
+                data: b"Table: accounts".to_vec(),
+                text: Some("SQLite 3 Database\nTable: accounts\n  rowid=1: alice".into()),
+                width: None,
+                height: None,
+                truncated: false,
+                note: Some("SQLite 3 (page 4096B, 2 pages, UTF-8)".into()),
+            });
+            ds.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-deepscan-{lang:?}"),
+                ds.clone(),
+                lang,
+            );
+
+            // 1b. Live Preview inspector pane open at narrow 960x620 (Standard mode so toolbar badge fits)
+            ds.ui_mode = GuiUiMode::Standard;
+            ds.widgets.inspector_pane.set_open(true);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-live-preview-inspector-{lang:?}"),
+                ds,
+                lang,
+            );
+
+            // 2. Imaging with clickable Bad-Sector Heatmap + impact list + Interactive Hex/Structure Inspector
+            let mut img = base.clone();
+            apply_scene_preset(&mut img, "recovery");
+            img.ui_mode = GuiUiMode::Power;
+            img.recovery.sub_tab = RecoverySubTab::Imaging;
+            img.recovery.triage_guide_open = true;
+            img.recovery.selected_source_path = Some(PathBuf::from("/tmp/evidence.vhd"));
+            img.recovery.set_candidates(vec![RecoveryCandidate {
+                id: 701,
+                tier: RecoveryTier::FilesystemMetadata,
+                kind: "PDF".into(),
+                category: MediaCategory::Document,
+                extension: "pdf".into(),
+                original_name: Some("contract.pdf".into()),
+                virtual_path: Some("/Docs/contract.pdf".into()),
+                offset: 0,
+                extents: vec![Extent {
+                    offset: 0,
+                    length: 4096,
+                }],
+                size_bytes: 4096,
+                validation: ValidationLevel::Validated,
+                recoverability: Recoverability::Partial { intact_pct: 60 },
+                timestamps: RecoveryTimestamps::default(),
+                resident_data: None,
+            }]);
+            img.recovery.ddrescue_summary = Some(DdrescueSummary {
+                source_path: PathBuf::from("/dev/sdb"),
+                image_path: PathBuf::from("/mnt/backup/sdb.img"),
+                mapfile_path: PathBuf::from("/mnt/backup/sdb.mapfile"),
+                total_bytes: 65536,
+                bytes_rescued: 61440,
+                bytes_bad: 4096,
+                bytes_non_trimmed: 0,
+                bytes_non_scraped: 0,
+                bytes_non_tried: 0,
+                phases_completed: vec![DdrescuePhase::Copy, DdrescuePhase::Finished],
+                retries_performed: 2,
+                bad_ranges: vec![Extent {
+                    offset: 0,
+                    length: 4096,
+                }],
+                heatmap: BadSectorHeatmap {
+                    total_bytes: 65536,
+                    bins: vec![
+                        HeatmapBin {
+                            index: 0,
+                            start_offset: 0,
+                            length: 32768,
+                            good_bytes: 28672,
+                            bad_bytes: 4096,
+                            non_trimmed_bytes: 0,
+                            non_scraped_bytes: 0,
+                            untried_bytes: 0,
+                        },
+                        HeatmapBin {
+                            index: 1,
+                            start_offset: 32768,
+                            length: 32768,
+                            good_bytes: 32768,
+                            bad_bytes: 0,
+                            non_trimmed_bytes: 0,
+                            non_scraped_bytes: 0,
+                            untried_bytes: 0,
+                        },
+                    ],
+                },
+                completed: true,
+                cancelled: false,
+            });
+            img.recovery.selected_heatmap_bin = Some(0);
+            img.recovery.compute_local_bad_sector_impact();
+
+            let mut hex_bytes = vec![0u8; 512];
+            hex_bytes[0..16].copy_from_slice(b"SQLite format 3\0");
+            hex_bytes[16..18].copy_from_slice(&4096u16.to_be_bytes());
+            hex_bytes[28..32].copy_from_slice(&4u32.to_be_bytes());
+            img.recovery.sector_hex_offset = 0;
+            img.recovery.sector_hex_bytes = hex_bytes;
+            img.recovery.refresh_hex_overlays_from_bytes();
+            img.recovery.hex_search_hits = vec![HexSearchHit {
+                offset: 0,
+                length: 16,
+                preview: "SQLite format 3.".into(),
+            }];
+            img.widgets.inspector_pane.set_open(false);
+
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-recovery-m4-imaging-hex-heatmap-{lang:?}"),
+                img,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_wave4b_space_query_quick_look_media_and_updater_en_vi() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::analyzer::{
+            DiskTreeNode, DiskTreeScanExtras, MediaDuplicateGroup, MediaDuplicateReport, MediaItem,
+            MediaKind, MediaQualityMetrics, RcloneScanReport, UniversalUpgradeCandidate,
+            UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+        };
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{AppsSubView, DiskSubView, DupesMode, QuickLookState};
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let base = build_rich_mock_state().await;
+        let now = Utc::now();
+
+        for lang in [Language::En, Language::Vi] {
+            // 1. Space Lens with Live Query Bar + Quick Look Drawer + Read-Only Remote (rclone) badge
+            let mut sl = base.clone();
+            apply_scene_preset(&mut sl, "disk-treemap");
+            sl.ui_mode = GuiUiMode::Power;
+            sl.disk_subview = DiskSubView::SpaceLens;
+            sl.space_lens_query = "ext:zst size>1mb".to_string();
+            sl.space_lens_query_matches = Some((3, 512 * 1024 * 1024));
+            sl.rclone_target_input = "rclone:s3prod/backups".to_string();
+            sl.disk_is_remote_readonly = true;
+            sl.disk_rclone_report = Some(Box::new(RcloneScanReport {
+                remote_spec: "s3prod:backups".to_string(),
+                target_uri: "rclone:s3prod/backups".to_string(),
+                tree: DiskTreeNode {
+                    name: "backups".to_string(),
+                    path: PathBuf::from("rclone:s3prod/backups"),
+                    size_bytes: 512 * 1024 * 1024,
+                    apparent_bytes: 512 * 1024 * 1024,
+                    file_count: 3,
+                    dir_count: 1,
+                    is_dir: true,
+                    modified_at: Some(now),
+                    children: Vec::new(),
+                },
+                extras: DiskTreeScanExtras::default(),
+                total_bytes: 512 * 1024 * 1024,
+                file_count: 3,
+                dir_count: 1,
+                truncated: false,
+                read_only: true,
+            }));
+            sl.quick_look = Some(QuickLookState {
+                path: PathBuf::from("/var/log/very/long/archive/system-diagnostics-2026.log"),
+                name: "system-diagnostics-2026.log".to_string(),
+                is_dir: false,
+                is_cloud_placeholder: false,
+                is_remote_readonly: true,
+                size_bytes: 4_194_304,
+                apparent_bytes: 4_194_304,
+                modified_at: Some(now),
+                dimensions: Some((1920, 1080)),
+                exif_summary: Some("EXIF: 2026-12-18 06:00:00 UTC · Sharpness: 184.2".to_string()),
+                text_excerpt: Some("INFO startup ok\nWARN cache compacted".to_string()),
+                has_image_preview: false,
+            });
+            sl.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-space-query-quicklook-{lang:?}"),
+                sl,
+                lang,
+            );
+
+            // 2. Media Dupes with Sharpest / Blurry / Overexposed badges (zero auto-select)
+            let mut md = base.clone();
+            apply_scene_preset(&mut md, "disk-dupes");
+            md.disk_subview = DiskSubView::Duplicates;
+            md.dupes_mode = DupesMode::Media;
+            let p1 = PathBuf::from("/Users/alice/Photos/IMG_1001.jpg");
+            let p2 = PathBuf::from("/Users/alice/Photos/IMG_1002_blur.jpg");
+            md.media_duplicates = Some(MediaDuplicateReport {
+                scanned_images: 2,
+                scanned_audio: 0,
+                scanned_video: 0,
+                cache_hits: 0,
+                video_skipped_no_ffmpeg: false,
+                groups: vec![MediaDuplicateGroup {
+                    group_key: "burst-1".to_string(),
+                    kind: MediaKind::Image,
+                    max_hamming_distance: 2,
+                    wasted_bytes: 2_500_000,
+                    items: vec![
+                        MediaItem {
+                            path: p1.clone(),
+                            kind: MediaKind::Image,
+                            size_bytes: 2_500_000,
+                            width: Some(4032),
+                            height: Some(3024),
+                            bitrate: None,
+                            duration_ms: None,
+                            is_lossless: false,
+                            dhash: Some(1),
+                            audio_key: None,
+                            exif_taken_at: Some(now),
+                            acoustic_fp: None,
+                            is_recommended_keep: true,
+                        },
+                        MediaItem {
+                            path: p2.clone(),
+                            kind: MediaKind::Image,
+                            size_bytes: 2_400_000,
+                            width: Some(4032),
+                            height: Some(3024),
+                            bitrate: None,
+                            duration_ms: None,
+                            is_lossless: false,
+                            dhash: Some(2),
+                            audio_key: None,
+                            exif_taken_at: Some(now),
+                            acoustic_fp: None,
+                            is_recommended_keep: false,
+                        },
+                    ],
+                }],
+                total_wasted_bytes: 2_400_000,
+            });
+            md.selected_media_paths.clear();
+            md.media_quality_by_path.insert(
+                p1,
+                MediaQualityMetrics {
+                    sharpness_variance: 240.0,
+                    is_blurry: false,
+                    mean_luminance: 128.0,
+                    overexposed_ratio: 0.01,
+                    underexposed_ratio: 0.01,
+                    is_overexposed: false,
+                    is_underexposed: false,
+                },
+            );
+            md.media_quality_by_path.insert(
+                p2,
+                MediaQualityMetrics {
+                    sharpness_variance: 15.0,
+                    is_blurry: true,
+                    mean_luminance: 230.0,
+                    overexposed_ratio: 0.42,
+                    underexposed_ratio: 0.01,
+                    is_overexposed: true,
+                    is_underexposed: false,
+                },
+            );
+            md.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-media-blur-burst-{lang:?}"),
+                md,
+                lang,
+            );
+
+            // 3. Apps Outdated with Skip this version + expanded inline Release Notes
+            let mut up = base.clone();
+            apply_scene_preset(&mut up, "apps-outdated");
+            up.apps_subview = AppsSubView::Outdated;
+            up.universal_upgrade_plan = Some(UpgradePlan {
+                generated_at: now,
+                policy: UpgradePolicy::default(),
+                checked_managers: vec!["brew".into()],
+                items: vec![UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "brew".into(),
+                        name: "ripgrep".into(),
+                        current_version: "14.1.0".into(),
+                        latest_version: "14.1.1".into(),
+                        update_command: "brew upgrade ripgrep".into(),
+                        argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                        released_at: Some(now),
+                        release_notes_url: Some("https://example.com/notes".into()),
+                        release_notes: Some(
+                            "Security & performance release with improved PCRE2 JIT".into(),
+                        ),
+                        requires_elevation: false,
+                        semver_bucket: Default::default(),
+                    },
+                    decision: UpgradeDecision::Ready,
+                }],
+                ready_count: 1,
+                skipped_pinned_count: 0,
+                skipped_cooldown_count: 0,
+                skipped_version_count: 0,
+                manual_only_count: 0,
+            });
+            up.expanded_release_notes
+                .insert(("brew".into(), "ripgrep".into()));
+            up.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-wave4b-apps-updater-notes-{lang:?}"),
+                up,
+                lang,
+            );
         }
     });
 }

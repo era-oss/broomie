@@ -406,9 +406,9 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&win_prof))
             .count(),
-        8
+        15
     );
-    assert_eq!(builtins.rules().len(), 36);
+    assert_eq!(builtins.rules().len(), 43);
     assert!(
         builtins
             .rules()
@@ -2274,4 +2274,219 @@ fn btrfs_health_and_resize_max_rules_thresholds_and_advisories() {
         }
         other => panic!("expected Advisory for multi-device resize, got {other:?}"),
     }
+}
+
+#[test]
+fn windows_expanded_15_rules_and_linux_apt_dnf_flatpak_caches_work() {
+    use std::path::Path;
+
+    use broomie_core::optimizer::{
+        build_apt_cache_recommendation, build_crash_dumps_prune_recommendation,
+        build_defender_scan_cache_recommendation, build_delivery_optimization_cache_recommendation,
+        build_dnf_cache_recommendation, build_flatpak_unused_recommendation,
+        build_shader_cache_reset_recommendation, build_storage_sense_advisory_recommendation,
+        build_update_download_cache_recommendation, build_wer_queue_cleanup_recommendation,
+        measure_apt_archive_cache, measure_windows_crash_dumps, parse_flatpak_unused_runtimes,
+    };
+
+    let mib = 1024_u64 * 1024;
+    let gib = 1024_u64 * mib;
+    let win_prof = windows_profile();
+    let linux_prof = linux_profile(PrivilegeLevel::User);
+
+    // 1. All 7 new Windows rule IDs are registered and Windows-only.
+    let reg = OptimizationRegistry::with_builtins();
+    let new_win_ids = [
+        "win.delivery_optimization_cache",
+        "win.crash_dumps_prune",
+        "win.wer_queue_cleanup",
+        "win.shader_cache_reset",
+        "win.update_download_cache",
+        "win.storage_sense_advisory",
+        "win.defender_scan_cache",
+    ];
+    for id in new_win_ids {
+        let rule = reg
+            .rules()
+            .iter()
+            .find(|r| r.id() == id)
+            .unwrap_or_else(|| panic!("missing Windows optimizer rule {id}"));
+        assert!(rule.is_supported(&win_prof));
+        assert!(!rule.is_supported(&linux_prof));
+    }
+
+    // 2. Delivery Optimization cache (threshold 256 MiB, elevation-gated PowerShell cmdlet)
+    assert!(build_delivery_optimization_cache_recommendation(&win_prof, &[], 100 * mib).is_none());
+    let do_rec = build_delivery_optimization_cache_recommendation(
+        &win_prof,
+        &[(
+            PathBuf::from(r"C:\Windows\SoftwareDistribution\DeliveryOptimization\Cache"),
+            400 * mib,
+        )],
+        400 * mib,
+    )
+    .expect("expected win.delivery_optimization_cache");
+    assert_eq!(do_rec.id, "win.delivery_optimization_cache");
+    assert!(do_rec.reversible);
+    assert_eq!(do_rec.risk, OptimizationRisk::Safe);
+    match do_rec.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "powershell.exe");
+            assert!(
+                args.iter()
+                    .any(|a| a.contains("Delete-DeliveryOptimizationCache"))
+            );
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // 3. Crash dumps measurement & advisory
+    let tmp = TempDir::new().expect("tempdir");
+    let kdump = tmp.path().join("MEMORY.DMP");
+    std::fs::File::create(&kdump)
+        .expect("kdump")
+        .set_len(200 * mib)
+        .expect("len");
+    let minidump = tmp.path().join("Minidump");
+    std::fs::create_dir_all(&minidump).expect("mkdir");
+    std::fs::File::create(minidump.join("app.dmp"))
+        .expect("dmp")
+        .set_len(80 * mib)
+        .expect("len");
+    std::fs::write(minidump.join("readme.txt"), b"ignored").expect("txt");
+    let (dump_bytes, dump_count, dump_sources) = measure_windows_crash_dumps(&kdump, &[minidump]);
+    assert_eq!(dump_count, 2);
+    assert_eq!(dump_bytes, 280 * mib);
+    let dump_rec = build_crash_dumps_prune_recommendation(&dump_sources, dump_bytes, dump_count)
+        .expect("expected win.crash_dumps_prune");
+    assert_eq!(dump_rec.id, "win.crash_dumps_prune");
+    assert!(dump_rec.reversible);
+
+    // 4. WER queue, Shader cache, Update Download, Storage Sense, Defender scan cache
+    assert!(build_wer_queue_cleanup_recommendation(&[], 50 * mib).is_none());
+    assert_eq!(
+        build_wer_queue_cleanup_recommendation(
+            &[(
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"),
+                150 * mib
+            )],
+            150 * mib,
+        )
+        .expect("wer")
+        .id,
+        "win.wer_queue_cleanup"
+    );
+
+    assert!(build_shader_cache_reset_recommendation(&[], 200 * mib).is_none());
+    assert_eq!(
+        build_shader_cache_reset_recommendation(
+            &[(
+                PathBuf::from(r"C:\Users\u\AppData\Local\D3DSCache"),
+                640 * mib
+            )],
+            640 * mib,
+        )
+        .expect("shader")
+        .id,
+        "win.shader_cache_reset"
+    );
+
+    assert!(
+        build_update_download_cache_recommendation(
+            Path::new(r"C:\Windows\SoftwareDistribution\Download"),
+            100 * mib
+        )
+        .is_none()
+    );
+    assert_eq!(
+        build_update_download_cache_recommendation(
+            Path::new(r"C:\Windows\SoftwareDistribution\Download"),
+            700 * mib
+        )
+        .expect("update download")
+        .id,
+        "win.update_download_cache"
+    );
+
+    assert!(build_storage_sense_advisory_recommendation(&[], 500 * mib).is_none());
+    assert_eq!(
+        build_storage_sense_advisory_recommendation(
+            &[(PathBuf::from(r"C:\Users\u\AppData\Local\Temp"), 2 * gib)],
+            2 * gib,
+        )
+        .expect("storage sense")
+        .id,
+        "win.storage_sense_advisory"
+    );
+
+    assert!(build_defender_scan_cache_recommendation(&[], 100 * mib).is_none());
+    assert_eq!(
+        build_defender_scan_cache_recommendation(
+            &[(
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows Defender\Scans\History"),
+                320 * mib
+            )],
+            320 * mib,
+        )
+        .expect("defender")
+        .id,
+        "win.defender_scan_cache"
+    );
+
+    // 5. Linux APT, DNF, and Flatpak package-cache recommendations
+    let apt_dir = tmp.path().join("apt_archives");
+    std::fs::create_dir_all(&apt_dir).expect("apt mkdir");
+    std::fs::File::create(apt_dir.join("foo_1.0_amd64.deb"))
+        .expect("deb")
+        .set_len(150 * mib)
+        .expect("len");
+    std::fs::write(apt_dir.join("lock"), b"x").expect("lock");
+    let (apt_bytes, deb_count) = measure_apt_archive_cache(&apt_dir);
+    assert_eq!(deb_count, 1);
+    assert_eq!(apt_bytes, 150 * mib);
+    let apt_rec = build_apt_cache_recommendation(&linux_prof, &apt_dir, apt_bytes, deb_count)
+        .expect("expected opt.system.apt_cache_clean");
+    assert_eq!(apt_rec.id, "opt.system.apt_cache_clean");
+    assert!(build_apt_cache_recommendation(&win_prof, &apt_dir, apt_bytes, deb_count).is_none());
+
+    let dnf_rec = build_dnf_cache_recommendation(
+        &linux_prof,
+        &[(PathBuf::from("/var/cache/libdnf5"), 260 * mib)],
+        260 * mib,
+    )
+    .expect("expected opt.system.dnf_cache_clean");
+    assert_eq!(dnf_rec.id, "opt.system.dnf_cache_clean");
+    assert!(
+        build_dnf_cache_recommendation(
+            &win_prof,
+            &[(PathBuf::from("/var/cache/dnf"), 260 * mib)],
+            260 * mib
+        )
+        .is_none()
+    );
+
+    let runtimes = "\
+org.freedesktop.Platform/x86_64/23.08
+org.freedesktop.Platform/x86_64/24.08
+org.freedesktop.Platform.GL.default/x86_64/24.08
+org.gnome.Sdk/x86_64/46
+";
+    let apps = "org.freedesktop.Platform/x86_64/24.08\n";
+    let unused = parse_flatpak_unused_runtimes(runtimes, apps);
+    assert_eq!(
+        unused,
+        vec![
+            "org.freedesktop.Platform/x86_64/23.08".to_string(),
+            "org.gnome.Sdk/x86_64/46".to_string()
+        ]
+    );
+    let fp_rec = build_flatpak_unused_recommendation(&linux_prof, &unused)
+        .expect("expected opt.system.flatpak_unused_cleanup");
+    assert_eq!(fp_rec.id, "opt.system.flatpak_unused_cleanup");
+    assert!(build_flatpak_unused_recommendation(&linux_prof, &[]).is_none());
 }

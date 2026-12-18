@@ -1,19 +1,25 @@
 //! UI-agnostic async engine, [`SafetyGuard`], configuration, and `CoreCommand`/`CoreEvent` bus.
 
+pub mod agent_ingest;
 pub mod agents_catalog;
 pub mod autostart;
+pub mod backup_drill;
 pub mod ci_clean;
 pub mod config;
 pub mod daemon;
+pub mod dataset_catalog;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
 pub mod explainer;
 pub mod hidden_insights;
+pub mod homebrew_zap;
 pub mod hygiene;
 pub mod llm;
 pub mod macos_signing;
+pub mod mcp_guard;
+pub mod mcp_install;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
@@ -26,6 +32,7 @@ mod recovery_bridge;
 pub mod remote_upgrade;
 pub mod safety;
 pub mod script_emit;
+pub mod secret_redact;
 pub mod sentinel;
 pub mod sleep_mode;
 pub mod slim;
@@ -38,6 +45,14 @@ pub mod update_install;
 pub mod update_sig;
 pub mod upgrade;
 
+pub use agent_ingest::{
+    AgentIngestReport, AgentIngestServerConfig, AgentIngestSessionSummary, ContextSaturationLevel,
+    DEFAULT_AGENT_INGEST_HOST, DEFAULT_AGENT_INGEST_PORT, IngestBatchOutcome,
+    MAX_AGENT_INGEST_BODY_BYTES, RepoBranchAttribution, StuckLoopAlert, StuckLoopDetectorConfig,
+    StuckLoopSafeAction, build_agent_ingest_report, ingest_hook_event_json,
+    ingest_otlp_traces_json, parse_loopback_bind_spec, serve_agent_ingest,
+    serve_agent_ingest_on_listener, validate_loopback_bind,
+};
 pub use agents_catalog::{
     ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentCategory,
     SupportedAgentLiveStatus, SupportedAgentsDirectory, SupportedCodingAgent,
@@ -50,6 +65,11 @@ pub use autostart::{
     autostart_status_for_os, build_linux_xdg_desktop_entry, build_macos_launch_agent_plist,
     build_windows_run_command, parse_linux_xdg_desktop_entry, parse_macos_launch_agent_plist,
     parse_windows_run_command, resolve_autostart_command, set_autostart, set_autostart_for_os,
+};
+pub use backup_drill::{
+    BackupDrillCommandRunner, BackupDrillReport, BackupDrillRequest, BackupDrillSampleSelection,
+    BackupDrillToolKind, SystemBackupDrillRunner, run_backup_drill_with_runner,
+    select_drill_samples,
 };
 pub use broomie_analyzer as analyzer;
 pub use broomie_cleaners as cleaners;
@@ -72,22 +92,30 @@ pub use config::{
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
     ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet,
     KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
-    MediaSelectionLearningConfig, OtlpDaemonConfig, PrometheusDaemonConfig, ScanProfile, ThemeKind,
-    UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles, detect_system_language,
+    MediaSelectionLearningConfig, OnboardingPersona, OtlpDaemonConfig, PrometheusDaemonConfig,
+    ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles,
+    detect_system_language,
 };
 pub use daemon::{
-    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
-    BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
-    DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
-    DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
-    GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame,
-    build_id, check_daemon_busy_for_self_update, connect_existing, connect_or_fallback,
-    connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
+    AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BROOMIE_DAEMON_CHILD_ENV,
+    BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo, BackgroundJobState,
+    BurnThreshold, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_EVENT_BUS_CAPACITY,
+    DAEMON_PROTOCOL_VERSION, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig,
+    DaemonCoreBackend, DaemonEndpoint, DaemonEvent, DaemonEventBus, DaemonEventEnvelope,
+    DaemonLock, DaemonPushEvent, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonTopic,
+    DaemonTopicSet, DaemonUpdatePrepOutcome, GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES,
+    MAX_PENDING_UPDATE_SAMPLE_NAMES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame, build_id,
+    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
+    daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
     evaluate_gui_daemon_teardown_policy, extract_safe_ndjson_envelope, force_stop_running_daemon,
-    init_startup_exe, is_idempotent_retryable_command, prepare_daemon_for_self_update,
-    resolve_daemon_endpoint, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
-    shutdown_gui_managed_daemon_on_quit, spawn_detached_daemon,
-    spawn_detached_daemon_with_headless, startup_exe,
+    init_startup_exe, is_idempotent_retryable_command, is_safe_update, pending_safe_updates_event,
+    prepare_daemon_for_self_update, resolve_daemon_endpoint, resolve_daemon_spawn_exe,
+    resolve_daemon_spawn_exe_with, resource_tick_event, shutdown_gui_managed_daemon_on_quit,
+    smart_grade_label, spawn_detached_daemon, spawn_detached_daemon_with_headless, startup_exe,
+};
+pub use dataset_catalog::{
+    CuratedDatasetCatalogEntry, curated_dataset_catalog, find_curated_dataset_entry,
+    verify_signed_dataset_payload,
 };
 pub use diagnostics::{
     BreadcrumbKind, BreadcrumbStore, CLEAN_FAILED_ERROR_CODE, DEFAULT_BREADCRUMB_CAPACITY,
@@ -107,6 +135,9 @@ pub use diagnostics::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
+pub use engine::flight_recorder::{
+    capture_pre_session_flight_checkpoint, sandbox_capability_from_mcp_profile,
+};
 pub use engine::{RealCoreBackend, app_uninstall_item_preview, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
@@ -119,12 +150,17 @@ pub use events::{
     WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{
-    ExplainerKind, PlainEnglishExplanation, explain_entity, explain_entity_with_cancel,
+    ExplainerCatalogStats, ExplainerKind, ExplainerProvenance, ExplainerTrust,
+    PlainEnglishExplanation, embedded_explainer_stats, explain_entity, explain_entity_with_cancel,
     explain_entity_with_client,
 };
 pub use hidden_insights::{
     HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance,
     HiddenSpaceInsightPlan, classify_hidden_space_insight,
+};
+pub use homebrew_zap::{
+    HomebrewZapCompileReport, HomebrewZapRejectedPath, compile_homebrew_casks_json,
+    serialize_blueprints_toml, validate_homebrew_zap_blueprints_toml, validate_homebrew_zap_path,
 };
 pub use hygiene::{
     DevCacheSweepCliStep, DevCacheSweepPlan, DevCacheSweepStepInfo, HygieneCliRunner,
@@ -154,6 +190,18 @@ pub use macos_signing::{
     parse_security_find_identity_matching, plan_update_signing_action, reset_macos_tcc_for_bundle,
     stabilize_installed_app_bundle, stabilize_installed_target,
     trust_local_signing_certificate_for_codesign,
+};
+pub use mcp_guard::{
+    MAX_GUARD_LINE_BYTES, MCP_GUARD_ERR_POISONED_RESULT, MCP_GUARD_ERR_RUG_PULL,
+    MCP_GUARD_ERR_TOXIC_FLOW, McpGuardEngine, McpGuardOptions, McpGuardSessionReport,
+    PinnedSchemaExpectation, compute_tools_list_blake3, resolve_pinned_expectation, run_mcp_guard,
+    run_mcp_guard_with_streams,
+};
+pub use mcp_install::{
+    McpClientKind, McpClientSelection, McpClientTargetStatus, McpConfigFormat, McpInstallAction,
+    McpInstallOutcome, McpInstallReport, McpInstallRequest, McpInstallTargetReport,
+    detect_mcp_client_targets, install_mcp_client_configs, normalize_mcp_profile_name,
+    resolve_mcp_command_path,
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
@@ -235,8 +283,18 @@ pub use script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,
     escape_powershell_arg,
 };
+pub use secret_redact::{
+    MIN_REDACT_NEEDLE_BYTES, REDACTED_TOKEN, SecretRedactor, StreamingSecretRedactor,
+    copy_redacted_stream,
+};
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
-pub use sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
+pub use sleep_mode::{
+    AppSleepRestoreAllReport, CRITICAL_SERVICE_BLOCKLIST, ServiceSleepRunner, ServiceUnitKind,
+    SystemServiceSleepRunner, extract_raw_unit_name, is_critical_service_unit,
+    list_app_sleep_states, list_app_sleep_units, restore_all_slept_apps,
+    restore_all_slept_apps_with_service_runner, sleep_app, sleep_app_with_service_runner,
+    validate_sleep_service_unit, wake_app, wake_app_with_service_runner,
+};
 pub use slim::{
     CPU_TYPE_ARM, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64,
     CPU_TYPE_X86, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,
@@ -286,6 +344,9 @@ pub use update_sig::{
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,
-    execute_universal_upgrade_plan, execute_universal_upgrade_plan_with_runner,
-    try_create_pre_upgrade_snapshot, try_create_pre_upgrade_snapshot_with_runner,
+    UpgradeLockDiagnostic, close_locking_processes_and_retry_upgrade,
+    execute_universal_upgrade_plan, execute_universal_upgrade_plan_with_locksmith,
+    execute_universal_upgrade_plan_with_runner, extract_locked_candidate_paths,
+    is_upgrade_lock_error, try_create_pre_upgrade_snapshot,
+    try_create_pre_upgrade_snapshot_with_runner,
 };

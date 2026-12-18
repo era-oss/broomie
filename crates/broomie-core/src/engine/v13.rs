@@ -16,7 +16,8 @@ use broomie_analyzer::{
     scan_local_pup_threats, verify_machine_bundle_live,
 };
 use broomie_cleaners::{
-    WipeFreeSpaceOptions, transpile_winapp2_ini, verify_and_install_winapp2_pack,
+    Winapp2ImportOptions, WipeFreeSpaceOptions, transpile_winapp2_ini_with_options,
+    verify_and_install_winapp2_pack_with_options,
     verify_sha256_bytes as cleaners_verify_sha256_bytes, wipe_free_space,
 };
 #[cfg(feature = "mutating-engine")]
@@ -325,6 +326,8 @@ fn dataset_filename(kind: DatasetPackKind) -> &'static str {
         DatasetPackKind::GeoIpAsnMmdb => "GeoLite2-ASN.mmdb",
         DatasetPackKind::Winapp2Ini => "Winapp2.ini",
         DatasetPackKind::NsrlBloomFilter => "nsrl_bloom.bin",
+        DatasetPackKind::PupSignatures => broomie_analyzer::PUP_SIGNATURE_PACK_FILENAME,
+        DatasetPackKind::HomebrewCaskZap => broomie_analyzer::HOMEBREW_CASK_ZAP_PACK_FILENAME,
     }
 }
 
@@ -334,6 +337,8 @@ fn dataset_display_name(kind: DatasetPackKind) -> &'static str {
         DatasetPackKind::GeoIpAsnMmdb => "GeoIP ASN MMDB",
         DatasetPackKind::Winapp2Ini => "Winapp2.ini Community Cleaner Pack",
         DatasetPackKind::NsrlBloomFilter => "NSRL Bloom Filter (nsrl_bloom.bin)",
+        DatasetPackKind::PupSignatures => "Offline PUP / Adware Signatures Pack",
+        DatasetPackKind::HomebrewCaskZap => "Homebrew Cask zap App Blueprints",
     }
 }
 
@@ -347,6 +352,8 @@ pub(crate) fn list_dataset_statuses(
         DatasetPackKind::GeoIpAsnMmdb,
         DatasetPackKind::Winapp2Ini,
         DatasetPackKind::NsrlBloomFilter,
+        DatasetPackKind::HomebrewCaskZap,
+        DatasetPackKind::PupSignatures,
     ]
     .into_iter()
     .map(|kind| {
@@ -370,7 +377,9 @@ pub(crate) fn list_dataset_statuses(
                 .filter(|p| p.is_file())
                 .cloned()
                 .unwrap_or(default_path),
-            DatasetPackKind::GeoIpAsnMmdb => default_path,
+            DatasetPackKind::GeoIpAsnMmdb
+            | DatasetPackKind::PupSignatures
+            | DatasetPackKind::HomebrewCaskZap => default_path,
         };
         let meta = std::fs::symlink_metadata(&candidate).ok();
         let installed = meta
@@ -420,6 +429,154 @@ fn ensure_safe_data_subdir(paths: &StandardPaths) -> Result<PathBuf, BroomieErro
         std::fs::create_dir_all(&data_subdir)?;
     }
     Ok(data_subdir)
+}
+
+fn install_staged_dataset_file(
+    paths: &StandardPaths,
+    data_dir: &Path,
+    kind: DatasetPackKind,
+    staged: tempfile::NamedTempFile,
+    byte_len: u64,
+    expected_norm: Option<&str>,
+    winapp2_trim_installed: bool,
+) -> Result<(), BroomieError> {
+    match kind {
+        DatasetPackKind::Winapp2Ini => {
+            const MAX_WINAPP2_INI_BYTES: u64 = 16 * 1024 * 1024;
+            if byte_len > MAX_WINAPP2_INI_BYTES {
+                return Err(BroomieError::Other(format!(
+                    "Winapp2.ini exceeds {} MiB limit",
+                    MAX_WINAPP2_INI_BYTES / (1024 * 1024)
+                )));
+            }
+            let text = std::fs::read_to_string(staged.path()).map_err(|e| {
+                BroomieError::Other(format!("Winapp2.ini must be valid UTF-8: {e}"))
+            })?;
+            let opts = Winapp2ImportOptions {
+                trim_installed: winapp2_trim_installed,
+            };
+            verify_and_install_winapp2_pack_with_options(
+                paths,
+                &text,
+                expected_norm,
+                false,
+                &opts,
+            )?;
+        }
+        DatasetPackKind::PupSignatures => {
+            const MAX_PUP_PACK_BYTES: u64 = 2 * 1024 * 1024;
+            if byte_len > MAX_PUP_PACK_BYTES {
+                return Err(BroomieError::Other(format!(
+                    "PUP signature pack exceeds {} MiB limit",
+                    MAX_PUP_PACK_BYTES / (1024 * 1024)
+                )));
+            }
+            let text = std::fs::read_to_string(staged.path()).map_err(|e| {
+                BroomieError::Other(format!("PUP signature pack must be valid UTF-8: {e}"))
+            })?;
+            broomie_analyzer::validate_pup_signature_pack(&text)
+                .map_err(|e| BroomieError::Other(format!("PUP signature pack invalid: {e}")))?;
+            let dest = data_dir.join(dataset_filename(kind));
+            if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::Other(format!(
+                    "refusing to overwrite symlinked dataset '{}'",
+                    dest.display()
+                )));
+            }
+            staged.as_file().sync_all()?;
+            staged
+                .persist(&dest)
+                .map_err(|e| BroomieError::Io(e.error))?;
+        }
+        DatasetPackKind::HomebrewCaskZap => {
+            const MAX_HOMEBREW_ZAP_BYTES: u64 = 16 * 1024 * 1024;
+            if byte_len > MAX_HOMEBREW_ZAP_BYTES {
+                return Err(BroomieError::Other(format!(
+                    "Homebrew Cask zap pack exceeds {} MiB limit",
+                    MAX_HOMEBREW_ZAP_BYTES / (1024 * 1024)
+                )));
+            }
+            let text = std::fs::read_to_string(staged.path()).map_err(|e| {
+                BroomieError::Other(format!("Homebrew Cask zap pack must be valid UTF-8: {e}"))
+            })?;
+            let trimmed = text.trim_start();
+            let validated_toml = if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                let compiled = crate::homebrew_zap::compile_homebrew_casks_json(&text, paths)?;
+                if compiled.blueprints.is_empty() {
+                    return Err(BroomieError::Other(
+                        "Homebrew Cask zap JSON yielded zero safe blueprints".to_string(),
+                    ));
+                }
+                compiled.generated_toml
+            } else {
+                let entries =
+                    crate::homebrew_zap::validate_homebrew_zap_blueprints_toml(&text, paths)?;
+                crate::homebrew_zap::serialize_blueprints_toml(&entries)?
+            };
+            let dest = data_dir.join(dataset_filename(kind));
+            if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::Other(format!(
+                    "refusing to overwrite symlinked dataset '{}'",
+                    dest.display()
+                )));
+            }
+            let mut out_staged = tempfile::Builder::new()
+                .prefix(".homebrew-zap-staging-")
+                .tempfile_in(data_dir)?;
+            std::io::Write::write_all(out_staged.as_file_mut(), validated_toml.as_bytes())?;
+            out_staged.as_file().sync_all()?;
+            out_staged
+                .persist(&dest)
+                .map_err(|e| BroomieError::Io(e.error))?;
+        }
+        DatasetPackKind::GeoIpCountryMmdb | DatasetPackKind::GeoIpAsnMmdb => {
+            let dest = data_dir.join(dataset_filename(kind));
+            if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::Other(format!(
+                    "refusing to overwrite symlinked dataset '{}'",
+                    dest.display()
+                )));
+            }
+            staged.as_file().sync_all()?;
+            staged
+                .persist(&dest)
+                .map_err(|e| BroomieError::Io(e.error))?;
+            if let Err(err) = MmdbReader::open(&dest) {
+                drop(std::fs::remove_file(&dest));
+                return Err(BroomieError::Other(format!(
+                    "installed MMDB failed validation and was removed: {err}"
+                )));
+            }
+        }
+        DatasetPackKind::NsrlBloomFilter => {
+            let dest = data_dir.join(dataset_filename(kind));
+            if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::Other(format!(
+                    "refusing to overwrite symlinked dataset '{}'",
+                    dest.display()
+                )));
+            }
+            staged.as_file().sync_all()?;
+            staged
+                .persist(&dest)
+                .map_err(|e| BroomieError::Io(e.error))?;
+            if let Err(err) = broomie_recovery::NsrlBloomFilter::load_from_path(&dest) {
+                drop(std::fs::remove_file(&dest));
+                return Err(BroomieError::Other(format!(
+                    "installed NSRL Bloom filter failed validation and was removed: {err}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "http-client")]
@@ -1021,6 +1178,9 @@ impl RealCoreBackend {
         let needs_disk_forecast = enabled_metrics
             .iter()
             .any(|m| matches!(m, TriggerMetric::DiskDaysRemaining));
+        let needs_idle_llm_vram = enabled_metrics
+            .iter()
+            .any(|m| matches!(m, TriggerMetric::IdleLlmVramPressurePercent));
 
         let owned_hardware = if needs_hardware {
             self.cached_or_sample_hardware().await
@@ -1054,6 +1214,19 @@ impl RealCoreBackend {
             None
         };
 
+        let idle_llm_probe = if needs_idle_llm_vram {
+            let inspector = self.inspector.clone();
+            tokio::task::spawn_blocking(move || {
+                let sensors = broomie_monitor::sample_deep_sensors(inspector.as_ref());
+                let llm_snap = broomie_monitor::inspect_live_local_llms(Some(&sensors));
+                (llm_snap, sensors)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+
         let now = Utc::now();
         let mut ctx =
             TriggerEvaluationContext::from_snapshots(resources, hw_ref, &smart_reports, now);
@@ -1061,6 +1234,9 @@ impl RealCoreBackend {
         ctx.public_ip = public_ip;
         if let Some(ref forecast) = disk_forecast {
             ctx = ctx.with_disk_forecast(forecast);
+        }
+        if let Some((ref llm_snap, ref sensors)) = idle_llm_probe {
+            ctx = ctx.with_local_llm_snapshot(llm_snap, Some(sensors), 60);
         }
 
         let fired = {
@@ -1233,6 +1409,46 @@ impl RealCoreBackend {
             severity: AlertSeverity::Info,
         });
         Self::emit(&events, CoreEvent::AppSleepUpdated(Box::new(record))).await;
+        if let Some(ev) = timeline_event {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cmd_restore_all_app_sleep(
+        &self,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let db = self.require_rw_storage()?;
+        let inspector = self.inspector.clone();
+        let signaler = self.signaler.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::sleep_mode::restore_all_slept_apps(
+                &db,
+                inspector.as_ref(),
+                signaler.as_ref(),
+                dry_run,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("restore all app sleep join error: {e}")))??;
+        let timeline_event = (!dry_run).then(|| AutomationEvent {
+            timestamp: Utc::now(),
+            kind: "app_sleep".to_string(),
+            title: "App Sleep Restore All".to_string(),
+            detail: format!(
+                "Restored {} app(s) and {} OS service unit(s)",
+                report.restored_apps.len(),
+                report.restored_units.len()
+            ),
+            severity: AlertSeverity::Info,
+        });
+        Self::emit(
+            &events,
+            CoreEvent::AppSleepRestoreAllReady(Box::new(report)),
+        )
+        .await;
         if let Some(ev) = timeline_event {
             Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
         }
@@ -1473,10 +1689,20 @@ impl RealCoreBackend {
                     alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
                     alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
                     let interfaces = sample_network_interfaces(&wifi);
+                    let dns_posture = Some(broomie_monitor::audit_dns_posture_from_interfaces(
+                        &interfaces,
+                        &[],
+                    ));
+                    let tailscale_exposures =
+                        broomie_monitor::sample_tailscale_serve_exposures_with_probe(
+                            &broomie_monitor::SystemTailscaleServeProbe,
+                        );
                     Some(crate::events::NetworkContextSnapshot {
                         wifi,
                         lan_neighbors: lan,
                         interfaces,
+                        dns_posture,
+                        tailscale_exposures,
                         sampled_at: now,
                     })
                 } else {
@@ -1566,10 +1792,19 @@ impl RealCoreBackend {
             if cancel_bg.is_cancelled() {
                 return Err(BroomieError::Cancelled);
             }
+            let dns_posture = Some(broomie_monitor::audit_dns_posture_from_interfaces(
+                &interfaces,
+                &[],
+            ));
+            let tailscale_exposures = broomie_monitor::sample_tailscale_serve_exposures_with_probe(
+                &broomie_monitor::SystemTailscaleServeProbe,
+            );
             Ok(crate::events::NetworkContextSnapshot {
                 wifi,
                 lan_neighbors,
                 interfaces,
+                dns_posture,
+                tailscale_exposures,
                 sampled_at: Utc::now(),
             })
         })
@@ -1672,25 +1907,33 @@ impl RealCoreBackend {
         ini_content: String,
         expected_sha256: Option<String>,
         dry_run: bool,
+        trim_installed: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let paths = self.paths.clone();
         let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let options = Winapp2ImportOptions { trim_installed };
             if dry_run {
                 if let Some(ref exp) = expected_sha256 {
                     cleaners_verify_sha256_bytes(ini_content.as_bytes(), exp)?;
                 }
-                let mut report = transpile_winapp2_ini(&source_label, &ini_content);
+                let mut report = transpile_winapp2_ini_with_options(
+                    &source_label,
+                    &ini_content,
+                    Some(&paths),
+                    &options,
+                );
                 if report.source_label.trim().is_empty() {
                     report.source_label = "Winapp2.ini".to_string();
                 }
                 Ok(report)
             } else {
-                let mut report = verify_and_install_winapp2_pack(
+                let mut report = verify_and_install_winapp2_pack_with_options(
                     &paths,
                     &ini_content,
                     expected_sha256.as_deref(),
                     false,
+                    &options,
                 )?;
                 if !source_label.trim().is_empty() {
                     report.source_label = source_label;
@@ -2042,13 +2285,41 @@ impl RealCoreBackend {
                     stream_local_dataset_hashing(&src_path, staged.as_file_mut())?
                 }
                 (None, Some(remote_url)) => {
-                    if expected_norm.is_none() {
+                    let catalog_match = crate::dataset_catalog::find_curated_dataset_entry(kind)
+                        .filter(|entry| entry.default_url == remote_url.trim());
+                    if expected_norm.is_none() && catalog_match.is_none() {
                         return Err(BroomieError::Other(
                             "expected_sha256 is mandatory when downloading a dataset pack from a URL"
                                 .to_string(),
                         ));
                     }
-                    stream_dataset_http_hashing(&remote_url, staged.as_file_mut(), &cancel)?
+                    let (len, sha) =
+                        stream_dataset_http_hashing(&remote_url, staged.as_file_mut(), &cancel)?;
+                    if let Some(entry) = catalog_match
+                        && entry.signature_required
+                    {
+                        let mut sig_buf = Vec::new();
+                        stream_dataset_http_hashing(&entry.signature_url, &mut sig_buf, &cancel)?;
+                        if sig_buf.len() > 64 * 1024 {
+                            return Err(BroomieError::Other(
+                                "dataset Minisign signature exceeds 64 KiB limit".to_string(),
+                            ));
+                        }
+                        let sig_text = String::from_utf8(sig_buf).map_err(|e| {
+                            BroomieError::Other(format!(
+                                "dataset Minisign signature is not valid UTF-8: {e}"
+                            ))
+                        })?;
+                        let payload_bytes = std::fs::read(staged.path())?;
+                        crate::dataset_catalog::verify_signed_dataset_payload(
+                            &payload_bytes,
+                            expected_norm.as_deref().or(entry.default_sha256.as_deref()),
+                            Some(&sig_text),
+                            Some(&entry.signing_pubkey),
+                            true,
+                        )?;
+                    }
+                    (len, sha)
                 }
                 (None, None) => {
                     return Err(BroomieError::Other(
@@ -2065,63 +2336,15 @@ impl RealCoreBackend {
                 )));
             }
 
-            match kind {
-                DatasetPackKind::Winapp2Ini => {
-                    const MAX_WINAPP2_INI_BYTES: u64 = 16 * 1024 * 1024;
-                    if byte_len > MAX_WINAPP2_INI_BYTES {
-                        return Err(BroomieError::Other(format!(
-                            "Winapp2.ini exceeds {} MiB limit",
-                            MAX_WINAPP2_INI_BYTES / (1024 * 1024)
-                        )));
-                    }
-                    let text = std::fs::read_to_string(staged.path()).map_err(|e| {
-                        BroomieError::Other(format!("Winapp2.ini must be valid UTF-8: {e}"))
-                    })?;
-                    verify_and_install_winapp2_pack(&paths, &text, expected_norm.as_deref(), false)?;
-                }
-                DatasetPackKind::GeoIpCountryMmdb | DatasetPackKind::GeoIpAsnMmdb => {
-                    let dest = data_dir.join(dataset_filename(kind));
-                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
-                        && meta.file_type().is_symlink()
-                    {
-                        return Err(BroomieError::Other(format!(
-                            "refusing to overwrite symlinked dataset '{}'",
-                            dest.display()
-                        )));
-                    }
-                    staged.as_file().sync_all()?;
-                    staged
-                        .persist(&dest)
-                        .map_err(|e| BroomieError::Io(e.error))?;
-                    if let Err(err) = MmdbReader::open(&dest) {
-                        drop(std::fs::remove_file(&dest));
-                        return Err(BroomieError::Other(format!(
-                            "installed MMDB failed validation and was removed: {err}"
-                        )));
-                    }
-                }
-                DatasetPackKind::NsrlBloomFilter => {
-                    let dest = data_dir.join(dataset_filename(kind));
-                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
-                        && meta.file_type().is_symlink()
-                    {
-                        return Err(BroomieError::Other(format!(
-                            "refusing to overwrite symlinked dataset '{}'",
-                            dest.display()
-                        )));
-                    }
-                    staged.as_file().sync_all()?;
-                    staged
-                        .persist(&dest)
-                        .map_err(|e| BroomieError::Io(e.error))?;
-                    if let Err(err) = broomie_recovery::NsrlBloomFilter::load_from_path(&dest) {
-                        drop(std::fs::remove_file(&dest));
-                        return Err(BroomieError::Other(format!(
-                            "installed NSRL Bloom filter failed validation and was removed: {err}"
-                        )));
-                    }
-                }
-            }
+            install_staged_dataset_file(
+                &paths,
+                &data_dir,
+                kind,
+                staged,
+                byte_len,
+                expected_norm.as_deref(),
+                cfg.winapp2_trim_installed,
+            )?;
 
             Ok(list_dataset_statuses(&paths, &cfg))
         })
@@ -3612,6 +3835,8 @@ mod tests {
                     wifi: Vec::new(),
                     lan_neighbors: Vec::new(),
                     interfaces: Vec::new(),
+                    dns_posture: None,
+                    tailscale_exposures: Vec::new(),
                     sampled_at: Utc::now(),
                 })
             })

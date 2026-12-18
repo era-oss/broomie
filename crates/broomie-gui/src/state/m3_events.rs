@@ -92,6 +92,56 @@ impl GuiState {
                 self.mark_section_loaded(GuiSection::DevCaches);
                 self.busy = false;
             }
+            CoreEvent::LiveLocalLlmsReady(snapshot) => {
+                self.live_local_llms = Some(snapshot.clone());
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.ai.live_llm_summary",
+                    &[
+                        ("count", &snapshot.models.len().to_string()),
+                        ("idle", &snapshot.idle_models_count.to_string()),
+                        ("vram", &format_bytes(snapshot.total_resident_vram_bytes)),
+                        ("ram", &format_bytes(snapshot.total_resident_ram_bytes)),
+                    ],
+                );
+                self.busy = false;
+            }
+            CoreEvent::LocalLlmModelUnloaded(outcome) => {
+                self.last_llm_unload = Some((**outcome).clone());
+                if outcome.unloaded {
+                    if let Some(snap) = self.live_local_llms.as_deref_mut() {
+                        snap.models.retain(|m| {
+                            !(m.runtime == outcome.runtime && m.model_name == outcome.model_name)
+                        });
+                        snap.total_resident_vram_bytes = snap
+                            .models
+                            .iter()
+                            .filter_map(|m| m.resident_vram_bytes)
+                            .fold(0u64, u64::saturating_add);
+                        snap.total_resident_ram_bytes = snap
+                            .models
+                            .iter()
+                            .filter_map(|m| m.resident_ram_bytes)
+                            .fold(0u64, u64::saturating_add);
+                    }
+                    let msg = tr_fmt(
+                        lang,
+                        "gui_m.ai.live_llm_unloaded",
+                        &[
+                            ("model", &outcome.model_name),
+                            ("runtime", outcome.runtime.display_name()),
+                        ],
+                    );
+                    self.status_message = msg.clone();
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "gui_m.ai.live_llm_title").to_string(),
+                        msg,
+                        None,
+                    );
+                }
+                self.busy = false;
+            }
             CoreEvent::AiModelWeightsDeduped(report) => {
                 let cloned = report.cloned_files.to_string();
                 let saved = format_bytes(report.reclaimed_bytes);
@@ -118,6 +168,12 @@ impl GuiState {
                     &[],
                 );
                 self.agent_quotas = Some(report.clone());
+                self.mark_section_loaded(GuiSection::Agents);
+                self.busy = false;
+            }
+            CoreEvent::AgentIngestSessionsReady(report) => {
+                self.status_message = tr(lang, "agent_ingest.title").to_string();
+                self.agent_ingest = Some(report.clone());
                 self.mark_section_loaded(GuiSection::Agents);
                 self.busy = false;
             }
@@ -178,6 +234,148 @@ impl GuiState {
                     &[],
                 );
                 self.fleet_proposals = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::FleetTargetsImported(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.fleet.import_done",
+                    &[
+                        ("imported", &report.imported_count.to_string()),
+                        ("total", &report.total_hosts.to_string()),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.fleet.title"),
+                    msg,
+                    None,
+                );
+                self.last_fleet_import = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::CommunityRulePackSynced(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.rules_pack.sync_done",
+                    &[
+                        ("name", &report.manifest.name),
+                        ("count", &report.rules_installed.to_string()),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.warnings.is_empty() {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "gui_m.rules_pack.title"),
+                    msg,
+                    None,
+                );
+                self.last_community_rule_pack_sync = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyCodeValidated(report) => {
+                let msg = if report.valid {
+                    tr_fmt(
+                        lang,
+                        "gui_m.policy_code.valid_ok",
+                        &[("path", &report.path.display().to_string())],
+                    )
+                } else {
+                    tr_fmt(
+                        lang,
+                        "gui_m.policy_code.valid_err",
+                        &[("count", &report.errors.len().to_string())],
+                    )
+                };
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.valid {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "gui_m.policy_code.title"),
+                    msg,
+                    None,
+                );
+                self.policy_code_validation = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyCodeDiffed(report) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.policy_code.diff_done",
+                    &[("count", &report.changes.len().to_string())],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "gui_m.policy_code.title"),
+                    msg,
+                    None,
+                );
+                self.policy_code_diff = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::PolicyEnvelopeSigned(signed) => {
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.envelope.signed_status",
+                    &[("id", &signed.payload.envelope_id)],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.envelope.title"),
+                    msg,
+                    None,
+                );
+                self.last_signed_policy_envelope = Some(signed.clone());
+                self.busy = false;
+            }
+            CoreEvent::BackupDrillCompleted(report) => {
+                self.status_message = format!(
+                    "{}: {} ({}ms)",
+                    report.tool.display_name(),
+                    report.status,
+                    report.rto_ms
+                );
+                self.last_backup_drill = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::BackupDrillRunsListed(runs) => {
+                self.backup_drill_runs = runs.clone();
+                self.busy = false;
+            }
+            CoreEvent::BackupCoverageAudited(report) => {
+                self.backup_coverage_audit = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            } => {
+                self.smart_history_samples = samples.clone();
+                self.smart_degradation_velocities = velocities.clone();
+                self.smart_extended_diagnostics = extended.clone();
+                self.busy = false;
+            }
+            CoreEvent::SmartSurfaceScanReady(report) => {
+                self.smart_surface_scan_report = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::SnapshotHistoryReady(report) => {
+                self.recovery.snapshot_history_report = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::UnifiedSnapshotDiffReady(report) => {
+                self.recovery.unified_snapshot_diff = Some(report.clone());
                 self.busy = false;
             }
             _ => {}

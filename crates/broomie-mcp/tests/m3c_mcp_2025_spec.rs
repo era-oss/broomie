@@ -141,7 +141,7 @@ async fn tools_emit_output_schema_structured_content_and_support_legacy_aliases(
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
 
     let tools = list_tools();
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), 66);
     for tool in &tools {
         assert_eq!(
             tool.output_schema["type"], "object",

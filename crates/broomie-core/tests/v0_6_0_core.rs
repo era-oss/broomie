@@ -264,6 +264,7 @@ runaway_cpu_percent = 80.0
             max_total_bytes: 1_048_576,
             retention_days: 7,
             vault_root: custom_vault_root.clone(),
+            allow_hardlink_mode: false,
         },
         smart_care_schedule: SmartCareSchedulePolicy {
             enabled: true,
@@ -955,6 +956,7 @@ async fn v060_real_backend_f18_vault_and_f19_mp4_repair() {
             max_total_bytes: 96,
             retention_days: 14,
             vault_root: PathBuf::new(),
+            allow_hardlink_mode: false,
         },
         ..BroomieConfig::default()
     };

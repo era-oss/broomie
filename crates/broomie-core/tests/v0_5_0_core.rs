@@ -171,6 +171,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
             pre_upgrade_snapshot: true,
             included_managers: Vec::new(),
             excluded_managers: vec!["npm".to_string()],
+            ..Default::default()
         },
         checked_managers: vec![
             "brew".into(),
@@ -189,6 +190,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
                     released_at: Some(now - ChronoDuration::days(10)),
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -204,6 +206,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["brew".into(), "upgrade".into(), "openssl".into()],
                     released_at: Some(now - ChronoDuration::days(10)),
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -219,6 +222,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["cargo".into(), "install-update".into(), "bat".into()],
                     released_at: Some(now - ChronoDuration::days(1)),
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -242,6 +246,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     ],
                     released_at: Some(now - ChronoDuration::days(10)),
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -257,6 +262,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: Vec::new(),
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -275,6 +281,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["brew".into(), "upgrade".into(), "foo".into()],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -291,6 +298,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["sh".into(), "-c".into(), "evil".into()],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -299,6 +307,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
         ],
         ready_count: 3,
         skipped_pinned_count: 1,
+        skipped_version_count: 0,
         skipped_cooldown_count: 1,
         manual_only_count: 1,
     };
@@ -480,6 +489,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     ],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -499,6 +509,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     ],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -519,6 +530,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     ],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -538,6 +550,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     ],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -554,6 +567,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
                     argv: vec!["go".into(), "install".into(), "/tmp/evil@latest".into()],
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -562,6 +576,7 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
         ],
         ready_count: 5,
         skipped_pinned_count: 0,
+        skipped_version_count: 0,
         skipped_cooldown_count: 0,
         manual_only_count: 0,
     };
@@ -1197,6 +1212,7 @@ async fn v050_telemetry_bundle_space_lens_and_upgrade_commands_real_and_mock() {
                 pre_upgrade_snapshot: true,
                 included_managers: Vec::new(),
                 excluded_managers: Vec::new(),
+                ..Default::default()
             }),
         },
     )
@@ -1325,9 +1341,19 @@ fn v050_daemon_background_job_allowlist_and_mutating_classification() {
         items: Vec::new(),
         ready_count: 0,
         skipped_pinned_count: 0,
+        skipped_version_count: 0,
         skipped_cooldown_count: 0,
         manual_only_count: 0,
     };
+    let ddrescue_cmd = CoreCommand::CreateDdrescueImage {
+        source_path: PathBuf::from("/tmp/src.img"),
+        image_path: PathBuf::from("/tmp/dst.img"),
+        mapfile_path: PathBuf::from("/tmp/dst.map"),
+        options: DdrescueOptions::default(),
+    };
+    assert!(is_background_job_allowed(&ddrescue_cmd));
+    assert!(is_mutating_command(&ddrescue_cmd));
+
     let rejected_cmds = [
         CoreCommand::CleanCollectorBasket {
             items: Vec::new(),
@@ -1337,12 +1363,6 @@ fn v050_daemon_background_job_allowlist_and_mutating_classification() {
         CoreCommand::ApplyUniversalUpgrade {
             plan: Box::new(empty_plan),
             dry_run: true,
-        },
-        CoreCommand::CreateDdrescueImage {
-            source_path: PathBuf::from("/tmp/src.img"),
-            image_path: PathBuf::from("/tmp/dst.img"),
-            mapfile_path: PathBuf::from("/tmp/dst.map"),
-            options: DdrescueOptions::default(),
         },
         CoreCommand::ExportMachineBundle {
             out_path: Some(PathBuf::from("/tmp/bundle.json")),

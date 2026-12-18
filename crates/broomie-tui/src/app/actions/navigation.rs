@@ -246,6 +246,10 @@ impl AppState {
                     }
                     return ActionDispatch::HandledSkipUpdateFlush(effects);
                 }
+                if self.show_first_run_hint && rect_contains(self.first_run_banner_area, col, row) {
+                    self.dismiss_first_run_hint();
+                    return ActionDispatch::HandledSkipUpdateFlush(effects);
+                }
                 if let Some((toast_id, _)) = self
                     .toast_areas
                     .iter()

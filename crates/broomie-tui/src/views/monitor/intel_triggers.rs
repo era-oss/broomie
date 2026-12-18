@@ -179,7 +179,16 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                     ],
                 )
             )));
-            if ecmp.ecmp_detected {
+            if ecmp.is_single_hop_fallback() {
+                footer_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {} ({})",
+                        tr(lang, "ecmp.status_fallback"),
+                        ecmp.tool_used
+                    ),
+                    Style::default().fg(palette.warning),
+                )));
+            } else if ecmp.ecmp_detected {
                 footer_lines.push(Line::from(Span::styled(
                     format!(
                         "  {}",
@@ -191,6 +200,22 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                         )
                     ),
                     Style::default().fg(palette.warning),
+                )));
+            }
+            for hop in ecmp.hops.iter().take(4) {
+                let spark = broomie_core::monitor::render_rtt_sparkline_ascii(&hop.rtt_samples_ms);
+                let jitter = hop
+                    .jitter_ms
+                    .map(|j| format!(" ±{j:.1}ms"))
+                    .unwrap_or_default();
+                let avg = hop
+                    .avg_rtt_ms
+                    .map(|a| format!("{a:.1}ms"))
+                    .unwrap_or_else(|| "—".to_string());
+                let resp = hop.responders.first().map(String::as_str).unwrap_or("*");
+                footer_lines.push(Line::from(Span::styled(
+                    format!("    TTL {:>2} {resp} {avg}{jitter} {spark}", hop.hop_ttl),
+                    palette.muted_style(),
                 )));
             }
         } else {

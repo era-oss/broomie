@@ -121,7 +121,7 @@ crate::i18n_table! {
     "tui.tools.defer_schedule_on_battery" => { en: "Defer Schedule On Battery", vi: "Hoãn lịch khi dùng pin" },
     "tui.tools.defer_when_agents_active" => { en: "Defer When Agents Active", vi: "Hoãn khi Agent đang chạy" },
     "tui.tools.upgrade_release_cooldown" => { en: "Upgrade Release Cooldown", vi: "Chờ phát hành nâng cấp" },
-    "tui.tools.packet_bandwidth_probe" => { en: "Packet Bandwidth Probe", vi: "Đo băng thông theo gói tin" },
+    "tui.tools.packet_bandwidth_probe" => { en: "Socket Stats Diagnostic Note", vi: "Ghi chú Chẩn đoán Socket" },
     "tui.tools.virustotal_v3_api_key" => { en: "VirusTotal v3 API Key", vi: "Khóa API VirusTotal v3" },
     "tui.tools.configured_masked" => { en: "Configured (masked)", vi: "Đã cấu hình (được ẩn)" },
     "tui.tools.not_set_enter_edit" => { en: "Not set ([Enter] edit)", vi: "Chưa đặt ([Enter] nhập)" },
@@ -472,4 +472,10 @@ crate::i18n_table! {
     "tui.trash.footer_pill" => { en: "[{key}] Trash {size}", vi: "[{key}] Rác {size}" },
     "tui.modal.empty_trash_ack_required" => { en: "[Space] Acknowledge permanent deletion first", vi: "[Space] Xác nhận xóa vĩnh viễn trước" },
     "tui.modal.empty_trash_dry_run_confirm" => { en: "[Enter/y] Preview Empty Trash (Dry Run)", vi: "[Enter/y] Xem trước dọn Thùng rác (Chạy thử)" },
+    "tui.first_run.title" => { en: "Welcome to Broomie", vi: "Chào mừng đến với Broomie" },
+    "tui.first_run.hint" => {
+        en: "Tab/1-9 switch sections · ↑↓ move · Space select · s scan · Ctrl+P command palette · ? help · q quit",
+        vi: "Tab/1-9 chuyển mục · ↑↓ di chuyển · Space chọn · s quét · Ctrl+P bảng lệnh · ? trợ giúp · q thoát"
+    },
+    "tui.first_run.dismiss" => { en: "[Esc/d] Dismiss", vi: "[Esc/d] Đóng" },
 }

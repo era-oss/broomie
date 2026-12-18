@@ -58,6 +58,7 @@ fn vault_defaults_opt_in_and_rejects_disabled_or_unwatched() -> TestResult {
         max_total_bytes: 1024 * 1024,
         retention_days: 14,
         vault_root: vault_root.clone(),
+        allow_hardlink_mode: false,
     };
     assert!(matches!(
         vault_protect_file(&file_in_watched, &watched, &disabled_cfg, &[]),
@@ -71,6 +72,7 @@ fn vault_defaults_opt_in_and_rejects_disabled_or_unwatched() -> TestResult {
         max_total_bytes: 1024 * 1024,
         retention_days: 14,
         vault_root,
+        allow_hardlink_mode: false,
     };
     assert!(matches!(
         vault_protect_file(&file_in_other, &unwatched, &enabled_cfg, &[]),
@@ -113,6 +115,7 @@ fn vault_protects_rejects_symlink_evicts_quota_prunes_and_restores_noclobber() -
             max_total_bytes: 250,
             retention_days: 14,
             vault_root: vault_root.clone(),
+            allow_hardlink_mode: false,
         };
         assert!(matches!(
             vault_protect_file(&link_path, &watched, &cfg, &[]),
@@ -126,6 +129,7 @@ fn vault_protects_rejects_symlink_evicts_quota_prunes_and_restores_noclobber() -
         max_total_bytes: 250,
         retention_days: 14,
         vault_root: vault_root.clone(),
+        allow_hardlink_mode: false,
     };
 
     let out1 = vault_protect_file(&f1, &watched, &cfg, &[])?;

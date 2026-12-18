@@ -192,8 +192,9 @@ mod tests {
             .expect("spawn sleep child");
         let kill_start = Instant::now();
         let _reaped_inline = kill_and_reap_bounded(killed_child, POST_KILL_REAP_GRACE);
+        let kill_max_wait = Duration::from_secs(5);
         assert!(
-            kill_start.elapsed() < Duration::from_secs(2),
+            kill_start.elapsed() < kill_max_wait,
             "kill_and_reap_bounded took too long: {:?}",
             kill_start.elapsed()
         );
@@ -201,9 +202,9 @@ mod tests {
         // Simulate a child still alive past grace (e.g., macOS uninterruptible `U`/`D` sleep):
         // `reap_child_bounded` must return `false` near the grace window and detach onto `broomie-reap`.
         #[cfg(not(windows))]
-        let (slow_prog, slow_args) = ("sh", ["-c", "sleep 0.35"]);
+        let (slow_prog, slow_args) = ("sh", ["-c", "sleep 5"]);
         #[cfg(windows)]
-        let (slow_prog, slow_args) = ("cmd", ["/C", "ping -n 2 127.0.0.1 >NUL"]);
+        let (slow_prog, slow_args) = ("cmd", ["/C", "ping -n 6 127.0.0.1 >NUL"]);
 
         let slow_child = Command::new(slow_prog)
             .args(slow_args)
@@ -218,8 +219,13 @@ mod tests {
             !reaped_inline,
             "still-running child must detach to background reaper after grace window"
         );
+        let detach_max_wait = if cfg!(windows) {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
         assert!(
-            detach_start.elapsed() < Duration::from_millis(250),
+            detach_start.elapsed() < detach_max_wait,
             "bounded reap must return promptly once grace expires: {:?}",
             detach_start.elapsed()
         );

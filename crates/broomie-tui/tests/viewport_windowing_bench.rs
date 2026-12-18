@@ -60,25 +60,32 @@ async fn bench_5000_entry_disk_and_cleaner_viewport_renders_under_2ms() {
         state.apply_event(evt);
     }
 
+    let measure_median_draw =
+        |term: &mut Terminal<TestBackend>, state: &mut AppState, draws: usize| -> Duration {
+            let mut samples = Vec::with_capacity(draws);
+            for _ in 0..draws {
+                state.throbber_state.calc_next();
+                let t0 = Instant::now();
+                term.draw(|f| render_app(f, state))
+                    .expect("bench viewport draw");
+                samples.push(t0.elapsed());
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+
     // Baseline draw cost on populated MockBackend (pure ratatui/kasuari frame overhead under debug opt-level=0)
     state.active_tab = TabId::Disk;
     state.disk_subview = DiskSubView::Tree;
     state.disk_selected = 0;
-    let baseline_draws = 25u32;
+    let baseline_draws = 25usize;
     let mut base_disk_term = Terminal::new(TestBackend::new(120, 32)).expect("base disk terminal");
     for _ in 0..2 {
         base_disk_term
             .draw(|f| render_app(f, &mut state))
             .expect("warmup base disk");
     }
-    let base_disk_start = Instant::now();
-    for _ in 0..baseline_draws {
-        state.throbber_state.calc_next();
-        base_disk_term
-            .draw(|f| render_app(f, &mut state))
-            .expect("bench base disk");
-    }
-    let base_disk_avg = base_disk_start.elapsed() / baseline_draws;
+    let base_disk_median = measure_median_draw(&mut base_disk_term, &mut state, baseline_draws);
 
     state.active_tab = TabId::Cleaner;
     state.cleaner_subview = CleanerSubView::Items;
@@ -90,14 +97,8 @@ async fn bench_5000_entry_disk_and_cleaner_viewport_renders_under_2ms() {
             .draw(|f| render_app(f, &mut state))
             .expect("warmup base cleaner");
     }
-    let base_cleaner_start = Instant::now();
-    for _ in 0..baseline_draws {
-        state.throbber_state.calc_next();
-        base_cleaner_term
-            .draw(|f| render_app(f, &mut state))
-            .expect("bench base cleaner");
-    }
-    let base_cleaner_avg = base_cleaner_start.elapsed() / baseline_draws;
+    let base_cleaner_median =
+        measure_median_draw(&mut base_cleaner_term, &mut state, baseline_draws);
 
     // Seed 5,000 Cleaner items spanning multiple categories
     let template = state.cleaner_items()[0].clone();
@@ -166,15 +167,8 @@ async fn bench_5000_entry_disk_and_cleaner_viewport_renders_under_2ms() {
             .draw(|f| render_app(f, &mut state))
             .expect("warmup disk draw");
     }
-    let draws = 25u32;
-    let disk_start = Instant::now();
-    for _ in 0..draws {
-        state.throbber_state.calc_next();
-        disk_term
-            .draw(|f| render_app(f, &mut state))
-            .expect("bench disk draw");
-    }
-    let disk_avg = disk_start.elapsed() / draws;
+    let draws = 25usize;
+    let disk_median = measure_median_draw(&mut disk_term, &mut state, draws);
     let disk_buf_text = {
         let buf = disk_term.backend().buffer();
         let mut s = String::new();
@@ -195,8 +189,8 @@ async fn bench_5000_entry_disk_and_cleaner_viewport_renders_under_2ms() {
         "windowed Disk viewport must NOT render off-screen row 0"
     );
     eprintln!(
-        "Disk bench: base={base_disk_avg:?}, 5k={disk_avg:?}, delta={:?}",
-        disk_avg.saturating_sub(base_disk_avg)
+        "Disk bench (median): base={base_disk_median:?}, 5k={disk_median:?}, delta={:?}",
+        disk_median.saturating_sub(base_disk_median)
     );
 
     // Benchmark 5,000-entry Cleaner viewport with mid-list selection and active throbber ticks
@@ -210,40 +204,37 @@ async fn bench_5000_entry_disk_and_cleaner_viewport_renders_under_2ms() {
             .draw(|f| render_app(f, &mut state))
             .expect("warmup cleaner draw");
     }
-    let cleaner_start = Instant::now();
-    for _ in 0..draws {
-        state.throbber_state.calc_next();
-        cleaner_term
-            .draw(|f| render_app(f, &mut state))
-            .expect("bench cleaner draw");
-    }
-    let cleaner_avg = cleaner_start.elapsed() / draws;
+    let cleaner_median = measure_median_draw(&mut cleaner_term, &mut state, draws);
     eprintln!(
-        "Cleaner bench: base={base_cleaner_avg:?}, 5k={cleaner_avg:?}, delta={:?}",
-        cleaner_avg.saturating_sub(base_cleaner_avg)
+        "Cleaner bench (median): base={base_cleaner_median:?}, 5k={cleaner_median:?}, delta={:?}",
+        cleaner_median.saturating_sub(base_cleaner_median)
     );
     #[cfg(not(debug_assertions))]
     {
+        // ci-hygiene:allow-timing-budget (isolated 5k viewport render microbenchmark)
         assert!(
-            disk_avg < Duration::from_millis(2),
-            "5,000-entry Disk viewport render averaged {disk_avg:?} per draw (limit < 2ms)"
+            disk_median < Duration::from_millis(2),
+            "5,000-entry Disk viewport render median {disk_median:?} per draw (limit < 2ms)"
         );
+        // ci-hygiene:allow-timing-budget (isolated 5k viewport render microbenchmark)
         assert!(
-            cleaner_avg < Duration::from_millis(2),
-            "5,000-entry Cleaner viewport render averaged {cleaner_avg:?} per draw (limit < 2ms)"
+            cleaner_median < Duration::from_millis(2),
+            "5,000-entry Cleaner viewport render median {cleaner_median:?} per draw (limit < 2ms)"
         );
     }
     #[cfg(debug_assertions)]
     {
-        let disk_delta = disk_avg.saturating_sub(base_disk_avg);
-        let cleaner_delta = cleaner_avg.saturating_sub(base_cleaner_avg);
+        let disk_delta = disk_median.saturating_sub(base_disk_median);
+        let cleaner_delta = cleaner_median.saturating_sub(base_cleaner_median);
+        // ci-hygiene:allow-timing-budget (isolated 5k viewport render microbenchmark)
         assert!(
-            disk_avg < Duration::from_millis(15) && disk_delta < Duration::from_millis(10),
-            "5,000-entry Disk debug viewport render averaged {disk_avg:?} (delta {disk_delta:?}; limit < 15ms total / < 10ms delta)"
+            disk_median < Duration::from_millis(15) && disk_delta < Duration::from_millis(10),
+            "5,000-entry Disk debug viewport render median {disk_median:?} (delta {disk_delta:?}; limit < 15ms total / < 10ms delta)"
         );
+        // ci-hygiene:allow-timing-budget (isolated 5k viewport render microbenchmark)
         assert!(
-            cleaner_avg < Duration::from_millis(15) && cleaner_delta < Duration::from_millis(10),
-            "5,000-entry Cleaner debug viewport render averaged {cleaner_avg:?} (delta {cleaner_delta:?}; limit < 15ms total / < 10ms delta)"
+            cleaner_median < Duration::from_millis(15) && cleaner_delta < Duration::from_millis(10),
+            "5,000-entry Cleaner debug viewport render median {cleaner_median:?} (delta {cleaner_delta:?}; limit < 15ms total / < 10ms delta)"
         );
     }
 }

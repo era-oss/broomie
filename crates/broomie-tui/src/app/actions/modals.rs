@@ -91,6 +91,8 @@ impl AppState {
                         | TuiBottomJobSource::DaemonJob(_)
                         | TuiBottomJobSource::SyntheticBusy => {}
                     }
+                } else if self.show_first_run_hint {
+                    self.dismiss_first_run_hint();
                 }
             }
             Action::Confirm => {

@@ -1,4 +1,4 @@
-# Release Benchmarks & Cross-OS Verification Matrix (`v1.1.0`)
+# Release Benchmarks & Cross-OS Verification Matrix (`v2.0.0`)
 
 Broomie verifies performance budgets with a deterministic `--release --offline --locked` benchmark runner and validates cross-OS behavior through pure cross-OS parser tests plus a 3-OS native GitHub Actions CI matrix.
 
@@ -53,7 +53,7 @@ Broomie isolates OS-format parsers into pure-Rust modules with zero OS-syscall r
 | **Windows Artifacts** | `Winapp2.ini` transpiler/linter, `.reg`/MSI/PowerShell parsers, `tracert` & `netsh wlan` parsers, Windows `$I`/`$R` Recycle Bin v1+v2 parsers, SDDL builder |
 | **macOS Artifacts** | `tmutil`, `diskutil`, `ioreg`, `nettop`, `airport`, `launchd` plist, APFS firmlinks, `.DS_Store` (`Bud1`) parsers |
 | **Linux Artifacts** | `statx`, `/proc/stat`, `/proc/swaps`, `/proc/net/tcp`, `/proc/net/arp`, `ip neigh`, `iw link`, `nmcli`, `btrfs`/`snapper`, `systemd` unit parsers |
-| **Network & Supply Chain** | MaxMind `.mmdb` GeoIP/ASN, `services_ports.tsv` (6,000+ rows), `libpcap` `.pcap` reader/writer, `paris-traceroute`/`mtr`, `BNSRLB01` NSRL Bloom filter, `.bqv` ChaCha20-Poly1305 AEAD, `ccusage` JSONL |
+| **Network & Supply Chain** | Native Linux `NETLINK_SOCK_DIAG` (IPv4/IPv6 TCP + UDP), MaxMind `.mmdb` GeoIP/ASN, `services_ports.tsv` (6,000+ rows), Synthetic Flow-Summary `libpcap` `.pcap` reader/writer, `paris-traceroute`/`mtr` (`SingleHopTcpFallback`), `BNSRLB01` NSRL Bloom filter, `.bqv` ChaCha20-Poly1305 AEAD, `ccusage` JSONL |
 
 ### Full Native 3-OS CI Matrix (`.github/workflows/ci.yml`)
 

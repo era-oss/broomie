@@ -17,7 +17,7 @@ use crate::components::filter_bar::{
     filter_popover_trigger, filter_search_input, filter_segment_track, is_filter_menu_open,
 };
 use crate::components::inspector::{
-    HubTabItem, bento_card, callout_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    HubTabItem, bento_card, explainer_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
     section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
@@ -199,10 +199,24 @@ pub fn render<S: GuiHost>(
 
     let body = match state.optimize_subview {
         OptimizeSubView::Rules => {
-            let mut rules_col = col().w_full().gap(12.0);
-            if state.ui_mode.is_power() {
-                rules_col = rules_col.child(render_probalance_card(state, theme, lang, dispatch));
-            }
+            let mut rules_col = col().w_full().min_w(0.0).gap(12.0);
+            rules_col = rules_col.child(crate::components::inspector::canonical_jump_chip_bar(
+                theme,
+                "opt-probalance-jump-card",
+                tr(lang, "probalance.title"),
+                tr(lang, "gui.jump.probalance_hint"),
+                tr(lang, "gui.jump.open_probalance_monitor"),
+                "opt-probalance-jump-btn",
+                GuiAction::navigate_with_context(
+                    crate::state::GuiSection::Monitor,
+                    crate::state::GuiNavContext::default().with_subview(
+                        crate::state::GuiSubViewTarget::MonitorAutomation(
+                            crate::state::AutomationSubTab::TriggersProBalance,
+                        ),
+                    ),
+                ),
+                dispatch,
+            ));
             rules_col.child(render_rules(state, theme, layer, dispatch))
         }
         OptimizeSubView::Hygiene => render_hygiene(state, theme, dispatch),
@@ -849,15 +863,13 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
         );
 
     if let Some(exp) = &state.last_explanation {
-        body = body.child(callout_banner(
+        body = body.child(explainer_banner(
+            state,
             theme,
+            lang,
             "opt-explainer-banner",
-            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
-            format!("{} ({})", exp.summary, exp.safety_notes),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-            Vec::new(),
+            exp,
+            dispatch,
         ));
     }
 
@@ -2064,8 +2076,22 @@ fn render_utilities<S: GuiHost>(
         ));
     }
 
-    out = out.child(crate::views::cleaner::render_privacy_hygiene_section(
-        state, theme, dispatch,
+    out = out.child(crate::components::inspector::canonical_jump_chip_bar(
+        theme,
+        "opt-privacy-hygiene-jump-card",
+        tr(lang, "gui.cleaner.sub_privacy_hygiene"),
+        tr(lang, "gui.jump.privacy_hint"),
+        tr(lang, "gui.jump.open_privacy_cleaner"),
+        "opt-privacy-hygiene-jump-btn",
+        GuiAction::navigate_with_context(
+            crate::state::GuiSection::Cleaner,
+            crate::state::GuiNavContext::default().with_subview(
+                crate::state::GuiSubViewTarget::Cleaner(
+                    crate::state::CleanerSubView::PrivacyHygiene,
+                ),
+            ),
+        ),
+        dispatch,
     ));
 
     out

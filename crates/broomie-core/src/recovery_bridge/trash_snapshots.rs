@@ -465,6 +465,52 @@ pub(super) async fn execute_real_trash_snapshot_command(
             Ok(())
         }
 
+        CoreCommand::SearchSnapshotHistory { query } => {
+            let cancel_bg = cancel.clone();
+            let report = tokio::task::spawn_blocking(
+                move || -> Result<SnapshotHistoryReport, BroomieError> {
+                    let snapshots = list_snapshots_cached(true)?;
+                    Ok(search_snapshot_file_history(
+                        &snapshots, &query, &cancel_bg,
+                    )?)
+                },
+            )
+            .await
+            .map_err(|e| BroomieError::Other(format!("snapshot history join error: {e}")))??;
+            emit_event(events, CoreEvent::SnapshotHistoryReady(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::DiffUnifiedSnapshots {
+            base_snapshot_id,
+            target_snapshot_id,
+            max_entries,
+        } => {
+            let cancel_bg = cancel.clone();
+            let report = tokio::task::spawn_blocking(
+                move || -> Result<UnifiedSnapshotDiffReport, BroomieError> {
+                    let base = find_snapshot_by_id(&base_snapshot_id)?;
+                    let target = find_snapshot_by_id(&target_snapshot_id)?;
+                    let effective_max = if max_entries == 0 { 1_000 } else { max_entries };
+                    Ok(diff_unified_snapshots(
+                        &base,
+                        &target,
+                        effective_max,
+                        16,
+                        &cancel_bg,
+                    )?)
+                },
+            )
+            .await
+            .map_err(|e| BroomieError::Other(format!("unified snapshot diff join error: {e}")))??;
+            emit_event(
+                events,
+                CoreEvent::UnifiedSnapshotDiffReady(Box::new(report)),
+            )
+            .await;
+            Ok(())
+        }
+
         other => Err(BroomieError::Other(format!(
             "execute_real_trash_snapshot_command received unhandled command: {other:?}"
         ))),
@@ -657,6 +703,84 @@ pub(super) async fn execute_mock_trash_snapshot_command(
                     dry_run,
                     items,
                 }),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::SearchSnapshotHistory { query } => {
+            let report = SnapshotHistoryReport {
+                pattern: query.pattern,
+                is_regex: query.is_regex,
+                snapshots_searched: 2,
+                truncated: false,
+                versions: vec![
+                    SnapshotFileVersion {
+                        snapshot_id: "snapper:42".to_string(),
+                        snapshot_name: "Snapper #42".to_string(),
+                        provider: SnapshotProvider::Snapper,
+                        volume: "/".to_string(),
+                        created_at: Some(Utc::now()),
+                        rel_path: PathBuf::from("Documents/notes.txt"),
+                        size_bytes: 2_048,
+                        modified_at: Some(Utc::now()),
+                        blake3_hex: Some(
+                            "4242424242424242424242424242424242424242424242424242424242424242"
+                                .to_string(),
+                        ),
+                    },
+                    SnapshotFileVersion {
+                        snapshot_id: "snapper:41".to_string(),
+                        snapshot_name: "Snapper #41".to_string(),
+                        provider: SnapshotProvider::Snapper,
+                        volume: "/".to_string(),
+                        created_at: Some(Utc::now() - chrono::Duration::hours(24)),
+                        rel_path: PathBuf::from("Documents/notes.txt"),
+                        size_bytes: 1_536,
+                        modified_at: Some(Utc::now() - chrono::Duration::hours(24)),
+                        blake3_hex: Some(
+                            "4141414141414141414141414141414141414141414141414141414141414141"
+                                .to_string(),
+                        ),
+                    },
+                ],
+            };
+            emit_event(events, CoreEvent::SnapshotHistoryReady(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::DiffUnifiedSnapshots {
+            base_snapshot_id,
+            target_snapshot_id,
+            ..
+        } => {
+            let report = UnifiedSnapshotDiffReport {
+                base_snapshot_id,
+                base_provider: SnapshotProvider::Snapper,
+                target_snapshot_id,
+                target_provider: SnapshotProvider::Snapper,
+                created_count: 1,
+                modified_count: 1,
+                deleted_count: 0,
+                truncated: false,
+                entries: vec![
+                    UnifiedSnapshotDiffEntry {
+                        rel_path: PathBuf::from("Documents/notes.txt"),
+                        kind: SnapperChangeKind::Modified,
+                        size_before: Some(1_536),
+                        size_after: Some(2_048),
+                    },
+                    UnifiedSnapshotDiffEntry {
+                        rel_path: PathBuf::from("src/main.rs"),
+                        kind: SnapperChangeKind::Created,
+                        size_before: None,
+                        size_after: Some(4_096),
+                    },
+                ],
+            };
+            emit_event(
+                events,
+                CoreEvent::UnifiedSnapshotDiffReady(Box::new(report)),
             )
             .await;
             Ok(())

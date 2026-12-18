@@ -1,13 +1,20 @@
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 
+use broomie_core::capture_pre_session_flight_checkpoint;
 use broomie_core::platform::{
-    KeychainBackend, OsKeychainBackend, ProcessSignaler, SignalKind, SysProcessBackend,
-    validate_keychain_identifier,
+    KeychainBackend, OsKeychainBackend, ProcessSignaler, SandboxBackendPreference, SandboxOs,
+    SandboxPolicy, SandboxSpawnOptions, SandboxStdio, SignalKind, StandardPaths, SysProcessBackend,
+    spawn_sandboxed_command, validate_keychain_identifier,
 };
+use broomie_core::{SecretRedactor, copy_redacted_stream};
 use miette::{IntoDiagnostic, miette};
 use zeroize::Zeroizing;
 
 use crate::cli::SecretRunArgs;
+use crate::commands::sandbox_run::{
+    build_sandbox_request_from_host, run_sandboxed_child_with_signals_and_redactor,
+};
 use crate::output::{cli_tr, cli_tr_fmt};
 
 /// Validates an environment variable name against `^[A-Za-z_][A-Za-z0-9_]*$`.
@@ -32,8 +39,10 @@ pub fn validate_env_var_name(name: &str) -> miette::Result<()> {
 }
 
 /// Resolves and validates `--service`, `--key`, `--env`, and target command, fetches the secret
-/// into a `Zeroizing<String>` buffer, injects it exclusively via child `Command::env`, and runs
-/// the child process with inherited raw stdin/stdout/stderr and signal forwarding.
+/// into a `Zeroizing<String>` buffer, optionally captures a pre-session CoW Agent Flight Recorder
+/// checkpoint (`--flight`), injects the secret exclusively via child environment, and runs the
+/// child process (optionally inside Broomie's OS-native sandbox with `--sandbox`) with inherited
+/// raw stdin/stdout/stderr and signal forwarding.
 pub fn run_secret_run(args: SecretRunArgs) -> miette::Result<ExitStatus> {
     let keychain = OsKeychainBackend::new();
     run_secret_run_with_backend(args, &keychain)
@@ -47,98 +56,215 @@ pub fn run_secret_run_with_backend(
     args: SecretRunArgs,
     keychain: &dyn KeychainBackend,
 ) -> miette::Result<ExitStatus> {
+    if args.sandbox {
+        let (env_var, secret, program) = resolve_validated_secret(&args, keychain)?;
+        let (paths, req) = build_sandbox_request_from_host(
+            args.allow_read.clone(),
+            args.allow_write.clone(),
+            false,
+        )?;
+        let policy = SandboxPolicy::from_request(&req, SandboxOs::current()).map_err(|e| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.sandbox_run.policy_failed",
+                    &[("error", &e.to_string())]
+                )
+            )
+        })?;
+        if args.flight {
+            capture_pre_session_flight_checkpoint(&paths, &policy.cwd, "secret-run", &args.command)
+                .map_err(|e| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt("cli.secret_run.flight_failed", &[("error", &e.to_string())])
+                    )
+                })?;
+        }
+        let redactor = args
+            .redact_output
+            .then(|| Arc::new(SecretRedactor::from_secrets([&secret])));
+        let (out_cfg, err_cfg) = if args.redact_output {
+            (SandboxStdio::Piped, SandboxStdio::Piped)
+        } else {
+            (SandboxStdio::Inherit, SandboxStdio::Inherit)
+        };
+        return run_sandboxed_child_with_signals_and_redactor(
+            move || {
+                spawn_sandboxed_command(
+                    &policy,
+                    &args.command,
+                    SandboxSpawnOptions {
+                        extra_env: vec![(env_var, secret)],
+                        stdin: SandboxStdio::Inherit,
+                        stdout: out_cfg,
+                        stderr: err_cfg,
+                        backend_preference: SandboxBackendPreference::Auto,
+                    },
+                )
+                .map_err(|e| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.secret_run.spawn_failed",
+                            &[("program", &program), ("error", &e.to_string())],
+                        )
+                    )
+                })
+            },
+            "cli.secret_run.wait_panicked",
+            redactor,
+        );
+    }
+
+    if args.flight {
+        // Validate args before taking a flight checkpoint.
+        let _ = validate_secret_run_inputs(&args)?;
+        let cwd = std::env::current_dir().map_err(|e| {
+            miette!(
+                "{}",
+                cli_tr_fmt("cli.sandbox_run.cwd_failed", &[("error", &e.to_string())])
+            )
+        })?;
+        let paths = StandardPaths::resolve().map_err(|e| {
+            miette!(
+                "{}",
+                cli_tr_fmt("cli.sandbox_run.paths_failed", &[("error", &e.to_string())])
+            )
+        })?;
+        capture_pre_session_flight_checkpoint(&paths, &cwd, "secret-run", &args.command).map_err(
+            |e| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt("cli.secret_run.flight_failed", &[("error", &e.to_string())])
+                )
+            },
+        )?;
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .into_diagnostic()?;
 
     rt.block_on(async move {
+        // Register SIGTERM/SIGINT handlers BEFORE spawning the child so an early signal
+        // arriving right after child startup cannot terminate `secret-run` and orphan the child.
         #[cfg(unix)]
-        {
+        let signals = {
             use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
+            (
+                signal(TokioSignalKind::terminate()).into_diagnostic()?,
+                signal(TokioSignalKind::interrupt()).into_diagnostic()?,
+            )
+        };
 
-            let mut sigterm = signal(TokioSignalKind::terminate()).into_diagnostic()?;
-            let mut sigint = signal(TokioSignalKind::interrupt()).into_diagnostic()?;
-
-            let mut child = spawn_secret_run_with_stdio(
-                args,
-                keychain,
-                Stdio::inherit(),
-                Stdio::inherit(),
-                Stdio::inherit(),
-            )?;
-            let child_pid = child.id();
-            let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
-            let signaler = SysProcessBackend::new();
-
-            loop {
-                tokio::select! {
-                    join_res = &mut wait_handle => {
-                        return join_res
-                            .map_err(|e| {
-                                miette!(
-                                    "{}",
-                                    cli_tr_fmt(
-                                        "cli.secret_run.wait_panicked",
-                                        &[("error", &e.to_string())],
-                                    )
-                                )
-                            })?
-                            .into_diagnostic();
-                    }
-                    _ = sigterm.recv() => {
-                        drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
-                    }
-                    _ = sigint.recv() => {
-                        drop(signaler.send_signal(child_pid, SignalKind::SigInt));
-                    }
-                }
-            }
-        }
+        let redact_output = args.redact_output;
+        let (out_cfg, err_cfg) = if redact_output {
+            (Stdio::piped(), Stdio::piped())
+        } else {
+            (Stdio::inherit(), Stdio::inherit())
+        };
+        let (mut child, redactor) = spawn_secret_run_with_stdio_and_redactor(
+            args,
+            keychain,
+            Stdio::inherit(),
+            out_cfg,
+            err_cfg,
+        )?;
+        let stdout_pump = redactor.as_ref().and_then(|red| {
+            child.stdout.take().map(|stdout| {
+                let red = Arc::clone(red);
+                tokio::task::spawn_blocking(move || {
+                    copy_redacted_stream(&red, stdout, std::io::stdout())
+                })
+            })
+        });
+        let stderr_pump = redactor.as_ref().and_then(|red| {
+            child.stderr.take().map(|stderr| {
+                let red = Arc::clone(red);
+                tokio::task::spawn_blocking(move || {
+                    copy_redacted_stream(&red, stderr, std::io::stderr())
+                })
+            })
+        });
+        #[cfg(unix)]
+        let status = wait_child_with_signals(child, signals).await?;
         #[cfg(not(unix))]
-        {
-            let mut child = spawn_secret_run_with_stdio(
-                args,
-                keychain,
-                Stdio::inherit(),
-                Stdio::inherit(),
-                Stdio::inherit(),
-            )?;
-            let child_pid = child.id();
-            let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
-            let signaler = SysProcessBackend::new();
-
-            loop {
-                tokio::select! {
-                    join_res = &mut wait_handle => {
-                        return join_res
-                            .map_err(|e| {
-                                miette!(
-                                    "{}",
-                                    cli_tr_fmt(
-                                        "cli.secret_run.wait_panicked",
-                                        &[("error", &e.to_string())],
-                                    )
-                                )
-                            })?
-                            .into_diagnostic();
-                    }
-                    _ = tokio::signal::ctrl_c() => {
-                        drop(signaler.send_signal(child_pid, SignalKind::SigInt));
-                    }
-                }
-            }
+        let status = wait_child_with_signals(child).await?;
+        if let Some(pump) = stdout_pump {
+            drop(pump.await);
         }
+        if let Some(pump) = stderr_pump {
+            drop(pump.await);
+        }
+        Ok(status)
     })
 }
 
-fn prepare_secret_run_command(
-    args: &SecretRunArgs,
-    keychain: &dyn KeychainBackend,
-    stdin_cfg: Stdio,
-    stdout_cfg: Stdio,
-    stderr_cfg: Stdio,
-) -> miette::Result<Command> {
+#[cfg(unix)]
+async fn wait_child_with_signals(
+    mut child: std::process::Child,
+    (mut sigterm, mut sigint): (tokio::signal::unix::Signal, tokio::signal::unix::Signal),
+) -> miette::Result<ExitStatus> {
+    let child_pid = child.id();
+    let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
+    let signaler = SysProcessBackend::new();
+
+    loop {
+        tokio::select! {
+            join_res = &mut wait_handle => {
+                return join_res
+                    .map_err(|e| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.secret_run.wait_panicked",
+                                &[("error", &e.to_string())],
+                            )
+                        )
+                    })?
+                    .into_diagnostic();
+            }
+            _ = sigterm.recv() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+            }
+            _ = sigint.recv() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigInt));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_child_with_signals(mut child: std::process::Child) -> miette::Result<ExitStatus> {
+    let child_pid = child.id();
+    let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
+    let signaler = SysProcessBackend::new();
+
+    loop {
+        tokio::select! {
+            join_res = &mut wait_handle => {
+                return join_res
+                    .map_err(|e| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.secret_run.wait_panicked",
+                                &[("error", &e.to_string())],
+                            )
+                        )
+                    })?
+                    .into_diagnostic();
+            }
+            _ = tokio::signal::ctrl_c() => {
+                drop(signaler.send_signal(child_pid, SignalKind::SigInt));
+            }
+        }
+    }
+}
+
+fn validate_secret_run_inputs(args: &SecretRunArgs) -> miette::Result<(String, String)> {
     validate_keychain_identifier(&args.service).map_err(|e| {
         miette!(
             "{}",
@@ -161,8 +287,14 @@ fn prepare_secret_run_command(
     let Some(program) = args.command.first().filter(|p| !p.is_empty()) else {
         return Err(miette!("{}", cli_tr("cli.secret_run.missing_command")));
     };
-    let cmd_args = &args.command[1..];
+    Ok((env_var.to_string(), program.clone()))
+}
 
+fn resolve_validated_secret(
+    args: &SecretRunArgs,
+    keychain: &dyn KeychainBackend,
+) -> miette::Result<(String, Zeroizing<String>, String)> {
+    let (env_var, program) = validate_secret_run_inputs(args)?;
     let secret: Zeroizing<String> = keychain
         .get_secret(&args.service, &args.key)
         .map_err(|e| {
@@ -198,19 +330,39 @@ fn prepare_secret_run_command(
         ));
     }
 
+    Ok((env_var, secret, program))
+}
+
+fn prepare_secret_run_command(
+    args: &SecretRunArgs,
+    keychain: &dyn KeychainBackend,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+) -> miette::Result<(Command, Option<Arc<SecretRedactor>>)> {
+    let (env_var, secret, program) = resolve_validated_secret(args, keychain)?;
+    let cmd_args = &args.command[1..];
+
+    let redactor = if args.redact_output {
+        Some(Arc::new(SecretRedactor::from_secrets([&secret])))
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(program);
     cmd.args(cmd_args)
-        .env(env_var, secret.as_str())
+        .env(&env_var, secret.as_str())
         .stdin(stdin_cfg)
         .stdout(stdout_cfg)
         .stderr(stderr_cfg);
     drop(secret);
 
-    Ok(cmd)
+    Ok((cmd, redactor))
 }
 
 /// Spawns the wrapped child process with explicit `Stdio` handles (used by both live `secret-run`
 /// and raw binary/JSON-RPC stdio pass-through tests).
+#[allow(dead_code)]
 pub(crate) fn spawn_secret_run_with_stdio(
     args: SecretRunArgs,
     keychain: &dyn KeychainBackend,
@@ -218,12 +370,24 @@ pub(crate) fn spawn_secret_run_with_stdio(
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
 ) -> miette::Result<std::process::Child> {
+    spawn_secret_run_with_stdio_and_redactor(args, keychain, stdin_cfg, stdout_cfg, stderr_cfg)
+        .map(|(child, _)| child)
+}
+
+fn spawn_secret_run_with_stdio_and_redactor(
+    args: SecretRunArgs,
+    keychain: &dyn KeychainBackend,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+) -> miette::Result<(std::process::Child, Option<Arc<SecretRedactor>>)> {
     let program = args.command.first().cloned().unwrap_or_default();
-    let mut cmd = prepare_secret_run_command(&args, keychain, stdin_cfg, stdout_cfg, stderr_cfg)?;
+    let (mut cmd, redactor) =
+        prepare_secret_run_command(&args, keychain, stdin_cfg, stdout_cfg, stderr_cfg)?;
     let child_res = cmd.spawn();
     drop(cmd);
 
-    child_res.map_err(|e| {
+    let child = child_res.map_err(|e| {
         miette!(
             "{}",
             cli_tr_fmt(
@@ -231,5 +395,6 @@ pub(crate) fn spawn_secret_run_with_stdio(
                 &[("program", &program), ("error", &e.to_string())],
             )
         )
-    })
+    })?;
+    Ok((child, redactor))
 }

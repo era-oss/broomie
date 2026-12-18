@@ -15,11 +15,14 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadc
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::agent_ingest::{AgentIngestServerConfig, serve_agent_ingest, validate_loopback_bind};
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
-    BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
-    FrameWriteError, ServerFrame, read_frame, write_frame, write_frame_typed,
+    BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonEvent,
+    DaemonStatusInfo, DaemonTopic, FrameWriteError, ServerFrame, read_frame, write_frame,
+    write_frame_typed,
 };
+use crate::daemon::pubsub::{ConnectionSubscription, DaemonEventBus, resource_tick_event};
 use crate::daemon::transport::{
     DaemonEndpoint, DaemonListener, DaemonStream, is_transient_accept_error,
 };
@@ -35,6 +38,10 @@ const MAX_RETAINED_FINISHED_JOBS: usize = 32;
 const RESOURCE_WARM_TTL: Duration = Duration::from_secs(2);
 const V13_FAST_LOOP_INTERVAL: Duration = Duration::from_secs(5);
 const HARDWARE_HEALTH_TTL: Duration = Duration::from_secs(30);
+const PUBSUB_RESOURCE_PUSH_INTERVAL: Duration = Duration::from_secs(2);
+const PUBSUB_AGENT_BURN_PUSH_INTERVAL: Duration = Duration::from_secs(15);
+const PUBSUB_SMART_PUSH_INTERVAL: Duration = Duration::from_secs(60);
+const PER_CLIENT_PUSH_QUEUE_CAPACITY: usize = 16;
 const DB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const DB_STARTUP_MAINTENANCE_DELAY: Duration = Duration::from_secs(5);
 const DB_RETENTION_DAYS: i64 = 30;
@@ -186,9 +193,15 @@ impl JobManager {
         cmd: CoreCommand,
         daemon_shutdown: CancellationToken,
     ) -> Result<BackgroundJobInfo, BroomieError> {
-        if !is_background_job_allowed(&cmd) {
+        if is_elevated_ipc_rejected(&cmd) || !is_background_job_allowed(&cmd) {
             return Err(BroomieError::Other(
                 "mutating or elevated commands cannot be submitted as detached background jobs"
+                    .to_string(),
+            ));
+        }
+        if command_has_in_ram_recovery_handle(&cmd) {
+            return Err(BroomieError::Other(
+                "credentialed or in-RAM unlocked recovery commands cannot cross daemon IPC as background jobs"
                     .to_string(),
             ));
         }
@@ -472,9 +485,66 @@ fn prune_finished_jobs_locked(guard: &mut JobManagerInner) {
     }
 }
 
-/// Returns `true` if `cmd` is a read-only/scan command safe to run as a detached background job.
+/// Returns `true` if `cmd` is allowed to run as a detached daemon background job.
 pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
     cmd.command_policy().background_allowed
+}
+
+fn is_in_ram_uri_path(path: &std::path::Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s.starts_with("unlocked://") || s.starts_with("raid://"))
+}
+
+/// Returns `true` when `cmd` references an in-RAM decrypted volume / RAID handle or session ID
+/// that must remain process-local and never cross daemon IPC.
+pub fn command_has_in_ram_recovery_handle(cmd: &CoreCommand) -> bool {
+    match cmd {
+        CoreCommand::UnlockEncryptedVolume { .. }
+        | CoreCommand::CloseUnlockedVolume { .. }
+        | CoreCommand::ScanVirtualRaid { .. } => true,
+        CoreCommand::CreateDiskImage { source_path, .. }
+        | CoreCommand::CreateDdrescueImage { source_path, .. }
+        | CoreCommand::ReadRecoverySourceHex { source_path, .. }
+        | CoreCommand::SearchLostPartitions { source_path } => is_in_ram_uri_path(source_path),
+        CoreCommand::StartRecoveryScan {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::InspectRecoverySource {
+            source_path,
+            unlocked_session_id,
+        }
+        | CoreCommand::ScanLostPartition {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::GenerateDdrescueDomainMapfile {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            unlocked_session_id,
+            ..
+        } => unlocked_session_id.is_some() || is_in_ram_uri_path(source_path),
+        CoreCommand::PreviewRecoveryCandidate {
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::ExportRecoveryCandidates {
+            unlocked_session_id,
+            ..
+        } => unlocked_session_id.is_some(),
+        _ => false,
+    }
 }
 
 fn is_cancelled_error(err: &BroomieError) -> bool {
@@ -517,6 +587,7 @@ struct ServerState {
     max_clients: usize,
     max_in_flight_per_client: usize,
     jobs: Arc<JobManager>,
+    event_bus: Arc<DaemonEventBus>,
     state_notify: Arc<Notify>,
     shutdown: CancellationToken,
     #[cfg(test)]
@@ -559,6 +630,9 @@ impl ServerState {
             *guard = Some((Instant::now(), snap.clone(), true));
         }
         self.warm_telemetry_ready.store(true, Ordering::SeqCst);
+        if self.event_bus.has_subscribers(DaemonTopic::ResourceTick) {
+            self.event_bus.publish(resource_tick_event(&snap));
+        }
         Ok(snap)
     }
 
@@ -582,6 +656,9 @@ impl ServerState {
             }
         }
         self.warm_telemetry_ready.store(true, Ordering::SeqCst);
+        if self.event_bus.has_subscribers(DaemonTopic::ResourceTick) {
+            self.event_bus.publish(resource_tick_event(&snap));
+        }
         Ok(snap)
     }
 
@@ -597,6 +674,7 @@ impl ServerState {
         let snap = tokio::task::spawn_blocking(sample_hardware_health)
             .await
             .map_err(|e| BroomieError::Other(format!("sample hardware health join error: {e}")))?;
+        self.event_bus.publish_smart_transitions(&snap);
         {
             let mut guard = self.warm_hardware.write().await;
             *guard = Some((Instant::now(), snap.clone()));
@@ -625,10 +703,15 @@ impl ServerState {
 }
 
 /// Multi-client IPC daemon server wrapping [`RealCoreBackend`] with warm telemetry,
-/// background job management, optional embedded Sentinel, and idle auto-exit.
+/// background job management, optional embedded Sentinel, optional opt-in loopback
+/// `AgentIngest` listener wired to Pub/Sub, and idle auto-exit.
 pub struct DaemonServer {
     listener: DaemonListener,
     state: Arc<ServerState>,
+    agent_ingest: Option<(
+        AgentIngestServerConfig,
+        Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+    )>,
 }
 
 impl DaemonServer {
@@ -672,6 +755,7 @@ impl DaemonServer {
                 Arc::clone(&state_notify),
                 MAX_ACTIVE_BACKGROUND_JOBS,
             )),
+            event_bus: Arc::new(DaemonEventBus::default()),
             state_notify,
             shutdown,
             #[cfg(test)]
@@ -679,7 +763,27 @@ impl DaemonServer {
             #[cfg(test)]
             panic_attach_req_id: AtomicU64::new(0),
         });
-        Ok(Self { listener, state })
+        Ok(Self {
+            listener,
+            state,
+            agent_ingest: None,
+        })
+    }
+
+    /// Enables an opt-in loopback (`127.0.0.1` / `::1`) OTLP/hook [`crate::agent_ingest`] server
+    /// hosted inside this daemon and wired directly to `self.event_bus()`, so detected Stuck-Agent
+    /// Loop alerts are pushed live over `DaemonTopic::TriggerAlert`.
+    ///
+    /// Strictly opt-in (off by default to preserve the zero-startup-network invariant) and fails
+    /// closed on non-loopback bind addresses.
+    pub fn with_agent_ingest(
+        mut self,
+        config: AgentIngestServerConfig,
+        ready_tx: Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+    ) -> Result<Self, BroomieError> {
+        validate_loopback_bind(config.bind_addr)?;
+        self.agent_ingest = Some((config, ready_tx));
+        Ok(self)
     }
 
     /// Overrides client, per-client in-flight request, and active background job limits for tests.
@@ -705,6 +809,21 @@ impl DaemonServer {
         self
     }
 
+    /// Returns a handle to this daemon's Pub/Sub push bus.
+    #[must_use]
+    pub fn event_bus(&self) -> Arc<DaemonEventBus> {
+        Arc::clone(&self.state.event_bus)
+    }
+
+    /// Overrides the Pub/Sub broadcast ring capacity for deterministic backpressure tests.
+    #[doc(hidden)]
+    pub fn with_event_bus_capacity_for_test(mut self, capacity: usize) -> Self {
+        if let Some(state_mut) = Arc::get_mut(&mut self.state) {
+            state_mut.event_bus = Arc::new(DaemonEventBus::new(capacity));
+        }
+        self
+    }
+
     /// Convenience entrypoint constructing a default [`RealCoreBackend`] and serving until exit.
     pub async fn run(config: DaemonServerConfig) -> Result<(), BroomieError> {
         let backend = Arc::new(
@@ -723,6 +842,7 @@ impl DaemonServer {
         let Self {
             mut listener,
             state,
+            agent_ingest,
         } = self;
         let mut clients = tokio::task::JoinSet::new();
         let reject_sem = Arc::new(Semaphore::new(8));
@@ -741,7 +861,10 @@ impl DaemonServer {
         let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
         let policy_envelope_task = spawn_m5_policy_envelope_loop(Arc::clone(&state));
         let prometheus_task = spawn_m4_prometheus_server(&state);
+        let agent_ingest_task = agent_ingest
+            .map(|(ingest_cfg, ready_tx)| spawn_opt_in_agent_ingest(&state, ingest_cfg, ready_tx));
         let otlp_task = spawn_m4_otlp_loop(Arc::clone(&state));
+        let pubsub_telemetry_task = spawn_pubsub_telemetry_loop(Arc::clone(&state));
 
         let signal_task = spawn_signal_handlers(state.shutdown.clone());
 
@@ -890,7 +1013,11 @@ impl DaemonServer {
         if let Some(handle) = prometheus_task {
             handle.abort();
         }
+        if let Some(handle) = agent_ingest_task {
+            drop(tokio::time::timeout(Duration::from_secs(2), handle).await);
+        }
         otlp_task.abort();
+        pubsub_telemetry_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {
             drop(handle.await);
@@ -1023,6 +1150,7 @@ fn spawn_embedded_sentinel(state: Arc<ServerState>) -> tokio::task::JoinHandle<(
     let paths = state.backend.paths();
     let profile = state.backend.profile();
     let backend = Arc::clone(&state.backend);
+    let event_bus = Arc::clone(&state.event_bus);
     let cancel = state.shutdown.child_token();
 
     tokio::task::spawn_blocking(move || {
@@ -1033,6 +1161,13 @@ fn spawn_embedded_sentinel(state: Arc<ServerState>) -> tokio::task::JoinHandle<(
                 &profile, &paths, storage, &candidate, true,
             ) {
                 Ok(rec) => {
+                    event_bus.publish(DaemonEvent::SentinelAppTrashed {
+                        app_name: rec.app_name.clone(),
+                        trigger_path: rec.trigger_path.clone(),
+                        remnant_count: rec.remnant_count,
+                        remnant_bytes: rec.remnant_bytes,
+                        captured_at_ms: rec.captured_at.timestamp_millis(),
+                    });
                     backend.dispatch_core_alert_with_options(
                         format!("Sentinel detected uninstalled app: {}", rec.app_name),
                         format!(
@@ -1151,12 +1286,17 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                             .await
                     {
                         let hw = state.sample_hardware_health_cached().await.ok();
-                        if let Err(err) = state
+                        match state
                             .backend
                             .run_v13_trigger_tick_with_rules(&resources, hw.as_ref(), &trigger_rules)
                             .await
                         {
-                            tracing::debug!(%err, "v0.13 trigger tick failed");
+                            Ok(fired) => {
+                                state.event_bus.publish_trigger_alerts(&fired);
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "v0.13 trigger tick failed");
+                            }
                         }
                     }
                     if state.backend.config().probalance_policy.enabled
@@ -1342,6 +1482,46 @@ fn spawn_m4_prometheus_server(state: &Arc<ServerState>) -> Option<tokio::task::J
     }))
 }
 
+fn spawn_opt_in_agent_ingest(
+    state: &Arc<ServerState>,
+    ingest_cfg: AgentIngestServerConfig,
+    ready_tx: Option<tokio::sync::oneshot::Sender<std::net::SocketAddr>>,
+) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    let backend = Arc::clone(&state.backend);
+    let bus = Arc::clone(&state.event_bus);
+    tokio::spawn(async move {
+        let storage = match backend.storage_arc() {
+            Some(db) => db,
+            None => {
+                let db_path = backend.paths().data_dir.join("telemetry.db");
+                match broomie_storage::StorageDb::open(&db_path) {
+                    Ok(db) => Arc::new(db),
+                    Err(err) => {
+                        tracing::warn!(%err, "daemon opt-in agent ingest could not open telemetry.db");
+                        return;
+                    }
+                }
+            }
+        };
+        let pricing =
+            Arc::new(broomie_monitor::PricingCatalog::load(&backend.paths()).unwrap_or_default());
+        if let Err(err) = serve_agent_ingest(
+            ingest_cfg,
+            storage,
+            pricing,
+            Some(bus),
+            None,
+            ready_tx,
+            cancel,
+        )
+        .await
+        {
+            tracing::warn!(%err, "daemon opt-in agent ingest server exited with error");
+        }
+    })
+}
+
 fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     let cancel = state.shutdown.child_token();
     tokio::spawn(async move {
@@ -1429,6 +1609,89 @@ impl broomie_platform::KeychainBackend for DaemonNoKeychain {
     ) -> Result<bool, broomie_platform::PlatformError> {
         Ok(false)
     }
+}
+
+fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        let mut last_resource_push: Option<Instant> = None;
+        let mut last_burn_push: Option<Instant> = None;
+        let mut last_smart_push: Option<Instant> = None;
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let want_res = state.event_bus.has_subscribers(DaemonTopic::ResourceTick);
+            let want_burn = state
+                .event_bus
+                .has_subscribers(DaemonTopic::AgentBurnUpdate);
+            let want_smart = state
+                .event_bus
+                .has_subscribers(DaemonTopic::SmartHealthTransition);
+            if !want_res && !want_burn && !want_smart {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = state.event_bus.subscribers_changed() => continue,
+                }
+            }
+
+            let now = Instant::now();
+            if want_res
+                && last_resource_push
+                    .is_none_or(|t| now.duration_since(t) >= PUBSUB_RESOURCE_PUSH_INTERVAL)
+            {
+                last_resource_push = Some(now);
+                if let Ok(snap) = state.sample_resources_lite_warm_or_live().await {
+                    // Publish even if satisfied from warm cache so subscribers receive regular ticks.
+                    state.event_bus.publish(resource_tick_event(&snap));
+                }
+            }
+
+            if want_burn
+                && last_burn_push
+                    .is_none_or(|t| now.duration_since(t) >= PUBSUB_AGENT_BURN_PUSH_INTERVAL)
+            {
+                last_burn_push = Some(now);
+                for cmd in [
+                    CoreCommand::ScanAgents,
+                    CoreCommand::ScanAgentUsage {
+                        persist_offsets: false,
+                    },
+                ] {
+                    let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(8);
+                    let bus = Arc::clone(&state.event_bus);
+                    let obs_handle = tokio::spawn(async move {
+                        while let Some(ev) = ev_rx.recv().await {
+                            bus.observe_core_event(&ev);
+                        }
+                    });
+                    drop(
+                        state
+                            .backend
+                            .execute(cmd, ev_tx, cancel.child_token())
+                            .await,
+                    );
+                    drop(obs_handle.await);
+                }
+            }
+
+            if want_smart
+                && last_smart_push
+                    .is_none_or(|t| now.duration_since(t) >= PUBSUB_SMART_PUSH_INTERVAL)
+            {
+                last_smart_push = Some(now);
+                drop(state.sample_hardware_health_cached().await);
+            }
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = state.event_bus.subscribers_changed() => {},
+                () = tokio::time::sleep(PUBSUB_RESOURCE_PUSH_INTERVAL) => {},
+            }
+        }
+    })
 }
 
 fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
@@ -1619,17 +1882,33 @@ async fn handle_client_connection(
         Arc::new(Mutex::new(HashMap::new()));
     let req_sem = Arc::new(Semaphore::new(state.max_in_flight_per_client));
     let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(256);
+    let (push_tx, mut push_rx) = mpsc::channel::<ServerFrame>(PER_CLIENT_PUSH_QUEUE_CAPACITY);
     let conn_shutdown = state.shutdown.child_token();
     let writer_shutdown = conn_shutdown.clone();
     let writer_in_flight = Arc::clone(&in_flight);
     let writer_handle = tokio::spawn(async move {
         let mut failed_reqs: HashSet<u64> = HashSet::new();
+        let mut out_closed = false;
+        let mut push_closed = false;
         loop {
+            if out_closed && push_closed {
+                break;
+            }
             let frame = tokio::select! {
                 biased;
-                maybe_frame = out_rx.recv() => match maybe_frame {
+                maybe_frame = out_rx.recv(), if !out_closed => match maybe_frame {
                     Some(f) => f,
-                    None => break,
+                    None => {
+                        out_closed = true;
+                        continue;
+                    }
+                },
+                maybe_push = push_rx.recv(), if !push_closed => match maybe_push {
+                    Some(f) => f,
+                    None => {
+                        push_closed = true;
+                        continue;
+                    }
                 },
                 _ = writer_shutdown.cancelled() => {
                     while let Ok(f) = out_rx.try_recv() {
@@ -1664,6 +1943,8 @@ async fn handle_client_connection(
         drop(write_half.shutdown().await);
     });
 
+    let mut subscription =
+        ConnectionSubscription::new(Arc::clone(&state.event_bus), &conn_shutdown);
     let mut foreground_tasks = tokio::task::JoinSet::new();
     let mut loop_err: Option<BroomieError> = None;
     loop {
@@ -2008,8 +2289,63 @@ async fn handle_client_connection(
                     break;
                 }
             }
+            ClientFrame::SubscribeEvents { req_id, topics } => {
+                let retained = subscription.subscribe(&topics, &push_tx);
+                let active_topics = subscription.topics().topics();
+                if out_tx
+                    .send(ServerFrame::SubscriptionAck {
+                        req_id,
+                        topics: active_topics,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                for (seq, event) in retained {
+                    if push_tx
+                        .try_send(ServerFrame::PushEvent {
+                            seq,
+                            dropped: 0,
+                            event: Box::new((*event).clone()),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            ClientFrame::UnsubscribeEvents { req_id, topics } => {
+                subscription.unsubscribe(&topics, &push_tx);
+                let active_topics = subscription.topics().topics();
+                if out_tx
+                    .send(ServerFrame::SubscriptionAck {
+                        req_id,
+                        topics: active_topics,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            ClientFrame::PublishStuckLoopAlerts { req_id, alerts } => {
+                const MAX_FORWARDED_ALERTS_PER_FRAME: usize = 64;
+                let bounded = &alerts[..alerts.len().min(MAX_FORWARDED_ALERTS_PER_FRAME)];
+                let published = state.event_bus.publish_stuck_loop_alerts(bounded);
+                if out_tx
+                    .send(ServerFrame::AlertsPublished { req_id, published })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
+
+    drop(subscription);
+    drop(push_tx);
 
     // Cancel any foreground Execute / AttachJob handlers tied to this socket connection,
     // without disturbing detached background jobs in `JobManager`.
@@ -2298,8 +2634,10 @@ async fn execute_command_on_server(
             );
             let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(64);
             let fwd_out = out_tx.clone();
+            let fwd_bus = Arc::clone(&state.event_bus);
             let fwd_handle = tokio::spawn(async move {
                 while let Some(event) = ev_rx.recv().await {
+                    fwd_bus.observe_core_event(&event);
                     if fwd_out
                         .send(ServerFrame::Event {
                             req_id,
@@ -2603,6 +2941,7 @@ mod tests {
             max_clients,
             max_in_flight_per_client: max_in_flight,
             jobs: Arc::new(JobManager::with_limit(Arc::clone(&state_notify), max_jobs)),
+            event_bus: Arc::new(DaemonEventBus::default()),
             state_notify,
             shutdown: CancellationToken::new(),
             panic_execute_req_id: AtomicU64::new(0),

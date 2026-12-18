@@ -3174,10 +3174,7 @@ pub(super) fn path_starts_with_for_mode(path: &Path, prefix: &Path, mode: PathMa
     }
 }
 
-fn is_absolute_for_mode(path: &Path, windows_mode: bool) -> bool {
-    if path.is_absolute() {
-        return true;
-    }
+pub(super) fn is_absolute_for_mode(path: &Path, windows_mode: bool) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     if !windows_mode {
         return bytes.starts_with(b"/");

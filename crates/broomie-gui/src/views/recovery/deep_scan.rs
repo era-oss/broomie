@@ -243,6 +243,98 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 ),
                 true,
             ));
+            let inline_secret_ph = tr(lang, "unlock.passphrase_label");
+            let mut drawer = col()
+                .key("recovery-inline-unlock-drawer")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.info.border)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            text(tr(lang, "recovery.unlock.inline_drawer_title"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.info.fg)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "recovery.unlock.inline_drawer_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleRecoveryInlineUnlockDrawer);
+                                })
+                                .build(k)
+                                .key("recovery-inline-unlock-toggle-btn"),
+                        ),
+                );
+            if rec.inline_unlock_drawer_open {
+                drawer = drawer.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            el().w(220.0).min_w(0.0).child(
+                                TextInput::new(&state.v14_edits.unlock_passphrase)
+                                    .placeholder(inline_secret_ph)
+                                    .label(inline_secret_ph)
+                                    .secure()
+                                    .width(None)
+                                    .on_edit(|s: &mut S| {
+                                        &mut s.gui_mut().v14_edits.unlock_passphrase
+                                    })
+                                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                                        let v = s.gui().v14_edits.unlock_passphrase.text.clone();
+                                        dispatch(s, tx, GuiAction::SetUnlockPassphraseDraft(v));
+                                    })
+                                    .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
+                                    })
+                                    .build(k)
+                                    .key("recovery-inline-unlock-input"),
+                            ),
+                        )
+                        .child(
+                            Checkbox::new(rec.unlock_use_recovery_key)
+                                .label(tr(lang, "unlock.use_recovery_key_checkbox"))
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleUnlockUseRecoveryKey);
+                                })
+                                .build(k)
+                                .key("recovery-inline-unlock-rec-key-toggle"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "unlock.unlock_btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .disabled(
+                                    rec.selected_source_path.is_none()
+                                        || rec.unlock_passphrase_draft.is_empty(),
+                                )
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
+                                })
+                                .build(k)
+                                .key("recovery-inline-unlock-submit-btn"),
+                        ),
+                );
+            }
+            source_col = source_col.child(drawer);
         }
         if drive.is_ssd == Some(true) {
             source_col = source_col.child(safety_banner(
@@ -593,6 +685,19 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         dispatch,
     );
 
+    let noise_filter_btn = Button::new(tr(lang, "recovery.filter.hide_noise_corrupt"))
+        .variant(if rec.hide_noise_and_corrupt {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleRecoveryHideNoiseAndCorrupt);
+        })
+        .build(k)
+        .key("recovery-filter-hide-noise-corrupt");
+
     let left_header = col()
         .w_full()
         .min_w(0.0)
@@ -601,6 +706,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             FilterToolbar::new("recovery-cand-filter-toolbar", tr(lang, "gui.filter.title"))
                 .leading(search_input)
                 .leading(rec_filter_btn)
+                .leading(noise_filter_btn)
                 .trailing(view_track)
                 .trailing(filter_count_label(
                     theme,
@@ -982,17 +1088,43 @@ fn render_export_and_repair<S: GuiHost>(
         }
     }
 
-    gate_col = gate_col.child(
-        Button::new(tr(lang, "recovery.scan.recover_selected"))
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .disabled(!rec.can_export_candidates())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RequestExportRecoveryCandidates);
-            })
-            .build(k)
-            .key("recovery-export-btn"),
-    );
+    gate_col = gate_col
+        .child(
+            Checkbox::new(rec.write_custody_manifest)
+                .label(tr(lang, "recovery.export.custody_manifest"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleRecoveryWriteCustodyManifest);
+                })
+                .build(k)
+                .key("recovery-export-manifest-checkbox"),
+        )
+        .child(
+            Button::new(tr(lang, "recovery.scan.recover_selected"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(!rec.can_export_candidates())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestExportRecoveryCandidates);
+                })
+                .build(k)
+                .key("recovery-export-btn"),
+        );
+
+    if let Some(ref mpath) = rec.last_custody_manifest_path {
+        gate_col = gate_col.child(
+            text(tr_fmt(
+                lang,
+                "recovery.export.manifest_written",
+                &[("path", &mpath.display().to_string())],
+            ))
+            .font(k.ty.small)
+            .color(k.c.success.fg)
+            .wrap()
+            .w_full()
+            .min_w(0.0)
+            .key("recovery-export-manifest-badge"),
+        );
+    }
 
     let export_card = section_card(
         theme,

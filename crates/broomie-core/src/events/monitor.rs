@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use super::{CoreCommand, CoreEvent};
 #[allow(unused_imports)]
 use crate::autostart::{AutoStartMode, AutoStartStatus};
+use crate::backup_drill::{BackupDrillReport, BackupDrillRequest};
 #[allow(unused_imports)]
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 #[allow(unused_imports)]
@@ -96,6 +97,12 @@ pub struct NetworkContextSnapshot {
     /// Active host network interface summaries (IPv4/IPv6, gateway, DNS, link speed).
     #[serde(default)]
     pub interfaces: Vec<NetworkInterfaceSummary>,
+    /// DNS Encryption Posture Audit (plaintext UDP:53 vs DoH/DoT/DoQ + resolver ASN/country).
+    #[serde(default)]
+    pub dns_posture: Option<broomie_monitor::DnsPostureAuditReport>,
+    /// Active Tailscale Serve / Funnel port exposures for `Dev Listening Ports` badges.
+    #[serde(default)]
+    pub tailscale_exposures: Vec<broomie_monitor::TailscaleServeExposure>,
     /// Capture timestamp.
     pub sampled_at: DateTime<Utc>,
 }
@@ -212,6 +219,29 @@ pub enum MonitorCommand {
     ExportBootProfileCsv {
         path: PathBuf,
     },
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: LocalLlmRuntimeKind,
+        model_name: String,
+        dry_run: bool,
+    },
+    RunBackupDrill(BackupDrillRequest),
+    ListBackupDrillRuns {
+        #[serde(default)]
+        tool_kind: Option<String>,
+        limit: usize,
+    },
+    AuditBackupCoverage,
+    QuerySmartHistory {
+        #[serde(default)]
+        device_id: Option<String>,
+        limit: usize,
+    },
+    RunSmartSurfaceScan {
+        source_path: PathBuf,
+        #[serde(default)]
+        options: SurfaceScanOptions,
+    },
 }
 
 impl From<MonitorCommand> for CoreCommand {
@@ -303,6 +333,31 @@ impl From<MonitorCommand> for CoreCommand {
             MonitorCommand::SampleSocketInspection => Self::SampleSocketInspection,
             MonitorCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
             MonitorCommand::ExportBootProfileCsv { path } => Self::ExportBootProfileCsv { path },
+            MonitorCommand::InspectLiveLocalLlms => Self::InspectLiveLocalLlms,
+            MonitorCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => Self::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            },
+            MonitorCommand::RunBackupDrill(req) => Self::RunBackupDrill(req),
+            MonitorCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                Self::ListBackupDrillRuns { tool_kind, limit }
+            }
+            MonitorCommand::AuditBackupCoverage => Self::AuditBackupCoverage,
+            MonitorCommand::QuerySmartHistory { device_id, limit } => {
+                Self::QuerySmartHistory { device_id, limit }
+            }
+            MonitorCommand::RunSmartSurfaceScan {
+                source_path,
+                options,
+            } => Self::RunSmartSurfaceScan {
+                source_path,
+                options,
+            },
         }
     }
 }
@@ -398,6 +453,31 @@ impl TryFrom<CoreCommand> for MonitorCommand {
             CoreCommand::SampleSocketInspection => Ok(Self::SampleSocketInspection),
             CoreCommand::SampleBootProfileDeltas => Ok(Self::SampleBootProfileDeltas),
             CoreCommand::ExportBootProfileCsv { path } => Ok(Self::ExportBootProfileCsv { path }),
+            CoreCommand::InspectLiveLocalLlms => Ok(Self::InspectLiveLocalLlms),
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => Ok(Self::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            }),
+            CoreCommand::RunBackupDrill(req) => Ok(Self::RunBackupDrill(req)),
+            CoreCommand::ListBackupDrillRuns { tool_kind, limit } => {
+                Ok(Self::ListBackupDrillRuns { tool_kind, limit })
+            }
+            CoreCommand::AuditBackupCoverage => Ok(Self::AuditBackupCoverage),
+            CoreCommand::QuerySmartHistory { device_id, limit } => {
+                Ok(Self::QuerySmartHistory { device_id, limit })
+            }
+            CoreCommand::RunSmartSurfaceScan {
+                source_path,
+                options,
+            } => Ok(Self::RunSmartSurfaceScan {
+                source_path,
+                options,
+            }),
             other => Err(other),
         }
     }
@@ -478,6 +558,17 @@ pub enum MonitorEvent {
         path: PathBuf,
         bytes_written: u64,
     },
+    LiveLocalLlmsReady(Box<LiveLocalLlmSnapshot>),
+    LocalLlmModelUnloaded(Box<LlmUnloadOutcome>),
+    BackupDrillCompleted(Box<BackupDrillReport>),
+    BackupDrillRunsListed(Vec<BackupDrillRunRecord>),
+    BackupCoverageAudited(Box<BackupCoverageAuditReport>),
+    SmartHistoryReady {
+        samples: Vec<SmartHistorySampleRecord>,
+        velocities: Vec<SmartDegradationVelocity>,
+        extended: Vec<SmartExtendedDiagnostics>,
+    },
+    SmartSurfaceScanReady(Box<SurfaceScanReport>),
     AutomationEventRecorded(AutomationEvent),
 }
 
@@ -574,6 +665,21 @@ impl From<MonitorEvent> for CoreEvent {
                 path,
                 bytes_written,
             },
+            MonitorEvent::LiveLocalLlmsReady(v0) => Self::LiveLocalLlmsReady(v0),
+            MonitorEvent::LocalLlmModelUnloaded(v0) => Self::LocalLlmModelUnloaded(v0),
+            MonitorEvent::BackupDrillCompleted(v0) => Self::BackupDrillCompleted(v0),
+            MonitorEvent::BackupDrillRunsListed(v0) => Self::BackupDrillRunsListed(v0),
+            MonitorEvent::BackupCoverageAudited(v0) => Self::BackupCoverageAudited(v0),
+            MonitorEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            } => Self::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            },
+            MonitorEvent::SmartSurfaceScanReady(v0) => Self::SmartSurfaceScanReady(v0),
             MonitorEvent::AutomationEventRecorded(v0) => Self::AutomationEventRecorded(v0),
         }
     }
@@ -674,6 +780,21 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 path,
                 bytes_written,
             }),
+            CoreEvent::LiveLocalLlmsReady(v0) => Ok(Self::LiveLocalLlmsReady(v0)),
+            CoreEvent::LocalLlmModelUnloaded(v0) => Ok(Self::LocalLlmModelUnloaded(v0)),
+            CoreEvent::BackupDrillCompleted(v0) => Ok(Self::BackupDrillCompleted(v0)),
+            CoreEvent::BackupDrillRunsListed(v0) => Ok(Self::BackupDrillRunsListed(v0)),
+            CoreEvent::BackupCoverageAudited(v0) => Ok(Self::BackupCoverageAudited(v0)),
+            CoreEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            } => Ok(Self::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            }),
+            CoreEvent::SmartSurfaceScanReady(v0) => Ok(Self::SmartSurfaceScanReady(v0)),
             CoreEvent::AutomationEventRecorded(v0) => Ok(Self::AutomationEventRecorded(v0)),
             other => Err(other),
         }

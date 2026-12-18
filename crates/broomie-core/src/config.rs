@@ -286,6 +286,48 @@ impl UiMode {
     }
 }
 
+/// First-run persona preset chosen in the GUI onboarding wizard.
+///
+/// Presets only tune presentation defaults (UI depth, landing section, recipe ordering); they never
+/// enable destructive behavior or change safety guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingPersona {
+    /// Developer workstation: dev caches, Docker, toolchains and Git hygiene first.
+    Developer,
+    /// AI operations: coding agents, MCP security and model storage first.
+    AiOps,
+    /// Homelab operator: fleet, SMART health, remote hosts and automation first.
+    Homelab,
+    /// Every tool visible (Power mode) with the full dashboard.
+    Full,
+}
+
+impl OnboardingPersona {
+    /// All persona presets in display order.
+    pub const ALL: [Self; 4] = [Self::Developer, Self::AiOps, Self::Homelab, Self::Full];
+
+    /// Stable snake_case slug used in keys and config.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Developer => "developer",
+            Self::AiOps => "ai_ops",
+            Self::Homelab => "homelab",
+            Self::Full => "full",
+        }
+    }
+
+    /// UI depth applied when the persona is chosen.
+    #[must_use]
+    pub const fn ui_mode(self) -> UiMode {
+        match self {
+            Self::Developer | Self::AiOps => UiMode::Standard,
+            Self::Homelab | Self::Full => UiMode::Power,
+        }
+    }
+}
+
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -349,9 +391,18 @@ pub struct BroomieConfig {
     /// Context-aware scheduled Smart Care policy (disabled by default).
     #[serde(default)]
     pub smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy,
-    /// Whether the user has completed or skipped the GUI first-run onboarding wizard.
+    /// Legacy onboarding flag (pre-v1.7). Still honored so existing GUI users are not re-prompted.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Whether the user explicitly completed or skipped the GUI onboarding wizard.
+    ///
+    /// Tracked separately from the mere existence of `config.toml` so a config created first by the
+    /// CLI or TUI never silently suppresses the GUI welcome flow.
+    #[serde(default)]
+    pub gui_onboarding_completed: bool,
+    /// Persona preset chosen during GUI onboarding (`None` until chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_persona: Option<OnboardingPersona>,
     /// Preferred authentication flow for elevated operations (`Auto`, `InAppPassword`, `NativePrompt`).
     #[serde(default)]
     pub elevation_preference: ElevationPreference,
@@ -361,6 +412,9 @@ pub struct BroomieConfig {
     /// Normalized release version (e.g. `"0.10.0"`) explicitly skipped by the user in update popups.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// Per-package versions skipped via "Skip this version" (`"manager:name"` -> `"version"`).
+    #[serde(default)]
+    pub skipped_package_versions: BTreeMap<String, String>,
     /// User-configured shell-free custom disk action hooks (`%p`, `%f`, `%d` placeholders).
     #[serde(default)]
     pub custom_disk_hooks: Vec<CustomDiskActionHook>,
@@ -397,6 +451,9 @@ pub struct BroomieConfig {
     /// Optional local Winapp2.ini community cleaner pack path.
     #[serde(default)]
     pub winapp2_ini_path: Option<PathBuf>,
+    /// Auto-trim `Winapp2.ini` rules to applications detected on this host (`winapp2ool`-style).
+    #[serde(default = "default_true")]
+    pub winapp2_trim_installed: bool,
     /// ProBalance adaptive CPU/nice restraint policy.
     #[serde(default)]
     pub probalance_policy: broomie_monitor::ProBalancePolicy,
@@ -684,9 +741,12 @@ impl std::fmt::Debug for BroomieConfig {
             .field("vault_config", &self.vault_config)
             .field("smart_care_schedule", &self.smart_care_schedule)
             .field("onboarding_completed", &self.onboarding_completed)
+            .field("gui_onboarding_completed", &self.gui_onboarding_completed)
+            .field("onboarding_persona", &self.onboarding_persona)
             .field("elevation_preference", &self.elevation_preference)
             .field("auto_check_updates", &self.auto_check_updates)
             .field("skipped_update_version", &self.skipped_update_version)
+            .field("skipped_package_versions", &self.skipped_package_versions)
             .field("custom_disk_hooks", &self.custom_disk_hooks)
             .field("media_selection_learning", &self.media_selection_learning)
             .field("helper_opt_in_enabled", &self.helper_opt_in_enabled)
@@ -708,6 +768,7 @@ impl std::fmt::Debug for BroomieConfig {
             )
             .field("geoip_mmdb_path", &self.geoip_mmdb_path)
             .field("winapp2_ini_path", &self.winapp2_ini_path)
+            .field("winapp2_trim_installed", &self.winapp2_trim_installed)
             .field("probalance_policy", &self.probalance_policy)
             .field("public_ip_trigger_opt_in", &self.public_ip_trigger_opt_in)
             .field("explainer_ai_opt_in", &self.explainer_ai_opt_in)
@@ -764,9 +825,12 @@ impl Default for BroomieConfig {
             vault_config: broomie_recovery::VaultConfig::default(),
             smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
             onboarding_completed: false,
+            gui_onboarding_completed: false,
+            onboarding_persona: None,
             elevation_preference: ElevationPreference::default(),
             auto_check_updates: true,
             skipped_update_version: None,
+            skipped_package_versions: BTreeMap::new(),
             custom_disk_hooks: Vec::new(),
             media_selection_learning: MediaSelectionLearningConfig::default(),
             helper_opt_in_enabled: false,
@@ -779,6 +843,7 @@ impl Default for BroomieConfig {
             network_time_machine_enabled: true,
             geoip_mmdb_path: None,
             winapp2_ini_path: None,
+            winapp2_trim_installed: true,
             probalance_policy: broomie_monitor::ProBalancePolicy::default(),
             public_ip_trigger_opt_in: false,
             explainer_ai_opt_in: false,
@@ -1019,6 +1084,41 @@ impl BroomieConfig {
                 .skipped_update_version
                 .as_deref()
                 .is_some_and(|s| crate::update::strip_v_prefix(s).eq_ignore_ascii_case(norm))
+    }
+
+    /// Persists a per-package version skip (`"manager:name"` -> normalized version).
+    pub fn skip_package_version(&mut self, manager: &str, name: &str, version: &str) {
+        let norm = broomie_analyzer::normalize_version_for_skip(version);
+        if norm.is_empty() {
+            return;
+        }
+        let key = broomie_analyzer::package_skip_key(manager, name);
+        self.skipped_package_versions.insert(key, norm);
+    }
+
+    /// Clears a persisted per-package version skip for `(manager, name)`.
+    pub fn clear_skipped_package_version(&mut self, manager: &str, name: &str) -> bool {
+        let scoped = broomie_analyzer::package_skip_key(manager, name);
+        let unscoped = name.trim().to_ascii_lowercase();
+        let removed_scoped = self.skipped_package_versions.remove(&scoped).is_some();
+        let removed_unscoped = self.skipped_package_versions.remove(&unscoped).is_some();
+        removed_scoped || removed_unscoped
+    }
+
+    /// Returns `true` when `latest_version` is skipped for `(manager, name)` in config.
+    #[must_use]
+    pub fn is_package_version_skipped(
+        &self,
+        manager: &str,
+        name: &str,
+        latest_version: &str,
+    ) -> bool {
+        broomie_analyzer::is_package_version_skipped(
+            &self.skipped_package_versions,
+            manager,
+            name,
+            latest_version,
+        )
     }
 }
 

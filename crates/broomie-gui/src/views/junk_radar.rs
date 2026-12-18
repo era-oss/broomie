@@ -28,8 +28,8 @@ use crate::components::inspector::{
     unified_empty_state,
 };
 use crate::state::{
-    GuiAction, GuiListKind, GuiState, RadarSubView, RadarWindow, format_bytes_localized,
-    format_rate_localized, format_signed_bytes_localized,
+    GuiAction, GuiListKind, GuiSection, GuiState, RadarSubView, RadarWindow,
+    format_bytes_localized, format_rate_localized, format_signed_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
@@ -104,6 +104,19 @@ fn render_top_bar<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = RadarSubView::ALL
+        .iter()
+        .filter(|s| !s.visible_in(state.ui_mode))
+        .count();
+    let power_chip = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "radar-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
+
     let mut bar = row()
         .key("junk-summary")
         .w_full()
@@ -115,7 +128,7 @@ fn render_top_bar<S: GuiHost>(
             theme,
             "radar-subview-tabs",
             &tab_specs,
-            None,
+            power_chip,
             reduced_motion,
             dispatch,
         ));
@@ -448,6 +461,19 @@ fn render_writers_growth<S: GuiHost>(
             };
             let p_copy = PathBuf::from(&g.dir_path);
             let p_reveal = PathBuf::from(&g.dir_path);
+            let p_lens = PathBuf::from(&g.dir_path);
+            let p_clean = PathBuf::from(&g.dir_path);
+            let cat_lower = g.category.to_ascii_lowercase();
+            let clean_sec = if cat_lower.contains("dev")
+                || cat_lower.contains("docker")
+                || cat_lower.contains("ai")
+                || cat_lower.contains("cargo")
+                || cat_lower.contains("npm")
+            {
+                GuiSection::DevCaches
+            } else {
+                GuiSection::Cleaner
+            };
             let body = col()
                 .w_full()
                 .min_w(0.0)
@@ -465,6 +491,7 @@ fn render_writers_growth<S: GuiHost>(
                         .gap(6.0)
                         .center_y()
                         .flex_wrap()
+                        .shrink()
                         .child(neutral_badge(theme, &g.category))
                         .child(
                             text(format!(
@@ -473,10 +500,43 @@ fn render_writers_growth<S: GuiHost>(
                                 format_bytes_localized(lang, g.current_bytes)
                             ))
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_muted),
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                         ),
                 );
 
+            let lens_btn = Button::new(tr(lang, "gui.deeplink.open_space_lens"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::navigate_with_context(
+                            GuiSection::Disk,
+                            crate::state::GuiNavContext::default().with_path(p_lens.clone()),
+                        ),
+                    );
+                })
+                .build(k)
+                .key(format!("growth-dir-lens-{i}"));
+            let clean_btn = Button::new(tr(lang, "gui.deeplink.filter_in_cleaner"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::navigate_with_context(
+                            clean_sec,
+                            crate::state::GuiNavContext::default().with_path(p_clean.clone()),
+                        ),
+                    );
+                })
+                .build(k)
+                .key(format!("growth-dir-clean-{i}"));
             let copy_btn = Button::new(tr(lang, "gui.common.copy"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
@@ -503,6 +563,8 @@ fn render_writers_growth<S: GuiHost>(
                     body,
                 )
                 .accent(delta_color)
+                .hover_action(lens_btn)
+                .hover_action(clean_btn)
                 .hover_action(copy_btn)
                 .hover_action(reveal_btn)
                 .trailing(

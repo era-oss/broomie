@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use broomie_platform::{KeychainBackend, OsKeychainBackend, PlatformError, StandardPaths};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,110 @@ impl ExplainerKind {
     }
 }
 
+/// Where a structured explanation's trust claims come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainerProvenance {
+    /// Documented OS-standard location, daemon, or service.
+    OsStandard,
+    /// Third-party vendor documentation for the app or tool.
+    VendorDocs,
+    /// Backed by a shipped Broomie cleaner module or TOML rule.
+    BroomieRule,
+    /// Backed by a curated Broomie app install-trace blueprint.
+    AppBlueprint,
+    /// Backed by an opt-in community dataset (Winapp2, Homebrew Cask `zap`, ...).
+    CommunityDataset,
+    /// User-provided `<config_dir>/data/explainer.toml` override without a declared provenance.
+    LocalOverride,
+    /// Offline heuristic fallback for unlisted entities.
+    Heuristic,
+    /// Opt-in AI fallback (never authorizes cleanup).
+    AiAssisted,
+}
+
+impl ExplainerProvenance {
+    /// Stable snake_case identifier (matches the TOML `provenance` value).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OsStandard => "os_standard",
+            Self::VendorDocs => "vendor_docs",
+            Self::BroomieRule => "broomie_rule",
+            Self::AppBlueprint => "app_blueprint",
+            Self::CommunityDataset => "community_dataset",
+            Self::LocalOverride => "local_override",
+            Self::Heuristic => "heuristic",
+            Self::AiAssisted => "ai_assisted",
+        }
+    }
+
+    /// Parses a TOML `provenance` value; unknown values return `None` so a single typo in a user
+    /// override never invalidates the whole dictionary.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "os_standard" | "os" => Some(Self::OsStandard),
+            "vendor_docs" | "vendor" => Some(Self::VendorDocs),
+            "broomie_rule" | "rule" => Some(Self::BroomieRule),
+            "app_blueprint" | "blueprint" => Some(Self::AppBlueprint),
+            "community_dataset" | "community" => Some(Self::CommunityDataset),
+            "local_override" => Some(Self::LocalOverride),
+            "heuristic" => Some(Self::Heuristic),
+            "ai_assisted" => Some(Self::AiAssisted),
+            _ => None,
+        }
+    }
+
+    /// i18n key for the provenance chip label.
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::OsStandard => "explainer.provenance.os_standard",
+            Self::VendorDocs => "explainer.provenance.vendor_docs",
+            Self::BroomieRule => "explainer.provenance.broomie_rule",
+            Self::AppBlueprint => "explainer.provenance.app_blueprint",
+            Self::CommunityDataset => "explainer.provenance.community_dataset",
+            Self::LocalOverride => "explainer.provenance.local_override",
+            Self::Heuristic => "explainer.provenance.heuristic",
+            Self::AiAssisted => "explainer.provenance.ai_assisted",
+        }
+    }
+}
+
+/// Optional structured trust metadata rendered as inline
+/// *"Why safe · Rebuild cost · Never touches · Provenance"* chips.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainerTrust {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_safe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_cost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never_touches: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ExplainerProvenance>,
+}
+
+impl ExplainerTrust {
+    /// Trust metadata carrying only a provenance marker.
+    pub fn provenance_only(provenance: ExplainerProvenance) -> Self {
+        Self {
+            provenance: Some(provenance),
+            ..Self::default()
+        }
+    }
+
+    /// `true` when any of the textual trust fields is present.
+    pub fn has_details(&self) -> bool {
+        [&self.why_safe, &self.rebuild_cost, &self.never_touches]
+            .iter()
+            .any(|f| f.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    /// `true` when there is anything at all to render.
+    pub fn is_empty(&self) -> bool {
+        !self.has_details() && self.provenance.is_none()
+    }
+}
+
 /// Structured offline-first plain-English explanation for a process, persistence item, or cleaner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlainEnglishExplanation {
@@ -47,6 +152,9 @@ pub struct PlainEnglishExplanation {
     pub source: String,
     pub used_network: bool,
     pub ai_note: Option<String>,
+    /// Structured trust chips (backward-compatible: absent in older payloads).
+    #[serde(default)]
+    pub trust: ExplainerTrust,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -61,6 +169,36 @@ struct ExplainerEntry {
     safe_to_disable_or_clean: bool,
     #[serde(default)]
     safety_notes: String,
+    #[serde(default)]
+    why_safe: Option<String>,
+    #[serde(default)]
+    rebuild_cost: Option<String>,
+    #[serde(default)]
+    never_touches: Option<String>,
+    #[serde(default)]
+    provenance: Option<String>,
+}
+
+fn non_empty(raw: Option<&String>) -> Option<String> {
+    raw.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+impl ExplainerEntry {
+    fn trust(&self, source: &str) -> ExplainerTrust {
+        let provenance = self
+            .provenance
+            .as_deref()
+            .and_then(ExplainerProvenance::parse)
+            .or_else(|| (source == "local_override").then_some(ExplainerProvenance::LocalOverride));
+        ExplainerTrust {
+            why_safe: non_empty(self.why_safe.as_ref()),
+            rebuild_cost: non_empty(self.rebuild_cost.as_ref()),
+            never_touches: non_empty(self.never_touches.as_ref()),
+            provenance,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -74,61 +212,100 @@ struct ExplainerDatabase {
 }
 
 impl ExplainerDatabase {
-    fn load_with_override(
-        paths: &StandardPaths,
-    ) -> (Self, BTreeMap<(ExplainerKind, String), &'static str>) {
-        let mut db: Self = toml::from_str(EMBEDDED_EXPLAINER_TOML).unwrap_or_default();
-        let mut sources = BTreeMap::new();
-        for k in db.processes.keys() {
-            sources.insert((ExplainerKind::Process, normalize_key(k)), "embedded");
-        }
-        for k in db.persistence.keys() {
-            sources.insert((ExplainerKind::Persistence, normalize_key(k)), "embedded");
-        }
-        for k in db.cleaners.keys() {
-            sources.insert((ExplainerKind::Cleaner, normalize_key(k)), "embedded");
-        }
-
-        // Normalize keys in embedded maps.
-        db.processes = normalize_map(db.processes);
-        db.persistence = normalize_map(db.persistence);
-        db.cleaners = normalize_map(db.cleaners);
-
-        let override_path = paths.config_dir.join("data").join("explainer.toml");
-        if let Some(over) = read_override_toml(&override_path) {
-            for (k, v) in over.processes {
-                let nk = normalize_key(&k);
-                sources.insert((ExplainerKind::Process, nk.clone()), "local_override");
-                db.processes.insert(nk, v);
-            }
-            for (k, v) in over.persistence {
-                let nk = normalize_key(&k);
-                sources.insert((ExplainerKind::Persistence, nk.clone()), "local_override");
-                db.persistence.insert(nk, v);
-            }
-            for (k, v) in over.cleaners {
-                let nk = normalize_key(&k);
-                sources.insert((ExplainerKind::Cleaner, nk.clone()), "local_override");
-                db.cleaners.insert(nk, v);
-            }
-        }
-
-        (db, sources)
+    fn normalized(mut self) -> Self {
+        self.processes = normalize_map(self.processes);
+        self.persistence = normalize_map(self.persistence);
+        self.cleaners = normalize_map(self.cleaners);
+        self
     }
 
-    fn lookup(&self, kind: ExplainerKind, identifier: &str) -> Option<(String, &ExplainerEntry)> {
-        let map = match kind {
+    fn map(&self, kind: ExplainerKind) -> &BTreeMap<String, ExplainerEntry> {
+        match kind {
             ExplainerKind::Process => &self.processes,
             ExplainerKind::Persistence => &self.persistence,
             ExplainerKind::Cleaner => &self.cleaners,
-        };
-        for candidate in candidate_keys(kind, identifier) {
-            if let Some(entry) = map.get(&candidate) {
-                return Some((candidate, entry));
-            }
         }
-        None
     }
+}
+
+/// Parsed + key-normalized embedded dictionary, parsed once per process (the embedded TOML is
+/// several hundred KiB, so re-parsing it on every explain request would be wasteful).
+fn embedded_db() -> &'static ExplainerDatabase {
+    static DB: OnceLock<ExplainerDatabase> = OnceLock::new();
+    DB.get_or_init(|| {
+        toml::from_str::<ExplainerDatabase>(EMBEDDED_EXPLAINER_TOML)
+            .unwrap_or_default()
+            .normalized()
+    })
+}
+
+/// Layered lookup: for each candidate key (most specific first) a local override entry wins over
+/// the embedded entry, preserving the historical merged-map precedence.
+fn lookup_layered<'a>(
+    override_db: Option<&'a ExplainerDatabase>,
+    kind: ExplainerKind,
+    identifier: &str,
+) -> Option<(&'a ExplainerEntry, &'static str)> {
+    let embedded = embedded_db();
+    for candidate in candidate_keys(kind, identifier) {
+        if let Some(entry) = override_db.and_then(|db| db.map(kind).get(&candidate)) {
+            return Some((entry, "local_override"));
+        }
+        if let Some(entry) = embedded.map(kind).get(&candidate) {
+            return Some((entry, "embedded"));
+        }
+    }
+    None
+}
+
+/// Entry counts for the embedded offline explainer dictionary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainerCatalogStats {
+    pub processes: usize,
+    pub persistence: usize,
+    pub cleaners: usize,
+    /// Entries carrying at least one structured trust field (`why_safe`, `rebuild_cost`,
+    /// `never_touches`).
+    pub with_trust_details: usize,
+    /// Entries declaring a recognised `provenance`.
+    pub with_provenance: usize,
+}
+
+impl ExplainerCatalogStats {
+    /// Total number of embedded entries across all kinds.
+    pub fn total(&self) -> usize {
+        self.processes + self.persistence + self.cleaners
+    }
+}
+
+/// Strictly parses the embedded `rules/data/explainer.toml` and returns its entry counts.
+///
+/// Unlike the lenient runtime loader, this surfaces TOML errors so tests and Settings can prove
+/// the shipped dictionary is intact.
+pub fn embedded_explainer_stats() -> Result<ExplainerCatalogStats, String> {
+    let db: ExplainerDatabase = toml::from_str(EMBEDDED_EXPLAINER_TOML)
+        .map_err(|e| format!("embedded explainer.toml failed to parse: {e}"))?;
+    let mut stats = ExplainerCatalogStats {
+        processes: db.processes.len(),
+        persistence: db.persistence.len(),
+        cleaners: db.cleaners.len(),
+        ..Default::default()
+    };
+    for entry in db
+        .processes
+        .values()
+        .chain(db.persistence.values())
+        .chain(db.cleaners.values())
+    {
+        let trust = entry.trust("embedded");
+        if trust.has_details() {
+            stats.with_trust_details += 1;
+        }
+        if trust.provenance.is_some() {
+            stats.with_provenance += 1;
+        }
+    }
+    Ok(stats)
 }
 
 fn read_override_toml(path: &Path) -> Option<ExplainerDatabase> {
@@ -138,7 +315,9 @@ fn read_override_toml(path: &Path) -> Option<ExplainerDatabase> {
         return None;
     }
     let content = std::fs::read_to_string(path).ok()?;
-    toml::from_str::<ExplainerDatabase>(&content).ok()
+    toml::from_str::<ExplainerDatabase>(&content)
+        .ok()
+        .map(ExplainerDatabase::normalized)
 }
 
 fn normalize_map(input: BTreeMap<String, ExplainerEntry>) -> BTreeMap<String, ExplainerEntry> {
@@ -182,6 +361,15 @@ fn candidate_keys(kind: ExplainerKind, identifier: &str) -> Vec<String> {
             keys.push(stripped.to_string());
         }
     } else if kind == ExplainerKind::Persistence {
+        for suffix in [
+            ".plist", ".service", ".desktop", ".timer", ".socket", ".lnk",
+        ] {
+            if let Some(stripped) = base.strip_suffix(suffix)
+                && !stripped.is_empty()
+            {
+                keys.push(stripped.to_string());
+            }
+        }
         for needle in [
             "systemd-user",
             "crontab",
@@ -264,13 +452,8 @@ pub fn explain_entity_with_client(
     client: &LlmClient<'_>,
     cancel: &CancellationToken,
 ) -> PlainEnglishExplanation {
-    let (db, sources) = ExplainerDatabase::load_with_override(paths);
-    if let Some((matched_key, entry)) = db.lookup(kind, identifier) {
-        let source = sources
-            .get(&(kind, matched_key))
-            .copied()
-            .unwrap_or("embedded")
-            .to_string();
+    let override_db = read_override_toml(&paths.config_dir.join("data").join("explainer.toml"));
+    if let Some((entry, source)) = lookup_layered(override_db.as_ref(), kind, identifier) {
         return PlainEnglishExplanation {
             kind,
             identifier: identifier.to_string(),
@@ -287,7 +470,8 @@ pub fn explain_entity_with_client(
             },
             safe_to_disable_or_clean: entry.safe_to_disable_or_clean,
             safety_notes: entry.safety_notes.clone(),
-            source,
+            trust: entry.trust(source),
+            source: source.to_string(),
             used_network: false,
             ai_note: None,
         };
@@ -372,6 +556,7 @@ fn heuristic_explanation(
         safety_notes: safety_notes.to_string(),
         source: "heuristic".to_string(),
         used_network: false,
+        trust: ExplainerTrust::provenance_only(ExplainerProvenance::Heuristic),
         ai_note: if ai_disabled_note {
             Some("AI fallback skipped because explainer_ai_opt_in is false.".to_string())
         } else {
@@ -546,6 +731,7 @@ fn try_ai_fallback(
         safety_notes,
         source: format!("llm:{}", profile.id),
         used_network: true,
+        trust: ExplainerTrust::provenance_only(ExplainerProvenance::AiAssisted),
         ai_note: Some(format!(
             "Generated via `{}` ({}, {}).",
             profile.display_name,
@@ -640,6 +826,243 @@ mod tests {
         assert!(exp.used_network);
         assert_eq!(exp.title, "Unknown Tool");
         assert!(!exp.safe_to_disable_or_clean);
+    }
+
+    #[test]
+    fn embedded_explainer_has_500_plus_entries_with_structured_trust_and_valid_provenance() {
+        let stats =
+            embedded_explainer_stats().expect("embedded explainer.toml must parse strictly");
+        assert!(
+            stats.total() >= 500,
+            "expected 500+ embedded explainer entries, found {stats:?}"
+        );
+        assert!(stats.processes >= 250, "processes: {stats:?}");
+        assert!(stats.persistence >= 40, "persistence: {stats:?}");
+        assert!(stats.cleaners >= 100, "cleaners: {stats:?}");
+        assert_eq!(
+            stats.with_provenance,
+            stats.total(),
+            "every embedded entry must declare a recognised provenance: {stats:?}"
+        );
+        assert!(
+            stats.with_trust_details * 10 >= stats.total() * 9,
+            "at least 90% of entries must carry why_safe/rebuild_cost/never_touches: {stats:?}"
+        );
+        // The embedded dictionary stays a small slice of the `< 2 MiB` rules budget.
+        assert!(
+            EMBEDDED_EXPLAINER_TOML.len() < 768 * 1024,
+            "explainer.toml is {} bytes",
+            EMBEDDED_EXPLAINER_TOML.len()
+        );
+    }
+
+    #[test]
+    fn embedded_explainer_schema_is_strict_and_keys_are_canonical() {
+        let raw: toml::Value = toml::from_str(EMBEDDED_EXPLAINER_TOML).expect("valid TOML");
+        let top = raw.as_table().expect("table");
+        let allowed_tables = ["processes", "persistence", "cleaners"];
+        let allowed_fields = [
+            "title",
+            "summary",
+            "category",
+            "safe_to_disable_or_clean",
+            "safety_notes",
+            "why_safe",
+            "rebuild_cost",
+            "never_touches",
+            "provenance",
+        ];
+        for (table, entries) in top {
+            assert!(
+                allowed_tables.contains(&table.as_str()),
+                "unknown table {table}"
+            );
+            for (key, entry) in entries.as_table().expect("entries table") {
+                assert_eq!(
+                    key,
+                    &normalize_key(key),
+                    "[{table}] key '{key}' must be lowercase"
+                );
+                let fields = entry.as_table().expect("entry table");
+                for field in fields.keys() {
+                    assert!(
+                        allowed_fields.contains(&field.as_str()),
+                        "[{table}.\"{key}\"] unknown field '{field}'"
+                    );
+                }
+                for required in ["title", "summary", "category", "safety_notes"] {
+                    assert!(
+                        fields
+                            .get(required)
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "[{table}.\"{key}\"] missing non-empty '{required}'"
+                    );
+                }
+                assert!(
+                    fields
+                        .get("safe_to_disable_or_clean")
+                        .is_some_and(toml::Value::is_bool),
+                    "[{table}.\"{key}\"] safe_to_disable_or_clean must be a bool"
+                );
+                if let Some(p) = fields.get("provenance") {
+                    let p = p.as_str().expect("provenance string");
+                    assert!(
+                        matches!(
+                            ExplainerProvenance::parse(p),
+                            Some(
+                                ExplainerProvenance::OsStandard
+                                    | ExplainerProvenance::VendorDocs
+                                    | ExplainerProvenance::BroomieRule
+                                    | ExplainerProvenance::AppBlueprint
+                                    | ExplainerProvenance::CommunityDataset
+                            )
+                        ),
+                        "[{table}.\"{key}\"] invalid embedded provenance '{p}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn critical_os_processes_are_never_marked_safe() {
+        let db = embedded_db();
+        for key in [
+            "systemd",
+            "launchd",
+            "kernel_task",
+            "kthreadd",
+            "windowserver",
+            "dwm.exe",
+            "csrss",
+            "csrss.exe",
+            "lsass",
+            "lsass.exe",
+            "smss",
+            "wininit",
+            "winlogon",
+            "loginwindow",
+            "securityd",
+            "trustd",
+            "polkitd",
+            "systemd-logind",
+            "systemd-journald",
+            "broomie",
+        ] {
+            if let Some(entry) = db.processes.get(key) {
+                assert!(
+                    !entry.safe_to_disable_or_clean,
+                    "critical process '{key}' must never be safe_to_disable_or_clean"
+                );
+            }
+        }
+        assert!(db.processes.contains_key("systemd"));
+        assert!(db.processes.contains_key("launchd"));
+    }
+
+    #[test]
+    fn trust_fields_flow_through_override_and_tolerate_unknown_provenance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let data_dir = paths.config_dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        std::fs::write(
+            data_dir.join("explainer.toml"),
+            r#"
+[cleaners."my.custom.cache"]
+title = "My Cache"
+category = "cache_cleaner"
+safe_to_disable_or_clean = true
+summary = "Custom cache."
+safety_notes = "Preview first."
+why_safe = "Rebuilt automatically."
+rebuild_cost = "Low"
+never_touches = "Source files"
+provenance = "broomie_rule"
+
+[persistence."com.example.agent"]
+title = "Example Agent"
+summary = "Example."
+safety_notes = "Check."
+provenance = "made-up-value"
+"#,
+        )
+        .expect("write override");
+        let cfg = BroomieConfig::default();
+
+        let exp = explain_entity(
+            ExplainerKind::Cleaner,
+            "my.custom.cache",
+            None,
+            false,
+            &cfg,
+            &paths,
+        );
+        assert_eq!(exp.source, "local_override");
+        assert_eq!(
+            exp.trust.why_safe.as_deref(),
+            Some("Rebuilt automatically.")
+        );
+        assert_eq!(exp.trust.rebuild_cost.as_deref(), Some("Low"));
+        assert_eq!(exp.trust.never_touches.as_deref(), Some("Source files"));
+        assert_eq!(exp.trust.provenance, Some(ExplainerProvenance::BroomieRule));
+        assert!(!exp.used_network);
+
+        // `.plist` suffix is stripped for persistence lookups; unknown provenance falls back to
+        // `LocalOverride` instead of invalidating the override file.
+        let pers = explain_entity(
+            ExplainerKind::Persistence,
+            "/Users/me/Library/LaunchAgents/com.example.agent.plist",
+            None,
+            false,
+            &cfg,
+            &paths,
+        );
+        assert_eq!(pers.title, "Example Agent");
+        assert_eq!(
+            pers.trust.provenance,
+            Some(ExplainerProvenance::LocalOverride)
+        );
+
+        // Embedded entries still resolve alongside the override.
+        let sysd = explain_entity(ExplainerKind::Process, "systemd", None, false, &cfg, &paths);
+        assert_eq!(sysd.source, "embedded");
+        assert!(sysd.trust.provenance.is_some());
+
+        // Unlisted entities carry the heuristic provenance marker.
+        let unk = explain_entity(
+            ExplainerKind::Process,
+            "zz-unlisted-proc",
+            None,
+            false,
+            &cfg,
+            &paths,
+        );
+        assert_eq!(unk.trust.provenance, Some(ExplainerProvenance::Heuristic));
+        assert!(!unk.trust.has_details());
+    }
+
+    #[test]
+    fn trust_serde_is_backward_compatible_with_legacy_payloads() {
+        let legacy = serde_json::json!({
+            "kind": "cleaner",
+            "identifier": "x",
+            "title": "X",
+            "summary": "s",
+            "category": "c",
+            "safe_to_disable_or_clean": false,
+            "safety_notes": "n",
+            "source": "embedded",
+            "used_network": false,
+            "ai_note": null
+        });
+        let exp: PlainEnglishExplanation =
+            serde_json::from_value(legacy).expect("legacy payload deserializes");
+        assert!(exp.trust.is_empty());
+        let round = serde_json::to_value(&exp).expect("serialize");
+        let back: PlainEnglishExplanation = serde_json::from_value(round).expect("roundtrip");
+        assert_eq!(back, exp);
     }
 
     #[test]

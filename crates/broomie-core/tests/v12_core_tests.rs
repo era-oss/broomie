@@ -173,6 +173,7 @@ async fn flight_recorder_captures_isolated_vault_and_rewinds_with_cwd_containmen
         max_total_bytes: broomie_monitor::FLIGHT_VAULT_MAX_BYTES,
         retention_days: 7,
         vault_root: flight_vault_root.clone(),
+        allow_hardlink_mode: false,
     };
     let protected = broomie_recovery::vault_protect_file_with_total(
         &tracked_file,
@@ -194,6 +195,7 @@ async fn flight_recorder_captures_isolated_vault_and_rewinds_with_cwd_containmen
         expires_at: Utc::now() + chrono::Duration::days(7),
         watched_root: canonical_ws.clone(),
         used_cow_clone: protected.outcome.entry.used_cow_clone,
+        used_hardlink: false,
     };
     let checkpoint_json =
         serde_json::to_string(&vec![protected.outcome.entry, rogue_entry]).expect("serialize");

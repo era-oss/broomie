@@ -20,11 +20,12 @@ pub mod tasks_toasts;
 pub mod ui_prefs;
 mod v14_events;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use broomie_core::BackupDrillReport;
 use broomie_core::analyzer::{
     AppRemnant, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport, BrowserExtensionInfo,
     BtrfsCompsizeReport, CollectorBasket, ConfigReference, DiskColorMode, DiskSizeBasis,
@@ -32,65 +33,69 @@ use broomie_core::analyzer::{
     FilenameSanitizeApplyResult, FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport,
     HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
     LargeFileEntry, MachineBundle, MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport,
-    MediaDuplicateReport, MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport,
-    PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport, PupScanReport,
-    RemoteSshScanReport, SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan,
-    VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
+    MediaDuplicateReport, MediaElfHygieneReport, MediaQualityMetrics, OrphanedAppEntry,
+    OutdatedReport, PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport,
+    PupScanReport, RcloneScanReport, RemoteSshScanReport, SecretHygieneReport, SmartSelectStrategy,
+    StartupEntry, UpgradePlan, VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
     AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport, CleanItem,
     CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
-    GitOptimizeSummary, GitRepoOptimizePreset, NixGcRootPinReport, Winapp2ImportReport,
-    WipeFreeSpaceReport,
+    GitOptimizeSummary, GitRepoOptimizePreset, KvCacheQuant, NixGcRootPinReport,
+    Winapp2ImportReport, WipeFreeSpaceReport,
 };
 use broomie_core::events::{
-    AlertSinkTestStatus, AutomationEvent, MAX_AUTOMATION_TIMELINE_LEN, NetworkContextSnapshot,
-    OtlpPushReport,
+    AlertSinkTestStatus, AutomationEvent, CommunityRulePackSyncReport, FleetImportReport,
+    MAX_AUTOMATION_TIMELINE_LEN, NetworkContextSnapshot, OtlpPushReport,
 };
 use broomie_core::monitor::{
-    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
-    DiskForecastReport, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
-    McpFirewallReport, MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport,
-    PcapInspectReport, PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot,
-    ProcessDetailSnapshot, ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus,
-    SleepBlockerEntry, SmartCareContextEvaluation, SmartPredictiveReport, SmartStoryReport,
-    SmartTrendDelta, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, TimerStatus,
-    TriggerAlertEvent,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
+    BackupCoverageAuditReport, BackupHealthReport, BootProfileReport, BootServiceDelta,
+    CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport, EcmpTracerouteReport,
+    HardwareHealthSnapshot, JunkReport, LiveLocalLlmSnapshot, LlmUnloadOutcome, McpFirewallReport,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SleepBlockerEntry,
+    SmartCareContextEvaluation, SmartDegradationVelocity, SmartExtendedDiagnostics,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SocketInspectionSnapshot,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     CloudProvider, ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget,
     PlatformProfile, VolumeSanitizationProfile,
 };
 use broomie_core::recovery::QuarantineRestoreOutcome;
+use broomie_core::recovery::SurfaceScanReport;
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::{
     AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
     InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
     TriggerRuleRecord,
 };
+use broomie_core::storage::{BackupDrillRunRecord, SmartHistorySampleRecord};
 use broomie_core::{
-    AgentFlightSessionSummary, AiModelsVramReport, AutoStartMode, AutoStartStatus, BackendMode,
-    BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig, CleanItemOutcome, CleanSummary,
-    CleanupPlan, DaemonStatusInfo, DatasetPackKind, DatasetStatusEntry, DeletionMode,
-    DevInfraInventory, DiagnosticEntry, FlightRewindReport, HelperServiceStatus,
-    HiddenSpaceInsightCleanResult, InstallPackaging, LlmModelDescriptor, LlmProbeResult,
+    AgentBurnSnapshot, AgentFlightSessionSummary, AgentIngestReport, AiModelsVramReport,
+    AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo,
+    BroomieConfig, CleanItemOutcome, CleanSummary, CleanupPlan, DaemonEvent, DaemonStatusInfo,
+    DatasetPackKind, DatasetStatusEntry, DeletionMode, DevInfraInventory, DiagnosticEntry,
+    ExplainerKind, FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightCleanResult,
+    InstallPackaging, LlmModelDescriptor, LlmProbeResult, McpClientTargetStatus, McpInstallReport,
     OptimizationApplyResult, OptimizationCategory, OptimizationRecommendation, OptimizationReport,
-    OptimizationSeverity, PlainEnglishExplanation, PolicyEnvelopeEvalReport,
-    PolicyEnvelopeListReport, PreMutationRollbackResult, RemoteUpgradePlan, RemoteUpgradeReport,
-    ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
-    SmartCareReport, SnapshotRef, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
-    UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdateProgress,
-    VerifiedProposalInspection, VirusTotalHashVerdict, WslVhdxCompactReport,
-    detect_install_packaging, detect_update_install_target,
+    OptimizationSeverity, PlainEnglishExplanation, PolicyDiffReport, PolicyEnvelopeEvalReport,
+    PolicyEnvelopeListReport, PolicyValidationReport, PreMutationRollbackResult, RemoteUpgradePlan,
+    RemoteUpgradeReport, ScanSummary, SignedCleanupProposal, SignedPolicyEnvelope, SlimCandidate,
+    SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, SnapshotRef, TouchIdStatus,
+    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget,
+    UpdateMethod, UpdateProgress, VerifiedProposalInspection, VirusTotalHashVerdict,
+    WslVhdxCompactReport, detect_install_packaging, detect_update_install_target,
 };
 use chrono::{DateTime, Utc};
 
 pub use actions::{
     FilePickTarget, FolderPickTarget, GuiAction, SnapshotExportFormat, SnapshotViewKind,
 };
-pub use agents::{AgentsSubView, FlatAgentRow};
+pub use agents::{AgentsSubView, FlatAgentRow, McpSetupProfileChoice};
 pub use cleaner::{
     AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption,
     CleanerCategoryFilter, CleanerExplainerCache, CleanerQueryCache, CleanerSortBy, CleanerSubView,
@@ -103,8 +108,8 @@ pub use disk::{
     AgeThresholdFilter, BasketPathStatus, CustomDiskHookResultState, DEFAULT_MEDIA_MAX_DISTANCE,
     DiskSessionCacheEntry, DiskSortBy, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
     LargeFileCategory, LargeFileSortBy, LargeFilesCacheKey, LargeSelectionStats,
-    PendingIrreversibleCountdown, SpaceLensAnalyticsCache, SpaceLensViewMode,
-    format_compact_parent_path, is_likely_protected_large_path,
+    PendingIrreversibleCountdown, QuickLookState, SpaceLensAnalyticsCache, SpaceLensViewMode,
+    format_compact_parent_path, inspect_quick_look_readonly, is_likely_protected_large_path,
 };
 pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
@@ -185,11 +190,11 @@ pub use formatting::{
     friendly_orphan_title_localized, now_epoch_ms, orphan_location_root, theme_i18n_key,
 };
 pub use palette::{
-    AutomationSubTab, DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiListKind, GuiSection,
-    GuiSidebarGroup, GuiUiEphemeral, GuiUiMode, HardwareSubTab, MonitorChartKind,
-    MonitorInspectorOpenSections, MonitorInspectorSection, MonitorSubView, NetworkSubTab,
-    ProcessSparklineMetric, RmaExportFormat, SectionCacheMeta, SettingsTab, SocketStateFilter,
-    TreemapContextMenuState, TriggerRuleDraft,
+    AutomationSubTab, DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiGuidedRecipe, GuiListKind,
+    GuiNavContext, GuiSection, GuiSidebarGroup, GuiSubViewTarget, GuiUiEphemeral, GuiUiMode,
+    HardwareSubTab, MonitorChartKind, MonitorInspectorOpenSections, MonitorInspectorSection,
+    MonitorSubView, NetworkSubTab, ProcessSparklineMetric, RmaExportFormat, SectionCacheMeta,
+    SettingsTab, SocketStateFilter, TreemapContextMenuState, TriggerRuleDraft,
 };
 #[cfg(feature = "rune-ui")]
 pub use palette::{V13TextEdits, V14TextEdits};
@@ -203,6 +208,23 @@ pub use ui_prefs::{
     format_font_scale_label, gui_prefs_path, load_gui_ui_prefs, parse_env_bool,
     reduced_motion_from_env_with, save_gui_ui_prefs, step_font_scale,
 };
+
+/// Compact Sentinel app-trashed prompt surfaced in the Ambient Tray Popover.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TraySentinelPrompt {
+    pub app_name: String,
+    pub trigger_path: String,
+    pub remnant_count: u64,
+    pub remnant_bytes: u64,
+    pub captured_at_ms: i64,
+}
+
+/// Compact pending safe updates summary surfaced in the Ambient Tray Popover.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrayPendingUpdates {
+    pub count: u32,
+    pub sample_names: Vec<String>,
+}
 
 /// UI-framework-agnostic state model synchronized from `broomie-core` [`CoreEvent`]s.
 #[derive(Debug, Clone)]
@@ -373,6 +395,8 @@ pub struct GuiState {
     pub smart_care_auto_prompt_after_scan: bool,
     pub clean_safe_auto_prompt_after_scan: bool,
     pub auto_start_status: Option<AutoStartStatus>,
+    pub context_menu_status: Option<broomie_core::platform::context_menus::ContextMenuStatus>,
+    pub context_menu_busy: bool,
 
     // Monitor
     pub resources: Option<ResourceSnapshot>,
@@ -437,6 +461,18 @@ pub struct GuiState {
     pub monitor_gpu_chart_hover: Option<usize>,
     pub monitor_thermals_chart_hover: Option<usize>,
     pub monitor_cpu_core_hover: Option<usize>,
+    /// Compact 900-sample interned process replay ring buffer (`< 4 MiB`) for Click-a-Spike.
+    pub process_replay_ring: broomie_core::monitor::ProcessReplayRingBuffer,
+    /// Selected spike timestamp in Unix epoch ms for Click-a-Spike replay card.
+    pub selected_spike_timestamp_ms: Option<i64>,
+    /// Source chart label for the selected spike (`"CPU"`, `"RAM"`, `"Disk"`, `"Net"`).
+    pub selected_spike_source: Option<&'static str>,
+    /// Latest rolling MAD statistical anomaly scores derived from `process_replay_ring`.
+    pub mad_anomalies: Vec<broomie_core::monitor::MadAnomalyScore>,
+    /// User-space active Camera / Microphone process indicator snapshot.
+    pub camera_mic: Option<broomie_core::monitor::CameraMicSnapshot>,
+    /// Active hierarchical grouping dimension for Network Intelligence 2.0.
+    pub network_group_by: broomie_core::monitor::NetworkGroupBy,
 
     // Coding Agents
     pub agents_subview: AgentsSubView,
@@ -453,6 +489,11 @@ pub struct GuiState {
     pub agent_usage: Option<Box<AgentUsageReport>>,
     pub mcp_security: Option<Box<McpSecurityReport>>,
     pub mcp_probe_live: bool,
+    pub mcp_client_targets: Vec<McpClientTargetStatus>,
+    pub mcp_client_targets_loaded: bool,
+    pub mcp_setup_profile: McpSetupProfileChoice,
+    pub mcp_setup_busy: bool,
+    pub last_mcp_install_report: Option<Box<McpInstallReport>>,
     pub secret_cel_filter: Option<String>,
     pub secret_verify_live: bool,
     pub last_mcp_secret_migration: Option<Box<McpSecretMigrationResult>>,
@@ -550,6 +591,15 @@ pub struct GuiState {
     pub disk_selected_ext_filter: Option<String>,
     pub disk_selected_age_ym: Option<(i32, u8)>,
     pub disk_selected_mime_group: Option<String>,
+    pub space_lens_query: String,
+    pub space_lens_query_error: Option<String>,
+    pub space_lens_filtered_tree: Option<Arc<DiskTreeNode>>,
+    pub space_lens_query_matches: Option<(u64, u64)>,
+    pub rclone_target_input: String,
+    pub disk_is_remote_readonly: bool,
+    pub disk_rclone_report: Option<Box<RcloneScanReport>>,
+    pub quick_look: Option<QuickLookState>,
+    pub media_quality_by_path: HashMap<PathBuf, MediaQualityMetrics>,
     pub disk_hook_label_draft: String,
     pub disk_hook_template_draft: String,
     pub disk_hook_running: bool,
@@ -612,6 +662,10 @@ pub struct GuiState {
     pub outdated_manager_filter: Option<String>,
     pub universal_upgrade_plan: Option<UpgradePlan>,
     pub universal_upgrade_result: Option<UniversalUpgradeApplyResult>,
+    pub package_release_notes: BTreeMap<(String, String), String>,
+    pub package_release_notes_loading: BTreeSet<(String, String)>,
+    pub package_release_notes_errors: BTreeMap<(String, String), String>,
+    pub expanded_release_notes: BTreeSet<(String, String)>,
     pub machine_bundle: Option<MachineBundle>,
     pub machine_bundle_diff: Option<MachineBundleDiff>,
     pub startup_entries: Vec<StartupEntry>,
@@ -690,8 +744,14 @@ pub struct GuiState {
     pub last_pre_mutation_rollback: Option<PreMutationRollbackResult>,
     pub backup_health: Option<Box<BackupHealthReport>>,
     pub ai_models_vram: Option<Box<AiModelsVramReport>>,
+    pub live_local_llms: Option<Box<LiveLocalLlmSnapshot>>,
+    pub last_llm_unload: Option<LlmUnloadOutcome>,
+    pub vram_advisor_ctx: u64,
+    pub vram_advisor_kv_quant: KvCacheQuant,
+    pub vram_advisor_parallel: u64,
     pub last_ai_dedupe_report: Option<AiModelReflinkDedupeReport>,
     pub agent_quotas: Option<Box<AgentQuotaReport>>,
+    pub agent_ingest: Option<Box<AgentIngestReport>>,
 
     // Data Recovery & Disk Imaging
     pub recovery: Box<RecoveryState>,
@@ -716,6 +776,10 @@ pub struct GuiState {
     pub tray_notification_tracker: notifications::TrayNotificationTracker,
     pub tray_analytics_dirty: bool,
     pub last_space_reclaimed_fetch: Option<std::time::Instant>,
+    pub tray_pushed_agent_burn: Option<AgentBurnSnapshot>,
+    pub tray_pushed_sentinel_app: Option<TraySentinelPrompt>,
+    pub tray_pushed_pending_updates: Option<TrayPendingUpdates>,
+    pub tray_sentinel_dismissed_at_ms: Option<i64>,
     pub screen_clean_active: bool,
     pub file_lock_report: Option<Box<FileLockReport>>,
     pub file_lock_inspect_path: String,
@@ -749,6 +813,7 @@ pub struct GuiState {
     pub winapp2_sha256_draft: String,
     pub winapp2_import_report: Option<Box<Winapp2ImportReport>>,
     pub last_explanation: Option<Box<PlainEnglishExplanation>>,
+    pub last_explainer_request: Option<(ExplainerKind, String, Option<String>)>,
     pub last_picked_window: Option<Box<PickedWindowTarget>>,
     pub batch_uninstall_queue: Vec<BatchUninstallItem>,
     pub last_batch_uninstall: Option<Box<BatchUninstallReport>>,
@@ -796,12 +861,35 @@ pub struct GuiState {
     pub pool_health: Option<Box<PoolHealthReport>>,
     pub nix_gc_roots: Option<Box<NixGcRootPinReport>>,
     pub fleet_status: Option<Box<FleetStatusReport>>,
+    pub backup_coverage_audit: Option<Box<BackupCoverageAuditReport>>,
+    pub backup_drill_runs: Vec<BackupDrillRunRecord>,
+    pub last_backup_drill: Option<Box<BackupDrillReport>>,
+    pub smart_history_samples: Vec<SmartHistorySampleRecord>,
+    pub smart_degradation_velocities: Vec<SmartDegradationVelocity>,
+    pub smart_extended_diagnostics: Vec<SmartExtendedDiagnostics>,
+    pub smart_surface_scan_report: Option<Box<SurfaceScanReport>>,
+    pub surface_scan_source_draft: String,
+    pub fleet_muted_disks: BTreeSet<String>,
+    pub fleet_archived_disks: BTreeSet<String>,
     pub fleet_proposals: Option<Box<FleetProposalsReport>>,
     pub fleet_tag_filter: String,
+    pub last_fleet_import: Option<Box<FleetImportReport>>,
 
-    // M5 Wave 5B: Policy Envelopes
+    // M5 Wave 5B: Policy Envelopes & M2 Policy-as-Code / Community Rule Pack Parity
     pub policy_envelopes: Option<Box<PolicyEnvelopeListReport>>,
     pub last_policy_envelope_eval: Option<Box<PolicyEnvelopeEvalReport>>,
+    pub last_signed_policy_envelope: Option<Box<SignedPolicyEnvelope>>,
+    pub policy_envelope_id_draft: String,
+    pub policy_envelope_categories_draft: String,
+    pub policy_envelope_max_mb_draft: String,
+    pub policy_envelope_days_draft: String,
+    pub policy_envelope_require_snapshot_draft: bool,
+    pub policy_code_path: String,
+    pub policy_code_validation: Option<Box<PolicyValidationReport>>,
+    pub policy_code_diff: Option<Box<PolicyDiffReport>>,
+    pub community_rule_pack_source: String,
+    pub community_rule_pack_pubkey: String,
+    pub last_community_rule_pack_sync: Option<Box<CommunityRulePackSyncReport>>,
 
     // Diagnostics & Toasts
     pub diagnostic_logs: Vec<DiagnosticEntry>,
@@ -1034,6 +1122,8 @@ impl GuiState {
             smart_care_auto_prompt_after_scan: false,
             clean_safe_auto_prompt_after_scan: false,
             auto_start_status: None,
+            context_menu_status: None,
+            context_menu_busy: false,
             resources: None,
             hardware_health: None,
             predictive_smart_reports: Vec::new(),
@@ -1096,6 +1186,12 @@ impl GuiState {
             monitor_gpu_chart_hover: None,
             monitor_thermals_chart_hover: None,
             monitor_cpu_core_hover: None,
+            process_replay_ring: broomie_core::monitor::ProcessReplayRingBuffer::new(),
+            selected_spike_timestamp_ms: None,
+            selected_spike_source: None,
+            mad_anomalies: Vec::new(),
+            camera_mic: None,
+            network_group_by: broomie_core::monitor::NetworkGroupBy::App,
             agents_subview: AgentsSubView::LiveTree,
             supported_agents_catalog_open: false,
             agents: None,
@@ -1110,6 +1206,11 @@ impl GuiState {
             agent_usage: None,
             mcp_security: None,
             mcp_probe_live: false,
+            mcp_client_targets: Vec::new(),
+            mcp_client_targets_loaded: false,
+            mcp_setup_profile: McpSetupProfileChoice::Full,
+            mcp_setup_busy: false,
+            last_mcp_install_report: None,
             secret_cel_filter: None,
             secret_verify_live: false,
             last_mcp_secret_migration: None,
@@ -1212,6 +1313,15 @@ impl GuiState {
             disk_selected_ext_filter: None,
             disk_selected_age_ym: None,
             disk_selected_mime_group: None,
+            space_lens_query: String::new(),
+            space_lens_query_error: None,
+            space_lens_filtered_tree: None,
+            space_lens_query_matches: None,
+            rclone_target_input: String::new(),
+            disk_is_remote_readonly: false,
+            disk_rclone_report: None,
+            quick_look: None,
+            media_quality_by_path: HashMap::new(),
             disk_hook_label_draft: String::new(),
             disk_hook_template_draft: String::new(),
             disk_hook_running: false,
@@ -1277,6 +1387,10 @@ impl GuiState {
             outdated_manager_filter: None,
             universal_upgrade_plan: None,
             universal_upgrade_result: None,
+            package_release_notes: BTreeMap::new(),
+            package_release_notes_loading: BTreeSet::new(),
+            package_release_notes_errors: BTreeMap::new(),
+            expanded_release_notes: BTreeSet::new(),
             machine_bundle: None,
             machine_bundle_diff: None,
             startup_entries: Vec::new(),
@@ -1336,8 +1450,14 @@ impl GuiState {
             last_pre_mutation_rollback: None,
             backup_health: None,
             ai_models_vram: None,
+            live_local_llms: None,
+            last_llm_unload: None,
+            vram_advisor_ctx: 8192,
+            vram_advisor_kv_quant: KvCacheQuant::Fp16,
+            vram_advisor_parallel: 1,
             last_ai_dedupe_report: None,
             agent_quotas: None,
+            agent_ingest: None,
             recovery: Box::default(),
             install_baseline: None,
             install_diff_report: None,
@@ -1356,6 +1476,10 @@ impl GuiState {
             tray_notification_tracker: notifications::TrayNotificationTracker::default(),
             tray_analytics_dirty: false,
             last_space_reclaimed_fetch: None,
+            tray_pushed_agent_burn: None,
+            tray_pushed_sentinel_app: None,
+            tray_pushed_pending_updates: None,
+            tray_sentinel_dismissed_at_ms: None,
             screen_clean_active: false,
             file_lock_report: None,
             file_lock_inspect_path: String::new(),
@@ -1389,6 +1513,7 @@ impl GuiState {
             winapp2_sha256_draft: String::new(),
             winapp2_import_report: None,
             last_explanation: None,
+            last_explainer_request: None,
             last_picked_window: None,
             batch_uninstall_queue: Vec::new(),
             last_batch_uninstall: None,
@@ -1432,10 +1557,33 @@ impl GuiState {
             pool_health: None,
             nix_gc_roots: None,
             fleet_status: None,
+            backup_coverage_audit: None,
+            backup_drill_runs: Vec::new(),
+            last_backup_drill: None,
+            smart_history_samples: Vec::new(),
+            smart_degradation_velocities: Vec::new(),
+            smart_extended_diagnostics: Vec::new(),
+            smart_surface_scan_report: None,
+            surface_scan_source_draft: String::new(),
+            fleet_muted_disks: BTreeSet::new(),
+            fleet_archived_disks: BTreeSet::new(),
             fleet_proposals: None,
             fleet_tag_filter: String::new(),
+            last_fleet_import: None,
             policy_envelopes: None,
             last_policy_envelope_eval: None,
+            last_signed_policy_envelope: None,
+            policy_envelope_id_draft: "daily-safe-caches".to_string(),
+            policy_envelope_categories_draft: "system_cache,dev_global".to_string(),
+            policy_envelope_max_mb_draft: "2048".to_string(),
+            policy_envelope_days_draft: "30".to_string(),
+            policy_envelope_require_snapshot_draft: true,
+            policy_code_path: ".broomie-policy.toml".to_string(),
+            policy_code_validation: None,
+            policy_code_diff: None,
+            community_rule_pack_source: String::new(),
+            community_rule_pack_pubkey: String::new(),
+            last_community_rule_pack_sync: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             log_session_filter: GuiLogSessionFilter::default(),
@@ -1498,6 +1646,150 @@ impl GuiState {
             ),
             GuiSection::DevCaches => self.dev_caches_subview == DevCachesSubView::GitHygiene,
             _ => false,
+        }
+    }
+
+    /// Applies an incoming Daemon Pub/Sub push event into [`GuiState`].
+    ///
+    /// Returns `true` when tray-visible or main-view state changed.
+    pub fn apply_daemon_push_event(&mut self, event: DaemonEvent) -> bool {
+        match event {
+            DaemonEvent::SentinelAppTrashed {
+                app_name,
+                trigger_path,
+                remnant_count,
+                remnant_bytes,
+                captured_at_ms,
+            } => {
+                if self
+                    .tray_sentinel_dismissed_at_ms
+                    .is_some_and(|ts| captured_at_ms <= ts)
+                {
+                    return false;
+                }
+                let next = TraySentinelPrompt {
+                    app_name,
+                    trigger_path,
+                    remnant_count,
+                    remnant_bytes,
+                    captured_at_ms,
+                };
+                if self.tray_pushed_sentinel_app.as_ref() == Some(&next) {
+                    return false;
+                }
+                self.tray_pushed_sentinel_app = Some(next);
+                true
+            }
+            DaemonEvent::AgentBurnUpdate { burn } => {
+                if self.tray_pushed_agent_burn.as_ref() == Some(&burn) {
+                    return false;
+                }
+                self.tray_pushed_agent_burn = Some(burn);
+                true
+            }
+            DaemonEvent::PendingSafeUpdates {
+                count,
+                sample_names,
+            } => {
+                let next = (count > 0).then_some(TrayPendingUpdates {
+                    count,
+                    sample_names,
+                });
+                if self.tray_pushed_pending_updates == next {
+                    return false;
+                }
+                self.tray_pushed_pending_updates = next;
+                true
+            }
+            DaemonEvent::ResourceTick {
+                cpu_percent,
+                mem_used_bytes,
+                mem_total_bytes,
+                net_rx_bps,
+                net_tx_bps,
+            } => {
+                let mem_pct = if mem_total_bytes > 0 {
+                    ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                        as f32
+                } else {
+                    0.0
+                };
+                if let Some(res) = self.resources.as_mut() {
+                    res.captured_at = chrono::Utc::now();
+                    res.cpu_total_percent = cpu_percent;
+                    res.mem_used_bytes = mem_used_bytes;
+                    res.mem_total_bytes = mem_total_bytes;
+                    res.mem_available_bytes = mem_total_bytes.saturating_sub(mem_used_bytes);
+                    res.net_rx_bytes_per_sec = net_rx_bps;
+                    res.net_tx_bytes_per_sec = net_tx_bps;
+                } else {
+                    self.resources = Some(ResourceSnapshot {
+                        captured_at: chrono::Utc::now(),
+                        cpu_total_percent: cpu_percent,
+                        cpu_per_core: Vec::new(),
+                        load_avg: [0.0; 3],
+                        mem_total_bytes,
+                        mem_used_bytes,
+                        mem_available_bytes: mem_total_bytes.saturating_sub(mem_used_bytes),
+                        swap_total_bytes: 0,
+                        swap_used_bytes: 0,
+                        net_rx_bytes_per_sec: net_rx_bps,
+                        net_tx_bytes_per_sec: net_tx_bps,
+                        net_total_rx_bytes: 0,
+                        net_total_tx_bytes: 0,
+                        disks: Vec::new(),
+                        top_processes: Vec::new(),
+                        cpu_temp_celsius: None,
+                        gpu_temp_celsius: None,
+                        gpu_usage_percent: None,
+                        process_energy: Vec::new(),
+                        memory_composition: None,
+                        cpu_core_clusters: Vec::new(),
+                        hardware_spec: None,
+                    });
+                }
+                const HISTORY_CAP: usize = 60;
+                if self.cpu_history.len() >= HISTORY_CAP {
+                    self.cpu_history.pop_front();
+                }
+                self.cpu_history.push_back(cpu_percent);
+                if self.mem_history.len() >= HISTORY_CAP {
+                    self.mem_history.pop_front();
+                }
+                self.mem_history.push_back(mem_pct);
+                if self.net_rx_history.len() >= HISTORY_CAP {
+                    self.net_rx_history.pop_front();
+                }
+                self.net_rx_history.push_back(net_rx_bps as f32);
+                if self.net_tx_history.len() >= HISTORY_CAP {
+                    self.net_tx_history.pop_front();
+                }
+                self.net_tx_history.push_back(net_tx_bps as f32);
+                true
+            }
+            DaemonEvent::TriggerAlert { title, detail, .. } => {
+                self.push_toast(GuiToastLevel::Warn, title, detail, None);
+                true
+            }
+            DaemonEvent::SmartHealthTransition {
+                device,
+                previous_grade,
+                new_grade,
+                ..
+            } => {
+                let level = if new_grade == "failing" {
+                    GuiToastLevel::Error
+                } else {
+                    GuiToastLevel::Warn
+                };
+                self.push_toast(
+                    level,
+                    format!("S.M.A.R.T. {device}"),
+                    format!("{previous_grade} -> {new_grade}"),
+                    None,
+                );
+                true
+            }
         }
     }
 }

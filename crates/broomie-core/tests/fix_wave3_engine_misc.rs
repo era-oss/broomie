@@ -106,6 +106,7 @@ async fn core13_flight_rewind_kills_agent_before_atomic_restore_and_preserves_ex
         max_total_bytes: 64 * 1024 * 1024,
         retention_days: 7,
         vault_root,
+        allow_hardlink_mode: false,
     };
     let protected =
         vault_protect_file_with_total(&target, &canonical_ws, &cfg, 0, &[]).expect("protect");
@@ -280,6 +281,7 @@ async fn core15_read_only_backend_reads_telemetry_db_for_all_six_misc_queries() 
         max_total_bytes: 64 * 1024 * 1024,
         retention_days: 7,
         vault_root: paths.data_dir.join("flight_vault"),
+        allow_hardlink_mode: false,
     };
     let protected =
         vault_protect_file_with_total(&watched_file, &canon_ws, &vault_cfg, 0, &[]).expect("prot");

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "broomie",
+  "title": "Broomie",
+  "description": "Smart Care, Space Lens, App Uninstaller, Dev Purge, AI Burn Status, and System Health powered by broomie --json & daemon IPC.",
+  "icon": "broomie-icon.png",
+  "author": "era-oss",
+  "categories": ["System", "Developer Tools"],
+  "license": "GPL-3.0-only",
+  "commands": [
+    {
+      "name": "smart-care",
+      "title": "Smart Care",
+      "description": "Scan safe reclaimable junk, optimizations, and health score via broomie care --json",
+      "mode": "view"
+    },
+    {
+      "name": "space-lens",
+      "title": "Space Lens",
+      "description": "Inspect top folders and large files via broomie analyze --json",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "text",
+          "placeholder": "Directory path (defaults to $HOME)",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "uninstall-app",
+      "title": "Uninstall App",
+      "description": "Browse installed apps and leftovers via broomie uninstall --json",
+      "mode": "view"
+    },
+    {
+      "name": "dev-purge",
+      "title": "Dev Purge",
+      "description": "Inspect stale build caches and dev artifacts via broomie dev --json",
+      "mode": "view"
+    },
+    {
+      "name": "ai-burn-status",
+      "title": "AI Burn Status",
+      "description": "Inspect coding-agent token, USD, and 5h rolling burn rate via broomie agents usage --json",
+      "mode": "view"
+    },
+    {
+      "name": "system-health",
+      "title": "System Health",
+      "description": "View live host health score, resources, and daemon status via broomie status --json",
+      "mode": "view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "broomieBinary",
+      "type": "textfield",
+      "required": false,
+      "title": "Broomie Binary Path",
+      "description": "Optional absolute path to the broomie CLI binary (auto-detected from PATH / Homebrew by default)."
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.85.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "typescript": "^5.6.0"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "lint": "ray lint"
+  }
+}

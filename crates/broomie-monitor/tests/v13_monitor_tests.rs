@@ -38,7 +38,7 @@ fn mk_proc(pid: u32, name: &str, exe: Option<&str>, cpu: f32, mem: u64) -> Proce
 
 #[test]
 fn trigger_engine_covers_all_variants_sustained_windows_cooldown_and_safe_hooks() {
-    assert_eq!(TriggerMetric::ALL.len(), 11);
+    assert_eq!(TriggerMetric::ALL.len(), 12);
     assert_eq!(TriggerActionKind::ALL.len(), 6);
 
     for m in TriggerMetric::ALL {
@@ -347,6 +347,7 @@ fn probalance_enforces_safety_exemptions_clamped_nice_and_dry_run_pass() {
         target_nice: -5, // must clamp to >= 5
         require_foreground_pressure: false,
         exempt_process_names: vec!["jackd".to_string(), "my-editor".to_string()],
+        ..ProBalancePolicy::default()
     };
     assert_eq!(policy.clamped_target_nice(), 5);
 

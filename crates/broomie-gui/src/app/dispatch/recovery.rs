@@ -551,6 +551,18 @@ pub(in crate::app) fn apply_v14_sync_action(gui: &mut GuiState, action: &GuiActi
         GuiAction::SetSnapperPostIdDraft(post) => {
             gui.recovery.snapper_post_id_draft = post.clone();
         }
+        GuiAction::SetSnapshotHistoryPattern(pattern) => {
+            gui.recovery.snapshot_history_pattern = pattern.clone();
+        }
+        GuiAction::ToggleSnapshotHistoryRegex(regex) => {
+            gui.recovery.snapshot_history_regex = *regex;
+        }
+        GuiAction::SetUnifiedDiffBase(base_id) => {
+            gui.recovery.unified_diff_base_id = base_id.clone();
+        }
+        GuiAction::SetUnifiedDiffTarget(target_id) => {
+            gui.recovery.unified_diff_target_id = target_id.clone();
+        }
         GuiAction::RequestRollbackSnapperSnapshot {
             config_name,
             snapshot_id,
@@ -857,6 +869,14 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         GuiAction::DiffSnapperSnapshots => {
             gui.status_message = tr(gui.active_lang(), "snapper.diff_btn").to_string();
         }
+        GuiAction::SearchSnapshotHistory | GuiAction::DiffUnifiedSnapshots => {
+            gui.status_message =
+                tr(gui.active_lang(), "recovery.snapshots.history_title").to_string();
+        }
+        GuiAction::RestoreSnapshotHistoryItem { .. } => {
+            gui.status_message =
+                tr(gui.active_lang(), "recovery.snapshots.restore_selected").to_string();
+        }
         GuiAction::ScanRemoteDiskSsh => {
             gui.status_message = tr(gui.active_lang(), "homelab.ssh_scan_btn").to_string();
         }
@@ -960,6 +980,63 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         GuiAction::RequestRestoreSelectedSnapshot => {
             if let Some(modal) = build_recovery_restore_snapshot_modal(&s.gui) {
                 s.gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::SearchSnapshotHistory => {
+            let pattern = if s.gui.recovery.snapshot_history_pattern.trim().is_empty() {
+                "*".to_string()
+            } else {
+                s.gui.recovery.snapshot_history_pattern.trim().to_string()
+            };
+            let query = broomie_core::recovery::SnapshotHistoryQuery {
+                pattern,
+                is_regex: s.gui.recovery.snapshot_history_regex,
+                provider_filter: None,
+                max_results: 100,
+                max_depth: 16,
+            };
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::RecoveryMeta,
+                CoreCommand::SearchSnapshotHistory { query },
+                true,
+            );
+        }
+        GuiAction::DiffUnifiedSnapshots => {
+            let base = s.gui.recovery.unified_diff_base_id.trim().to_string();
+            let target = s.gui.recovery.unified_diff_target_id.trim().to_string();
+            if !base.is_empty() && !target.is_empty() {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::RecoveryMeta,
+                    CoreCommand::DiffUnifiedSnapshots {
+                        base_snapshot_id: base,
+                        target_snapshot_id: target,
+                        max_entries: 500,
+                    },
+                    true,
+                );
+            }
+        }
+        GuiAction::RestoreSnapshotHistoryItem {
+            snapshot_id,
+            rel_path,
+        } => {
+            if let Some(dest_dir) = s.gui.recovery.snapshot_restore_dest.clone() {
+                s.spawn_command(
+                    TaskSlot::RecoveryMeta,
+                    CoreCommand::RestoreSnapshotItems {
+                        snapshot_id,
+                        rel_paths: vec![rel_path],
+                        dest_dir,
+                        conflict_policy: broomie_core::recovery::ConflictPolicy::Rename,
+                        dry_run: false,
+                    },
+                );
+            } else {
+                s.gui.recovery.selected_snapshot_id = Some(snapshot_id);
+                s.gui.recovery.selected_snapshot_paths.clear();
+                s.gui.recovery.selected_snapshot_paths.insert(rel_path);
+                let msg = tr(s.gui.active_lang(), "recovery.snapshots.select_dest").to_string();
+                s.gui.status_message = msg;
             }
         }
         GuiAction::RefreshRecoveryDrives => {
@@ -1395,7 +1472,9 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 session_id,
             ));
         }
-        GuiAction::StepRecoveryHexSector(_) | GuiAction::SetRecoveryHexOffset(_) => {
+        GuiAction::StepRecoveryHexSector(_)
+        | GuiAction::SetRecoveryHexOffset(_)
+        | GuiAction::RunRecoveryHexSearch => {
             if let Some(source_path) = s.gui.recovery.selected_source_path.clone() {
                 s.spawn_command(
                     TaskSlot::RecoveryMeta,
@@ -1403,6 +1482,22 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         source_path,
                         offset: s.gui.recovery.sector_hex_offset,
                         length: 512,
+                    },
+                );
+            }
+        }
+        GuiAction::InspectBadSectorHeatmapBin(_) => {
+            if s.gui.recovery.bad_sector_impact_reports.is_empty()
+                && let (Some(sum), Some(session_id)) = (
+                    s.gui.recovery.ddrescue_summary.as_ref(),
+                    s.gui.recovery.active_session_id.clone(),
+                )
+            {
+                s.spawn_command(
+                    TaskSlot::RecoveryMeta,
+                    CoreCommand::AnalyzeDdrescueBadSectorImpact {
+                        mapfile_path: sum.mapfile_path.clone(),
+                        session_id,
                     },
                 );
             }

@@ -1352,6 +1352,18 @@ impl AppState {
                     || rec.id == "opt.system.paccache_uninstalled"
                 {
                     format!("\n\n{}", tr(self.language, "opt.paccache.explain"))
+                } else if matches!(
+                    rec.id.as_str(),
+                    "opt.system.apt_cache_clean"
+                        | "opt.system.dnf_cache_clean"
+                        | "opt.system.flatpak_unused_cleanup"
+                ) {
+                    format!("\n\n{}", tr(self.language, "opt.linux_pkg_cache.explain"))
+                } else if rec.id == "win.delivery_optimization_cache" {
+                    format!(
+                        "\n\n{}",
+                        tr(self.language, "opt.win_delivery_optimization.explain")
+                    )
                 } else {
                     String::new()
                 };

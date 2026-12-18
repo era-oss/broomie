@@ -1,0 +1,14 @@
+{
+  "ID": "B90E4C72F1A34F8C9D2A1B6E3C4F5A01",
+  "ActionKeyword": "br",
+  "IsGlobalKeyword": false,
+  "Name": "Broomie",
+  "Author": "era-oss",
+  "Version": "1.6.1",
+  "Language": "csharp",
+  "Website": "https://github.com/era-oss/broomie",
+  "ExecuteFileName": "Community.PowerToys.Run.Plugin.Broomie.dll",
+  "IcoPathDark": "Images\\broomie.dark.png",
+  "IcoPathLight": "Images\\broomie.light.png",
+  "DynamicLoading": false
+}

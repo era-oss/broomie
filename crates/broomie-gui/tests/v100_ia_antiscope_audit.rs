@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use broomie_core::Language;
 use broomie_gui::state::{
-    GuiSection, GuiSidebarGroup, MonitorSubView, RecoverySubTab, SettingsTab,
+    AgentsSubView, AutomationSubTab, DevCachesSubView, GuiSection, GuiSidebarGroup, GuiUiMode,
+    MonitorSubView, RecoverySubTab, SettingsTab,
 };
 use broomie_i18n::tr;
 
@@ -225,6 +226,72 @@ fn v100_five_group_sidebar_ia_invariants_and_clean_recovery_separation() {
             assert!(label != "Unknown" && label != "Không rõ");
         }
     }
+
+    // M2 UX/IA invariants: promoted flagship Standard tabs, unbundled Automation sub-tabs,
+    // and single canonical home for deduplicated capabilities.
+    assert!(
+        AgentsSubView::McpSecurity.visible_in(GuiUiMode::Standard),
+        "McpSecurity must be visible in Standard mode"
+    );
+    assert!(
+        AgentsSubView::Proposals.visible_in(GuiUiMode::Standard),
+        "Proposals must be visible in Standard mode"
+    );
+    assert!(
+        !AgentsSubView::FlightRecorder.visible_in(GuiUiMode::Standard),
+        "FlightRecorder remains Power-gated"
+    );
+    assert!(
+        DevCachesSubView::GitHygiene.visible_in(GuiUiMode::Standard),
+        "GitHygiene must be visible in Standard mode"
+    );
+    assert!(
+        !DevCachesSubView::DevInfra.visible_in(GuiUiMode::Standard),
+        "DevInfra remains Power-gated"
+    );
+    assert_eq!(
+        AutomationSubTab::ALL.len(),
+        5,
+        "Monitor -> Automation must include relocated Homelab & Fleet sub-tab"
+    );
+    for tab in AutomationSubTab::ALL {
+        for lang in [Language::En, Language::Vi] {
+            let label = tr(lang, tab.i18n_key());
+            assert!(!label.trim().is_empty());
+            assert_ne!(label, tab.i18n_key());
+            assert!(label != "Unknown" && label != "Không rõ");
+        }
+    }
+
+    let gui_views = workspace_root().join("crates/broomie-gui/src/views");
+    let disk_insights_src = fs::read_to_string(gui_views.join("disk/insights.rs"))
+        .expect("read views/disk/insights.rs");
+    for relocated in [
+        "render_fleet_overview_card(",
+        "render_remote_upgrade_card(",
+        "render_smart_story_benchmark_rma_card(",
+    ] {
+        assert!(
+            !disk_insights_src.contains(relocated),
+            "Disk -> Insights must not mount relocated/duplicate `{relocated}`"
+        );
+    }
+    let optimize_src =
+        fs::read_to_string(gui_views.join("optimize.rs")).expect("read views/optimize.rs");
+    assert!(
+        !optimize_src.contains("render_privacy_hygiene_section("),
+        "Optimize must not mount duplicate PrivacyHygiene panel"
+    );
+    assert!(
+        !optimize_src.contains("render_probalance_card(state"),
+        "Optimize must not mount duplicate ProBalance panel"
+    );
+    let snapshots_src = fs::read_to_string(gui_views.join("recovery/snapshots.rs"))
+        .expect("read views/recovery/snapshots.rs");
+    assert!(
+        !snapshots_src.contains("render_audit_chain_bar("),
+        "Recovery -> Snapshots must not mount duplicate AuditChain panel"
+    );
 }
 
 #[test]

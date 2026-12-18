@@ -1,5 +1,6 @@
 mod cli;
 mod commands;
+mod help_groups;
 mod output;
 
 use std::fs::OpenOptions;
@@ -219,7 +220,7 @@ fn main() {
     let (pre_json, pre_no_color, pre_lang) = raw_args_flags();
     let fallback_lang = resolve_cli_language(pre_lang, None);
 
-    let mut cmd = Cli::command();
+    let mut cmd = help_groups::grouped_command();
     if pre_no_color {
         cmd = cmd.color(ColorChoice::Never);
     }
@@ -286,6 +287,44 @@ fn main() {
         return;
     }
 
+    if let Some(Commands::SandboxRun(args)) = cli.command {
+        let mut stdout = std::io::stdout();
+        let status = match CLI_LANG.sync_scope(resolved_lang, || {
+            commands::sandbox_run::run_sandbox_run(args, json, &mut stdout)
+        }) {
+            Ok(status) => status,
+            Err(err) => exit_with_report(err, json, resolved_lang),
+        };
+        if status.success() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let code = status
+                .code()
+                .unwrap_or_else(|| status.signal().map_or(1, |sig| 128 + sig));
+            std::process::exit(code);
+        }
+        #[cfg(not(unix))]
+        {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
+
+    if let Some(Commands::McpGuard(args)) = cli.command {
+        let code = match CLI_LANG.sync_scope(resolved_lang, || {
+            commands::mcp_guard::run_mcp_guard_cli(args)
+        }) {
+            Ok(code) => code,
+            Err(err) => exit_with_report(err, json, resolved_lang),
+        };
+        if code == 0 {
+            return;
+        }
+        std::process::exit(code);
+    }
+
     if let Some(Commands::SecretRun(args)) = cli.command {
         let status = match CLI_LANG
             .sync_scope(resolved_lang, || commands::secret_run::run_secret_run(args))
@@ -334,7 +373,7 @@ async fn async_main(
     cli: Cli,
     opts: CliRuntimeOptions,
 ) -> Result<(), (miette::Report, broomie_i18n::Language)> {
-    let is_mcp = matches!(cli.command, Some(Commands::Mcp(_)));
+    let is_mcp = matches!(&cli.command, Some(Commands::Mcp(m)) if m.command.is_none());
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
     let is_daemon_run = matches!(

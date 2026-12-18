@@ -32,6 +32,52 @@ pub struct ProBalancePolicy {
     pub require_foreground_pressure: bool,
     /// Process names (case-insensitive) explicitly exempted from restraint.
     pub exempt_process_names: Vec<String>,
+    /// Opt-in soft E-core / QoS / CPU-set pinning for sustained background compilers & indexers.
+    #[serde(default)]
+    pub prefer_efficiency_cores: bool,
+    /// Optional additional background compiler/indexer process names eligible for soft E-core
+    /// restraint when `prefer_efficiency_cores` is enabled.
+    #[serde(default)]
+    pub background_compiler_names: Vec<String>,
+}
+
+/// Built-in background compiler, linker, and indexer executable names eligible for opt-in
+/// soft E-core / QoS restraint.
+pub const DEFAULT_BACKGROUND_COMPILER_NAMES: &[&str] = &[
+    "rustc",
+    "cargo",
+    "clang",
+    "clang++",
+    "gcc",
+    "g++",
+    "cc1",
+    "cc1plus",
+    "ld",
+    "lld",
+    "mold",
+    "javac",
+    "tsc",
+    "esbuild",
+    "webpack",
+    "rust-analyzer",
+    "clangd",
+    "mds_stores",
+    "baloo_file_extractor",
+    "tracker-miner-fs",
+];
+
+/// Returns `true` when `process_name` matches a built-in or user-configured background compiler
+/// or indexer executable.
+#[must_use]
+pub fn is_background_compiler_or_indexer(process_name: &str, extra_names: &[String]) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    DEFAULT_BACKGROUND_COMPILER_NAMES.contains(&stem)
+        || extra_names.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            let e_stem = e.strip_suffix(".exe").unwrap_or(&e);
+            !e_stem.is_empty() && e_stem == stem
+        })
 }
 
 impl Default for ProBalancePolicy {
@@ -43,6 +89,8 @@ impl Default for ProBalancePolicy {
             target_nice: 10,
             require_foreground_pressure: true,
             exempt_process_names: Vec::new(),
+            prefer_efficiency_cores: false,
+            background_compiler_names: Vec::new(),
         }
     }
 }
@@ -81,8 +129,11 @@ pub struct ProBalanceRestraintOutcome {
     pub process_name: String,
     /// Whether priority lowering was applied (`false` in `dry_run` or on OS refusal/error).
     pub applied: bool,
-    /// Applied nice value (`5..=19`) when `applied == true`.
+    /// Target nice value (`5..=19`) when `applied == true`.
     pub applied_nice: Option<i8>,
+    /// Whether optional soft E-core / QoS restraint was requested/eligible for this process.
+    #[serde(default)]
+    pub soft_ecore_hint: bool,
     /// Whether this was a dry-run evaluation.
     pub dry_run: bool,
     /// Outcome explanation or error reason.
@@ -314,14 +365,27 @@ pub fn run_probalance_pass(
         procs.iter().map(|p| (p.pid, p.start_time_secs)).collect();
     let mut outcomes = Vec::with_capacity(candidates.len());
     for cand in &candidates {
+        let ecore_hint = policy.prefer_efficiency_cores
+            && is_background_compiler_or_indexer(
+                &cand.process_name,
+                &policy.background_compiler_names,
+            );
         if dry_run {
             outcomes.push(ProBalanceRestraintOutcome {
                 pid: cand.pid,
                 process_name: cand.process_name.clone(),
                 applied: false,
                 applied_nice: None,
+                soft_ecore_hint: ecore_hint,
                 dry_run: true,
-                note: format!("Dry-run preview: would set nice to {}", cand.target_nice),
+                note: if ecore_hint {
+                    format!(
+                        "Dry-run preview: would set nice to {} + soft E-core/QoS restraint",
+                        cand.target_nice
+                    )
+                } else {
+                    format!("Dry-run preview: would set nice to {}", cand.target_nice)
+                },
             });
             continue;
         }
@@ -337,6 +401,7 @@ pub fn run_probalance_pass(
                 process_name: cand.process_name.clone(),
                 applied: false,
                 applied_nice: Some(cand.target_nice),
+                soft_ecore_hint: ecore_hint,
                 dry_run: false,
                 note: format!("Already restrained at nice >= {}", cand.target_nice),
             });
@@ -351,8 +416,15 @@ pub fn run_probalance_pass(
                     process_name: cand.process_name.clone(),
                     applied: true,
                     applied_nice: Some(new_nice),
+                    soft_ecore_hint: ecore_hint,
                     dry_run: false,
-                    note: format!("Lowered scheduling priority to nice {new_nice}"),
+                    note: if ecore_hint {
+                        format!(
+                            "Lowered scheduling priority to nice {new_nice} (soft E-core/QoS eligible)"
+                        )
+                    } else {
+                        format!("Lowered scheduling priority to nice {new_nice}")
+                    },
                 });
             }
             Err(err) => {
@@ -361,6 +433,7 @@ pub fn run_probalance_pass(
                     process_name: cand.process_name.clone(),
                     applied: false,
                     applied_nice: None,
+                    soft_ecore_hint: ecore_hint,
                     dry_run: false,
                     note: format!("Skipped restraint: {err}"),
                 });
@@ -412,6 +485,7 @@ mod tests {
             target_nice: -15, // hostile negative boost attempt
             require_foreground_pressure: true,
             exempt_process_names: vec!["custom-daw".to_string()],
+            ..ProBalancePolicy::default()
         };
         assert_eq!(policy.clamped_target_nice(), 5);
 
@@ -481,6 +555,7 @@ mod tests {
             target_nice: 12,
             require_foreground_pressure: false,
             exempt_process_names: Vec::new(),
+            ..ProBalancePolicy::default()
         };
         let mut tracker = ProBalanceTracker::new();
         let t0 = Utc::now();

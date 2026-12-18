@@ -579,6 +579,7 @@ fn vault_protect_midway_failure_preserves_old_snapshot_and_verifies_blake3_and_s
         max_total_bytes: 200,
         retention_days: 7,
         vault_root: vault_root.clone(),
+        allow_hardlink_mode: false,
     };
     let r1 = vault_protect_file_with_total(&f1, &watched, &cfg, 0, &[])?;
     assert_eq!(r1.outcome.entry.content_hash.len(), 64);
@@ -629,6 +630,7 @@ fn vault_protect_midway_failure_preserves_old_snapshot_and_verifies_blake3_and_s
         max_total_bytes: 500,
         retention_days: 7,
         vault_root: link_v,
+        allow_hardlink_mode: false,
     };
     assert!(vault_protect_file_with_total(&f1, &watched, &sym_cfg, 0, &[]).is_err());
 
@@ -651,6 +653,7 @@ fn vault_protect_midway_failure_preserves_old_snapshot_and_verifies_blake3_and_s
             max_total_bytes: 500,
             retention_days: 7,
             vault_root,
+            allow_hardlink_mode: false,
         };
         let err = vault_protect_file_with_total(&sf, &shm_w, &xcfg, 0, &[])
             .expect_err("different st_dev must fail");
@@ -1048,7 +1051,7 @@ fn storage_v5_v6_v7_v8_readonly_degradation_and_v8_to_v9_migration() -> TestResu
 
         // Upgrade V5..V8 -> V11 and verify data + zlib snapshot writes.
         let rw = StorageDb::open(&db_path)?;
-        assert_eq!(LATEST_SCHEMA_VERSION, 13);
+        assert_eq!(LATEST_SCHEMA_VERSION, 15);
         assert_eq!(
             rw.load_disk_snapshot("snap-leg")?
                 .ok_or("snap")?

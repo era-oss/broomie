@@ -108,6 +108,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     state.logs_action_areas.clear();
     state.view_action_areas.clear();
     state.dashboard_action_areas.clear();
+    state.first_run_banner_area = Rect::default();
     state.disk_breadcrumb_areas.clear();
     state.bottom_progress_area = Rect::default();
 
@@ -1740,6 +1741,7 @@ pub async fn run_tui_with_language(
                                     ini_content,
                                     expected_sha256,
                                     dry_run,
+                                    trim_installed: state.config.winapp2_trim_installed,
                                 },
                                 core_tx.clone(),
                             );

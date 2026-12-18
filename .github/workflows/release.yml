@@ -7,19 +7,53 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v1.6.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build, package, and verify without creating a GitHub Release or publishing to package registries"
+        required: false
+        default: true
+        type: boolean
+      allow_unsigned:
+        description: "Allow unsigned/ad-hoc artifacts during workflow_dispatch dry_run=true testing ONLY"
+        required: false
+        default: false
+        type: boolean
+      publish_registries:
+        description: "Publish automated updates to Homebrew, WinGet, Scoop, AUR, and Flathub (non-dry-run, non-prerelease only)"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.1.0)"
+        description: "Release tag to build and publish (e.g. v1.6.1)"
         required: true
         type: string
+      dry_run:
+        description: "Build and verify without creating a GitHub Release or publishing registries"
+        required: false
+        default: false
+        type: boolean
+      allow_unsigned:
+        description: "Ignored on workflow_call (tagged releases are always fail-closed)"
+        required: false
+        default: false
+        type: boolean
+      publish_registries:
+        description: "Publish automated updates to Homebrew, WinGet, Scoop, AUR, and Flathub on non-prerelease tags"
+        required: false
+        default: true
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: always
-  # One switch for every optional credential. `required` fails the run when a secret is missing;
-  # unset publishes unsigned artifacts with a warning. See CONTRIBUTING.md ("Release Signing
-  # Policy"). Screaming this out at the top keeps a fork and a real release on the same code path.
-  BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+  # Tagged releases default to fail-closed `BROOMIE_SIGNING_POLICY=required` (see docs/release-signing.md).
+  # Only `workflow_dispatch` with BOTH `dry_run: true` and `allow_unsigned: true` may relax signing.
   CARGO_DIST_VERSION: "0.34.0"
   CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
   CARGO_DIST_PS1_SHA256: "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"
@@ -32,6 +66,13 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ steps.plan.outputs.tag }}
+      dry_run: ${{ steps.policy.outputs.dry_run }}
+      allow_unsigned_smoke: ${{ steps.policy.outputs.allow_unsigned_smoke }}
+      signing_policy: ${{ steps.policy.outputs.signing_policy }}
+      macos_signing_mode: ${{ steps.policy.outputs.macos_signing_mode }}
+      require_notarization: ${{ steps.policy.outputs.require_notarization }}
+      is_prerelease: ${{ steps.policy.outputs.is_prerelease }}
+      publish_registries: ${{ steps.policy.outputs.publish_registries }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,15 +80,111 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Preflight signing credentials before building
-        if: env.BROOMIE_SIGNING_POLICY == 'required'
+      - name: Resolve fail-closed signing & registry publishing policy
+        id: policy
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          INPUT_PUBLISH_REGISTRIES: ${{ inputs.publish_registries }}
+          VAR_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          VAR_MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          VAR_REQUIRE_NOTARIZATION: ${{ vars.BROOMIE_REQUIRE_NOTARIZATION }}
+        run: |
+          set -euo pipefail
+          dry_run="false"
+          allow_unsigned_smoke="0"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$INPUT_ALLOW_UNSIGNED" == "true" && "$INPUT_DRY_RUN" != "true" ]]; then
+              echo "::error::allow_unsigned=true is only permitted when dry_run=true on workflow_dispatch." >&2
+              exit 1
+            fi
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              dry_run="true"
+              if [[ "$INPUT_ALLOW_UNSIGNED" == "true" ]]; then
+                allow_unsigned_smoke="1"
+              fi
+            fi
+          fi
+
+          if [[ "$allow_unsigned_smoke" == "1" ]]; then
+            signing_policy="optional"
+          else
+            signing_policy="${VAR_SIGNING_POLICY:-required}"
+          fi
+
+          if [[ "$allow_unsigned_smoke" == "1" ]]; then
+            macos_signing_mode="adhoc"
+            require_notarization="0"
+          elif [[ -n "$VAR_MACOS_SIGNING_MODE" ]]; then
+            macos_signing_mode="$VAR_MACOS_SIGNING_MODE"
+            if [[ -n "$VAR_REQUIRE_NOTARIZATION" ]]; then
+              require_notarization="$VAR_REQUIRE_NOTARIZATION"
+            elif [[ "$signing_policy" == "required" && "$macos_signing_mode" == "developer-id" ]]; then
+              require_notarization="1"
+            else
+              require_notarization="0"
+            fi
+          elif [[ "$signing_policy" == "required" ]]; then
+            macos_signing_mode="developer-id"
+            require_notarization="${VAR_REQUIRE_NOTARIZATION:-1}"
+          else
+            macos_signing_mode="auto"
+            require_notarization="${VAR_REQUIRE_NOTARIZATION:-0}"
+          fi
+
+          is_prerelease="false"
+          if [[ "$TAG" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          publish_registries="false"
+          if [[ "$dry_run" != "true" && "$is_prerelease" != "true" ]]; then
+            if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_call" || "$INPUT_PUBLISH_REGISTRIES" == "true" ]]; then
+              if [[ "$EVENT_NAME" == "workflow_call" && "$INPUT_PUBLISH_REGISTRIES" == "false" ]]; then
+                publish_registries="false"
+              else
+                publish_registries="true"
+              fi
+            fi
+          fi
+
+          {
+            echo "dry_run=${dry_run}"
+            echo "allow_unsigned_smoke=${allow_unsigned_smoke}"
+            echo "signing_policy=${signing_policy}"
+            echo "macos_signing_mode=${macos_signing_mode}"
+            echo "require_notarization=${require_notarization}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "publish_registries=${publish_registries}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Preflight signing credentials before building
+        if: steps.policy.outputs.signing_policy == 'required'
+        env:
+          BROOMIE_SIGNING_POLICY: ${{ steps.policy.outputs.signing_policy }}
+          WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE || 'auto' }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_CODE_SIGNING_ACCOUNT_NAME || secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ vars.AZURE_CERT_PROFILE_NAME || secrets.AZURE_CERT_PROFILE_NAME }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SIGNING_MODE: ${{ steps.policy.outputs.macos_signing_mode }}
+          BROOMIE_REQUIRE_NOTARIZATION: ${{ steps.policy.outputs.require_notarization }}
           MACOS_SELF_SIGNED_CERT_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_BASE64 }}
           MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
@@ -198,10 +335,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          BROOMIE_ALLOW_UNSIGNED_SMOKE: ${{ needs.plan.outputs.allow_unsigned_smoke }}
           BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
+          WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE || 'auto' }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_CODE_SIGNING_ACCOUNT_NAME || secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ vars.AZURE_CERT_PROFILE_NAME || secrets.AZURE_CERT_PROFILE_NAME }}
         run: |
           cargo build --locked --profile dist --target ${{ matrix.target }} -p broomie-cli -p broomie-gui -p broomie-helper
           ./scripts/release/sign-windows.ps1 `
@@ -275,11 +420,20 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
-          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          BROOMIE_ALLOW_UNSIGNED_SMOKE: ${{ needs.plan.outputs.allow_unsigned_smoke }}
+          MACOS_SIGNING_MODE: ${{ needs.plan.outputs.macos_signing_mode }}
+          BROOMIE_REQUIRE_NOTARIZATION: ${{ needs.plan.outputs.require_notarization }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           MACOS_SELF_SIGNED_CERT_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_BASE64 }}
           MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
@@ -291,8 +445,10 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
-          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          BROOMIE_ALLOW_UNSIGNED_SMOKE: ${{ needs.plan.outputs.allow_unsigned_smoke }}
+          MACOS_SIGNING_MODE: ${{ needs.plan.outputs.macos_signing_mode }}
+          BROOMIE_REQUIRE_NOTARIZATION: ${{ needs.plan.outputs.require_notarization }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -418,9 +574,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          BROOMIE_ALLOW_UNSIGNED_SMOKE: ${{ needs.plan.outputs.allow_unsigned_smoke }}
+          WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE || 'auto' }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_CODE_SIGNING_ACCOUNT_NAME || secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ vars.AZURE_CERT_PROFILE_NAME || secrets.AZURE_CERT_PROFILE_NAME }}
         run: |
           ./scripts/release/sign-windows.ps1 `
             -DistribDir "target/distrib" `
@@ -721,7 +885,7 @@ jobs:
 
       - name: Sign release artifacts with Cosign and GPG
         env:
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
@@ -778,7 +942,7 @@ jobs:
       - name: Sign checksum manifest with Minisign
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          BROOMIE_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
           BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
@@ -848,6 +1012,7 @@ jobs:
 
   publish:
     needs: [plan, build-local-artifacts, build-deb, build-rpm, build-global-artifacts]
+    if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -868,6 +1033,22 @@ jobs:
         with:
           name: artifacts-global
           path: target/distrib
+
+      - name: Verify required signatures before publishing release
+        if: needs.plan.outputs.signing_policy == 'required'
+        run: |
+          set -euo pipefail
+          for req in \
+            target/distrib/sha256.sum \
+            target/distrib/sha256.sum.minisig \
+            target/distrib/broomie-release-signing-key.minisign.pub \
+            target/distrib/broomie-release-signing-key.asc
+          do
+            if [ ! -s "$req" ]; then
+              echo "::error::Fail-closed publish guard: missing required signature artifact ${req}." >&2
+              exit 1
+            fi
+          done
 
       - name: Stage internal release metadata outside upload directory
         run: |
@@ -910,6 +1091,7 @@ jobs:
           tag_name: ${{ needs.plan.outputs.tag }}
           name: ${{ needs.plan.outputs.tag }}
           body_path: release-notes.md
+          prerelease: ${{ needs.plan.outputs.is_prerelease == 'true' }}
           files: target/distrib/*
 
       - name: Backfill packaging manifest checksums & WinGet ProductCode
@@ -935,7 +1117,7 @@ jobs:
             --tag "$TAG" \
             --distrib-dir target/distrib \
             --source-tarball "$SRC_TARBALL"
-          python3 scripts/release/update_packaging_manifests.py --check
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
 
           MANIFEST_ARCHIVE="/tmp/broomie-${TAG}-packaging-manifests.tar.gz"
           tar -czf "$MANIFEST_ARCHIVE" packaging/
@@ -997,3 +1179,179 @@ jobs:
         with:
           name: packaging-manifests-${{ needs.plan.outputs.tag }}
           path: /tmp/broomie-${{ needs.plan.outputs.tag }}-packaging-manifests.tar.gz*
+
+  publish-homebrew:
+    name: Publish Homebrew Tap PR
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish_registries == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.plan.outputs.tag) }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: /tmp/broomie-manifests
+
+      - name: Extract and verify backfilled manifests
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -xzf "/tmp/broomie-manifests/broomie-${TAG}-packaging-manifests.tar.gz"
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
+
+      - name: Open Homebrew Tap update PR
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          REGISTRY_NAME: homebrew
+          TOKEN_NAME: HOMEBREW_TAP_TOKEN
+          REGISTRY_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TARGET_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'era-oss/homebrew-tap' }}
+        run: |
+          bash scripts/release/publish_github_pr_registry.sh \
+            "macos/Formula/broomie.rb:Formula/broomie.rb" \
+            "macos/Casks/broomie.rb:Casks/broomie.rb"
+
+  publish-winget:
+    name: Publish WinGet PR
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish_registries == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.plan.outputs.tag) }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: winget-artifact
+
+      - name: Extract and verify backfilled manifests
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -xzf "winget-artifact/broomie-${TAG}-packaging-manifests.tar.gz"
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
+
+      - name: Validate and submit microsoft/winget-pkgs PR
+        shell: pwsh
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          ./scripts/release/publish_winget.ps1 `
+            -Tag "${{ needs.plan.outputs.tag }}" `
+            -ManifestDir "packaging/windows/winget" `
+            -PackageId "${{ vars.WINGET_PACKAGE_ID || 'EraOss.Broomie' }}"
+
+  publish-scoop:
+    name: Publish Scoop Bucket PR
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish_registries == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.plan.outputs.tag) }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: /tmp/broomie-manifests
+
+      - name: Extract and verify backfilled manifests
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -xzf "/tmp/broomie-manifests/broomie-${TAG}-packaging-manifests.tar.gz"
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
+
+      - name: Open Scoop Bucket update PR
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          REGISTRY_NAME: scoop
+          TOKEN_NAME: SCOOP_BUCKET_TOKEN
+          REGISTRY_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          TARGET_REPO: ${{ vars.SCOOP_BUCKET_REPO || 'era-oss/scoop-bucket' }}
+        run: |
+          bash scripts/release/publish_github_pr_registry.sh \
+            "windows/scoop/broomie.json:bucket/broomie.json"
+
+  publish-aur:
+    name: Publish AUR Package
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish_registries == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.plan.outputs.tag) }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: /tmp/broomie-manifests
+
+      - name: Extract and verify backfilled manifests
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -xzf "/tmp/broomie-manifests/broomie-${TAG}-packaging-manifests.tar.gz"
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
+
+      - name: Push PKGBUILD and .SRCINFO to AUR
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_PACKAGE_NAME: ${{ vars.AUR_PACKAGE_NAME || 'broomie' }}
+          AUR_GIT_USER_NAME: ${{ vars.AUR_GIT_USER_NAME || 'Broomie Release Bot' }}
+          AUR_GIT_USER_EMAIL: ${{ vars.AUR_GIT_USER_EMAIL || 'maintainers@era-oss.dev' }}
+        run: bash scripts/release/publish_aur.sh
+
+  publish-flathub:
+    name: Publish Flathub PR
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish_registries == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.plan.outputs.tag) }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: /tmp/broomie-manifests
+
+      - name: Extract and verify backfilled manifests
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -xzf "/tmp/broomie-manifests/broomie-${TAG}-packaging-manifests.tar.gz"
+          python3 scripts/release/update_packaging_manifests.py --check --require-real-checksums
+
+      - name: Open Flathub manifest update PR
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          REGISTRY_NAME: flathub
+          TOKEN_NAME: FLATHUB_TOKEN
+          REGISTRY_TOKEN: ${{ secrets.FLATHUB_TOKEN }}
+          TARGET_REPO: ${{ vars.FLATHUB_REPO || 'flathub/dev.broomie.app' }}
+          FORK_REPO: ${{ vars.FLATHUB_FORK_REPO || '' }}
+        run: |
+          bash scripts/release/publish_github_pr_registry.sh \
+            "linux/flatpak/dev.broomie.app.yml:dev.broomie.app.yml" \
+            "linux/dev.broomie.app.metainfo.xml:dev.broomie.app.metainfo.xml"

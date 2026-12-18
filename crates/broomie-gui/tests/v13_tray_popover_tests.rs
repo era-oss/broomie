@@ -265,3 +265,128 @@ fn screen_clean_15s_countdown_double_esc_and_hold_esc() {
             .any(|el| el.key.as_deref() == Some("screen-clean-card"))
     );
 }
+
+#[test]
+fn tray_popover_actionable_cards_render_all_7_languages_and_handle_pubsub_push() {
+    use broomie_core::{AgentBurnSnapshot, BurnThreshold, DaemonEvent};
+
+    let all_langs = [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::ZhCn,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+    ];
+
+    for lang in all_langs {
+        let mut gui = rich_gui_state(lang);
+        // Apply Daemon Pub/Sub push events directly to GuiState.
+        let burn_warn = AgentBurnSnapshot::from_window(3, 5, 182_400, 16.40, 3.2, 20.0);
+        assert_eq!(burn_warn.threshold, BurnThreshold::Warn80);
+        assert!(gui.apply_daemon_push_event(DaemonEvent::AgentBurnUpdate {
+            burn: burn_warn.clone(),
+        }));
+        // Duplicate push is a no-op (idle CPU < 1%).
+        assert!(!gui.apply_daemon_push_event(DaemonEvent::AgentBurnUpdate { burn: burn_warn }));
+
+        assert!(
+            gui.apply_daemon_push_event(DaemonEvent::SentinelAppTrashed {
+                app_name: "Slack".to_string(),
+                trigger_path: "/Applications/Slack.app".to_string(),
+                remnant_count: 5,
+                remnant_bytes: 24_500_000,
+                captured_at_ms: 1_700_000_123_000,
+            })
+        );
+        assert!(
+            gui.apply_daemon_push_event(DaemonEvent::PendingSafeUpdates {
+                count: 4,
+                sample_names: vec!["ripgrep".to_string(), "fd".to_string(), "bat".to_string()],
+            })
+        );
+
+        gui.ui_font_scale = 1.15;
+        let pop_state = TrayPopoverState::from_gui(&gui);
+        let mut rt = Runtime::new(
+            pop_state,
+            view_tray_popover,
+            (380.0, 680.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        for required_key in [
+            "tray-popover-ai-burn-card",
+            "tray-popover-ai-agents-pill",
+            "tray-popover-ai-burn-threshold",
+            "tray-popover-ai-burn-gauge",
+            "tray-popover-sentinel-remnant-pill",
+            "tray-popover-sentinel-inspect-btn",
+            "tray-popover-safe-updates-pill",
+            "tray-popover-safe-updates-btn",
+        ] {
+            assert!(
+                els.iter().any(|el| el.key.as_deref() == Some(required_key)),
+                "[{lang:?}] missing required actionable popover element {required_key}"
+            );
+        }
+        for el in els {
+            if el.exiting || el.opacity <= 0.01 {
+                continue;
+            }
+            let right = el.rect[0] + el.rect[2];
+            assert!(
+                el.rect[0] >= -1.0 && right <= 382.0,
+                "[{lang:?}] horizontal overflow at ui_font_scale=1.15 for key={:?} text={:?}: rect={:?}",
+                el.key,
+                el.text,
+                el.rect
+            );
+            if let Some(txt) = &el.text {
+                assert!(
+                    !txt.contains('{') && !txt.contains('}'),
+                    "[{lang:?}] unresolved template placeholder in popover text: {txt}"
+                );
+            }
+        }
+    }
+
+    // Verify 95% Critical threshold updates fingerprint and bridges all 4 new actions cleanly.
+    let mut gui = rich_gui_state(Language::En);
+    let mut last_fp = None;
+    assert!(should_sync_overlay(
+        &mut last_fp,
+        TrayOverlayFingerprint::from_gui(&gui)
+    ));
+    let burn_crit = AgentBurnSnapshot::from_window(4, 5, 420_000, 19.60, 4.1, 20.0);
+    assert_eq!(burn_crit.threshold, BurnThreshold::Critical95);
+    assert!(gui.apply_daemon_push_event(DaemonEvent::AgentBurnUpdate { burn: burn_crit }));
+    assert!(
+        should_sync_overlay(&mut last_fp, TrayOverlayFingerprint::from_gui(&gui)),
+        "burn update must invalidate overlay fingerprint"
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let bridge = OverlayCommandBridge::from_channel(tx);
+    bridge.send(TrayOverlayAction::OpenAgentsBurn);
+    bridge.send(TrayOverlayAction::InspectSentinelRemnants(
+        "Slack".to_string(),
+    ));
+    bridge.send(TrayOverlayAction::DismissSentinelPrompt);
+    bridge.send(TrayOverlayAction::OpenAppsUpdates);
+    let mut actions = Vec::new();
+    while let Ok(a) = rx.try_recv() {
+        actions.push(a);
+    }
+    assert_eq!(
+        actions,
+        vec![
+            TrayOverlayAction::OpenAgentsBurn,
+            TrayOverlayAction::InspectSentinelRemnants("Slack".to_string()),
+            TrayOverlayAction::DismissSentinelPrompt,
+            TrayOverlayAction::OpenAppsUpdates,
+        ]
+    );
+}

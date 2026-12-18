@@ -16,7 +16,7 @@ fi
 
 REQUESTED_MODE="${MACOS_SIGNING_MODE:-}"
 IS_TAG_RELEASE=0
-if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_WORKFLOW:-}" == "Release" ]]; then
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" || ( "${GITHUB_WORKFLOW:-}" == "Release" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ) ]]; then
   IS_TAG_RELEASE=1
 fi
 ALLOW_SMOKE=0
@@ -242,6 +242,62 @@ process_archive() {
   echo "Signed standalone archive $base_name (mode=$SIGNING_MODE, id=$identifier)"
 }
 
+notarize_standalone_binaries() {
+  if [[ "$SIGNING_MODE" != "developer-id" ]]; then
+    return 0
+  fi
+
+  local notary_api_key_b64="${APPLE_API_KEY_BASE64:-${APPLE_NOTARY_KEY:-}}"
+  local require_notary="${BROOMIE_REQUIRE_NOTARIZATION:-}"
+  if [[ -z "$require_notary" ]]; then
+    if [[ "${BROOMIE_SIGNING_POLICY:-}" == "required" ]]; then
+      require_notary="1"
+    else
+      require_notary="0"
+    fi
+  fi
+
+  local notary_stage="$WORK_DIR/notary-standalone"
+  mkdir -p "$notary_stage"
+  local bin_count=0
+  for bin_name in broomie broomie-gui broomie-helper; do
+    local candidate
+    candidate="$(find "$WORK_DIR/unpack-${bin_name}" -type f -name "$bin_name" 2>/dev/null | head -n1 || true)"
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      cp "$candidate" "$notary_stage/$bin_name"
+      bin_count=$((bin_count + 1))
+    fi
+  done
+  if [[ "$bin_count" -eq 0 ]]; then
+    return 0
+  fi
+
+  local notary_zip="$WORK_DIR/broomie-standalone-${TARGET}-notary.zip"
+  ditto -c -k "$notary_stage" "$notary_zip"
+
+  if [[ -n "$notary_api_key_b64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+    local notary_key="$WORK_DIR/AuthKey.p8"
+    printf '%s' "$notary_api_key_b64" | base64 --decode > "$notary_key"
+    chmod 600 "$notary_key"
+    xcrun notarytool submit "$notary_zip" \
+      --key "$notary_key" \
+      --key-id "$APPLE_API_KEY_ID" \
+      --issuer "$APPLE_API_ISSUER_ID" \
+      --wait
+  elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    xcrun notarytool submit "$notary_zip" \
+      --apple-id "$APPLE_ID" \
+      --password "$APPLE_APP_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID" \
+      --wait
+  elif [[ "$require_notary" == "1" ]]; then
+    echo "error: Developer ID notarization required for standalone binaries but Apple notarization credentials are unset" >&2
+    exit 1
+  else
+    echo "info: Developer ID signed standalone binaries; skipping notarization because notary credentials are unset."
+  fi
+}
+
 sign_matching_archives() {
   local pkg_prefix="$1"
   local bin_name="$2"
@@ -261,3 +317,4 @@ sign_matching_archives() {
 sign_matching_archives "broomie-cli" "broomie" "dev.broomie.cli"
 sign_matching_archives "broomie-gui" "broomie-gui" "dev.broomie.app"
 sign_matching_archives "broomie-helper" "broomie-helper" "dev.broomie.helper"
+notarize_standalone_binaries

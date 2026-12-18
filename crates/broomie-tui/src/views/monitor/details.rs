@@ -556,9 +556,6 @@ pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &m
         .as_ref()
         .map(|bw| match bw.capture_mode {
             BandwidthCaptureMode::KernelZeroDriver => tr(lang, "telemetry.bandwidth.zero_driver"),
-            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                tr(lang, "telemetry.bandwidth.cap_net_raw")
-            }
             BandwidthCaptureMode::Unavailable => tr(lang, "helper.status_unavailable"),
         })
         .unwrap_or("—");
@@ -825,9 +822,6 @@ pub(super) fn render_bandwidth_hosts_panel(
     if let Some(bw) = &state.process_bandwidth {
         let mode_lbl = match bw.capture_mode {
             BandwidthCaptureMode::KernelZeroDriver => tr(lang, "telemetry.bandwidth.zero_driver"),
-            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                tr(lang, "telemetry.bandwidth.cap_net_raw")
-            }
             BandwidthCaptureMode::Unavailable => tr(lang, "helper.status_unavailable"),
         };
         lines.push(Line::from(Span::styled(
@@ -2117,8 +2111,16 @@ pub(super) fn render_process_inspector_drawer(frame: &mut Frame<'_>, area: Rect,
         )));
     }
 
+    if state.last_explanation.is_some() {
+        crate::views::append_explainer_section(&mut lines, state, &palette);
+    }
+
     lines.push(Line::from(Span::styled(
-        "[x] Quit  [K] ForceKill  [u/z] Sleep/Wake  [n] Renice  [L] Locks  [y] Copy",
+        format!(
+            "[x] Quit  [K] ForceKill  [u/z] Sleep/Wake  [n] Renice  [L] Locks  [y] Copy  [N] {}  [Alt+N] {}",
+            tr(lang, "explainer.explain_btn"),
+            tr(lang, "explainer.ask_ai_btn"),
+        ),
         palette.muted_style(),
     )));
 

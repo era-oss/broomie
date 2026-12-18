@@ -1,10 +1,14 @@
 use broomie_core::DeletionMode;
 use broomie_core::analyzer::{
-    DedupeAction, MediaDiffBadge, MediaKind, SmartSelectStrategy, compute_media_diff_badges,
+    DedupeAction, MediaDiffBadge, MediaKind, SmartSelectStrategy,
+    compute_group_media_diff_badges_with_quality,
 };
 use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{El, SurfaceFit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, MenuEntry, MenuItem};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, glyphs,
+};
 
 use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::filter_bar::{
@@ -498,11 +502,10 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
 
                 for (gi, grp) in rep.groups[m_start..m_end].iter().enumerate() {
                     let abs_gi = m_start + gi;
-                    let keep_item = grp
-                        .items
-                        .iter()
-                        .find(|i| i.is_recommended_keep)
-                        .or_else(|| grp.items.first());
+                    let group_badges = compute_group_media_diff_badges_with_quality(
+                        grp,
+                        &state.media_quality_by_path,
+                    );
                     let mut items_row = row()
                         .key(format!("disk-media-group-{abs_gi}"))
                         .w_full()
@@ -512,6 +515,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                     let media_keep_prefix = format!("{} ", tr(lang, "disk.dupe_keep_tag"));
                     for (ii, item) in grp.items.iter().enumerate() {
                         let p = item.path.clone();
+                        let p_ql = item.path.clone();
                         let sel = state.is_media_duplicate_selected(&p);
                         let keep_tag = if item.is_recommended_keep {
                             media_keep_prefix.as_str()
@@ -522,9 +526,8 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                             (Some(w), Some(h)) => format!(" • {w}x{h}"),
                             _ => String::new(),
                         };
-                        let badges = keep_item
-                            .map(|k_item| compute_media_diff_badges(k_item, item))
-                            .unwrap_or_default();
+                        let badges = group_badges.get(ii).cloned().unwrap_or_default();
+                        let quality = state.media_quality_by_path.get(&item.path);
 
                         let thumb_box = if let Some(px) =
                             state.widgets.media_thumbnail_pixels.get(&item.path)
@@ -553,22 +556,69 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 )
                         };
 
-                        let mut badge_row = row().gap(4.0).flex_wrap();
+                        let mut badge_row = row().gap(4.0).flex_wrap().shrink().min_w(0.0);
                         for badge in badges {
-                            let badge_txt = match badge {
-                                MediaDiffBadge::EarlierExif { .. } => {
-                                    tr(lang, "media_dupes.badge_earlier_exif").to_string()
-                                }
-                                other => other.label().to_string(),
+                            let (badge_txt, fg, bg, border) = match badge {
+                                MediaDiffBadge::EarlierExif { .. } => (
+                                    tr(lang, "media_dupes.badge_earlier_exif").to_string(),
+                                    k.c.info.fg,
+                                    k.c.info.bg,
+                                    k.c.info.border,
+                                ),
+                                MediaDiffBadge::SharpestFrame { .. } => (
+                                    tr(lang, "media_dupes.badge_sharpest").to_string(),
+                                    k.c.success.fg,
+                                    k.c.success.bg,
+                                    k.c.success.border,
+                                ),
+                                other => (
+                                    other.label().to_string(),
+                                    k.c.info.fg,
+                                    k.c.info.bg,
+                                    k.c.info.border,
+                                ),
                             };
-                            badge_row = badge_row.child(status_pill(
-                                theme,
-                                badge_txt,
-                                k.c.info.fg,
-                                k.c.info.bg,
-                                k.c.info.border,
-                            ));
+                            badge_row =
+                                badge_row.child(status_pill(theme, badge_txt, fg, bg, border));
                         }
+                        if let Some(q) = quality {
+                            if q.is_blurry {
+                                badge_row = badge_row.child(status_pill(
+                                    theme,
+                                    tr(lang, "media_dupes.badge_blurry"),
+                                    k.c.warning.fg,
+                                    k.c.warning.bg,
+                                    k.c.warning.border,
+                                ));
+                            }
+                            if q.is_overexposed {
+                                badge_row = badge_row.child(status_pill(
+                                    theme,
+                                    tr(lang, "media_dupes.badge_overexposed"),
+                                    k.c.warning.fg,
+                                    k.c.warning.bg,
+                                    k.c.warning.border,
+                                ));
+                            } else if q.is_underexposed {
+                                badge_row = badge_row.child(status_pill(
+                                    theme,
+                                    tr(lang, "media_dupes.badge_underexposed"),
+                                    k.c.warning.fg,
+                                    k.c.warning.bg,
+                                    k.c.warning.border,
+                                ));
+                            }
+                        }
+
+                        let ql_btn = IconButton::new(&glyphs::EYE)
+                            .variant(IconButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .label(tr(lang, "gui.disk.quick_look"))
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::OpenQuickLook(p_ql.clone()));
+                            })
+                            .build(k)
+                            .key(format!("disk-media-quick-look-{abs_gi}-{ii}"));
 
                         items_row = items_row.child(
                             col()
@@ -598,12 +648,24 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                         .truncate(),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{}{dims}",
-                                        format_bytes_localized(lang, item.size_bytes)
-                                    ))
-                                    .font(theme.ty_mono_num)
-                                    .color(k.c.text_muted),
+                                    row()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(4.0)
+                                        .center_y()
+                                        .child(
+                                            text(format!(
+                                                "{}{dims}",
+                                                format_bytes_localized(lang, item.size_bytes)
+                                            ))
+                                            .font(theme.ty_mono_num)
+                                            .color(k.c.text_muted)
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .truncate(),
+                                        )
+                                        .child(ql_btn),
                                 ),
                         );
                     }

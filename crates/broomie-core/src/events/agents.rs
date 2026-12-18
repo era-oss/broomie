@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 use super::{CoreCommand, CoreEvent};
 #[allow(unused_imports)]
+use crate::agent_ingest::AgentIngestReport;
+#[allow(unused_imports)]
 use crate::autostart::{AutoStartMode, AutoStartStatus};
 #[allow(unused_imports)]
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
@@ -29,6 +31,7 @@ use crate::diagnostics::DiagnosticEntry;
 use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 #[allow(unused_imports)]
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
+use crate::mcp_install::{McpClientTargetStatus, McpInstallReport, McpInstallRequest};
 #[allow(unused_imports)]
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 #[allow(unused_imports)]
@@ -164,6 +167,10 @@ pub enum AgentsCommand {
         env_var: String,
         dry_run: bool,
     },
+    DetectMcpClientTargets,
+    InstallMcpClientConfigs {
+        request: McpInstallRequest,
+    },
     SampleMcpFirewall,
     ListAgentFlightSessions {
         limit: usize,
@@ -199,6 +206,9 @@ pub enum AgentsCommand {
         app_id: String,
         dry_run: bool,
     },
+    RestoreAllAppSleep {
+        dry_run: bool,
+    },
     ListAppSleepStates,
     RunProBalancePass {
         dry_run: bool,
@@ -207,6 +217,9 @@ pub enum AgentsCommand {
         include_background_services: bool,
     },
     EvaluateAgentQuotas,
+    ListAgentIngestSessions {
+        limit: usize,
+    },
 }
 
 impl From<AgentsCommand> for CoreCommand {
@@ -239,6 +252,10 @@ impl From<AgentsCommand> for CoreCommand {
                 env_var,
                 dry_run,
             },
+            AgentsCommand::DetectMcpClientTargets => Self::DetectMcpClientTargets,
+            AgentsCommand::InstallMcpClientConfigs { request } => {
+                Self::InstallMcpClientConfigs { request }
+            }
             AgentsCommand::SampleMcpFirewall => Self::SampleMcpFirewall,
             AgentsCommand::ListAgentFlightSessions { limit } => {
                 Self::ListAgentFlightSessions { limit }
@@ -279,6 +296,7 @@ impl From<AgentsCommand> for CoreCommand {
                 dry_run,
             },
             AgentsCommand::WakeApp { app_id, dry_run } => Self::WakeApp { app_id, dry_run },
+            AgentsCommand::RestoreAllAppSleep { dry_run } => Self::RestoreAllAppSleep { dry_run },
             AgentsCommand::ListAppSleepStates => Self::ListAppSleepStates,
             AgentsCommand::RunProBalancePass { dry_run } => Self::RunProBalancePass { dry_run },
             AgentsCommand::SampleAggregatedApps {
@@ -287,6 +305,9 @@ impl From<AgentsCommand> for CoreCommand {
                 include_background_services,
             },
             AgentsCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
+            AgentsCommand::ListAgentIngestSessions { limit } => {
+                Self::ListAgentIngestSessions { limit }
+            }
         }
     }
 }
@@ -323,6 +344,10 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 env_var,
                 dry_run,
             }),
+            CoreCommand::DetectMcpClientTargets => Ok(Self::DetectMcpClientTargets),
+            CoreCommand::InstallMcpClientConfigs { request } => {
+                Ok(Self::InstallMcpClientConfigs { request })
+            }
             CoreCommand::SampleMcpFirewall => Ok(Self::SampleMcpFirewall),
             CoreCommand::ListAgentFlightSessions { limit } => {
                 Ok(Self::ListAgentFlightSessions { limit })
@@ -363,6 +388,7 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 dry_run,
             }),
             CoreCommand::WakeApp { app_id, dry_run } => Ok(Self::WakeApp { app_id, dry_run }),
+            CoreCommand::RestoreAllAppSleep { dry_run } => Ok(Self::RestoreAllAppSleep { dry_run }),
             CoreCommand::ListAppSleepStates => Ok(Self::ListAppSleepStates),
             CoreCommand::RunProBalancePass { dry_run } => Ok(Self::RunProBalancePass { dry_run }),
             CoreCommand::SampleAggregatedApps {
@@ -371,6 +397,9 @@ impl TryFrom<CoreCommand> for AgentsCommand {
                 include_background_services,
             }),
             CoreCommand::EvaluateAgentQuotas => Ok(Self::EvaluateAgentQuotas),
+            CoreCommand::ListAgentIngestSessions { limit } => {
+                Ok(Self::ListAgentIngestSessions { limit })
+            }
             other => Err(other),
         }
     }
@@ -387,6 +416,8 @@ pub enum AgentsEvent {
     McpSecurityAuditReady(Box<McpSecurityReport>),
     McpBaselineUpdated { server_id: String, pinned: bool },
     McpSecretMigrated(Box<McpSecretMigrationResult>),
+    McpClientTargetsReady(Vec<McpClientTargetStatus>),
+    McpClientConfigsInstalled(Box<McpInstallReport>),
     McpFirewallReady(Box<McpFirewallReport>),
     AgentFlightSessionsReady(Vec<AgentFlightSessionSummary>),
     AgentFlightSessionUpdated(Box<AgentFlightSessionSummary>),
@@ -396,8 +427,10 @@ pub enum AgentsEvent {
     AggregatedAppsReady(Vec<AggregatedAppGroup>),
     AppSleepUpdated(Box<AppSleepStateRecord>),
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
+    AppSleepRestoreAllReady(Box<crate::sleep_mode::AppSleepRestoreAllReport>),
     ProBalancePassReady(Box<ProBalancePassReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
+    AgentIngestSessionsReady(Box<AgentIngestReport>),
 }
 
 impl From<AgentsEvent> for CoreEvent {
@@ -412,6 +445,8 @@ impl From<AgentsEvent> for CoreEvent {
                 Self::McpBaselineUpdated { server_id, pinned }
             }
             AgentsEvent::McpSecretMigrated(v0) => Self::McpSecretMigrated(v0),
+            AgentsEvent::McpClientTargetsReady(v0) => Self::McpClientTargetsReady(v0),
+            AgentsEvent::McpClientConfigsInstalled(v0) => Self::McpClientConfigsInstalled(v0),
             AgentsEvent::McpFirewallReady(v0) => Self::McpFirewallReady(v0),
             AgentsEvent::AgentFlightSessionsReady(v0) => Self::AgentFlightSessionsReady(v0),
             AgentsEvent::AgentFlightSessionUpdated(v0) => Self::AgentFlightSessionUpdated(v0),
@@ -423,8 +458,10 @@ impl From<AgentsEvent> for CoreEvent {
             AgentsEvent::AggregatedAppsReady(v0) => Self::AggregatedAppsReady(v0),
             AgentsEvent::AppSleepUpdated(v0) => Self::AppSleepUpdated(v0),
             AgentsEvent::AppSleepStatesReady(v0) => Self::AppSleepStatesReady(v0),
+            AgentsEvent::AppSleepRestoreAllReady(v0) => Self::AppSleepRestoreAllReady(v0),
             AgentsEvent::ProBalancePassReady(v0) => Self::ProBalancePassReady(v0),
             AgentsEvent::AgentQuotasEvaluated(v0) => Self::AgentQuotasEvaluated(v0),
+            AgentsEvent::AgentIngestSessionsReady(v0) => Self::AgentIngestSessionsReady(v0),
         }
     }
 }
@@ -443,6 +480,8 @@ impl TryFrom<CoreEvent> for AgentsEvent {
                 Ok(Self::McpBaselineUpdated { server_id, pinned })
             }
             CoreEvent::McpSecretMigrated(v0) => Ok(Self::McpSecretMigrated(v0)),
+            CoreEvent::McpClientTargetsReady(v0) => Ok(Self::McpClientTargetsReady(v0)),
+            CoreEvent::McpClientConfigsInstalled(v0) => Ok(Self::McpClientConfigsInstalled(v0)),
             CoreEvent::McpFirewallReady(v0) => Ok(Self::McpFirewallReady(v0)),
             CoreEvent::AgentFlightSessionsReady(v0) => Ok(Self::AgentFlightSessionsReady(v0)),
             CoreEvent::AgentFlightSessionUpdated(v0) => Ok(Self::AgentFlightSessionUpdated(v0)),
@@ -454,8 +493,10 @@ impl TryFrom<CoreEvent> for AgentsEvent {
             CoreEvent::AggregatedAppsReady(v0) => Ok(Self::AggregatedAppsReady(v0)),
             CoreEvent::AppSleepUpdated(v0) => Ok(Self::AppSleepUpdated(v0)),
             CoreEvent::AppSleepStatesReady(v0) => Ok(Self::AppSleepStatesReady(v0)),
+            CoreEvent::AppSleepRestoreAllReady(v0) => Ok(Self::AppSleepRestoreAllReady(v0)),
             CoreEvent::ProBalancePassReady(v0) => Ok(Self::ProBalancePassReady(v0)),
             CoreEvent::AgentQuotasEvaluated(v0) => Ok(Self::AgentQuotasEvaluated(v0)),
+            CoreEvent::AgentIngestSessionsReady(v0) => Ok(Self::AgentIngestSessionsReady(v0)),
             other => Err(other),
         }
     }

@@ -83,6 +83,7 @@ async fn flight_rewind_blocks_dotdot_and_symlink_escapes_and_symlink_cwd() {
         max_total_bytes: 10 * 1024 * 1024,
         retention_days: 7,
         vault_root: flight_vault_root,
+        allow_hardlink_mode: false,
     };
     let protected = vault_protect_file_with_total(&tracked, &canonical_ws, &vault_cfg, 0, &[])
         .expect("protect tracked");
@@ -189,6 +190,7 @@ async fn flight_rewind_must_reject_original_path_equal_to_cwd_without_writing_to
         max_total_bytes: 10 * 1024 * 1024,
         retention_days: 7,
         vault_root: flight_vault_root,
+        allow_hardlink_mode: false,
     };
     let protected = vault_protect_file_with_total(&tracked, &canonical_ws, &vault_cfg, 0, &[])
         .expect("protect");
@@ -272,6 +274,7 @@ async fn flight_rewind_must_reject_vault_path_dotdot_escape_outside_flight_vault
         expires_at: Utc::now() + chrono::Duration::days(7),
         watched_root: canonical_ws.clone(),
         used_cow_clone: false,
+        used_hardlink: false,
     };
 
     seed_flight_session(
@@ -328,6 +331,7 @@ async fn flight_rewind_must_reject_non_rewindable_directory_target_inside_cwd() 
         max_total_bytes: 10 * 1024 * 1024,
         retention_days: 7,
         vault_root: flight_vault_root,
+        allow_hardlink_mode: false,
     };
     let protected = vault_protect_file_with_total(&tracked, &canonical_ws, &vault_cfg, 0, &[])
         .expect("protect");

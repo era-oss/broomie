@@ -114,7 +114,7 @@ plutil -lint "$APP_DIR/Contents/Info.plist"
 REQUESTED_MODE="${MACOS_SIGNING_MODE:-}"
 NOTARY_API_KEY_B64="${APPLE_API_KEY_BASE64:-${APPLE_NOTARY_KEY:-}}"
 IS_TAG_RELEASE=0
-if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_WORKFLOW:-}" == "Release" ]]; then
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" || ( "${GITHUB_WORKFLOW:-}" == "Release" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ) ]]; then
   IS_TAG_RELEASE=1
 fi
 ALLOW_SMOKE=0
@@ -323,6 +323,14 @@ codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 verify_designated_requirement "$APP_DIR" "dev.broomie.app"
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+  REQUIRE_NOTARIZATION="${BROOMIE_REQUIRE_NOTARIZATION:-}"
+  if [[ -z "$REQUIRE_NOTARIZATION" ]]; then
+    if [[ "${BROOMIE_SIGNING_POLICY:-}" == "required" ]]; then
+      REQUIRE_NOTARIZATION="1"
+    else
+      REQUIRE_NOTARIZATION="0"
+    fi
+  fi
   if [[ -n "$NOTARY_API_KEY_B64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
     NOTARY_KEY_PATH="$WORK_DIR/AuthKey.p8"
     NOTARY_ZIP="$WORK_DIR/Broomie-notary.zip"
@@ -335,6 +343,7 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --issuer "$APPLE_API_ISSUER_ID" \
       --wait
     xcrun stapler staple "$APP_DIR"
+    xcrun stapler validate "$APP_DIR"
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     NOTARY_ZIP="$WORK_DIR/Broomie-notary.zip"
     ditto -c -k --keepParent "$APP_DIR" "$NOTARY_ZIP"
@@ -344,8 +353,9 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --team-id "$APPLE_TEAM_ID" \
       --wait
     xcrun stapler staple "$APP_DIR"
-  elif [[ "${BROOMIE_REQUIRE_NOTARIZATION:-0}" == "1" ]]; then
-    echo "error: BROOMIE_REQUIRE_NOTARIZATION=1 but Apple notarization credentials are unset" >&2
+    xcrun stapler validate "$APP_DIR"
+  elif [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
+    echo "error: Developer ID notarization required (BROOMIE_SIGNING_POLICY=required or BROOMIE_REQUIRE_NOTARIZATION=1) but Apple notarization credentials are unset" >&2
     exit 1
   else
     echo "info: Developer ID signed Broomie.app; skipping notarization because notary credentials are unset."
@@ -368,6 +378,7 @@ hdiutil create -volname "Broomie" -srcfolder "$DMG_STAGE" -size "${DMG_SIZE_MB}m
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
+  codesign --verify --strict --verbose=2 "$DMG_PATH"
   if [[ -n "$NOTARY_API_KEY_B64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
     xcrun notarytool submit "$DMG_PATH" \
       --key "$WORK_DIR/AuthKey.p8" \
@@ -375,6 +386,7 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --issuer "$APPLE_API_ISSUER_ID" \
       --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     xcrun notarytool submit "$DMG_PATH" \
       --apple-id "$APPLE_ID" \
@@ -382,6 +394,10 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --team-id "$APPLE_TEAM_ID" \
       --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+  elif [[ "${REQUIRE_NOTARIZATION:-0}" == "1" ]]; then
+    echo "error: Developer ID DMG notarization required but Apple notarization credentials are unset" >&2
+    exit 1
   fi
 elif [[ "$SIGNING_MODE" == "self-signed" ]]; then
   codesign --force --timestamp=none --keychain "$KEYCHAIN_PATH" --sign "$CERT_SHA1" "$DMG_PATH"

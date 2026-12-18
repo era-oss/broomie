@@ -19,20 +19,27 @@ use broomie_monitor::{
     McpRuntimeObservation, MmdbReader, MonitorExportFormat, MonitorSnapshotExport,
     OsTimerCommandRunner, ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport,
     ResourceMonitor, ResourceSnapshot, SentinelStatus, ServicePortCatalog, SleepBlockerEntry,
-    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    SocketInspectionSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
-    apply_smart_trend_to_report, audit_backups, build_causal_forensics_graph, build_junk_report,
-    capture_hot_dir_snapshots, compute_boot_service_deltas, compute_health_score_with_backups,
-    compute_health_score_with_smart_reports, compute_process_energy_score, compute_smart_trend,
+    SmartDegradationVelocity, SmartExtendedDiagnostics, SmartHealthGrade, SmartPredictiveReport,
+    SmartProtocol, SmartTrendDelta, SocketInspectionSnapshot, SystemHealthScore, TimerStatus,
+    TopProcessEntry, apply_smart_trend_to_report, audit_backups, build_causal_forensics_graph,
+    build_junk_report, capture_hot_dir_snapshots, compute_boot_service_deltas,
+    compute_health_score_with_backups, compute_health_score_with_smart_reports,
+    compute_process_energy_score, compute_smart_degradation_velocity, compute_smart_trend,
     enrich_remote_endpoint, enrich_socket_remote_endpoints, format_boot_profile_csv,
     format_monitor_snapshot, inspect_process_detail, install_radar_timer, install_sentinel_service,
-    parse_remote_endpoint_host_port, profile_boot_time, radar_timer_status, sample_deep_sensors,
+    parse_remote_endpoint_host_port, predictive_report_to_history_record,
+    probe_smart_extended_diagnostics, profile_boot_time, radar_timer_status, sample_deep_sensors,
     sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
     sample_sleep_blockers, sample_smart_predictive_reports, sample_socket_inspection,
     scan_agent_tree, scan_agent_usage, sentinel_service_status, uninstall_radar_timer,
     uninstall_sentinel_service,
 };
-use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
+use broomie_recovery::{
+    SourceFile, SurfaceScanOptions, SurfaceScanReport, profile_surface_read_latency,
+};
+use broomie_storage::{
+    AuditRecord, SentinelEventRecord, SmartHistorySampleRecord, SmartSampleRecord, StorageDb,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -771,6 +778,119 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_query_smart_history(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+
+        type SmartHistoryQueryResult = (
+            Vec<SmartHistorySampleRecord>,
+            Vec<SmartDegradationVelocity>,
+            Vec<SmartExtendedDiagnostics>,
+        );
+        let (samples, velocities, extended) = tokio::task::spawn_blocking(
+            move || -> Result<SmartHistoryQueryResult, BroomieError> {
+                let effective_limit = limit.clamp(1, 5_000);
+                let mut samples = if let Some(db) =
+                    super::open_storage_or_read_only(storage, &db_path, &blocked)?
+                {
+                    db.list_smart_history_samples(device_id.as_deref(), effective_limit)?
+                } else {
+                    Vec::new()
+                };
+
+                // Ensure extended diagnostics always reflect current read-only NVMe 2.0 / USB UASP state.
+                let extended = probe_smart_extended_diagnostics(device_id.as_deref());
+
+                // Group samples by device_id for degradation velocity computation.
+                let mut by_device: std::collections::BTreeMap<
+                    String,
+                    Vec<SmartHistorySampleRecord>,
+                > = std::collections::BTreeMap::new();
+                for sample in &samples {
+                    by_device
+                        .entry(sample.device_id.clone())
+                        .or_default()
+                        .push(sample.clone());
+                }
+                let velocities: Vec<SmartDegradationVelocity> = by_device
+                    .into_values()
+                    .filter_map(|mut group| {
+                        group.sort_by_key(|s| s.sampled_at_ms);
+                        compute_smart_degradation_velocity(&group)
+                    })
+                    .collect();
+
+                samples.sort_by_key(|a| std::cmp::Reverse(a.sampled_at_ms));
+                Ok((samples, velocities, extended))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("query smart history join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::SmartHistoryReady {
+                samples,
+                velocities,
+                extended,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_smart_surface_scan(
+        &self,
+        source_path: std::path::PathBuf,
+        mut options: SurfaceScanOptions,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if let Some(pause_c) = self.read_config().ddrescue_thermal_pause_celsius
+            && (options.thermal_pause_c - broomie_recovery::DEFAULT_SURFACE_THERMAL_PAUSE_C).abs()
+                < f32::EPSILON
+        {
+            options.thermal_pause_c = pause_c as f32;
+            options.thermal_resume_c = (pause_c - 7).max(30) as f32;
+        }
+        let cancel_bg = cancel.clone();
+        let report =
+            tokio::task::spawn_blocking(move || -> Result<SurfaceScanReport, BroomieError> {
+                let source = SourceFile::open(&source_path)?;
+                let label = source_path.display().to_string();
+                let mut last_temp_probe = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(10))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut cached_temp: Option<f32> = None;
+                let report =
+                    profile_surface_read_latency(&source, &label, &options, &cancel_bg, || {
+                        if last_temp_probe.elapsed() >= std::time::Duration::from_secs(5) {
+                            last_temp_probe = std::time::Instant::now();
+                            cached_temp = sample_smart_predictive_reports()
+                                .into_iter()
+                                .filter_map(|r| r.temperature_c.map(|t| t as f32))
+                                .max_by(|a, b| a.total_cmp(b));
+                        }
+                        cached_temp
+                    })?;
+                Ok(report)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("surface scan join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::SmartSurfaceScanReady(Box::new(report))).await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_sample_process_bandwidth(
         &self,
         enable_packet_probe: Option<bool>,
@@ -1125,6 +1245,8 @@ pub(crate) fn evaluate_and_persist_smart_reports(
         for report in &reports {
             let rec = smart_report_to_record(report, sampled_at_ms);
             db.insert_smart_sample(&rec)?;
+            let history_rec = predictive_report_to_history_record(report, "", sampled_at_ms, None);
+            db.insert_smart_history_sample(&history_rec)?;
         }
     }
 

@@ -2374,6 +2374,239 @@ pub fn build_paccache_recommendations(
     recs
 }
 
+const LINUX_APT_CACHE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+const LINUX_DNF_CACHE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Measures cached `.deb` package archives in an APT archives directory (e.g. `/var/cache/apt/archives`),
+/// returning `(total_bytes, deb_count)`.
+pub fn measure_apt_archive_cache(archives_dir: &Path) -> (u64, usize) {
+    let Ok(entries) = std::fs::read_dir(archives_dir) else {
+        return (0, 0);
+    };
+    let mut total_bytes = 0u64;
+    let mut deb_count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_deb = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("deb"));
+        if !is_deb {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            deb_count += 1;
+        }
+    }
+    (total_bytes, deb_count)
+}
+
+/// Builds an actionable `opt.system.apt_cache_clean` recommendation (`apt-get clean`) when
+/// `/var/cache/apt/archives` holds `>= 128 MiB` of cached `.deb` archives.
+pub fn build_apt_cache_recommendation(
+    profile: &PlatformProfile,
+    archives_dir: &Path,
+    total_bytes: u64,
+    deb_count: usize,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_))
+        || total_bytes < LINUX_APT_CACHE_THRESHOLD_BYTES
+        || deb_count == 0
+    {
+        return None;
+    }
+    let severity = if total_bytes >= 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+    Some(OptimizationRecommendation {
+        id: "opt.system.apt_cache_clean".to_string(),
+        title: format!(
+            "Clean Cached APT Package Archives ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::System,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "{} holds {deb_count} cached `.deb` archive(s) totaling {}.",
+                archives_dir.display(),
+                format_mib(total_bytes)
+            ),
+            evidence: vec![
+                format!("Directory: {}", archives_dir.display()),
+                format!(
+                    "Measured {deb_count} `.deb` package archive(s) totaling {}",
+                    format_mib(total_bytes)
+                ),
+            ],
+            why_it_matters: "APT retains downloaded `.deb` installers after installation, accumulating hundreds of MiB to several GiB over system upgrades.".to_string(),
+            expected_outcome: format!(
+                "Runs `apt-get clean` to remove cached `.deb` archives and reclaim ~{}.",
+                format_mib(total_bytes)
+            ),
+            rollback_note: Some("Safe and reversible; APT re-downloads packages from configured repositories automatically if a reinstall is ever needed.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "apt-get".to_string(),
+            args: vec!["clean".to_string()],
+            requires_elevation: elevation_if_user(
+                profile,
+                "apt-get",
+                &["clean"],
+                "Clean APT package archive cache (apt-get clean)",
+            ),
+        },
+        reversible: true,
+    })
+}
+
+/// Builds an actionable `opt.system.dnf_cache_clean` recommendation (`dnf clean all`) when
+/// `/var/cache/dnf` or `/var/cache/libdnf5` holds `>= 128 MiB`.
+pub fn build_dnf_cache_recommendation(
+    profile: &PlatformProfile,
+    cache_dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) || total_bytes < LINUX_DNF_CACHE_THRESHOLD_BYTES {
+        return None;
+    }
+    let severity = if total_bytes >= 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+    let mut evidence: Vec<String> = cache_dirs
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(d, b)| format!("{} ({})", d.display(), format_mib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Total DNF/libdnf5 package cache: {}",
+        format_mib(total_bytes)
+    ));
+    Some(OptimizationRecommendation {
+        id: "opt.system.dnf_cache_clean".to_string(),
+        title: format!(
+            "Clean DNF / libdnf5 Package Cache ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::System,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "DNF package and repository metadata cache occupies {}.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Cached RPM payloads and stale repository metadata accumulate across Fedora/RHEL upgrades and consume root filesystem space.".to_string(),
+            expected_outcome: format!(
+                "Runs `dnf clean all` to clear cached RPMs and metadata and reclaim ~{}.",
+                format_mib(total_bytes)
+            ),
+            rollback_note: Some("Safe and reversible; DNF refreshes repository metadata automatically on the next upgrade or install.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "dnf".to_string(),
+            args: vec!["clean".to_string(), "all".to_string()],
+            requires_elevation: elevation_if_user(
+                profile,
+                "dnf",
+                &["clean", "all"],
+                "Clean DNF package and metadata cache (dnf clean all)",
+            ),
+        },
+        reversible: true,
+    })
+}
+
+/// Parses read-only `flatpak list --runtime --columns=ref` and `flatpak list --app --columns=runtime`
+/// output to identify base `.Platform` / `.Sdk` runtimes not referenced by any installed Flatpak app.
+pub fn parse_flatpak_unused_runtimes(
+    installed_runtimes_out: &str,
+    app_runtimes_out: &str,
+) -> Vec<String> {
+    let used: std::collections::HashSet<&str> = app_runtimes_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut unused = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in installed_runtimes_out.lines() {
+        let ref_str = raw.trim();
+        if ref_str.is_empty() {
+            continue;
+        }
+        let Some((app_id, _rest)) = ref_str.split_once('/') else {
+            continue;
+        };
+        let is_base_runtime = app_id.ends_with(".Platform") || app_id.ends_with(".Sdk");
+        if is_base_runtime && !used.contains(ref_str) && seen.insert(ref_str) {
+            unused.push(ref_str.to_string());
+        }
+    }
+    unused.sort();
+    unused
+}
+
+/// Builds an actionable `opt.system.flatpak_unused_cleanup` recommendation (`flatpak uninstall --unused -y`)
+/// when one or more unreferenced Flatpak runtimes/SDKs are installed.
+pub fn build_flatpak_unused_recommendation(
+    profile: &PlatformProfile,
+    unused_runtimes: &[String],
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) || unused_runtimes.is_empty() {
+        return None;
+    }
+    let count = unused_runtimes.len();
+    let mut evidence: Vec<String> = unused_runtimes
+        .iter()
+        .take(6)
+        .map(|r| format!("Unused Flatpak runtime: {r}"))
+        .collect();
+    if count > 6 {
+        evidence.push(format!("... and {} more unused runtime(s)", count - 6));
+    }
+    Some(OptimizationRecommendation {
+        id: "opt.system.flatpak_unused_cleanup".to_string(),
+        title: format!("Remove {count} Unused Flatpak Runtime(s)"),
+        category: OptimizationCategory::System,
+        severity: if count >= 3 {
+            OptimizationSeverity::Warning
+        } else {
+            OptimizationSeverity::Info
+        },
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Detected {count} installed Flatpak Platform/SDK runtime(s) not referenced by any installed Flatpak application."
+            ),
+            evidence,
+            why_it_matters: "Each orphaned Flatpak runtime or SDK (Freedesktop, GNOME, KDE) typically occupies 300 MiB–1.5 GiB of disk space.".to_string(),
+            expected_outcome: "Runs `flatpak uninstall --unused -y` to remove unreferenced runtimes and extensions safely.".to_string(),
+            rollback_note: Some("Safe and reversible; Flatpak automatically installs any required runtime if an app needing it is installed later.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "flatpak".to_string(),
+            args: vec![
+                "uninstall".to_string(),
+                "--unused".to_string(),
+                "-y".to_string(),
+            ],
+            requires_elevation: None,
+        },
+        reversible: true,
+    })
+}
+
 pub(super) struct PacmanCacheRule;
 
 impl OptimizationRule for PacmanCacheRule {
@@ -2386,16 +2619,68 @@ impl OptimizationRule for PacmanCacheRule {
     }
 
     fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
-        if !has_in_path("paccache") || !Path::new("/var/cache/pacman/pkg").is_dir() {
-            return Vec::new();
+        let mut recs = Vec::new();
+
+        // 1. Arch / Omarchy pacman cache (`paccache -dk1` / `-duk0`)
+        if has_in_path("paccache") && Path::new("/var/cache/pacman/pkg").is_dir() {
+            let installed_dry = probe_paccache_dry_run_preview(false);
+            let uninstalled_dry = probe_paccache_dry_run_preview(true);
+            recs.extend(build_paccache_recommendations(
+                ctx.profile,
+                installed_dry.as_ref(),
+                uninstalled_dry.as_ref(),
+            ));
         }
-        let installed_dry = probe_paccache_dry_run_preview(false);
-        let uninstalled_dry = probe_paccache_dry_run_preview(true);
-        build_paccache_recommendations(
-            ctx.profile,
-            installed_dry.as_ref(),
-            uninstalled_dry.as_ref(),
-        )
+
+        // 2. Debian / Ubuntu APT archive cache (`/var/cache/apt/archives`)
+        let apt_dir = Path::new("/var/cache/apt/archives");
+        if has_in_path("apt-get") && apt_dir.is_dir() {
+            let (apt_bytes, deb_count) = measure_apt_archive_cache(apt_dir);
+            if let Some(rec) =
+                build_apt_cache_recommendation(ctx.profile, apt_dir, apt_bytes, deb_count)
+            {
+                recs.push(rec);
+            }
+        }
+
+        // 3. Fedora / RHEL DNF / libdnf5 package cache (`/var/cache/dnf`, `/var/cache/libdnf5`)
+        if has_in_path("dnf") {
+            let mut dnf_dirs = Vec::new();
+            let mut dnf_total = 0u64;
+            for dir in [Path::new("/var/cache/dnf"), Path::new("/var/cache/libdnf5")] {
+                if dir.is_dir() {
+                    let bytes = super::dir_size_bounded(dir, 4);
+                    if bytes > 0 {
+                        dnf_total = dnf_total.saturating_add(bytes);
+                        dnf_dirs.push((dir.to_path_buf(), bytes));
+                    }
+                }
+            }
+            if let Some(rec) = build_dnf_cache_recommendation(ctx.profile, &dnf_dirs, dnf_total) {
+                recs.push(rec);
+            }
+        }
+
+        // 4. Cross-distro Flatpak unused runtimes/SDKs
+        if has_in_path("flatpak")
+            && let Some((true, rt_out, _)) = probe_command_output(
+                "flatpak",
+                &["list", "--runtime", "--columns=ref"],
+                PROBE_TIMEOUT,
+            )
+            && let Some((true, app_out, _)) = probe_command_output(
+                "flatpak",
+                &["list", "--app", "--columns=runtime"],
+                PROBE_TIMEOUT,
+            )
+        {
+            let unused = parse_flatpak_unused_runtimes(&rt_out, &app_out);
+            if let Some(rec) = build_flatpak_unused_recommendation(ctx.profile, &unused) {
+                recs.push(rec);
+            }
+        }
+
+        recs
     }
 }
 

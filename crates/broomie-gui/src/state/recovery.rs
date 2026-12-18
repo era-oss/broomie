@@ -9,17 +9,20 @@ use std::path::PathBuf;
 use broomie_core::RecoverySessionSummary;
 use broomie_core::monitor::{SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
-    AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueOptions,
-    DdrescueProgress, DdrescueSummary, DestinationCheck, DiskImageProgress, DiskImageSummary,
-    DriveEntry, DriveInspection, DrivePermissionNotice, EmergencyEvacuationPlan,
-    EmergencyEvacuationSummary, EmptyTrashSummary, EncryptionStatus, FileCorruptionReport,
-    FillModeReport, KeywordSearchReport, LostPartitionReport, MacbTimelineReport, MdatStrategy,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueMapRange,
+    DdrescueMapfile, DdrescueOptions, DdrescuePhase, DdrescueProgress, DdrescueRangeStatus,
+    DdrescueSummary, DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry,
+    DriveInspection, DrivePermissionNotice, EmergencyEvacuationPlan, EmergencyEvacuationSummary,
+    EmptyTrashSummary, EncryptionStatus, EntropyBin, FileCorruptionReport, FillModeReport,
+    HexSearchHit, KeywordSearchReport, LostPartitionReport, MacbTimelineReport, MdatStrategy,
     MediaCategory, Mp4RepairReport, NsrlFilterReport, PreviewPayload, Recoverability,
     RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
-    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo, TrashItem,
-    TrashPermissionNotice, UnlockVolumeInfo, VaultProtectOutcome, VaultPruneSummary,
-    VaultRestoreOutcome, VirtualRaidConfig, VirtualRaidInspection, VirtualRaidLayout,
-    VirtualRaidLevel, VirtualRaidMemberSpec, VirtualTreeNode,
+    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotHistoryReport, SnapshotInfo,
+    StructureOverlay, TrashItem, TrashPermissionNotice, UnifiedSnapshotDiffReport,
+    UnlockVolumeInfo, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
+    VirtualRaidConfig, VirtualRaidInspection, VirtualRaidLayout, VirtualRaidLevel,
+    VirtualRaidMemberSpec, VirtualTreeNode, analyze_bad_sector_impact, classify_entropy,
+    decode_structure_overlays, format_entropy_sparkline, shannon_entropy_bytes,
 };
 
 /// Preset block/skip size options for the 4-phase `ddrescue` imager (`None` = engine default 64 KiB).
@@ -163,6 +166,7 @@ type CandidateFilterKey = (
     BTreeSet<MediaCategory>,
     String,
     Option<String>,
+    bool,
     String,
 );
 
@@ -224,6 +228,12 @@ pub struct RecoveryState {
     pub snapshot_entries: Vec<SnapshotEntry>,
     pub selected_snapshot_paths: BTreeSet<PathBuf>,
     pub snapshot_restore_dest: Option<PathBuf>,
+    pub snapshot_history_pattern: String,
+    pub snapshot_history_regex: bool,
+    pub snapshot_history_report: Option<Box<SnapshotHistoryReport>>,
+    pub unified_diff_base_id: String,
+    pub unified_diff_target_id: String,
+    pub unified_snapshot_diff: Option<Box<UnifiedSnapshotDiffReport>>,
 
     // Tier 3 & 4: Drives, Inspection, Deep Scan, Carving, Preview & Export
     pub drives: Vec<DriveEntry>,
@@ -343,6 +353,20 @@ pub struct RecoveryState {
     pub evacuation_include_disk_image_fallback: bool,
     pub evacuation_plan: Option<Box<EmergencyEvacuationPlan>>,
     pub evacuation_summary: Option<Box<EmergencyEvacuationSummary>>,
+
+    // PR 4.2: Triage-First Entry, Interactive Hex/Structure Inspector, Noise Filter, Heatmap & Custody Manifest
+    pub triage_guide_open: bool,
+    pub hide_noise_and_corrupt: bool,
+    pub write_custody_manifest: bool,
+    pub last_custody_manifest_path: Option<PathBuf>,
+    pub inline_unlock_drawer_open: bool,
+    pub selected_heatmap_bin: Option<usize>,
+    pub hex_search_query: String,
+    pub hex_search_is_hex: bool,
+    pub hex_search_hits: Vec<HexSearchHit>,
+    pub hex_entropy_bins: Vec<EntropyBin>,
+    pub hex_entropy_sparkline: String,
+    pub hex_overlays: Vec<StructureOverlay>,
 }
 
 impl Default for RecoveryState {
@@ -370,6 +394,12 @@ impl Default for RecoveryState {
             snapshot_entries: Vec::new(),
             selected_snapshot_paths: BTreeSet::new(),
             snapshot_restore_dest: None,
+            snapshot_history_pattern: "*".to_string(),
+            snapshot_history_regex: false,
+            snapshot_history_report: None,
+            unified_diff_base_id: String::new(),
+            unified_diff_target_id: String::new(),
+            unified_snapshot_diff: None,
             drives: Vec::new(),
             selected_source_path: None,
             inspection: None,
@@ -469,6 +499,18 @@ impl Default for RecoveryState {
             evacuation_include_disk_image_fallback: false,
             evacuation_plan: None,
             evacuation_summary: None,
+            triage_guide_open: true,
+            hide_noise_and_corrupt: false,
+            write_custody_manifest: false,
+            last_custody_manifest_path: None,
+            inline_unlock_drawer_open: true,
+            selected_heatmap_bin: None,
+            hex_search_query: String::new(),
+            hex_search_is_hex: true,
+            hex_search_hits: Vec::new(),
+            hex_entropy_bins: Vec::new(),
+            hex_entropy_sparkline: String::new(),
+            hex_overlays: Vec::new(),
         }
     }
 }
@@ -578,6 +620,7 @@ impl RecoveryState {
             self.selected_categories.clone(),
             self.candidate_search.clone(),
             self.recoverability_filter.clone(),
+            self.hide_noise_and_corrupt,
             global_search.to_string(),
         )
     }
@@ -593,6 +636,9 @@ impl RecoveryState {
                 if !self.selected_categories.is_empty()
                     && !self.selected_categories.contains(&c.category)
                 {
+                    return None;
+                }
+                if self.hide_noise_and_corrupt && is_noise_or_corrupt_candidate(c) {
                     return None;
                 }
                 if let Some(rf) = &self.recoverability_filter {
@@ -736,6 +782,68 @@ impl RecoveryState {
         let idx = self.candidates.len();
         self.candidate_index.insert(candidate.id, idx);
         self.candidates.push(candidate);
+    }
+
+    /// Recomputes byte-entropy sparkline bins and decoded structural overlays from
+    /// `sector_hex_bytes` at `sector_hex_offset`.
+    pub fn refresh_hex_overlays_from_bytes(&mut self) {
+        self.hex_overlays =
+            decode_structure_overlays(&self.sector_hex_bytes, self.sector_hex_offset);
+        if self.sector_hex_bytes.is_empty() {
+            self.hex_entropy_bins.clear();
+            self.hex_entropy_sparkline.clear();
+            return;
+        }
+        let count = 16usize.min(self.sector_hex_bytes.len()).max(1);
+        let chunk_sz = (self.sector_hex_bytes.len() / count).max(1);
+        let mut bins = Vec::with_capacity(count);
+        for i in 0..count {
+            let s = i * chunk_sz;
+            let e = if i + 1 == count {
+                self.sector_hex_bytes.len()
+            } else {
+                (s + chunk_sz).min(self.sector_hex_bytes.len())
+            };
+            let ent = shannon_entropy_bytes(&self.sector_hex_bytes[s..e]);
+            bins.push(EntropyBin {
+                offset: self.sector_hex_offset.saturating_add(s as u64),
+                length: (e - s) as u64,
+                shannon_entropy: ent,
+                classification: classify_entropy(ent),
+            });
+        }
+        self.hex_entropy_sparkline = format_entropy_sparkline(&bins);
+        self.hex_entropy_bins = bins;
+    }
+
+    /// Computes bad-sector impact reports against `candidates` directly from the active
+    /// `ddrescue_summary` bad ranges so clicking any heatmap bin immediately displays affected
+    /// files even before or without a persisted session database.
+    pub fn compute_local_bad_sector_impact(&mut self) {
+        let Some(ref sum) = self.ddrescue_summary else {
+            return;
+        };
+        if self.candidates.is_empty() || sum.bad_ranges.is_empty() {
+            return;
+        }
+        let map = DdrescueMapfile {
+            current_pos: sum.total_bytes,
+            current_phase: DdrescuePhase::Finished,
+            current_pass: 1,
+            total_bytes: sum.total_bytes,
+            sector_size: 512,
+            ranges: sum
+                .bad_ranges
+                .iter()
+                .map(|ext| DdrescueMapRange {
+                    offset: ext.offset,
+                    length: ext.length,
+                    status: DdrescueRangeStatus::BadSector,
+                })
+                .collect(),
+            comments: Vec::new(),
+        };
+        self.bad_sector_impact_reports = analyze_bad_sector_impact(&map, &self.candidates);
     }
 
     /// Returns the currently focused [`RecoveryCandidate`].
@@ -1024,6 +1132,50 @@ pub fn recoverability_filter_key(r: Recoverability) -> &'static str {
         Recoverability::TrimSuspected => "trim",
         Recoverability::Unverified => "unverified",
     }
+}
+
+/// Returns `true` when `c` is likely OS/NSRL noise or `<50%` intact/corrupted (used by the
+/// 1-click "Hide OS/NSRL noise & <50% corrupt" triage filter).
+#[must_use]
+pub fn is_noise_or_corrupt_candidate(c: &RecoveryCandidate) -> bool {
+    match c.recoverability {
+        Recoverability::Overwritten | Recoverability::TrimSuspected => return true,
+        Recoverability::Partial { intact_pct } if intact_pct < 50 => return true,
+        _ => {}
+    }
+    let ext = c.extension.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "dll" | "sys" | "mui" | "cat" | "so" | "dylib" | "o" | "obj" | "tmp" | "bak"
+    ) {
+        return true;
+    }
+    if let Some(ref name) = c.original_name {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "pagefile.sys"
+                | "hiberfil.sys"
+                | "swapfile.sys"
+                | "thumbs.db"
+                | "desktop.ini"
+                | ".ds_store"
+        ) {
+            return true;
+        }
+    }
+    if let Some(ref vpath) = c.virtual_path {
+        let lower = vpath.to_ascii_lowercase();
+        if lower.contains("system volume information")
+            || lower.contains("/windows/winsxs/")
+            || lower.contains("/windows/system32/")
+            || lower.contains("/usr/lib/")
+            || lower.contains("/system/library/")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Human-readable fallback label for a [`MediaCategory`].

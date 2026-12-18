@@ -32,3 +32,12 @@ Paket = "Paket"
 tio = "tio"
 Espace = "Espace"
 fre = "fre"
+mosquitto = "mosquitto"
+Mosquitto = "Mosquitto"
+rto = "rto"
+RTO = "RTO"
+conectix = "conectix"
+
+[default.extend-identifiers]
+key_datas = "key_datas"
+settingss = "settingss"

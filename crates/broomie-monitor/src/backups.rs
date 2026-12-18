@@ -1,8 +1,10 @@
-//! Strictly Read-Only Backup Freshness & Restore-Readiness Auditor (`M3`).
+//! Strictly Read-Only Backup Freshness, 3-2-1 Coverage & Restore-Readiness Auditor (`M3` + `M4`).
 //!
-//! Probes local backup metadata, snapshot timestamps, lock files, and cache footprints
-//! across macOS Time Machine, Restic, Borg, Kopia, Snapper, Sanoid, and Proxmox Backup
-//! Server (PBS) without ever contacting remote backup servers or mutating repositories.
+//! Probes local backup metadata, snapshot timestamps, lock files, exclude/include filters,
+//! and cache footprints across macOS Time Machine, Carbon Copy Cloner, Restic, Borg, Kopia,
+//! Snapper, Timeshift, Sanoid, Proxmox Backup Server (PBS), Duplicacy, Duplicati, Windows
+//! File History, and Backblaze without ever contacting remote backup servers or mutating
+//! repositories.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -45,6 +47,12 @@ pub enum BackupProviderKind {
     Snapper,
     Sanoid,
     ProxmoxBackupServer,
+    Timeshift,
+    CarbonCopyCloner,
+    Duplicacy,
+    Duplicati,
+    WindowsFileHistory,
+    Backblaze,
 }
 
 impl BackupProviderKind {
@@ -59,6 +67,12 @@ impl BackupProviderKind {
             Self::Snapper => "Snapper",
             Self::Sanoid => "Sanoid",
             Self::ProxmoxBackupServer => "Proxmox Backup Server",
+            Self::Timeshift => "Timeshift",
+            Self::CarbonCopyCloner => "Carbon Copy Cloner",
+            Self::Duplicacy => "Duplicacy",
+            Self::Duplicati => "Duplicati",
+            Self::WindowsFileHistory => "Windows File History",
+            Self::Backblaze => "Backblaze",
         }
     }
 
@@ -73,6 +87,12 @@ impl BackupProviderKind {
             Self::Snapper => "snapper",
             Self::Sanoid => "sanoid",
             Self::ProxmoxBackupServer => "proxmox_backup_server",
+            Self::Timeshift => "timeshift",
+            Self::CarbonCopyCloner => "carbon_copy_cloner",
+            Self::Duplicacy => "duplicacy",
+            Self::Duplicati => "duplicati",
+            Self::WindowsFileHistory => "windows_file_history",
+            Self::Backblaze => "backblaze",
         }
     }
 }
@@ -116,6 +136,15 @@ pub struct BackupAuditRoots {
     pub sanoid_state_dirs: Vec<PathBuf>,
     pub pbs_dirs: Vec<PathBuf>,
     pub pbs_status_output: Option<String>,
+    pub timeshift_config_paths: Vec<PathBuf>,
+    pub timeshift_snapshot_dirs: Vec<PathBuf>,
+    pub ccc_dirs: Vec<PathBuf>,
+    pub duplicacy_dirs: Vec<PathBuf>,
+    pub duplicati_dirs: Vec<PathBuf>,
+    pub windows_file_history_dirs: Vec<PathBuf>,
+    pub backblaze_dirs: Vec<PathBuf>,
+    pub crown_jewel_roots: Vec<PathBuf>,
+    pub exclude_config_paths: Vec<PathBuf>,
 }
 
 impl BackupAuditRoots {
@@ -249,6 +278,87 @@ impl BackupAuditRoots {
             out.pbs_dirs.push(PathBuf::from("/var/log/proxmox-backup"));
             out.pbs_dirs
                 .push(PathBuf::from("/var/cache/proxmox-backup"));
+
+            out.timeshift_config_paths
+                .push(PathBuf::from("/etc/timeshift/timeshift.json"));
+            out.timeshift_snapshot_dirs
+                .push(PathBuf::from("/timeshift/snapshots"));
+            out.timeshift_snapshot_dirs
+                .push(PathBuf::from("/timeshift-btrfs/snapshots"));
+
+            if cfg!(target_os = "macos") {
+                out.ccc_dirs.push(PathBuf::from(
+                    "/Library/Application Support/com.bombich.ccc",
+                ));
+                out.backblaze_dirs
+                    .push(PathBuf::from("/Library/Backblaze.bzpkg"));
+            }
+            if cfg!(target_os = "windows")
+                && let Some(prog_data) = std::env::var_os("ProgramData")
+            {
+                out.backblaze_dirs
+                    .push(PathBuf::from(prog_data).join("Backblaze").join("bzdata"));
+            }
+        }
+
+        // Carbon Copy Cloner, Duplicacy, Duplicati, Windows File History, Backblaze user paths.
+        for tmpl in [
+            "~/Library/Application Support/com.bombich.ccc",
+            "~/Library/Logs/CCC",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.ccc_dirs.push(p);
+            }
+        }
+        for tmpl in ["~/.duplicacy-web", "~/.duplicacy"] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.duplicacy_dirs.push(p);
+            }
+        }
+        for tmpl in [
+            "$XDG_CONFIG_HOME/Duplicati",
+            "~/.config/Duplicati",
+            "~/Library/Application Support/Duplicati",
+            "%LOCALAPPDATA%/Duplicati",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.duplicati_dirs.push(p);
+            }
+        }
+        for tmpl in [
+            "%LOCALAPPDATA%/Microsoft/Windows/FileHistory/Configuration",
+            "%LOCALAPPDATA%/Microsoft/Windows/FileHistory/Data",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.windows_file_history_dirs.push(p);
+            }
+        }
+        for tmpl in [
+            "~/Library/Backblaze.bzpkg",
+            "%LOCALAPPDATA%/Backblaze",
+            "%APPDATA%/Backblaze",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.backblaze_dirs.push(p);
+            }
+        }
+
+        // Dev crown-jewel roots (bounded to user home when present).
+        for tmpl in [
+            "~/.ssh",
+            "~/.gnupg",
+            "~/.docker",
+            "~/code",
+            "~/projects",
+            "~/src",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                out.crown_jewel_roots.push(p);
+            }
+        }
+        if is_real_home && cfg!(target_os = "linux") {
+            out.crown_jewel_roots
+                .push(PathBuf::from("/var/lib/docker/volumes"));
         }
 
         out
@@ -299,6 +409,64 @@ pub struct BackupHealthReport {
     pub oversized_caches: Vec<BackupOversizedCache>,
     pub readiness_score: u8,
     pub pre_clean_warning: Option<String>,
+    /// 3-2-1 rule compliance & dev crown-jewel coverage gap report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_audit: Option<BackupCoverageAuditReport>,
+}
+
+/// Classification of sensitive developer / system assets evaluated by the 3-2-1 coverage auditor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrownJewelAssetKind {
+    SshKeys,
+    GpgKeys,
+    DirtyGitRepo,
+    LocalSqliteDb,
+    DockerVolume,
+    Custom,
+}
+
+/// Severity of a 3-2-1 backup coverage gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupGapSeverity {
+    Critical,
+    Warning,
+    Info,
+}
+
+/// Unprotected or excluded asset flagged by the 3-2-1 coverage gap audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCoverageGap {
+    pub kind: CrownJewelAssetKind,
+    pub asset_path: PathBuf,
+    pub severity: BackupGapSeverity,
+    pub excluded_by: Vec<String>,
+    pub reason: String,
+    pub remediation: String,
+}
+
+/// 3-2-1 backup rule posture summary (3 copies, 2 media types, 1 offsite copy).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeTwoOneSummary {
+    pub total_copies: u8,
+    pub distinct_media_types: u8,
+    pub offsite_copies: u8,
+    pub has_three_copies: bool,
+    pub has_two_media_types: bool,
+    pub has_one_offsite: bool,
+    pub compliant: bool,
+}
+
+/// Read-only 3-2-1 compliance & dev crown-jewel coverage audit report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCoverageAuditReport {
+    pub audited_at: DateTime<Utc>,
+    pub three_two_one: ThreeTwoOneSummary,
+    pub discovered_crown_jewels: usize,
+    pub unprotected_count: usize,
+    pub exclude_rules_checked: usize,
+    pub gaps: Vec<BackupCoverageGap>,
 }
 
 /// Audits all supported local backup providers under `paths` using default policy thresholds.
@@ -340,6 +508,24 @@ pub fn audit_backups_with(
     if let Some(pbs) = audit_pbs(roots, policy, now) {
         providers.push(pbs);
     }
+    if let Some(ts) = audit_timeshift(roots, policy, now) {
+        providers.push(ts);
+    }
+    if let Some(ccc) = audit_carbon_copy_cloner(roots, policy, now) {
+        providers.push(ccc);
+    }
+    if let Some(dup) = audit_duplicacy(roots, policy, now) {
+        providers.push(dup);
+    }
+    if let Some(dupli) = audit_duplicati(roots, policy, now) {
+        providers.push(dupli);
+    }
+    if let Some(wfh) = audit_windows_file_history(roots, policy, now) {
+        providers.push(wfh);
+    }
+    if let Some(bz) = audit_backblaze(roots, policy, now) {
+        providers.push(bz);
+    }
 
     let mut freshest_backup_age_hours: Option<f64> = None;
     let mut stale_providers = Vec::new();
@@ -378,6 +564,8 @@ pub fn audit_backups_with(
         policy,
     );
 
+    let coverage_audit = Some(audit_backup_coverage_with(roots, &providers, now));
+
     BackupHealthReport {
         audited_at: now,
         providers,
@@ -387,6 +575,7 @@ pub fn audit_backups_with(
         oversized_caches,
         readiness_score,
         pre_clean_warning,
+        coverage_audit,
     }
 }
 
@@ -1284,6 +1473,709 @@ fn audit_pbs(
         stale_locks,
         notes,
     })
+}
+
+fn audit_dir_based_provider(
+    provider: BackupProviderKind,
+    dirs: &[PathBuf],
+    config_files: &[PathBuf],
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+    missing_ts_note: &str,
+) -> Option<BackupProviderStatus> {
+    let mut detected = false;
+    let mut primary_path: Option<PathBuf> = None;
+    let mut primary_cache: Option<PathBuf> = None;
+    let mut cache_bytes = 0u64;
+    let mut latest_at: Option<DateTime<Utc>> = None;
+    let mut stale_locks = Vec::new();
+    let mut notes = Vec::new();
+
+    for cfg in config_files {
+        if is_regular_non_symlink(cfg) {
+            detected = true;
+            if primary_path.is_none() {
+                primary_path = Some(cfg.clone());
+            }
+            if let Some(raw) = read_bounded_text(cfg) {
+                for ts in extract_timestamps_from_text(&raw) {
+                    latest_at = max_dt(latest_at, Some(ts));
+                }
+            }
+        }
+    }
+
+    for dir in dedup_existing_dirs(dirs) {
+        detected = true;
+        let is_cache = dir.to_string_lossy().to_ascii_lowercase().contains("cache");
+        if is_cache {
+            let bytes = measure_dir_bounded(&dir);
+            if primary_cache.is_none() {
+                primary_cache = Some(dir.clone());
+            }
+            cache_bytes = cache_bytes.saturating_add(bytes);
+        } else if primary_path.is_none() {
+            primary_path = Some(dir.clone());
+        }
+
+        collect_locks_in_dir(&dir, provider, policy, now, &mut stale_locks);
+        if let Some(ts) = scan_dir_for_latest_timestamp(&dir) {
+            latest_at = max_dt(latest_at, Some(ts));
+        }
+    }
+
+    if !detected {
+        return None;
+    }
+
+    if latest_at.is_none() {
+        notes.push(missing_ts_note.to_string());
+    }
+    let age_hours = latest_at.map(|ts| hours_since(now, ts));
+    let is_stale = age_hours.is_none_or(|h| h > policy.stale_backup_hours);
+
+    Some(BackupProviderStatus {
+        provider,
+        detected: true,
+        config_or_repo_path: primary_path,
+        cache_path: primary_cache,
+        cache_bytes,
+        latest_backup_at: latest_at,
+        latest_backup_age_hours: age_hours,
+        is_stale,
+        stale_locks,
+        notes,
+    })
+}
+
+fn audit_timeshift(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    let mut status = audit_dir_based_provider(
+        BackupProviderKind::Timeshift,
+        &roots.timeshift_snapshot_dirs,
+        &roots.timeshift_config_paths,
+        policy,
+        now,
+        "Timeshift configuration detected with no readable snapshot timestamp",
+    )?;
+    // Timeshift snapshot directory names often encode `YYYY-MM-DD_HH-MM-SS`.
+    for dir in dedup_existing_dirs(&roots.timeshift_snapshot_dirs) {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten().take(128) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(&name, "%Y-%m-%d_%H-%M-%S") {
+                    let dt = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
+                    status.latest_backup_at = max_dt(status.latest_backup_at, Some(dt));
+                }
+            }
+        }
+    }
+    if let Some(ts) = status.latest_backup_at {
+        let age = hours_since(now, ts);
+        status.latest_backup_age_hours = Some(age);
+        status.is_stale = age > policy.stale_backup_hours;
+        status.notes.clear();
+    }
+    Some(status)
+}
+
+fn audit_carbon_copy_cloner(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    audit_dir_based_provider(
+        BackupProviderKind::CarbonCopyCloner,
+        &roots.ccc_dirs,
+        &[],
+        policy,
+        now,
+        "Carbon Copy Cloner metadata detected with no readable task timestamp",
+    )
+}
+
+fn audit_duplicacy(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    audit_dir_based_provider(
+        BackupProviderKind::Duplicacy,
+        &roots.duplicacy_dirs,
+        &[],
+        policy,
+        now,
+        "Duplicacy repository/preferences detected with no readable backup timestamp",
+    )
+}
+
+fn audit_duplicati(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    audit_dir_based_provider(
+        BackupProviderKind::Duplicati,
+        &roots.duplicati_dirs,
+        &[],
+        policy,
+        now,
+        "Duplicati configuration detected with no readable backup timestamp",
+    )
+}
+
+fn audit_windows_file_history(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    audit_dir_based_provider(
+        BackupProviderKind::WindowsFileHistory,
+        &roots.windows_file_history_dirs,
+        &[],
+        policy,
+        now,
+        "Windows File History metadata detected with no readable snapshot timestamp",
+    )
+}
+
+fn audit_backblaze(
+    roots: &BackupAuditRoots,
+    policy: &BackupAuditPolicy,
+    now: DateTime<Utc>,
+) -> Option<BackupProviderStatus> {
+    audit_dir_based_provider(
+        BackupProviderKind::Backblaze,
+        &roots.backblaze_dirs,
+        &[],
+        policy,
+        now,
+        "Backblaze client metadata detected with no readable backup timestamp",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3-2-1 Coverage Gap Audit & Dev Crown Jewels
+// ---------------------------------------------------------------------------
+
+/// Audits 3-2-1 compliance and dev crown-jewel protection gaps for `paths`.
+#[must_use]
+pub fn audit_backup_coverage(paths: &StandardPaths) -> BackupCoverageAuditReport {
+    let roots = BackupAuditRoots::from_standard_paths(paths);
+    let now = Utc::now();
+    let health = audit_backups_with(&roots, &BackupAuditPolicy::default(), now);
+    audit_backup_coverage_with(&roots, &health.providers, now)
+}
+
+#[derive(Debug, Clone)]
+struct ExcludeRule {
+    provider_label: String,
+    pattern: String,
+}
+
+/// Evaluates 3-2-1 posture and cross-checks exclude rules against discovered dev crown jewels.
+#[must_use]
+pub fn audit_backup_coverage_with(
+    roots: &BackupAuditRoots,
+    providers: &[BackupProviderStatus],
+    now: DateTime<Utc>,
+) -> BackupCoverageAuditReport {
+    let three_two_one = compute_three_two_one_summary(roots, providers);
+    let exclude_rules = collect_exclude_rules(roots);
+    let crown_jewels = discover_crown_jewels(&roots.crown_jewel_roots, roots.allow_system_commands);
+    let has_active_backup = providers.iter().any(|p| p.detected && !p.is_stale);
+    let has_any_provider = providers.iter().any(|p| p.detected);
+
+    let mut gaps = Vec::new();
+    for (kind, path, detail) in &crown_jewels {
+        let mut excluded_by = Vec::new();
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        for rule in &exclude_rules {
+            if exclude_rule_matches(&rule.pattern, &path_str)
+                && !excluded_by.contains(&rule.provider_label)
+            {
+                excluded_by.push(rule.provider_label.clone());
+            }
+        }
+
+        if !excluded_by.is_empty() {
+            gaps.push(BackupCoverageGap {
+                kind: *kind,
+                asset_path: path.clone(),
+                severity: BackupGapSeverity::Critical,
+                reason: format!(
+                    "{detail} is matched by backup exclude pattern(s) ({})",
+                    excluded_by.join(", ")
+                ),
+                excluded_by,
+                remediation: "Remove this critical asset path from backup exclusion filters and run a verified backup.".to_string(),
+            });
+        } else if !has_any_provider {
+            gaps.push(BackupCoverageGap {
+                kind: *kind,
+                asset_path: path.clone(),
+                severity: BackupGapSeverity::Critical,
+                excluded_by: Vec::new(),
+                reason: format!("{detail} has no configured local or offsite backup provider"),
+                remediation: excluded_by_empty_remediation(kind),
+            });
+        } else if !has_active_backup {
+            gaps.push(BackupCoverageGap {
+                kind: *kind,
+                asset_path: path.clone(),
+                severity: BackupGapSeverity::Warning,
+                excluded_by: Vec::new(),
+                reason: format!("{detail} is only covered by stale/unverified backup providers"),
+                remediation:
+                    "Run an incremental backup and verify freshness via `broomie backup drill`."
+                        .to_string(),
+            });
+        }
+    }
+
+    if !three_two_one.compliant && !crown_jewels.is_empty() && gaps.is_empty() {
+        gaps.push(BackupCoverageGap {
+            kind: CrownJewelAssetKind::Custom,
+            asset_path: roots
+                .crown_jewel_roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(".")),
+            severity: BackupGapSeverity::Warning,
+            excluded_by: Vec::new(),
+            reason: format!(
+                "3-2-1 rule incomplete: {} copies, {} media types, {} offsite",
+                three_two_one.total_copies,
+                three_two_one.distinct_media_types,
+                three_two_one.offsite_copies
+            ),
+            remediation: "Add an offsite/cloud target (Restic S3/B2, Kopia, Backblaze, or remote PBS) to satisfy 3-2-1.".to_string(),
+        });
+    }
+
+    BackupCoverageAuditReport {
+        audited_at: now,
+        three_two_one,
+        discovered_crown_jewels: crown_jewels.len(),
+        unprotected_count: gaps.len(),
+        exclude_rules_checked: exclude_rules.len(),
+        gaps,
+    }
+}
+
+fn excluded_by_empty_remediation(kind: &CrownJewelAssetKind) -> String {
+    match kind {
+        CrownJewelAssetKind::SshKeys | CrownJewelAssetKind::GpgKeys => {
+            "Back up encrypted key material to an offsite encrypted repository (e.g. Restic/Borg/Kopia).".to_string()
+        }
+        CrownJewelAssetKind::DirtyGitRepo => {
+            "Commit/push unpushed branches or include local workspace in regular backups.".to_string()
+        }
+        CrownJewelAssetKind::LocalSqliteDb | CrownJewelAssetKind::DockerVolume => {
+            "Enable consistent snapshot/backup coverage for local databases and container volumes.".to_string()
+        }
+        CrownJewelAssetKind::Custom => {
+            "Configure a 3-2-1 backup target covering this path.".to_string()
+        }
+    }
+}
+
+fn compute_three_two_one_summary(
+    roots: &BackupAuditRoots,
+    providers: &[BackupProviderStatus],
+) -> ThreeTwoOneSummary {
+    let mut backup_copies = 0u8;
+    let mut has_local_snap_media = false;
+    let mut has_external_or_repo_media = false;
+    let mut offsite_copies = 0u8;
+
+    for prov in providers {
+        if !prov.detected {
+            continue;
+        }
+        backup_copies = backup_copies.saturating_add(1);
+        match prov.provider {
+            BackupProviderKind::Snapper
+            | BackupProviderKind::Timeshift
+            | BackupProviderKind::Sanoid => {
+                has_local_snap_media = true;
+            }
+            BackupProviderKind::TimeMachine
+            | BackupProviderKind::CarbonCopyCloner
+            | BackupProviderKind::WindowsFileHistory => {
+                has_external_or_repo_media = true;
+            }
+            BackupProviderKind::Backblaze | BackupProviderKind::ProxmoxBackupServer => {
+                offsite_copies = offsite_copies.saturating_add(1);
+            }
+            BackupProviderKind::Restic
+            | BackupProviderKind::Borg
+            | BackupProviderKind::Kopia
+            | BackupProviderKind::Duplicacy
+            | BackupProviderKind::Duplicati => {
+                if provider_looks_offsite(roots, prov) {
+                    offsite_copies = offsite_copies.saturating_add(1);
+                } else {
+                    has_external_or_repo_media = true;
+                }
+            }
+        }
+    }
+
+    // Copy 1 is the live primary working disk.
+    let total_copies = 1u8.saturating_add(backup_copies);
+    let distinct_media_types = 1u8
+        .saturating_add(u8::from(has_external_or_repo_media || has_local_snap_media))
+        .saturating_add(u8::from(offsite_copies > 0));
+    let has_three_copies = total_copies >= 3;
+    let has_two_media_types = distinct_media_types >= 2;
+    let has_one_offsite = offsite_copies >= 1;
+    ThreeTwoOneSummary {
+        total_copies,
+        distinct_media_types,
+        offsite_copies,
+        has_three_copies,
+        has_two_media_types,
+        has_one_offsite,
+        compliant: has_three_copies && has_two_media_types && has_one_offsite,
+    }
+}
+
+fn provider_looks_offsite(roots: &BackupAuditRoots, prov: &BackupProviderStatus) -> bool {
+    let check_text = |text: &str| {
+        let low = text.to_ascii_lowercase();
+        low.contains("s3:")
+            || low.contains("b2:")
+            || low.contains("sftp:")
+            || low.contains("rest:")
+            || low.contains("rclone:")
+            || low.contains("wasabi")
+            || low.contains("backblaze")
+            || low.contains("azure")
+            || low.contains("\"type\":\"s3\"")
+            || low.contains("\"type\":\"b2\"")
+            || low.contains("\"type\":\"gcs\"")
+            || low.contains("\"type\": \"s3\"")
+            || low.contains("\"type\": \"b2\"")
+            || low.contains("\"type\": \"gcs\"")
+    };
+    if let Some(cfg_path) = prov.config_or_repo_path.as_deref()
+        && let Some(raw) = read_bounded_text(cfg_path)
+        && check_text(&raw)
+    {
+        return true;
+    }
+    for cfg in &roots.kopia_config_paths {
+        if let Some(raw) = read_bounded_text(cfg)
+            && check_text(&raw)
+        {
+            return true;
+        }
+    }
+    for dir in roots
+        .duplicacy_dirs
+        .iter()
+        .chain(roots.duplicati_dirs.iter())
+    {
+        if is_real_dir(dir)
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten().take(32) {
+                if let Some(raw) = read_bounded_text(&entry.path())
+                    && check_text(&raw)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_exclude_rules(roots: &BackupAuditRoots) -> Vec<ExcludeRule> {
+    let mut rules = Vec::new();
+
+    for path in &roots.exclude_config_paths {
+        if let Some(raw) = read_bounded_text(path) {
+            parse_exclude_lines("backup-exclude", &raw, &mut rules);
+        }
+    }
+    for path in &roots.timeshift_config_paths {
+        if let Some(raw) = read_bounded_text(path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = val.get("exclude").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let pat = s.trim_start_matches('+').trim();
+                    if !s.trim_start().starts_with('+') && !pat.is_empty() {
+                        rules.push(ExcludeRule {
+                            provider_label: "timeshift".to_string(),
+                            pattern: pat.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for dir in roots
+        .duplicacy_dirs
+        .iter()
+        .chain(roots.duplicati_dirs.iter())
+        .chain(roots.backblaze_dirs.iter())
+    {
+        if !is_real_dir(dir) {
+            continue;
+        }
+        for candidate in [
+            "filters",
+            "exclude.txt",
+            "excludes.txt",
+            "bzexcluderules_editable.xml",
+        ] {
+            let p = dir.join(candidate);
+            if let Some(raw) = read_bounded_text(&p) {
+                parse_exclude_lines("backup-filter", &raw, &mut rules);
+            }
+        }
+    }
+    for cfg in &roots.kopia_config_paths {
+        if let Some(parent) = cfg.parent() {
+            let pol = parent.join("policy.json");
+            if let Some(raw) = read_bounded_text(&pol)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(arr) = val
+                    .get("files")
+                    .and_then(|f| f.get("ignore"))
+                    .and_then(|i| i.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && !s.trim().is_empty()
+                    {
+                        rules.push(ExcludeRule {
+                            provider_label: "kopia".to_string(),
+                            pattern: s.trim().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    rules
+}
+
+fn parse_exclude_lines(provider_label: &str, raw: &str, out: &mut Vec<ExcludeRule>) {
+    for line in raw.lines().take(512) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            let pat = trimmed.trim_start_matches('-').trim();
+            if !pat.is_empty() {
+                out.push(ExcludeRule {
+                    provider_label: provider_label.to_string(),
+                    pattern: pat.to_string(),
+                });
+            }
+            continue;
+        }
+        if trimmed.starts_with('<') && trimmed.contains("skip") {
+            continue;
+        }
+        out.push(ExcludeRule {
+            provider_label: provider_label.to_string(),
+            pattern: trimmed.to_string(),
+        });
+    }
+}
+
+fn exclude_rule_matches(pattern: &str, normalized_path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return false;
+    }
+    if !pat.contains('/') {
+        let clean = pat.trim_matches('*');
+        if clean.is_empty() {
+            return false;
+        }
+        let leaf = normalized_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(normalized_path);
+        return if pat.starts_with('*') && !pat.ends_with('*') {
+            leaf.ends_with(clean)
+        } else if pat.ends_with('*') && !pat.starts_with('*') {
+            leaf.starts_with(clean)
+        } else {
+            leaf == clean || leaf.contains(clean)
+        };
+    }
+
+    let parts: Vec<&str> = pat.split('*').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for part in parts {
+        let search_from = if part.starts_with('/')
+            && cursor > 0
+            && normalized_path.as_bytes()[cursor - 1] == b'/'
+        {
+            cursor - 1
+        } else {
+            cursor
+        };
+        let Some(pos) = normalized_path[search_from..].find(part) else {
+            return false;
+        };
+        cursor = search_from + pos + part.len();
+    }
+    true
+}
+
+fn discover_crown_jewels(
+    roots: &[PathBuf],
+    _allow_git_cmd: bool,
+) -> Vec<(CrownJewelAssetKind, PathBuf, &'static str)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for root in roots {
+        if !is_real_dir(root) {
+            continue;
+        }
+        let leaf = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if leaf == ".ssh" && has_any_entries(root) && seen.insert(root.clone()) {
+            out.push((
+                CrownJewelAssetKind::SshKeys,
+                root.clone(),
+                "SSH private keys (~/.ssh)",
+            ));
+            continue;
+        }
+        if leaf == ".gnupg" && has_any_entries(root) && seen.insert(root.clone()) {
+            out.push((
+                CrownJewelAssetKind::GpgKeys,
+                root.clone(),
+                "GPG keyring (~/.gnupg)",
+            ));
+            continue;
+        }
+        if (leaf == ".docker" || leaf == "volumes")
+            && has_any_entries(root)
+            && seen.insert(root.clone())
+        {
+            out.push((
+                CrownJewelAssetKind::DockerVolume,
+                root.clone(),
+                "Docker state/volumes",
+            ));
+            continue;
+        }
+
+        // Bounded walk inside workspace roots for dirty git repos & local SQLite DBs.
+        let mut stack = vec![(root.clone(), 0usize)];
+        let mut visited = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 4 || visited >= 2000 || out.len() >= 128 {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > 2000 || out.len() >= 128 {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let low = name.to_ascii_lowercase();
+                if meta.is_dir() {
+                    if matches!(
+                        low.as_str(),
+                        "node_modules" | "target" | ".venv" | "venv" | ".cache"
+                    ) {
+                        continue;
+                    }
+                    if name == ".ssh" && has_any_entries(&p) && seen.insert(p.clone()) {
+                        out.push((CrownJewelAssetKind::SshKeys, p, "SSH private keys (~/.ssh)"));
+                        continue;
+                    }
+                    if name == ".gnupg" && has_any_entries(&p) && seen.insert(p.clone()) {
+                        out.push((CrownJewelAssetKind::GpgKeys, p, "GPG keyring (~/.gnupg)"));
+                        continue;
+                    }
+                    if name == ".git" {
+                        if let Some(repo_dir) = p.parent()
+                            && seen.insert(repo_dir.to_path_buf())
+                            && is_git_repo_dirty_readonly(repo_dir)
+                        {
+                            out.push((
+                                CrownJewelAssetKind::DirtyGitRepo,
+                                repo_dir.to_path_buf(),
+                                "Dirty Git repository (uncommitted changes)",
+                            ));
+                        }
+                        continue;
+                    }
+                    if depth < 4 {
+                        stack.push((p, depth + 1));
+                    }
+                } else if meta.is_file()
+                    && (low.ends_with(".sqlite")
+                        || low.ends_with(".sqlite3")
+                        || low.ends_with(".db"))
+                    && meta.len() > 0
+                    && seen.insert(p.clone())
+                {
+                    out.push((
+                        CrownJewelAssetKind::LocalSqliteDb,
+                        p,
+                        "Local SQLite database",
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn is_git_repo_dirty_readonly(repo_dir: &Path) -> bool {
+    let git_entry = repo_dir.join(".git");
+    if fs::symlink_metadata(&git_entry).is_err() {
+        return false;
+    }
+    // Check `git -c safe.directory=* status --porcelain` with `GIT_OPTIONAL_LOCKS=0`
+    // so read-only inspection never acquires `.git/index.lock`.
+    let Ok(out) = std::process::Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-C"])
+        .arg(repo_dir)
+        .args(["status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && !out.stdout.is_empty()
 }
 
 // ---------------------------------------------------------------------------

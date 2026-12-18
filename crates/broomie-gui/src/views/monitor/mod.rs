@@ -45,12 +45,13 @@ use crate::widgets::GuiHost;
 static SERVICES_PORT_CATALOG: OnceLock<Option<ServicePortCatalog>> = OnceLock::new();
 
 mod automation;
+mod fleet;
 mod hardware;
 mod network;
 mod overview;
 mod processes;
 
-pub(crate) use hardware::{render_disk_forecast_section, render_storage_pools_section};
+pub(crate) use hardware::render_disk_forecast_section;
 
 pub(super) fn cached_services_catalog() -> Option<&'static ServicePortCatalog> {
     SERVICES_PORT_CATALOG
@@ -137,11 +138,35 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let hidden_power = MonitorSubView::ALL
+        .iter()
+        .filter(|sv| !sv.visible_in(state.ui_mode))
+        .count();
+    let trailing_bar = if let Some(power_chip) = crate::components::inspector::show_power_tools_chip(
+        theme,
+        lang,
+        "monitor-show-power-chip",
+        hidden_power,
+        state.ui_mode.is_power(),
+        dispatch,
+    ) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .child(power_chip)
+            .child(trailing_chrome)
+    } else {
+        trailing_chrome
+    };
+
     let tab_bar = hub_tabs_bar_with_badges(
         theme,
         "monitor-subview-tabs",
         &sub_tabs,
-        Some(trailing_chrome),
+        Some(trailing_bar),
         reduced_motion,
         dispatch,
     );
@@ -165,16 +190,26 @@ pub fn render<S: GuiHost>(
                 {
                     root_col = root_col.child(spec_strip);
                 }
+                root_col = root_col.child(overview::render_summary_strip::<S>(
+                    state,
+                    theme,
+                    lang,
+                    res,
+                    health.as_ref(),
+                    dispatch,
+                ));
+                if let Some(strip) = overview::render_media_and_mad_strip(state, theme, lang) {
+                    root_col = root_col.child(strip);
+                }
+                root_col = root_col.child(overview::render_charts_row::<S>(
+                    state, theme, lang, res, dispatch,
+                ));
+                if let Some(spike_card) =
+                    overview::render_spike_replay_card::<S>(state, theme, lang, dispatch)
+                {
+                    root_col = root_col.child(spike_card);
+                }
                 root_col = root_col
-                    .child(overview::render_summary_strip::<S>(
-                        state,
-                        theme,
-                        lang,
-                        res,
-                        health.as_ref(),
-                        dispatch,
-                    ))
-                    .child(overview::render_charts_row::<S>(state, theme, lang, res))
                     .child(overview::render_compute_memory_thermals::<S>(
                         state, theme, lang, res, dispatch,
                     ))
@@ -223,7 +258,7 @@ pub fn render<S: GuiHost>(
                 state, theme, lang, layer, dispatch,
             ));
             if let Some(exp) = &state.last_explanation {
-                root_col = root_col.child(render_explainer_card(theme, lang, exp));
+                root_col = root_col.child(render_explainer_card(state, theme, lang, exp, dispatch));
             }
             if state.monitor_apps_view || state.process_view_mode == ProcessViewMode::GroupedApps {
                 root_col = root_col.child(processes::render_aggregated_apps_section(
@@ -591,61 +626,20 @@ fn render_chrome_trailing<S: GuiHost>(
         .child(export_menu_el)
 }
 
-pub(super) fn render_explainer_card(
+pub(super) fn render_explainer_card<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     exp: &broomie_core::PlainEnglishExplanation,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let k = &theme.kit;
-    let source_badge = if exp.used_network {
-        tr(lang, "explainer.ai_opt_in_badge")
-    } else {
-        tr(lang, "explainer.offline_badge")
-    };
-    let mut body = col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(&exp.title)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(neutral_badge(theme, &exp.category))
-                .child(neutral_badge(theme, source_badge)),
-        )
-        .child(kv_row(
-            theme,
-            tr(lang, "explainer.purpose_label"),
-            &exp.summary,
-            false,
-        ))
-        .child(kv_row(
-            theme,
-            tr(lang, "explainer.safety_tip_label"),
-            &exp.safety_notes,
-            false,
-        ));
-    if let Some(ai) = &exp.ai_note {
-        body = body.child(text(ai).font(k.ty.small).color(k.c.text_muted).wrap());
-    }
-    section_card(
+    crate::components::inspector::explainer_banner(
+        state,
         theme,
+        lang,
         "monitor-explainer-card",
-        tr(lang, "explainer.title"),
-        None,
-        Some(k.c.info.fg),
-        None,
-        vec![],
-        body,
+        exp,
+        dispatch,
     )
 }
 
@@ -850,6 +844,9 @@ pub(super) fn format_trigger_metric_label(lang: Language, raw: &str) -> String {
         Some(TriggerMetric::SwapPercent) => tr(lang, "triggers.metric_swap_percent").to_string(),
         Some(TriggerMetric::DiskFreeGib) => tr(lang, "triggers.metric_disk_free_gib").to_string(),
         Some(TriggerMetric::NvmeTempCelsius) => tr(lang, "triggers.metric_nvme_temp_c").to_string(),
+        Some(TriggerMetric::IdleLlmVramPressurePercent) => {
+            tr(lang, "gui_m.triggers.metric_idle_llm_vram").to_string()
+        }
         _ => raw.to_string(),
     }
 }

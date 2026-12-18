@@ -9,17 +9,22 @@
 //! ([`PrivacyRollbackRecord`]), install trace snapshots ([`InstallTraceRecord`]),
 //! CoW recovery vault entries ([`VaultEntryRecord`]), AI coding agent usage offset
 //! records ([`AgentUsageOffsetRecord`]), MCP server baselines ([`McpBaselineRecord`]),
-//! agent flight recorder sessions ([`AgentFlightSessionRecord`]), signed
-//! cleanup proposals ([`SignedCleanupProposalRecord`]), network flow rollups
+//! agent flight recorder sessions ([`AgentFlightSessionRecord`]), agent telemetry
+//! ingest sessions and spans ([`AgentIngestSessionRecord`], [`AgentIngestSpanRecord`]),
+//! signed cleanup proposals ([`SignedCleanupProposalRecord`]), network flow rollups
 //! ([`NetworkFlowRollupRecord`]), trigger rules ([`TriggerRuleRecord`]),
-//! reversible app sleep states ([`AppSleepStateRecord`]), and encrypted
+//! reversible app sleep states and persisted OS service units
+//! ([`AppSleepStateRecord`], [`AppSleepUnitRecord`]), and encrypted
 //! quarantine vault metadata ([`QuarantineEntryRecord`]) in `telemetry.db`.
 
 pub mod agent_flights;
+pub mod agent_ingest;
 pub mod agent_usage;
 pub mod analytics;
 pub mod app_sleep;
+pub mod app_sleep_units;
 pub mod audit;
+pub mod backup_drills;
 pub mod cleanup_proposals;
 mod connection;
 pub mod disk_snapshots;
@@ -35,6 +40,7 @@ pub mod recovery;
 pub mod retention;
 mod schema;
 pub mod sentinel;
+pub mod smart_history;
 pub mod smart_samples;
 pub mod snapshots;
 pub mod trigger_rules;
@@ -45,16 +51,22 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rusqlite::TransactionBehavior;
 
-pub use agent_flights::AgentFlightSessionRecord;
+pub use agent_flights::{
+    AgentFlightSessionRecord, MAX_FLIGHT_CHECKPOINT_JSON_BYTES, MAX_FLIGHT_TIMELINE_JSON_BYTES,
+    cap_json_array_keep_newest,
+};
+pub use agent_ingest::{AgentIngestSessionRecord, AgentIngestSpanRecord};
 pub use agent_usage::AgentUsageOffsetRecord;
 pub use analytics::{CleanerReclaimedBucket, DailyReclaimedBucket, SpaceReclaimedAnalytics};
 pub use app_sleep::AppSleepStateRecord;
+pub use app_sleep_units::AppSleepUnitRecord;
 pub use audit::{
     AUDIT_CHAIN_GENESIS_HASH, AuditChainVerificationReport, AuditLedgerEntry, AuditLogFilter,
     AuditRecord, compute_audit_entry_hash,
 };
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
+pub use backup_drills::BackupDrillRunRecord;
 pub use cleanup_proposals::SignedCleanupProposalRecord;
 pub use connection::StorageDb;
 pub use disk_snapshots::{DiskSnapshotEncoding, DiskSnapshotRecord, DiskSnapshotSummary};
@@ -68,13 +80,15 @@ pub use quarantine::QuarantineEntryRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use retention::{
     DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS, DEFAULT_AUDIT_LOG_RETENTION_DAYS,
-    DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS, DEFAULT_INSTALL_TRACE_RETENTION_DAYS,
-    DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS, DEFAULT_SENTINEL_EVENT_RETENTION_DAYS,
+    DEFAULT_BACKUP_DRILL_RETENTION_DAYS, DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS,
+    DEFAULT_INSTALL_TRACE_RETENTION_DAYS, DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS,
+    DEFAULT_SENTINEL_EVENT_RETENTION_DAYS, DEFAULT_SMART_HISTORY_RETENTION_DAYS,
     DEFAULT_SMART_SAMPLE_RETENTION_DAYS, DEFAULT_TELEMETRY_RETENTION_DAYS,
     DEFAULT_VACUUM_FREELIST_PAGES, RetentionPolicy, RetentionPruneReport,
 };
 pub use schema::{LATEST_SCHEMA_VERSION, LEGACY_MAX_SCHEMA_VERSION};
 pub use sentinel::SentinelEventRecord;
+pub use smart_history::SmartHistorySampleRecord;
 pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{
     DirGrowthRecord, DirSnapshot, ProcessWriteBatchConfig, ProcessWriteBatchStats,
@@ -587,6 +601,92 @@ impl StorageDb {
         self.with_writer(|conn| smart_samples::prune_smart_samples_older_than(conn, cutoff_ms))
     }
 
+    /// Inserts a [`SmartHistorySampleRecord`] and returns its assigned row ID.
+    pub fn insert_smart_history_sample(
+        &self,
+        rec: &SmartHistorySampleRecord,
+    ) -> Result<i64, StorageError> {
+        self.with_writer(|conn| smart_history::insert_smart_history_sample(conn, rec))
+    }
+
+    /// Lists up to `limit` most recent [`SmartHistorySampleRecord`] entries, optionally filtered by `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_history_samples` is absent in a legacy read-only DB.
+    pub fn list_smart_history_samples(
+        &self,
+        device_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(|conn| smart_history::list_smart_history_samples(conn, device_id, limit))
+    }
+
+    /// Lists up to `limit` [`SmartHistorySampleRecord`] entries for `device_id` with
+    /// `sampled_at_ms >= since_ms` ordered chronologically (oldest first).
+    pub fn list_smart_history_samples_since(
+        &self,
+        device_id: &str,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(|conn| {
+            smart_history::list_smart_history_samples_since(conn, device_id, since_ms, limit)
+        })
+    }
+
+    /// Returns the most recent [`SmartHistorySampleRecord`] for each distinct `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_history_samples` is absent in a legacy read-only DB.
+    pub fn latest_smart_history_samples(
+        &self,
+    ) -> Result<Vec<SmartHistorySampleRecord>, StorageError> {
+        self.with_reader(smart_history::latest_smart_history_samples)
+    }
+
+    /// Deletes `smart_history_samples` rows whose `sampled_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_smart_history_samples_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.with_writer(|conn| {
+            smart_history::prune_smart_history_samples_older_than(conn, cutoff_ms)
+        })
+    }
+
+    /// Inserts or updates a [`BackupDrillRunRecord`] keyed by `drill_id`.
+    pub fn upsert_backup_drill_run(&self, rec: &BackupDrillRunRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| backup_drills::upsert_backup_drill_run(conn, rec))
+    }
+
+    /// Fetches a single [`BackupDrillRunRecord`] by `drill_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `backup_drill_runs` is absent in a legacy read-only DB.
+    pub fn get_backup_drill_run(
+        &self,
+        drill_id: &str,
+    ) -> Result<Option<BackupDrillRunRecord>, StorageError> {
+        self.with_reader(|conn| backup_drills::get_backup_drill_run(conn, drill_id))
+    }
+
+    /// Lists up to `limit` most recent [`BackupDrillRunRecord`] entries ordered newest first,
+    /// optionally filtered by `tool_kind`.
+    ///
+    /// Returns `Ok(Vec::new())` if `backup_drill_runs` is absent in a legacy read-only DB.
+    pub fn list_backup_drill_runs(
+        &self,
+        tool_kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackupDrillRunRecord>, StorageError> {
+        self.with_reader(|conn| backup_drills::list_backup_drill_runs(conn, tool_kind, limit))
+    }
+
+    /// Deletes `backup_drill_runs` rows whose `started_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_backup_drill_runs_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.with_writer(|conn| backup_drills::prune_backup_drill_runs_older_than(conn, cutoff_ms))
+    }
+
     /// Inserts a [`PrivacyRollbackRecord`] and returns its assigned row ID.
     pub fn record_privacy_rollback(
         &self,
@@ -801,6 +901,61 @@ impl StorageDb {
         })
     }
 
+    /// Inserts or updates an [`AgentIngestSessionRecord`] keyed by `session_id`.
+    pub fn upsert_agent_ingest_session(
+        &self,
+        rec: &AgentIngestSessionRecord,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| agent_ingest::upsert_agent_ingest_session(conn, rec))
+    }
+
+    /// Fetches a single [`AgentIngestSessionRecord`] by `session_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `agent_ingest_sessions` is absent in a legacy read-only DB.
+    pub fn get_agent_ingest_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentIngestSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::get_agent_ingest_session(conn, session_id))
+    }
+
+    /// Lists up to `limit` [`AgentIngestSessionRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_ingest_sessions` is absent in a legacy read-only DB.
+    pub fn list_agent_ingest_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AgentIngestSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::list_agent_ingest_sessions(conn, limit))
+    }
+
+    /// Deletes an [`AgentIngestSessionRecord`] by `session_id` (cascading to `agent_ingest_spans`).
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_agent_ingest_session(&self, session_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| agent_ingest::delete_agent_ingest_session(conn, session_id))
+    }
+
+    /// Inserts a batch of [`AgentIngestSpanRecord`] rows inside an `IMMEDIATE` transaction,
+    /// returning their assigned row IDs.
+    pub fn insert_agent_ingest_spans(
+        &self,
+        spans: &[AgentIngestSpanRecord],
+    ) -> Result<Vec<i64>, StorageError> {
+        self.with_writer_mut(|conn| agent_ingest::insert_agent_ingest_spans(conn, spans))
+    }
+
+    /// Lists up to `limit` [`AgentIngestSpanRecord`] rows for `session_id` ordered chronologically.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_ingest_spans` is absent in a legacy read-only DB.
+    pub fn list_agent_ingest_spans(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentIngestSpanRecord>, StorageError> {
+        self.with_reader(|conn| agent_ingest::list_agent_ingest_spans(conn, session_id, limit))
+    }
+
     /// Inserts or updates a [`SignedCleanupProposalRecord`] keyed by `proposal_hash`.
     pub fn upsert_signed_cleanup_proposal(
         &self,
@@ -935,6 +1090,54 @@ impl StorageDb {
         app_id: &str,
     ) -> Result<Option<AppSleepStateRecord>, StorageError> {
         self.with_reader(|conn| app_sleep::get_app_sleep_state(conn, app_id))
+    }
+
+    /// Inserts or updates an [`AppSleepUnitRecord`] keyed by `unit_id`.
+    pub fn upsert_app_sleep_unit(&self, rec: &AppSleepUnitRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| app_sleep_units::upsert_app_sleep_unit(conn, rec))
+    }
+
+    /// Fetches a single [`AppSleepUnitRecord`] by `unit_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `app_sleep_units` is absent in a legacy read-only DB.
+    pub fn get_app_sleep_unit(
+        &self,
+        unit_id: &str,
+    ) -> Result<Option<AppSleepUnitRecord>, StorageError> {
+        self.with_reader(|conn| app_sleep_units::get_app_sleep_unit(conn, unit_id))
+    }
+
+    /// Lists [`AppSleepUnitRecord`] entries, optionally filtered by `app_id` and/or unrestored only.
+    ///
+    /// Returns `Ok(Vec::new())` if `app_sleep_units` is absent in a legacy read-only DB.
+    pub fn list_app_sleep_units(
+        &self,
+        app_id: Option<&str>,
+        only_unrestored: bool,
+    ) -> Result<Vec<AppSleepUnitRecord>, StorageError> {
+        self.with_reader(|conn| {
+            app_sleep_units::list_app_sleep_units(conn, app_id, only_unrestored)
+        })
+    }
+
+    /// Marks an [`AppSleepUnitRecord`] as restored at `restored_at_ms`.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` otherwise.
+    pub fn mark_app_sleep_unit_restored(
+        &self,
+        unit_id: &str,
+        restored_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            app_sleep_units::mark_app_sleep_unit_restored(conn, unit_id, restored_at_ms)
+        })
+    }
+
+    /// Deletes an [`AppSleepUnitRecord`] by `unit_id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_app_sleep_unit(&self, unit_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| app_sleep_units::delete_app_sleep_unit(conn, unit_id))
     }
 
     /// Inserts or updates a [`QuarantineEntryRecord`] keyed by `id`.

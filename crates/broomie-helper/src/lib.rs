@@ -25,6 +25,10 @@ pub use ebpf::{EbpfBytecodeVerifier, EbpfCapabilityReport, probe_ebpf_support};
 pub use peer_auth::{
     build_helper_pipe_sddl, resolve_helper_socket_endpoint, validate_helper_socket_override,
 };
+pub use priority::{
+    SoftCoreRestraintMode, SoftCoreRestraintPlan, parse_linux_efficiency_core_ids,
+    plan_soft_ecore_restraint,
+};
 pub use protocol::{
     BROOMIE_HELPER_SOCKET_ENV, EbpfEventFilter, EbpfEventKind, EbpfProbeMode, EbpfRuntimeEvent,
     HELPER_PROTOCOL_VERSION, HelperCapabilities, HelperError, HelperRejectCode, HelperRequest,

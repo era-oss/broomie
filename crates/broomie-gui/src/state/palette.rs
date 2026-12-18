@@ -599,14 +599,16 @@ pub enum AutomationSubTab {
     LocksSleep,
     BootProfiler,
     Exporters,
+    FleetRemote,
 }
 
 impl AutomationSubTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::TriggersProBalance,
         Self::LocksSleep,
         Self::BootProfiler,
         Self::Exporters,
+        Self::FleetRemote,
     ];
 
     pub const fn i18n_key(self) -> &'static str {
@@ -615,6 +617,7 @@ impl AutomationSubTab {
             Self::LocksSleep => "monitor.auto_tab.locks_sleep",
             Self::BootProfiler => "monitor.auto_tab.boot_profiler",
             Self::Exporters => "monitor.auto_tab.exporters",
+            Self::FleetRemote => "monitor.auto_tab.fleet_remote",
         }
     }
 
@@ -624,6 +627,149 @@ impl AutomationSubTab {
             Self::LocksSleep => "locks",
             Self::BootProfiler => "boot",
             Self::Exporters => "exporters",
+            Self::FleetRemote => "fleet",
+        }
+    }
+}
+
+/// Optional sub-view target carried inside [`GuiNavContext`] for direct deep-link navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuiSubViewTarget {
+    Cleaner(super::CleanerSubView),
+    DevCaches(super::DevCachesSubView),
+    Disk(super::DiskSubView),
+    Apps(super::AppsSubView),
+    Optimize(super::OptimizeSubView),
+    Recovery(super::RecoverySubTab),
+    Monitor(MonitorSubView),
+    MonitorHardware(HardwareSubTab),
+    MonitorNetwork(NetworkSubTab),
+    MonitorAutomation(AutomationSubTab),
+    Agents(super::AgentsSubView),
+    Radar(super::RadarSubView),
+    Settings(SettingsTab),
+}
+
+/// Optional contextual parameters carried alongside navigation actions to deep-link across hubs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuiNavContext {
+    /// Target filesystem path (e.g., Space Lens drill root or Cleaner/DevCaches path filter).
+    pub path: Option<std::path::PathBuf>,
+    /// Target process PID (e.g., jump from Monitor process/inspector to Coding Agents tree).
+    pub pid: Option<u32>,
+    /// Search/filter query applied upon arrival.
+    pub filter: Option<String>,
+    /// Specific sub-view/sub-tab to activate in the target section.
+    pub subview: Option<GuiSubViewTarget>,
+    /// Opens the Recovery Emergency Evacuation Wizard upon arrival in `GuiSection::Recovery`.
+    pub open_evacuation: bool,
+}
+
+impl GuiNavContext {
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pid(mut self, pid: u32) -> Self {
+        self.pid = Some(pid);
+        self
+    }
+
+    #[must_use]
+    pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
+        self.filter = Some(filter.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_subview(mut self, subview: GuiSubViewTarget) -> Self {
+        self.subview = Some(subview);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_evacuation(mut self) -> Self {
+        self.open_evacuation = true;
+        self
+    }
+}
+
+/// Interactive multi-step Guided Recipes surfaced on the Dashboard & Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuiGuidedRecipe {
+    ReclaimDevDockerAiSpace,
+    HardenCodingAgentsMcp,
+    DiagnoseRapidDiskGrowth,
+    PreFailureDriveEvacuation,
+    AuditHomelabFleet,
+}
+
+impl GuiGuidedRecipe {
+    pub const ALL: [Self; 5] = [
+        Self::ReclaimDevDockerAiSpace,
+        Self::HardenCodingAgentsMcp,
+        Self::DiagnoseRapidDiskGrowth,
+        Self::PreFailureDriveEvacuation,
+        Self::AuditHomelabFleet,
+    ];
+
+    /// Orders recipes so the user's chosen onboarding persona sees the most relevant workflows first.
+    #[must_use]
+    pub fn ordered_for_persona(persona: Option<broomie_core::OnboardingPersona>) -> [Self; 5] {
+        match persona {
+            Some(broomie_core::OnboardingPersona::AiOps) => [
+                Self::HardenCodingAgentsMcp,
+                Self::ReclaimDevDockerAiSpace,
+                Self::DiagnoseRapidDiskGrowth,
+                Self::AuditHomelabFleet,
+                Self::PreFailureDriveEvacuation,
+            ],
+            Some(broomie_core::OnboardingPersona::Homelab) => [
+                Self::AuditHomelabFleet,
+                Self::PreFailureDriveEvacuation,
+                Self::DiagnoseRapidDiskGrowth,
+                Self::ReclaimDevDockerAiSpace,
+                Self::HardenCodingAgentsMcp,
+            ],
+            Some(broomie_core::OnboardingPersona::Developer)
+            | Some(broomie_core::OnboardingPersona::Full)
+            | None => Self::ALL,
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ReclaimDevDockerAiSpace => "reclaim-dev-docker-ai",
+            Self::HardenCodingAgentsMcp => "harden-agents-mcp",
+            Self::DiagnoseRapidDiskGrowth => "diagnose-disk-growth",
+            Self::PreFailureDriveEvacuation => "drive-evacuation",
+            Self::AuditHomelabFleet => "audit-homelab-fleet",
+        }
+    }
+
+    #[must_use]
+    pub const fn title_i18n_key(self) -> &'static str {
+        match self {
+            Self::ReclaimDevDockerAiSpace => "gui.recipe.reclaim_dev_title",
+            Self::HardenCodingAgentsMcp => "gui.recipe.harden_mcp_title",
+            Self::DiagnoseRapidDiskGrowth => "gui.recipe.diagnose_growth_title",
+            Self::PreFailureDriveEvacuation => "gui.recipe.evacuate_drive_title",
+            Self::AuditHomelabFleet => "gui.recipe.audit_fleet_title",
+        }
+    }
+
+    #[must_use]
+    pub const fn desc_i18n_key(self) -> &'static str {
+        match self {
+            Self::ReclaimDevDockerAiSpace => "gui.recipe.reclaim_dev_desc",
+            Self::HardenCodingAgentsMcp => "gui.recipe.harden_mcp_desc",
+            Self::DiagnoseRapidDiskGrowth => "gui.recipe.diagnose_growth_desc",
+            Self::PreFailureDriveEvacuation => "gui.recipe.evacuate_drive_desc",
+            Self::AuditHomelabFleet => "gui.recipe.audit_fleet_desc",
         }
     }
 }
@@ -925,6 +1071,18 @@ pub struct V14TextEdits {
     pub llm_endpoint: rune::TextEdit,
     pub llm_model: rune::TextEdit,
     pub llm_api_key: rune::TextEdit,
+    pub policy_code_path: rune::TextEdit,
+    pub community_rule_pack_source: rune::TextEdit,
+    pub community_rule_pack_pubkey: rune::TextEdit,
+    pub policy_envelope_id: rune::TextEdit,
+    pub policy_envelope_categories: rune::TextEdit,
+    pub policy_envelope_max_mb: rune::TextEdit,
+    pub policy_envelope_days: rune::TextEdit,
+    pub snapshot_history_pattern: rune::TextEdit,
+    pub unified_diff_base: rune::TextEdit,
+    pub unified_diff_target: rune::TextEdit,
+    pub backup_drill_repo: rune::TextEdit,
+    pub surface_scan_source: rune::TextEdit,
 }
 
 #[cfg(feature = "rune-ui")]
@@ -948,6 +1106,18 @@ impl Default for V14TextEdits {
             llm_endpoint: rune::TextEdit::new(""),
             llm_model: rune::TextEdit::new(""),
             llm_api_key: rune::TextEdit::new(""),
+            policy_code_path: rune::TextEdit::new(".broomie-policy.toml"),
+            community_rule_pack_source: rune::TextEdit::new(""),
+            community_rule_pack_pubkey: rune::TextEdit::new(""),
+            policy_envelope_id: rune::TextEdit::new("daily-safe-caches"),
+            policy_envelope_categories: rune::TextEdit::new("system_cache,dev_global"),
+            policy_envelope_max_mb: rune::TextEdit::new("2048"),
+            policy_envelope_days: rune::TextEdit::new("30"),
+            snapshot_history_pattern: rune::TextEdit::new("*"),
+            unified_diff_base: rune::TextEdit::new(""),
+            unified_diff_target: rune::TextEdit::new(""),
+            backup_drill_repo: rune::TextEdit::new(""),
+            surface_scan_source: rune::TextEdit::new(""),
         }
     }
 }

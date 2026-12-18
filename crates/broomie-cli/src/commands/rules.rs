@@ -40,8 +40,22 @@ pub async fn run_rules(
             ini_file,
             sha256,
             dry_run,
+            trim_installed,
             yes,
-        } => run_import_winapp2(ini_file, sha256, dry_run, yes, json, backend, confirm, out).await,
+        } => {
+            run_import_winapp2(
+                ini_file,
+                sha256,
+                dry_run,
+                trim_installed,
+                yes,
+                json,
+                backend,
+                confirm,
+                out,
+            )
+            .await
+        }
         RulesSubcommand::Repo(repo_args) => match repo_args.command {
             RulesRepoSubcommand::Sync {
                 source,
@@ -325,6 +339,7 @@ async fn run_import_winapp2(
     ini_file: PathBuf,
     expected_sha256: Option<String>,
     dry_run: bool,
+    trim_installed: bool,
     yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
@@ -352,6 +367,7 @@ async fn run_import_winapp2(
             ini_content,
             expected_sha256,
             dry_run,
+            trim_installed,
         },
     )
     .await?;
@@ -405,6 +421,17 @@ fn write_winapp2_human(
     )
     .into_diagnostic()?;
     writeln!(out, "  sha256: {}", report.sha256).into_diagnostic()?;
+    if report.trimmed_not_installed_count > 0 {
+        writeln!(
+            out,
+            "  {}",
+            cli_tr_fmt(
+                "cli.rules.winapp2_trimmed",
+                &[("count", &format_number(report.trimmed_not_installed_count))],
+            )
+        )
+        .into_diagnostic()?;
+    }
 
     if report.imported_rules.is_empty() {
         writeln!(out, "{}", cli_tr("cli.rules.empty_imported")).into_diagnostic()?;

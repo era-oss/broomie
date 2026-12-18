@@ -1739,12 +1739,13 @@ fn m4_wave4c_forecast_pools_fleet_space_lens_nix_en_and_vi() {
                     smart_failing_disks: 0,
                     zfs_pools_online: 1,
                     zfs_pools_degraded: 0,
-                    summary_text: None,
+                    ..Default::default()
                 }),
                 backup_freshness: Some(FleetBackupFreshnessSummary {
                     last_backup_age_hours: Some(3.0),
                     is_stale: false,
                     provider: Some("restic".to_string()),
+                    ..Default::default()
                 }),
                 disk_etas: vec![FleetDiskEtaSummary {
                     mount_point: "/tank".to_string(),
@@ -1752,6 +1753,8 @@ fn m4_wave4c_forecast_pools_fleet_space_lens_nix_en_and_vi() {
                     total_bytes: 1000,
                     days_remaining: Some(14.0),
                 }],
+                top_containers: Vec::new(),
+                gpus: Vec::new(),
                 proposals: Vec::new(),
                 remote_scan: None,
                 error: None,
@@ -1767,6 +1770,8 @@ fn m4_wave4c_forecast_pools_fleet_space_lens_nix_en_and_vi() {
                 smart_zfs: None,
                 backup_freshness: None,
                 disk_etas: Vec::new(),
+                top_containers: Vec::new(),
+                gpus: Vec::new(),
                 proposals: Vec::new(),
                 remote_scan: None,
                 error: None,

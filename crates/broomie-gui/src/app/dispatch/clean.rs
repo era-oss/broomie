@@ -1561,9 +1561,40 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 });
             }
         }
-        GuiAction::TogglePackagePin { .. } => {
+        GuiAction::TogglePackagePin { .. } | GuiAction::SkipPackageVersion { .. } => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+        }
+        GuiAction::TogglePackageReleaseNotes {
+            manager,
+            name,
+            url,
+            inline_notes: _,
+        } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            if s.gui.expanded_release_notes.contains(&key)
+                && !s.gui.package_release_notes.contains_key(&key)
+                && !s.gui.package_release_notes_loading.contains(&key)
+                && let Some(u) = url
+            {
+                s.gui.package_release_notes_loading.insert(key);
+                s.spawn_command(
+                    TaskSlot::Apps,
+                    CoreCommand::FetchPackageReleaseNotes {
+                        manager,
+                        name,
+                        url: u,
+                    },
+                );
+            }
+        }
+        GuiAction::FetchPackageReleaseNotes { manager, name, url } => {
+            let key = (manager.to_ascii_lowercase(), name.to_ascii_lowercase());
+            s.gui.package_release_notes_loading.insert(key);
+            s.spawn_command(
+                TaskSlot::Apps,
+                CoreCommand::FetchPackageReleaseNotes { manager, name, url },
+            );
         }
         GuiAction::ScanAiModels => {
             if s.try_spawn_scan_cmd(TaskSlot::DevAiModels, CoreCommand::ScanAiModels, true)
@@ -1995,6 +2026,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             dry_run,
         } => {
             s.gui.busy = true;
+            let trim_installed = s.gui.config.winapp2_trim_installed;
             s.spawn_command(
                 TaskSlot::Mutation,
                 CoreCommand::ImportWinapp2Ini {
@@ -2002,6 +2034,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     ini_content,
                     expected_sha256,
                     dry_run,
+                    trim_installed,
                 },
             );
         }
@@ -2011,17 +2044,42 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             detail,
             use_ai_fallback,
         } => {
-            s.spawn_command(
-                TaskSlot::Startup,
-                CoreCommand::ExplainEntity {
-                    kind,
-                    identifier,
-                    detail,
-                    use_ai_fallback,
-                },
-            );
+            let ai_enabled = s.gui.config.explainer_ai_opt_in || s.gui.config.llm.enabled;
+            if !use_ai_fallback || ai_enabled {
+                s.spawn_command(
+                    TaskSlot::Startup,
+                    CoreCommand::ExplainEntity {
+                        kind,
+                        identifier,
+                        detail,
+                        use_ai_fallback,
+                    },
+                );
+            }
         }
-        GuiAction::ToggleExplainerAiOptIn => {
+        GuiAction::AskAiForLastExplanation => {
+            let target = s.gui.last_explainer_request.clone().or_else(|| {
+                s.gui
+                    .last_explanation
+                    .as_ref()
+                    .map(|exp| (exp.kind, exp.identifier.clone(), None))
+            });
+            let ai_enabled = s.gui.config.explainer_ai_opt_in || s.gui.config.llm.enabled;
+            if let Some((kind, identifier, detail)) = target
+                && ai_enabled
+            {
+                s.spawn_command(
+                    TaskSlot::Startup,
+                    CoreCommand::ExplainEntity {
+                        kind,
+                        identifier,
+                        detail,
+                        use_ai_fallback: true,
+                    },
+                );
+            }
+        }
+        GuiAction::ToggleExplainerAiOptIn | GuiAction::ToggleWinapp2TrimInstalled => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
         }
@@ -2082,6 +2140,21 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     expected_sha256: (!sha.is_empty()).then(|| sha.to_string()),
                 },
             );
+        }
+        GuiAction::SyncCatalogDatasetPack(kind) => {
+            if let Some(entry) = broomie_core::find_curated_dataset_entry(kind) {
+                s.gui.dataset_selected_kind = kind;
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::InstallDatasetPack {
+                        kind,
+                        local_path: None,
+                        url: Some(entry.default_url),
+                        expected_sha256: entry.default_sha256,
+                    },
+                );
+            }
         }
         GuiAction::SetDevCachesSubView(_)
         | GuiAction::OpenDevInfraFromDocker

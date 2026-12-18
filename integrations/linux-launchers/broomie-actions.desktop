@@ -1,0 +1,36 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Broomie Actions
+GenericName=System & Developer Cleaner
+Comment=Quick launcher actions for Smart Care, Space Lens, Dev Purge, AI Burn Status, and System Health
+Exec=broomie-gui
+Icon=broomie
+Terminal=false
+Categories=System;
+Keywords=broomie;cleaner;disk;space;ai;health;
+Actions=smart-care;space-lens;uninstall-app;dev-purge;ai-burn;system-health;
+
+[Desktop Action smart-care]
+Name=Broomie: Smart Care
+Exec=broomie care
+
+[Desktop Action space-lens]
+Name=Broomie: Space Lens ($HOME)
+Exec=broomie analyze
+
+[Desktop Action uninstall-app]
+Name=Broomie: Uninstall App
+Exec=broomie uninstall
+
+[Desktop Action dev-purge]
+Name=Broomie: Dev Purge
+Exec=broomie dev
+
+[Desktop Action ai-burn]
+Name=Broomie: AI Burn Status
+Exec=broomie agents usage
+
+[Desktop Action system-health]
+Name=Broomie: System Health
+Exec=broomie status

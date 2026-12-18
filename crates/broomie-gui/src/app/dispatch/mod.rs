@@ -51,8 +51,8 @@ pub(super) use disk::{effective_disk_root, now_ms_epoch, spawn_disk_section_task
 pub(super) use recovery::build_recovery_undo_audit_modal;
 pub(super) use system::{
     dispatch_or_resolve_elevated_prompt, execute_force_self_update, open_gui_elevation_prompt,
-    restart_after_update, spawn_preview_file_safe, spawn_reveal_in_file_manager,
-    start_local_normal_self_update, submit_daemon_job_helper,
+    restart_after_update, spawn_reveal_in_file_manager, start_local_normal_self_update,
+    submit_daemon_job_helper,
 };
 
 pub(super) enum DispatchOutcome {
@@ -237,10 +237,6 @@ pub(super) fn apply_command_palette_deep_link(
             GuiSection::DevCaches
         }
         crate::state::CommandPaletteDeepLink::GitHygiene => {
-            auto_promote_to_power_for_target(
-                gui,
-                tr(lang, DevCachesSubView::GitHygiene.i18n_key()),
-            );
             gui.dev_caches_subview = DevCachesSubView::GitHygiene;
             GuiSection::DevCaches
         }
@@ -292,7 +288,6 @@ pub(super) fn apply_command_palette_v12_deep_link(
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::McpSecurity => {
-            auto_promote_to_power_for_target(gui, tr(lang, AgentsSubView::McpSecurity.i18n_key()));
             gui.agents_subview = AgentsSubView::McpSecurity;
             GuiSection::Agents
         }
@@ -305,7 +300,6 @@ pub(super) fn apply_command_palette_v12_deep_link(
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::SignedProposals => {
-            auto_promote_to_power_for_target(gui, tr(lang, AgentsSubView::Proposals.i18n_key()));
             gui.agents_subview = AgentsSubView::Proposals;
             GuiSection::Agents
         }
@@ -363,6 +357,15 @@ pub(super) fn apply_command_palette_v13_deep_link(
             );
             gui.recovery.sub_tab = RecoverySubTab::QuarantineVault;
             GuiSection::Recovery
+        }
+        crate::state::CommandPaletteV13DeepLink::HomelabFleet => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::MonitorSubView::Automation.i18n_key()),
+            );
+            gui.monitor_subview = crate::state::MonitorSubView::Automation;
+            gui.automation_subtab = crate::state::AutomationSubTab::FleetRemote;
+            GuiSection::Monitor
         }
     }
 }
@@ -905,6 +908,9 @@ pub(super) fn try_dispatch_headless(
                     let sec = apply_command_palette_v13_deep_link(gui, link);
                     dispatch_headless(gui, tx, GuiAction::Navigate(sec));
                 }
+                CommandPaletteAction::RunGuidedRecipe(recipe) => {
+                    dispatch_headless(gui, tx, GuiAction::RunGuidedRecipe(recipe));
+                }
                 CommandPaletteAction::ToggleUiMode => {
                     dispatch_headless(gui, tx, GuiAction::ToggleUiMode);
                 }
@@ -1112,6 +1118,93 @@ pub(super) fn try_dispatch_live(
             }
             s.gui.active_slot_count = s.tasks.active_count();
         }
+        GuiAction::NavigateContext { section, context } => {
+            if s.gui.ui_mode != pre.ui_mode {
+                let cfg = s.gui.config.clone();
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            }
+            if section == GuiSection::Disk
+                && let Some(path) = context.path.clone()
+            {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::DiskTree,
+                    CoreCommand::ScanDisk {
+                        root: path,
+                        max_depth: Some(3),
+                    },
+                    true,
+                );
+            }
+            if section == GuiSection::Recovery && context.open_evacuation {
+                let _ = s.try_spawn_scan(
+                    TaskSlot::RecoveryMeta,
+                    vec![
+                        CoreCommand::ListRecoveryDrives,
+                        CoreCommand::SamplePredictiveSmart,
+                    ],
+                    false,
+                );
+            }
+            if section == GuiSection::Settings {
+                dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
+            } else {
+                dispatch_live(s, tx, GuiAction::Navigate(section));
+            }
+            return DispatchOutcome::EarlyReturn;
+        }
+        GuiAction::RunGuidedRecipe(recipe) => {
+            if s.gui.ui_mode != pre.ui_mode {
+                let cfg = s.gui.config.clone();
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            }
+            match recipe {
+                crate::state::GuiGuidedRecipe::ReclaimDevDockerAiSpace => {
+                    dispatch_live(s, tx, GuiAction::Navigate(GuiSection::DevCaches));
+                }
+                crate::state::GuiGuidedRecipe::HardenCodingAgentsMcp => {
+                    dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Agents));
+                    let _ = s.try_spawn_scan(
+                        TaskSlot::Agents,
+                        vec![
+                            CoreCommand::AuditMcpSecurity {
+                                probe_live_schemas: false,
+                                project_roots: Vec::new(),
+                            },
+                            CoreCommand::SampleMcpFirewall,
+                        ],
+                        true,
+                    );
+                }
+                crate::state::GuiGuidedRecipe::DiagnoseRapidDiskGrowth => {
+                    dispatch_live(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
+                    let _ = s.try_spawn_scan_cmd(
+                        TaskSlot::MonitorProbe,
+                        CoreCommand::ForecastDiskExhaustion {
+                            mount: None,
+                            lookback_days: Some(30),
+                        },
+                        true,
+                    );
+                }
+                crate::state::GuiGuidedRecipe::PreFailureDriveEvacuation => {
+                    dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Recovery));
+                    let _ = s.try_spawn_scan(
+                        TaskSlot::RecoveryMeta,
+                        vec![
+                            CoreCommand::ListRecoveryDrives,
+                            CoreCommand::SamplePredictiveSmart,
+                        ],
+                        true,
+                    );
+                }
+                crate::state::GuiGuidedRecipe::AuditHomelabFleet => {
+                    dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
+                    dispatch_live(s, tx, GuiAction::RunFleetStatus);
+                    dispatch_live(s, tx, GuiAction::RunFleetProposals);
+                }
+            }
+            return DispatchOutcome::EarlyReturn;
+        }
         GuiAction::OpenSettingsTab(tab) => {
             if s.gui.section_needs_refresh(GuiSection::Settings) {
                 if let Some((slot, cmds)) =
@@ -1127,6 +1220,7 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::SetUiMode(_)
         | GuiAction::ToggleUiMode
+        | GuiAction::SetOnboardingPersona(_)
         | GuiAction::OpenRecoveryPowerDeepScan => {
             if s.gui.ui_mode != pre.ui_mode {
                 let cfg = s.gui.config.clone();
@@ -1145,6 +1239,12 @@ pub(super) fn try_dispatch_live(
             if tab == crate::state::SettingsTab::SystemHelper && s.gui.helper_status.is_none() {
                 let _ =
                     s.try_spawn_scan_cmd(TaskSlot::Startup, CoreCommand::GetHelperStatus, false);
+            }
+            if tab == crate::state::SettingsTab::DaemonStartup
+                && s.gui.context_menu_status.is_none()
+                && !s.gui.context_menu_busy
+            {
+                dispatch_live(s, tx, GuiAction::RefreshContextMenus);
             }
         }
         GuiAction::ExecutePaletteAction(act) => {
@@ -1206,7 +1306,13 @@ pub(super) fn try_dispatch_live(
                         crate::state::CommandPaletteV13DeepLink::QuarantineVault => {
                             dispatch_live(s, tx, GuiAction::RefreshQuarantineEntries);
                         }
+                        crate::state::CommandPaletteV13DeepLink::HomelabFleet => {
+                            dispatch_live(s, tx, GuiAction::RunFleetStatus);
+                        }
                     }
+                }
+                CommandPaletteAction::RunGuidedRecipe(recipe) => {
+                    dispatch_live(s, tx, GuiAction::RunGuidedRecipe(recipe));
                 }
                 CommandPaletteAction::ToggleUiMode => {
                     dispatch_live(s, tx, GuiAction::ToggleUiMode);

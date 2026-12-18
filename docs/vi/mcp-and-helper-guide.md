@@ -1,7 +1,7 @@
-# Hướng dẫn MCP Server (60 Công cụ), `broomie-helper` & `secret-run` (`v1.1.0 GA`)
+# Hướng dẫn MCP Server (66 Công cụ), `broomie-helper` & `secret-run`
 
 Tài liệu này mô tả 3 thành phần tích hợp chuyên biệt của Broomie trong môi trường tự động hóa AI và hệ thống đa người dùng:
-1. **`broomie mcp`** — Máy chủ Model Context Protocol (MCP) chỉ đọc tuyệt đối với **60 công cụ**.
+1. **`broomie mcp`** — Máy chủ Model Context Protocol (MCP) chỉ đọc tuyệt đối với **66 công cụ**, hỗ trợ hồ sơ `--profile` và cài đặt 1-chạm `broomie mcp install`.
 2. **`broomie-helper`** — Dịch vụ tối giản quyền tùy chọn 100% (cô lập hoàn toàn khỏi MCP).
 3. **`broomie secret-run`** — Trình bọc thực thi an toàn lấy khóa bí mật từ OS Keychain.
 
@@ -13,12 +13,35 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
 
 ### Bảo chứng Cô lập & An toàn
 
-- **Đúng 60 công cụ chỉ đọc**: Mọi công cụ trả về từ `tools/list` đều gắn `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, và `additionalProperties: false`.
+- **Đúng 66 công cụ chỉ đọc**: Mọi công cụ trả về từ `tools/list` đều gắn `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, và `additionalProperties: false`.
 - **Không phụ thuộc `broomie-helper`**: `crates/broomie-mcp/Cargo.toml` có **0** phụ thuộc vào `broomie-helper`; máy chủ MCP không bao giờ kết nối IPC tới `broomie-helper` hay daemon `broomie`.
 - **0 Byte Ghi lên Đĩa**: Chạy trên `RealCoreBackend::new_read_only_with_paths` (`read_only == true`). Không tạo hay sửa `telemetry.db`, `operations.log`, `quarantine/`, hoặc `proposal.key`.
 - **Kiểm soát Nghiêm ngặt Đầu vào**: Mọi tham số sai kiểu, ngoài giới hạn phân trang (`limit`/`offset`) hoặc trường thừa đều bị từ chối với mã lỗi JSON-RPC `-32602` (`InvalidParams`). Không bao giờ cho phép `verify_live` hoặc `probe_live_schemas: true`.
 
-### Danh mục 60 Công cụ MCP Chỉ đọc
+### Hồ sơ Công cụ (`--profile`) & Cài đặt 1-Chạm (`broomie mcp install`)
+
+Để giữ cửa sổ ngữ cảnh của AI agent gọn nhẹ, `broomie mcp` hỗ trợ `--profile <core|dev|security|recovery|full>` trên cả stdio và Streamable HTTP (mặc định `full` để tương thích ngược 100%):
+
+| Hồ sơ | Số công cụ | Trọng tâm |
+| :--- |---:| :--- |
+| `core` | 12 | Sức khỏe hệ thống, quét rác/Smart Care, lập kế hoạch dọn dẹp, cây thư mục, tệp lớn, tối ưu hóa, giải thích offline, kiểm tra PID, tác nhân chặn sleep |
+| `dev` | 15 | Coding agent, token/lưu trữ/hạn ngạch, Git worktree, hạ tầng dev, mô hình AI/VRAM, Nix GC root, socket/cổng dev, khóa tệp, xem trước nâng cấp |
+| `security` | 14 | Persistence, bí mật, quyền riêng tư, bảo mật & firewall MCP, kho cách ly, chuỗi kiểm toán, pháp chứng nhân quả, dòng thời gian mạng, kiểm tra policy, quét PUP, mục khởi động |
+| `recovery` | 12 | Thùng rác OS, snapshot CoW & diff, Recovery Vault, phân vùng mất, S.M.A.R.T., sức khỏe backup, pool ZFS/Btrfs, dự báo đĩa, phân tích dung lượng, tệp hỏng, vết cài đặt |
+| `full` | 66 | Toàn bộ công cụ MCP chỉ đọc (mặc định) |
+
+Cấu hình các AI coding agent trong 1 lệnh với kiểm tra `SafetyGuard` và sao lưu Copy-on-Write gắn dấu thời gian:
+
+```bash
+broomie mcp install --dry-run                             # Xem trước thay đổi trên các client đã phát hiện
+broomie mcp install --client cursor --profile dev         # Cài hồ sơ dev cho Cursor
+broomie mcp install --client all --profile core           # Cài hồ sơ core cho mọi client đã phát hiện
+broomie mcp install --client cursor --uninstall           # Gỡ mục Broomie (có sao lưu CoW trước)
+```
+
+Các `--client` được hỗ trợ: `claude`, `cursor`, `codex`, `windsurf`, `zed`, `antigravity`, và `all`.
+
+### Danh mục 66 Công cụ MCP Chỉ đọc
 
 41 công cụ gốc vẫn tương thích 100%. Bốn công cụ cũ không tiền tố (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) giữ nguyên tên chuẩn trong `tools/list` và cũng chấp nhận alias có tiền tố `broomie_` (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) trong `tools/call`:
 
@@ -84,6 +107,12 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
 | 58 | `broomie_policy_validate` | Homelab & Chính sách | Trình kiểm tra Policy-as-Code không bí mật (`policy.toml` / `.broomie.toml`) (`path` bắt buộc, `repo_root` tùy chọn). |
 | 59 | `broomie_nix_gcroots` | Coding Agents | Gán pin GC-root chỉ đọc `/nix/var/nix/gcroots/auto` (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & kích thước store. |
 | 60 | `broomie_list_policy_envelopes` | Homelab & Chính sách | Trình kiểm tra chỉ đọc các envelope chính sách Hai tầng đã ký cục bộ, xác minh Ed25519/hết hạn/thu hồi, danh mục cho phép & ngân sách thu hồi hàng ngày. |
+| 61 | `broomie_list_startup` | Ứng dụng, Mạng & Khóa | Kiểm kê chỉ đọc các mục khởi động khi đăng nhập OS và dịch vụ nền người dùng (`limit`/`offset`, `total`/`has_more`). |
+| 62 | `broomie_sample_sockets` | Coding Agents | Ảnh chụp trực tiếp socket TCP/UDP, cổng dev đang lắng nghe và ngữ cảnh mạng cục bộ tùy chọn (`include_network_context`, `limit`/`offset`). |
+| 63 | `broomie_sample_sleep_blockers` | Sức khỏe & Telemetry | Các assertion nguồn OS đang chặn hệ thống vào chế độ sleep (`limit`/`offset`, `total`/`has_more`). |
+| 64 | `broomie_inspect_process` | Ứng dụng, Mạng & Khóa | Kiểm tra sâu một tiến trình theo `pid` (dòng lệnh, tệp thực thi, thư mục làm việc, CPU/RAM/disk I/O, cổng lắng nghe, endpoint từ xa). |
+| 65 | `broomie_explain_entity` | Dọn dẹp & Quy tắc | Tra cứu từ điển `explainer.toml` hoàn toàn offline (`kind`: `process\|persistence\|cleaner`, bắt buộc `identifier`; không gọi mạng/LLM). |
+| 66 | `broomie_scan_pup` | Bảo mật & Cách ly | Quét offline các điểm nóng PUP/adware cục bộ & tiện ích trình duyệt (`custom_roots` tùy chọn, `limit`/`offset`, `total`/`has_more`). |
 
 ### Quy trình Bàn giao Đề xuất Ký (`broomie_propose_cleanup_plan`)
 
@@ -98,7 +127,7 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
   "mcpServers": {
     "broomie": {
       "command": "broomie",
-      "args": ["mcp"]
+      "args": ["mcp", "--profile", "full"]
     }
   }
 }
@@ -113,8 +142,11 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
 ### Kiến trúc Bảo mật của `broomie-helper`
 
 - **Đúng 4 RPC Nghiệp vụ + `Ping`**:
-  1. `Ping` — Kiểm tra phiên bản giao thức (`HELPER_PROTOCOL_VERSION`) và khả năng eBPF.
-  2. `StreamEbpfEvents` — Đọc luồng sự kiện Linux CO-RE eBPF (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) hoặc trả về `UserSpaceFallback` khi thiếu BTF/`CAP_BPF`.
+  1. `Ping` — Kiểm tra phiên bản giao thức (`HELPER_PROTOCOL_VERSION`) và khả năng eBPF/ETW.
+  2. `StreamEbpfEvents` — Đọc luồng sự kiện runtime chỉ đọc có giới hạn (`ProcessExec`, `FileOpen`, `SocketConnect`; `max_events <= 4096`, `timeout_ms <= 30_000`):
+     - **Linux (`>= 5.8` + BTF + `CAP_BPF`/`CAP_PERFMON` hoặc `CAP_SYS_ADMIN`)**: chương trình `BPF_PROG_TYPE_TRACEPOINT` CO-RE thuần Rust (`sched:sched_process_exec`, `syscalls:sys_enter_openat`, `sock:inet_sock_set_state`) dùng `BPF_MAP_TYPE_RINGBUF` (`bpf(BPF_MAP_CREATE)` + `BPF_PROG_LOAD` + `perf_event_open` / `BPF_LINK_CREATE` / `PERF_EVENT_IOC_SET_BPF`) và đọc ringbuf `mmap` không chặn (`EbpfProbeMode::CoreEbpfActive`).
+     - **Windows (Ngữ cảnh Đặc quyền / Dịch vụ)**: phiên tiêu thụ ETW thời gian thực chỉ đọc (`StartTraceW` / `EnableTraceEx2` / `OpenTraceW` / `ProcessTrace`, dừng sạch bằng `ControlTraceW(EVENT_TRACE_CONTROL_STOP)` khi đóng) đăng ký `Microsoft-Windows-Kernel-Network` và `Microsoft-Windows-Kernel-File` (`EbpfProbeMode::CoreEbpfActive`), đồng thời cấp dữ liệu mở tệp và kết nối mạng ngắn hạn cho MCP Firewall và telemetry Mạng.
+     - **Tự động `UserSpaceFallback`**: hạ cấp mượt mà không lỗi sang `/proc` + `NETLINK_SOCK_DIAG` (Linux), `libproc`/`lsof` (macOS), hoặc IP Helper / kiểm tra handle (Windows không quyền Admin) khi thiếu `CAP_BPF`/`CAP_PERFMON`, kernel `< 5.8`, bị chặn gắn tracepoint hoặc thiếu quyền ETW.
   3. `InspectSystemLocks` — Kiểm tra tiến trình đang giữ khóa tệp ở cấp hệ thống (chỉ đọc).
   4. `AdjustPrioritySafe` — Chỉ hạ mức ưu tiên CPU (`cpu_nice >= current_nice`, kẹp trong `0..=19`) và **từ chối tuyệt đối** nâng ưu tiên, cross-UID (trừ `peer_uid == 0`), sai `start_time_secs` (chống tái sử dụng PID), `pid <= 1`, tiến trình chính mình/tiến trình cha, realtime, âm thanh hoặc compositor.
   5. `ReadPrivilegedSensors` — Đọc cảm biến phần cứng đặc quyền (chỉ đọc).
@@ -146,7 +178,7 @@ broomie helper uninstall
 Khi chạy các MCP server hoặc công cụ cần API key, thay vì lưu khóa bí mật dạng chữ thuần trong `.mcp.json` hay biến môi trường toàn cục, hãy di trú khóa vào OS Keychain (hỗ trợ qua `broomie audit secrets` hoặc tab Kiểm toán Bí mật trong GUI) và khởi chạy bằng `broomie secret-run`:
 
 ```bash
-broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" -- npx -y my-mcp-server
+broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" --redact-output -- npx -y my-mcp-server
 ```
 
 ### Bảo đảm Kỹ thuật của `secret-run`
@@ -154,3 +186,20 @@ broomie secret-run --service "broomie-mcp" --key "OPENAI_API_KEY" -- npx -y my-m
 1. **Thực thi Tiền-Runtime (Pre-Runtime)**: Chạy trực tiếp trước khi khởi tạo daemon IPC hay kiểm tra cập nhật — không bao giờ phát biểu ngữ văn bản ra `stdout` làm hỏng luồng JSON-RPC.
 2. **Kiểm tra Đầu vào Nghiêm ngặt**: `--service` và `--key` giới hạn `1..=128` ký tự ASCII `[A-Za-z0-9._:/-]`; `--env` phải khớp `[A-Za-z_][A-Za-z0-9_]*`; từ chối ngay bí mật chứa byte `\0`.
 3. **Truyền Nguyên vẹn Stdio & Không Rò rỉ Tham số**: Chỉ tiêm bí mật qua `Command::env` cho tiến trình con (không xuất hiện trong `argv` của tiến trình con hay nhật ký `telemetry.db`/`broomie.log`), giữ nguyên từng byte của `stdin`/`stdout`/`stderr`, và xóa sạch `Zeroizing<String>` ngay sau khi spawn.
+4. **Che Bí mật Luồng Xuất (`--redact-output`)**: Bộ lọc `aho-corasick` + `zeroize` thuần Rust với bộ đệm trượt theo dõi biên đoạn đọc tự động thay thế bí mật dạng thuần, Base64 và URL-encoded (từ 4 ký tự trở lên) thành `[REDACTED]` trên `stdout`/`stderr`.
+
+---
+
+## 4. Proxy Bảo mật Stdio MCP (`broomie mcp-guard`) & Bộ đo Thuế Ngữ cảnh MCP
+
+Bọc các máy chủ MCP stdio bên thứ 3 một cách tách biệt hoàn toàn khỏi vùng chỉ đọc `broomie mcp`:
+
+```bash
+broomie mcp-guard --pin github --block-toxic-flow --audit -- npx -y @modelcontextprotocol/server-github
+broomie mcp-guard --pin custom-srv --pin-file ~/.config/broomie/mcp_pins.json --dry-run -- node server.js
+```
+
+- **Chống Rug-Pull BLAKE3 Trực tiếp**: Tính hash chuẩn `tools/list` khi bắt tay và đối chiếu với `--pin-file`, bảng `mcp_baselines` trong `telemetry.db` hoặc digest BLAKE3 64 ký tự hex; chặn ngay phản hồi sai lệch bằng mã JSON-RPC `-32001`.
+- **Quét Prompt-Injection & Steganography Unicode**: Kiểm tra kết quả `tools/call` và manifest bằng `McpPoisoningRuleset` và `detect_unicode_steganography`, chặn khung độc hại với mã `-32002`.
+- **Chặn Luồng Dữ liệu Độc hại (`--block-toxic-flow`) & Kiểm toán (`--audit`)**: Chặn gọi công cụ `DangerousSink`/`SensitiveRead` sau đầu vào không tin cậy hoặc bị đầu độc (`-32003`) và ghi siêu dữ liệu kiểm toán vào `telemetry.db` (tắt khi `--dry-run`).
+- **Bộ đo Thuế Ngữ cảnh MCP Lượt 1**: `broomie agents usage` (và bảng điều khiển Agents GUI/TUI) phân bổ số token lược đồ công cụ Lượt 1 và ước tính chi phí USD/tuần cho từng MCP server trên Claude, Cursor, Zed, Codex, Windsurf và Antigravity.

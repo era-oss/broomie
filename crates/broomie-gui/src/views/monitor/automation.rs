@@ -91,6 +91,16 @@ pub(super) fn render_automation_subview<S: GuiHost>(
                 ))
                 .child(render_otlp_exporter_section(state, theme, lang, dispatch));
         }
+        AutomationSubTab::FleetRemote => {
+            root = root
+                .child(super::fleet::render_fleet_overview_card(
+                    state, theme, dispatch,
+                ))
+                .child(super::fleet::render_remote_ssh_card(state, theme, dispatch))
+                .child(super::fleet::render_remote_upgrade_card(
+                    state, theme, dispatch,
+                ));
+        }
     }
 
     root
@@ -683,6 +693,15 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
         })
         .build(k)
         .key("monitor-app-sleep-refresh");
+    let restore_all_btn = Button::new(tr(lang, "sleep.restore_all_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RestoreAllAppSleep);
+        })
+        .build(k)
+        .key("monitor-app-sleep-restore-all");
 
     let mut body = col().w_full().min_w(0.0).gap(6.0);
     if state.app_sleep_states.is_empty() {
@@ -745,6 +764,20 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
                     .font(theme.ty_mono_num)
                     .color(k.c.text_muted),
                 );
+            let units: Vec<String> =
+                serde_json::from_str(&rec.disabled_units_json).unwrap_or_default();
+            let row_body = if units.is_empty() {
+                row_body
+            } else {
+                row_body.child(
+                    text(format!("OS units: {}", units.join(", ")))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+            };
 
             let mut item = InteractiveRow::new(
                 format!("app-sleep-row-{i}"),
@@ -775,7 +808,7 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        vec![refresh_btn],
+        vec![restore_all_btn, refresh_btn],
         body,
     )
 }
@@ -867,6 +900,10 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
             (
                 TriggerMetric::NvmeTempCelsius,
                 tr(lang, "triggers.metric_nvme_temp_c"),
+            ),
+            (
+                TriggerMetric::IdleLlmVramPressurePercent,
+                tr(lang, "gui_m.triggers.metric_idle_llm_vram"),
             ),
         ];
         let cur_metric_lbl = metrics

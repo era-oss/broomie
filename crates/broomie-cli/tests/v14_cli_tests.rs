@@ -424,3 +424,142 @@ fn v14_homelab_ssh_remote_upgrade_ecmp_and_prometheus_e2e() {
     drop(cfg_prom_child.kill());
     drop(cfg_prom_child.wait());
 }
+
+#[test]
+fn m4_cli_raid_solve_portable_bscan_and_remote_ssh_validation() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    // 1. `recover raid-solve` over 3-disk RAID-5 images (16 KiB chunks, wiped superblock)
+    let cs = 16 * 1024usize;
+    let mut logical = vec![0u8; 6 * cs];
+    logical[3..11].copy_from_slice(b"NTFS    ");
+    logical[11..13].copy_from_slice(&512u16.to_le_bytes());
+    logical[13] = 8;
+    logical[510] = 0x55;
+    logical[511] = 0xAA;
+    for (i, b) in logical[4096..].iter_mut().enumerate() {
+        *b = b"BROOMIE_CLI_RAID_SOLVE_STREAM\n"[i % 30];
+    }
+
+    let mut disks = vec![vec![0u8; 3 * cs]; 3];
+    for s in 0..3 {
+        let p_slot = (2 + 3 - (s % 3)) % 3;
+        let d0_slot = (p_slot + 1) % 3;
+        let d1_slot = (p_slot + 2) % 3;
+        let d0 = &logical[(s * 2) * cs..(s * 2 + 1) * cs];
+        let d1 = &logical[(s * 2 + 1) * cs..(s * 2 + 2) * cs];
+        disks[d0_slot][s * cs..(s + 1) * cs].copy_from_slice(d0);
+        disks[d1_slot][s * cs..(s + 1) * cs].copy_from_slice(d1);
+        for i in 0..cs {
+            disks[p_slot][s * cs + i] = d0[i] ^ d1[i];
+        }
+    }
+    let p0 = tmp.path().join("solve_a.img");
+    let p1 = tmp.path().join("solve_b.img");
+    let p2 = tmp.path().join("solve_c.img");
+    std::fs::write(&p0, &disks[1]).expect("write p0");
+    std::fs::write(&p1, &disks[2]).expect("write p1");
+    std::fs::write(&p2, &disks[0]).expect("write p2");
+
+    let solve_out = broomie_cmd(&home)
+        .args([
+            "recover",
+            "raid-solve",
+            "--disk",
+            p0.to_str().expect("utf8"),
+            "--disk",
+            p1.to_str().expect("utf8"),
+            "--disk",
+            p2.to_str().expect("utf8"),
+            "--chunk-sizes",
+            "16K,32K",
+            "--top",
+            "3",
+            "--json",
+        ])
+        .output()
+        .expect("run recover raid-solve");
+    assert!(
+        solve_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&solve_out.stderr)
+    );
+    let solve_json: Value = serde_json::from_slice(&solve_out.stdout).expect("solve json");
+    assert_eq!(solve_json["disk_count"], 3);
+    assert_eq!(solve_json["candidates"][0]["level"], "Raid5");
+    assert_eq!(solve_json["candidates"][0]["chunk_size_bytes"], 16384);
+
+    // 2. `recover session export` -> `recover session import` round-trip via `@summary.json`
+    let summary_json_path = tmp.path().join("summary.json");
+    let summary_payload = serde_json::json!({
+        "source_path": "unlocked://secret-token-redacted",
+        "source_kind": "Image",
+        "filesystem": "ZFS",
+        "mode": "UnusedOnly",
+        "total_bytes": 65536,
+        "bytes_scanned": 32768,
+        "candidates": [],
+        "virtual_tree": null,
+        "bad_ranges": [],
+        "warnings": [],
+        "cancelled": false
+    });
+    std::fs::write(
+        &summary_json_path,
+        serde_json::to_vec(&summary_payload).expect("json"),
+    )
+    .expect("write summary.json");
+    let bscan_path = tmp.path().join("portable.bscan");
+
+    let exp_out = broomie_cmd(&home)
+        .args([
+            "recover",
+            "session",
+            "export",
+            &format!("@{}", summary_json_path.display()),
+            "--out",
+            bscan_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("run recover session export");
+    assert!(
+        exp_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_json: Value = serde_json::from_slice(&exp_out.stdout).expect("exp json");
+    assert_eq!(exp_json["sensitive_fields_redacted"], true);
+
+    let imp_out = broomie_cmd(&home)
+        .args([
+            "recover",
+            "session",
+            "import",
+            bscan_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("run recover session import");
+    assert!(
+        imp_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    let imp_json: Value = serde_json::from_slice(&imp_out.stdout).expect("imp json");
+    assert_eq!(imp_json["bundle"]["filesystem"], "ZFS");
+    assert_eq!(imp_json["bundle"]["contains_decryption_keys"], false);
+    assert_eq!(
+        imp_json["bundle"]["source_path"],
+        "<redacted-unlocked-source>"
+    );
+
+    // 3. `recover remote-scan` rejects shell-injection SSH URI cleanly
+    let bad_ssh = broomie_cmd(&home)
+        .args(["recover", "remote-scan", "ssh://nas.local/dev/sda;id"])
+        .output()
+        .expect("run recover remote-scan bad uri");
+    assert!(!bad_ssh.status.success());
+}

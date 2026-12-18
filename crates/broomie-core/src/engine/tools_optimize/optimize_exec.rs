@@ -611,6 +611,27 @@ pub(super) fn validate_optimization_command_registry(
                 true,
                 "Remove uninstalled packages from pacman cache (-ruk0)",
             ),
+            "opt.system.apt_cache_clean" => (
+                "apt-get",
+                &["clean"],
+                true,
+                true,
+                "Clean APT package archive cache (apt-get clean)",
+            ),
+            "opt.system.dnf_cache_clean" => (
+                "dnf",
+                &["clean", "all"],
+                true,
+                true,
+                "Clean DNF package and metadata cache (dnf clean all)",
+            ),
+            "opt.system.flatpak_unused_cleanup" => (
+                "flatpak",
+                &["uninstall", "--unused", "-y"],
+                false,
+                false,
+                "Remove unused Flatpak runtimes and extensions (flatpak uninstall --unused -y)",
+            ),
             "opt.linux.dns_flush" => (
                 "resolvectl",
                 &["flush-caches"],
@@ -682,6 +703,18 @@ pub(super) fn validate_optimization_command_registry(
                 true,
                 true,
                 "Run DISM StartComponentCleanup to reclaim WinSxS space",
+            ),
+            "win.delivery_optimization_cache" => (
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Delete-DeliveryOptimizationCache -Force",
+                ],
+                true,
+                true,
+                "Clear Windows Update Delivery Optimization cache",
             ),
             "opt.windows.dns_flush" => (
                 "ipconfig",

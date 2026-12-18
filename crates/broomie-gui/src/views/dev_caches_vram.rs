@@ -1,9 +1,9 @@
-//! Track B Local AI Model Hub VRAM-Fit assessment, redundant quantization warnings, and CoW Dedupe.
+//! Track B Local AI Model Hub VRAM-Fit assessment, KV-Cache & MLX calculator, and CoW Dedupe.
 
 use broomie_core::Language;
-use broomie_core::cleaners::VramFitStatus;
+use broomie_core::cleaners::{KvCacheQuant, VramFitStatus};
 use broomie_i18n::{tr, tr_fmt};
-use rune::{El, Tx, col, row, spacer, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
 use crate::components::inspector::{
@@ -12,6 +12,9 @@ use crate::components::inspector::{
 use crate::state::{GuiAction, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
+
+const CTX_PRESETS: &[(u64, &str)] = &[(8192, "8K"), (32768, "32K"), (131_072, "128K")];
+const PARALLEL_PRESETS: &[u64] = &[1, 2, 4, 8];
 
 fn vram_fit_badge(lang: Language, theme: &BroomieTheme, fit: VramFitStatus) -> El {
     let k = &theme.kit;
@@ -24,7 +27,7 @@ fn vram_fit_badge(lang: Language, theme: &BroomieTheme, fit: VramFitStatus) -> E
     status_pill(theme, tr(lang, key), role.fg, role.bg, role.border)
 }
 
-/// Renders the GGUF VRAM-Fit Hub + CoW Reflink Dedupe actions inside `DevCaches > AiModels`.
+/// Renders the GGUF / MLX KV-Cache VRAM-Fit Hub + CoW Reflink Dedupe actions inside `DevCaches > AiModels`.
 pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -50,10 +53,113 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
             .key("dev-ai-cow-dedupe-btn"),
     ];
 
-    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    let mut ctx_bar = row()
+        .key("dev-ai-vram-ctx-bar")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(tr(lang, "gui_m.ai.vram_ctx_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for &(ctx_val, label) in CTX_PRESETS {
+        let active = state.vram_advisor_ctx == ctx_val;
+        ctx_bar = ctx_bar.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVramAdvisorContext(ctx_val));
+                })
+                .build(k)
+                .key(format!("dev-ai-ctx-{ctx_val}")),
+        );
+    }
+
+    let mut kv_bar = row()
+        .key("dev-ai-vram-kv-bar")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(tr(lang, "gui_m.ai.vram_kv_quant_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for &quant in &KvCacheQuant::ALL {
+        let active = state.vram_advisor_kv_quant == quant;
+        kv_bar = kv_bar.child(
+            Button::new(quant.display_name())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVramAdvisorKvQuant(quant));
+                })
+                .build(k)
+                .key(format!("dev-ai-kv-{}", quant.as_str())),
+        );
+    }
+
+    let mut par_bar = row()
+        .key("dev-ai-vram-parallel-bar")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(tr(lang, "gui_m.ai.vram_parallel_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for &slots in PARALLEL_PRESETS {
+        let active = state.vram_advisor_parallel == slots;
+        par_bar = par_bar.child(
+            Button::new(format!("{slots}x"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVramAdvisorParallel(slots));
+                })
+                .build(k)
+                .key(format!("dev-ai-par-{slots}")),
+        );
+    }
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
+        row()
+            .key("dev-ai-vram-controls")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .flex_wrap()
+            .shrink()
+            .child(ctx_bar)
+            .child(kv_bar)
+            .child(par_bar),
+    );
+
     if let Some(report) = &state.ai_models_vram {
+        let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
         if let Some(vram) = report.budget.vram_bytes {
-            body = body.child(
+            pills = pills.child(
                 neutral_badge(
                     theme,
                     tr_fmt(
@@ -65,6 +171,20 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                 .key("dev-ai-vram-budget-pill"),
             );
         }
+        if let Some(headroom) = report.budget.wired_headroom_bytes() {
+            pills = pills.child(
+                neutral_badge(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        "gui_m.ai.wired_headroom_pill",
+                        &[("bytes", &format_bytes_localized(lang, headroom))],
+                    ),
+                )
+                .key("dev-ai-wired-headroom-pill"),
+            );
+        }
+        body = body.child(pills);
 
         if !report.redundant_groups.is_empty() {
             let summary_lines: Vec<String> = report
@@ -105,6 +225,10 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_muted)
                     .child(vram_fit_badge(lang, theme, item.fit_status))
+                    .child(neutral_badge(
+                        theme,
+                        item.metadata.model_format.display_name(),
+                    ))
                     .child(
                         text(
                             item.path
@@ -114,14 +238,17 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                         )
                         .font(k.ty.small_medium)
                         .color(k.c.text_base)
-                        .truncate(),
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                     )
-                    .child(spacer())
                     .child(
                         text(item.summary.as_str())
                             .font(k.ty.mono)
                             .color(k.c.text_muted)
-                            .truncate(),
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
                     ),
             );
         }
@@ -149,7 +276,7 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
     section_card(
         theme,
         "dev-ai-vram-hub",
-        tr(lang, "gui_m.ai.dedupe_weights_btn"),
+        tr(lang, "gui_m.ai.vram_advisor_title"),
         None,
         Some(k.c.info.fg),
         Some(&glyphs::SPARKLE),

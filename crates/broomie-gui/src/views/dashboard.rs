@@ -2143,12 +2143,88 @@ pub fn render<S: GuiHost>(
     if let Some(impact) = impact_card {
         root = root.child(impact);
     }
+    let guided_recipes_card = render_guided_recipes_card(state, theme, lang, dispatch);
     root = root.child(hero_row).child(metrics_row).child(overview_row);
     if state.ui_mode.is_power() {
         root = root.child(render_agent_cost_mini_widget(state, theme, lang, dispatch));
     }
-    root.child(bottom_row).child(
+    root.child(guided_recipes_card).child(bottom_row).child(
         crate::views::recovery::backup_audit::render_backup_readiness_card(state, theme, dispatch),
+    )
+}
+
+fn render_guided_recipes_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let recipes =
+        crate::state::GuiGuidedRecipe::ordered_for_persona(state.config.onboarding_persona);
+    let mut grid = row()
+        .key("dashboard-guided-recipes-grid")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .flex_wrap()
+        .shrink();
+    for recipe in recipes {
+        let slug = recipe.slug();
+        let title_str = tr(lang, recipe.title_i18n_key());
+        let desc_str = tr(lang, recipe.desc_i18n_key());
+        let tile = col()
+            .key(format!("dashboard-recipe-{slug}"))
+            .role("button")
+            .label(title_str)
+            .grow(1.0)
+            .shrink()
+            .min_w(210.0)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .continuous_corners()
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunGuidedRecipe(recipe));
+            })
+            .child(
+                text(title_str)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                text(desc_str)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                text(tr(lang, "gui.recipe.launch_cta"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.bg_accent)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        grid = grid.child(tile);
+    }
+
+    bento_card(
+        theme,
+        "dashboard-guided-recipes-card",
+        tr(lang, "gui.recipe.section_title"),
+        Some(tr(lang, "gui.recipe.section_subtitle").to_string()),
+        Some(k.c.bg_accent),
+        None,
+        Vec::new(),
+        grid,
     )
 }
 
@@ -2222,9 +2298,15 @@ fn render_power_workbench_ribbon<S: GuiHost>(
                     dispatch(
                         s,
                         tx,
-                        GuiAction::SetOptimizeSubView(crate::state::OptimizeSubView::Rules),
+                        GuiAction::navigate_with_context(
+                            GuiSection::Monitor,
+                            crate::state::GuiNavContext::default().with_subview(
+                                crate::state::GuiSubViewTarget::MonitorAutomation(
+                                    crate::state::AutomationSubTab::TriggersProBalance,
+                                ),
+                            ),
+                        ),
                     );
-                    dispatch(s, tx, GuiAction::Navigate(GuiSection::Optimize));
                 })
                 .build(k)
                 .key("dashboard-power-jump-probalance"),

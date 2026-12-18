@@ -1465,7 +1465,8 @@ fn disk_imager_creates_and_resumes_img_plus_map() -> TestResult {
 
 #[test]
 fn tier3_synthetic_exfat_ext3_journal_hfs_and_refs_rejection() -> TestResult {
-    // 1. ReFS explicitly rejected
+    // 1. ReFS v3.x is now recognized; a minimal header-only stub degrades cleanly with a warning
+    //    (full ReFS v3.x B+tree recovery is covered in `m4_deep_fs_raid_tests.rs`).
     let mut refs = vec![0u8; 4096];
     refs[3..11].copy_from_slice(b"ReFS\0\0\0\0");
     let refs_mem = MemorySource::new(refs);
@@ -1480,11 +1481,14 @@ fn tier3_synthetic_exfat_ext3_journal_hfs_and_refs_rejection() -> TestResult {
         include_resident_data: false,
     };
     let cancel = CancellationToken::new();
-    let refs_res = scan_source_reader(&refs_mem, 512, &cfg, &cancel, |_| {}, |_| {});
-    assert!(matches!(
-        refs_res,
-        Err(RecoveryError::UnsupportedFilesystem(_))
-    ));
+    let refs_res = scan_source_reader(&refs_mem, 512, &cfg, &cancel, |_| {}, |_| {})?;
+    assert_eq!(refs_res.filesystem, "ReFS");
+    assert!(
+        refs_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("ReFS VBR incomplete"))
+    );
 
     // 2. Synthetic exFAT with Allocation Bitmap (0x81) and deleted NoFatChain entry set (0x05/0x40/0x41)
     let mut exfat = vec![0u8; 64 * 512];

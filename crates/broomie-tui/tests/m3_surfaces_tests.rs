@@ -255,6 +255,7 @@ fn m3_tui_track_ab_surfaces_audit_backup_vram_cow_and_quotas() {
         oversized_caches: Vec::new(),
         readiness_score: 55,
         pre_clean_warning: Some("Stale backup 150h".into()),
+        coverage_audit: None,
     })));
     let dash_out = draw_to_string(&mut state, 120, 36);
     assert!(dash_out.contains("55/100") && dash_out.contains("Stale backup 150h"));

@@ -1000,9 +1000,9 @@ crate::i18n_plural_table! {
         vi: "Đang bật · {count} tiến trình đang hãm"
     },
     "tui_p.pcap_exported_status" => {
-        one: "Exported {count} packet ({bytes}) to {path}",
-        other: "Exported {count} packets ({bytes}) to {path}",
-        vi: "Đã xuất {count} gói tin ({bytes}) tới {path}"
+        one: "Exported {count} synthetic flow-summary record ({bytes}) to {path}",
+        other: "Exported {count} synthetic flow-summary records ({bytes}) to {path}",
+        vi: "Đã xuất {count} bản ghi tóm tắt luồng tổng hợp ({bytes}) tới {path}"
     },
     "tui_p.pcap_inspected_status" => {
         one: "Parsed {count} packet from {path}",

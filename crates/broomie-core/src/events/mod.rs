@@ -9,9 +9,9 @@ use broomie_analyzer::{
     FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport, HiddenSpaceInsight,
     HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle,
     MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport, MediaDuplicateReport,
-    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport, RemoteSshScanReport,
-    StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, WorktreeReflinkReport,
-    ZeroLossDedupeReport,
+    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport, RcloneScanReport,
+    RemoteSshScanReport, StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
+    WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_cleaners::{
     AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CloudStorageSummary,
@@ -19,15 +19,16 @@ use broomie_cleaners::{
     WipeFreeSpaceReport,
 };
 use broomie_monitor::{
-    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
-    DiskForecastReport, EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
-    McpFirewallReport, MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport,
-    PcapInspectReport, PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot,
-    ProcessDetailSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
-    SentinelStatus, SleepBlockerEntry, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
-    SmartTrendDelta, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, TimerStatus,
-    TriggerAlertEvent,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
+    BackupCoverageAuditReport, BackupHealthReport, BootProfileReport, BootServiceDelta,
+    CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport, EcmpProbeConfig,
+    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
+    SleepBlockerEntry, SmartDegradationVelocity, SmartExtendedDiagnostics, SmartHealthGrade,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SocketInspectionSnapshot,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_platform::{
     ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
@@ -41,12 +42,15 @@ use broomie_recovery::{
     NsrlFilterReport, PreMutationRollbackResult, PreviewPayload, QuarantineRestoreOutcome,
     RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
     RecoveryScanSummary, ScanMode, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry,
-    SnapshotInfo, SnapshotRef, TrashItem, TrashPermissionNotice, UnlockCredential,
-    UnlockVolumeInfo, VirtualRaidConfig, VirtualRaidInspection, VirtualTreeNode,
+    SnapshotHistoryQuery, SnapshotHistoryReport, SnapshotInfo, SnapshotRef, SurfaceScanOptions,
+    SurfaceScanReport, TrashItem, TrashPermissionNotice, UnifiedSnapshotDiffReport,
+    UnlockCredential, UnlockVolumeInfo, VaultThinningPreview, VirtualRaidConfig,
+    VirtualRaidInspection, VirtualTreeNode,
 };
 use broomie_storage::{
-    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
-    QuarantineEntryRecord, SentinelEventRecord, TriggerRuleRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, BackupDrillRunRecord,
+    DiskSnapshotSummary, QuarantineEntryRecord, SentinelEventRecord, SmartHistorySampleRecord,
+    TriggerRuleRecord,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,15 +58,17 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, AutoStartStatus};
+use crate::backup_drill::{BackupDrillReport, BackupDrillRequest};
 use crate::ci_clean::{CiCleanReport, CiCleanRequest};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
+use crate::daemon::protocol::{BackgroundJobInfo, DaemonPushEvent, DaemonStatusInfo, DaemonTopic};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
 use crate::llm::{LlmModelDescriptor, LlmProbeResult};
+use crate::mcp_install::{McpClientTargetStatus, McpInstallReport, McpInstallRequest};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
 use crate::policy_code::{PolicyDiffReport, PolicyValidationReport};
@@ -510,6 +516,11 @@ pub enum CoreCommand {
         plan: Box<UpgradePlan>,
         dry_run: bool,
     },
+    FetchPackageReleaseNotes {
+        manager: String,
+        name: String,
+        url: String,
+    },
     ExportMachineBundle {
         out_path: Option<PathBuf>,
     },
@@ -646,6 +657,10 @@ pub enum CoreCommand {
         env_var: String,
         dry_run: bool,
     },
+    DetectMcpClientTargets,
+    InstallMcpClientConfigs {
+        request: McpInstallRequest,
+    },
     SampleMcpFirewall,
     ListAgentFlightSessions {
         limit: usize,
@@ -714,6 +729,9 @@ pub enum CoreCommand {
         app_id: String,
         dry_run: bool,
     },
+    RestoreAllAppSleep {
+        dry_run: bool,
+    },
     ListAppSleepStates,
     RunProBalancePass {
         dry_run: bool,
@@ -738,6 +756,8 @@ pub enum CoreCommand {
         ini_content: String,
         expected_sha256: Option<String>,
         dry_run: bool,
+        #[serde(default)]
+        trim_installed: bool,
     },
     ExplainEntity {
         kind: ExplainerKind,
@@ -912,6 +932,9 @@ pub enum CoreCommand {
     ScanRemoteDiskSsh {
         target_uri: String,
     },
+    ScanRcloneDisk {
+        target_uri: String,
+    },
     PlanRemoteUpgrade {
         hosts: Vec<String>,
         #[serde(default)]
@@ -947,12 +970,27 @@ pub enum CoreCommand {
     VerifyAuditChain,
     AuditBackups,
     AssessAiModelsVramFit,
+    AssessAiModelsVramFitWithOptions {
+        options: broomie_cleaners::VramCalculationOptions,
+        #[serde(default)]
+        model_path: Option<PathBuf>,
+    },
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: broomie_monitor::LocalLlmRuntimeKind,
+        model_name: String,
+        dry_run: bool,
+    },
     DedupeAiModelWeights {
         #[serde(default)]
         clusters: Option<Vec<AiModelDuplicateCluster>>,
         dry_run: bool,
     },
     EvaluateAgentQuotas,
+    ListAgentIngestSessions {
+        #[serde(default = "default_ingest_sessions_limit")]
+        limit: usize,
+    },
     // M4 Track C & D commands
     ForecastDiskExhaustion {
         #[serde(default)]
@@ -1026,6 +1064,36 @@ pub enum CoreCommand {
     SampleBootProfileDeltas,
     ExportBootProfileCsv {
         path: PathBuf,
+    },
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    RunBackupDrill(BackupDrillRequest),
+    ListBackupDrillRuns {
+        #[serde(default)]
+        tool_kind: Option<String>,
+        limit: usize,
+    },
+    AuditBackupCoverage,
+    QuerySmartHistory {
+        #[serde(default)]
+        device_id: Option<String>,
+        limit: usize,
+    },
+    RunSmartSurfaceScan {
+        source_path: PathBuf,
+        #[serde(default)]
+        options: SurfaceScanOptions,
+    },
+    SearchSnapshotHistory {
+        query: SnapshotHistoryQuery,
+    },
+    DiffUnifiedSnapshots {
+        base_snapshot_id: String,
+        target_snapshot_id: String,
+        #[serde(default)]
+        max_entries: usize,
+    },
+    PreviewVaultThinning {
+        incoming_bytes: u64,
     },
 }
 
@@ -1302,6 +1370,8 @@ pub enum CoreEvent {
         pinned: bool,
     },
     McpSecretMigrated(Box<McpSecretMigrationResult>),
+    McpClientTargetsReady(Vec<McpClientTargetStatus>),
+    McpClientConfigsInstalled(Box<McpInstallReport>),
     McpFirewallReady(Box<McpFirewallReport>),
     AgentFlightSessionsReady(Vec<AgentFlightSessionSummary>),
     AgentFlightSessionUpdated(Box<AgentFlightSessionSummary>),
@@ -1324,6 +1394,7 @@ pub enum CoreEvent {
     TriggersEvaluated(Vec<TriggerAlertEvent>),
     AppSleepUpdated(Box<AppSleepStateRecord>),
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
+    AppSleepRestoreAllReady(Box<crate::sleep_mode::AppSleepRestoreAllReport>),
     ProBalancePassReady(Box<ProBalancePassReport>),
     NetworkTimelineReady(Box<NetworkTimelineReport>),
     NetworkAnomaliesReady(Vec<NetworkAnomalyAlert>),
@@ -1398,6 +1469,14 @@ pub enum CoreEvent {
         inspection: Box<VirtualRaidInspection>,
     },
     RemoteDiskSshReady(Box<RemoteSshScanReport>),
+    RcloneDiskScanReady(Box<RcloneScanReport>),
+    PackageReleaseNotesReady {
+        manager: String,
+        name: String,
+        url: String,
+        notes: Option<String>,
+        error: Option<String>,
+    },
     RemoteUpgradePlanReady(Box<RemoteUpgradePlan>),
     RemoteUpgradeApplied(Box<RemoteUpgradeReport>),
     EcmpTracerouteReady(Box<EcmpTracerouteReport>),
@@ -1414,8 +1493,11 @@ pub enum CoreEvent {
     AuditChainVerified(AuditChainVerificationReport),
     BackupsAudited(Box<BackupHealthReport>),
     AiModelsVramAssessed(Box<AiModelsVramReport>),
+    LiveLocalLlmsReady(Box<broomie_monitor::LiveLocalLlmSnapshot>),
+    LocalLlmModelUnloaded(Box<broomie_monitor::LlmUnloadOutcome>),
     AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
+    AgentIngestSessionsReady(Box<crate::agent_ingest::AgentIngestReport>),
     // M4 Track C & D events
     DiskForecastReady(Box<DiskForecastReport>),
     StoragePoolsInspected(Box<PoolHealthReport>),
@@ -1460,6 +1542,19 @@ pub enum CoreEvent {
         path: PathBuf,
         bytes_written: u64,
     },
+    // M4 Wave 4A Resilience, Unified Snapshot Diff, SMART History & O_RDONLY Surface Scan
+    BackupDrillCompleted(Box<BackupDrillReport>),
+    BackupDrillRunsListed(Vec<BackupDrillRunRecord>),
+    BackupCoverageAudited(Box<BackupCoverageAuditReport>),
+    SmartHistoryReady {
+        samples: Vec<SmartHistorySampleRecord>,
+        velocities: Vec<SmartDegradationVelocity>,
+        extended: Vec<SmartExtendedDiagnostics>,
+    },
+    SmartSurfaceScanReady(Box<SurfaceScanReport>),
+    SnapshotHistoryReady(Box<SnapshotHistoryReport>),
+    UnifiedSnapshotDiffReady(Box<UnifiedSnapshotDiffReport>),
+    VaultThinningPreviewReady(Box<VaultThinningPreview>),
     AutomationEventRecorded(AutomationEvent),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
@@ -1502,6 +1597,24 @@ pub trait DaemonControl: Send + Sync {
     /// helper process (rather than an external CLI/service daemon).
     fn is_gui_managed_child(&self) -> bool {
         false
+    }
+
+    /// Subscribes to daemon Pub/Sub push events for `topics` (empty = all topics).
+    async fn subscribe_events(
+        &self,
+        _topics: Vec<DaemonTopic>,
+    ) -> Result<tokio::sync::broadcast::Receiver<DaemonPushEvent>, BroomieError> {
+        Err(BroomieError::Other(
+            "daemon push event subscription is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Unsubscribes from daemon Pub/Sub push events for `topics` (empty = all topics).
+    async fn unsubscribe_events(
+        &self,
+        _topics: Vec<DaemonTopic>,
+    ) -> Result<Vec<DaemonTopic>, BroomieError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1564,4 +1677,8 @@ pub enum BackendMode {
 pub struct BackendRuntimeInfo {
     pub mode: BackendMode,
     pub build_id: String,
+}
+
+const fn default_ingest_sessions_limit() -> usize {
+    25
 }

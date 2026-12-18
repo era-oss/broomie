@@ -16,6 +16,12 @@
       All cleanup operations pass through SafetyGuard with symlink checks, protected path
       blocks, mount-boundary isolation, and Trash-by-default semantics.
     </p>
+    <p>
+      Note on Flatpak sandbox limits: when installed via Flatpak, Broomie operates inside
+      the Flatpak home-directory sandbox; system-wide cleanup outside the home folder, the
+      opt-in privileged broomie-helper service, and raw block-device Pro Recovery require a
+      native package (.deb, .rpm, AUR, or AppImage).
+    </p>
   </description>
 
   <launchable type="desktop-id">dev.broomie.app.desktop</launchable>
@@ -50,6 +56,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.0.0" date="2026-12-18">
+      <description>
+        <p>Broomie v2.0.0 release.</p>
+      </description>
+    </release>
     <release version="1.6.1" date="2026-12-17">
       <description>
         <p>Broomie v1.6.1 release.</p>

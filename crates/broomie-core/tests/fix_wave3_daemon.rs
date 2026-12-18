@@ -853,14 +853,14 @@ async fn core39_protocol_version_classifiers_and_cancel_during_reconnect() {
     let (paths, backend) = isolated_backend(&tmp);
     let ep = isolated_endpoint(&tmp, "core39_proto");
 
-    // 1. Classifier invariants: CreateDiskImage & EvaluateTriggersNow.
+    // 1. Classifier invariants: CreateDiskImage (bg-allowed mutating) & EvaluateTriggersNow (bg-disallowed mutating).
     let disk_img = CoreCommand::CreateDiskImage {
         source_path: tmp.path().join("src.img"),
         dest_img_path: tmp.path().join("dst.img"),
         resume_map_path: None,
         allow_unknown_destination: true,
     };
-    assert!(!is_background_job_allowed(&disk_img));
+    assert!(is_background_job_allowed(&disk_img));
     assert!(is_mutating_command(&disk_img));
     assert!(!is_idempotent_retryable_command(&disk_img));
 
@@ -872,7 +872,7 @@ async fn core39_protocol_version_classifiers_and_cancel_during_reconnect() {
         &CoreCommand::EvaluateTriggersNow
     ));
 
-    // 2. Server rejects mismatched Hello protocol_version and rejects SubmitJob for CreateDiskImage / EvaluateTriggersNow.
+    // 2. Server rejects mismatched Hello protocol_version and rejects SubmitJob for EvaluateTriggersNow / CleanItems.
     let shutdown = CancellationToken::new();
     let srv_handle = start_bound_server(ep.clone(), backend, shutdown.clone()).await;
 
@@ -906,9 +906,17 @@ async fn core39_protocol_version_classifiers_and_cancel_during_reconnect() {
         .await
         .expect("connect")
         .expect("running");
+    let clean_cmd = CoreCommand::CleanItems {
+        items: Vec::new(),
+        mode: DeletionMode::DryRun,
+        allow_active: false,
+    };
     assert!(
-        client.submit_background_job("img", disk_img).await.is_err(),
-        "SubmitJob must reject mutating CreateDiskImage"
+        client
+            .submit_background_job("clean", clean_cmd)
+            .await
+            .is_err(),
+        "SubmitJob must reject mutating CleanItems"
     );
     assert!(
         client

@@ -419,10 +419,10 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
             s.spawn_command(TaskSlot::Mutation, cmd);
         }
         GuiConfirmAction::ApplyUniversalUpgrade { plan, dry_run } => {
-            s.spawn_command(
-                TaskSlot::Mutation,
-                CoreCommand::ApplyUniversalUpgrade { plan, dry_run },
-            );
+            let cmd = CoreCommand::ApplyUniversalUpgrade { plan, dry_run };
+            s.gui.pending_lock_retry_command = (!dry_run).then(|| Box::new(cmd.clone()));
+            s.gui.pending_lock_retry_in_flight = false;
+            s.spawn_command(TaskSlot::Mutation, cmd);
         }
         GuiConfirmAction::DeleteInstallTrace { id } => {
             s.spawn_command(TaskSlot::Apps, CoreCommand::DeleteInstallTrace { id });
@@ -849,6 +849,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
             expected_sha256,
         } => {
             s.gui.busy = true;
+            let trim_installed = s.gui.config.winapp2_trim_installed;
             s.spawn_command(
                 TaskSlot::Mutation,
                 CoreCommand::ImportWinapp2Ini {
@@ -856,6 +857,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                     ini_content,
                     expected_sha256,
                     dry_run: false,
+                    trim_installed,
                 },
             );
         }

@@ -1171,7 +1171,7 @@ smart.image_first_cta	先にディスクイメージを作成
 smart.override_failing	そのまま続行（安全でない上書き）
 telemetry.bandwidth.title	プロセス別＆ホストネットワーク帯域幅
 telemetry.bandwidth.zero_driver	ゼロドライバーカーネルモード
-telemetry.bandwidth.cap_net_raw	パケットプローブ (CAP_NET_RAW)
+telemetry.bandwidth.cap_net_raw	ソケット統計診断ノート（ゼロドライバー）
 telemetry.bandwidth.empty	アクティブなプロセス別ネットワークトラフィックはまだ観測されていません。
 telemetry.sensors.title	深層ハードウェアセンサー＆プレッシャー
 telemetry.sensors.apple_silicon	Apple Silicon ルートレスセンサー
@@ -1265,11 +1265,11 @@ anomalies.silent_mode_desc	会議、プレゼンテーション、画面共有�
 anomalies.suppressed_badge	抑制済み（サイレントモード）
 anomalies.scan_btn	異常をチェック
 anomalies.empty	ネットワーク異常は検出されませんでした。
-pcap.title	上限付き PCAP エクスポート＆インスペクター
-pcap.export_btn	上限付き .pcap をエクスポート
+pcap.title	合成フローサマリー PCAP エクスポート＆インスペクター
+pcap.export_btn	フローサマリー .pcap をエクスポート
 pcap.inspect_btn	.pcap ファイルを検査
-pcap.max_bounds_note	標準 libpcap 形式で {max_packets} パケット / {max_mib} MiB に安全に上限設定されています。
-pcap.empty	PCAP フレームはまだ読み込まれていません。エクスポートするか検査する .pcap ファイルを選択してください。
+pcap.max_bounds_note	合成フローサマリーメタデータ（生パケットキャプチャではありません）を標準 libpcap 形式で最大 {max_packets} 件 / {max_mib} MiB に制限して出力します。
+pcap.empty	PCAP レコードはまだ読み込まれていません。合成フローサマリー .pcap をエクスポートするか、検査する .pcap ファイルを選択してください。
 pup.title	ローカルオフラインアドウェア＆PUP スキャナー
 pup.scan_btn	高リスクホットスポットをスキャン
 pup.ondemand_note	ダウンロード、拡張機能、永続化項目、一時フォルダーを対象とした厳密なオンデマンドスキャン（カーネルフック不使用）。
@@ -1486,6 +1486,9 @@ explainer.offline_badge	オフラインルール DB（ネットワーク不使�
 explainer.ai_opt_in_badge	オプトイン AI フォールバック (Ollama / BYOK)
 explainer.ai_opt_in_notice	オフライン解説はデフォルトで組み込みルール辞書を使用します。Ollama または BYOK API 呼び出しは明示的に有効化した場合のみ実行されます。
 explainer.explain_btn	項目を解説
+explainer.ask_ai_btn	AI に質問
+explainer.configure_ai_btn	AI を設定
+explainer.ai_not_configured_hint	「AI に質問」を使う前に、設定 -> デーモンと起動 で外部 AI / LLM (BYOK または Ollama) を有効にしてください。
 explainer.loading	解説を検索中...
 explainer.unavailable	この項目の詳細な解説エントリは見つかりませんでした。
 agents.inspector.harness	ハーネス
@@ -2040,14 +2043,14 @@ helper.uninstall_btn	ヘルパーサービスをアンインストール
 helper.refresh_btn	ヘルパー状態を更新
 helper.dry_run_btn	インストール計画をプレビュー（ドライラン）
 helper.capabilities_title	最小限の限定 RPC 機能
-helper.cap_ebpf	StreamEbpfEvents（UserSpaceFallback 付きの読み取り専用トレースポイント）
+helper.cap_ebpf	StreamEbpfEvents（プローブ専用検証 + /proc UserSpaceFallback）
 helper.cap_locks	InspectSystemLocks（読み取り専用 FD/ハンドルロック検査）
 helper.cap_priority	AdjustPrioritySafe（nice 値の引き下げのみ。優先度引き上げや保護対象 PID への操作は不可）
 helper.cap_sensors	ReadPrivilegedSensors（SMART / NVMe / 温度テレメトリ）
 helper.peer_auth_label	ピア認証
 helper.peer_auth_desc	Unix SO_PEERCRED の UID 一致または Windows Named Pipe SDDL の SID 検証を強制します。
 helper.zero_destructive_guarantee	プロトコルにより、破壊的なファイル RPC および任意のシェル実行は完全に禁止されています。
-helper.ebpf_fallback_note	eBPF モード: カーネルの BTF または CAP_BPF がない場合は自動的に UserSpaceFallback へフォールバックします。
+helper.ebpf_fallback_note	eBPF モード: 現在はプローブ専用の検証のみ対応しており、ライブイベントは /proc UserSpaceFallback 経由で配信されます（CO-RE ringbuf は後日対応予定）。
 helper.install_confirm	オプトインの最小権限 `broomie-helper` システムサービスをインストールしますか？
 helper.uninstall_confirm	`broomie-helper` システムサービスをアンインストールしますか？
 tray.popover.title	Broomie ライブモニター
@@ -2066,6 +2069,17 @@ tray.popover.smart_care_btn	1クリック スマートケア
 tray.popover.floating_toggle	フローティング ミニウィジェット
 tray.popover.screen_clean_btn	15秒スクリーンクリーン
 tray.popover.open_main_btn	メインウィンドウを開く
+tray.popover.ai_burn_title	AI 5時間消費
+tray.popover.ai_agents_active	{count} 稼働中
+tray.popover.ai_burn_metrics	{usd} / {quota} · {tokens} tok
+tray.popover.ai_quota_warn80	80% 上限
+tray.popover.ai_quota_crit95	95% 逼迫
+tray.popover.ai_inspect_btn	エージェント
+tray.popover.sentinel_trashed	{app} をゴミ箱へ移動 · 残存 {count} 件 ({size})
+tray.popover.sentinel_inspect_btn	確認して削除
+tray.popover.dismiss_btn	閉じる
+tray.popover.safe_updates_ready	{count} 件の安全な更新が利用可能
+tray.popover.safe_updates_btn	更新を開く
 tray.floating.title	Broomie ミニテレメトリ
 tray.floating.click_hint	クリックしてライブポップオーバーを開く
 tray.floating.strip_fmt	CPU {cpu}% · RAM {ram}% · ↓{rx} ↑{tx}
@@ -2278,7 +2292,7 @@ tui.tools.low_disk_alert_free	空き容量低下アラート (%)
 tui.tools.defer_schedule_on_battery	バッテリー駆動時はスケジュールを延期
 tui.tools.defer_when_agents_active	エージェント稼働中は延期
 tui.tools.upgrade_release_cooldown	アップグレードリリースのクールダウン
-tui.tools.packet_bandwidth_probe	パケット帯域幅プローブ
+tui.tools.packet_bandwidth_probe	ソケット統計診断ノート
 tui.tools.virustotal_v3_api_key	VirusTotal v3 API キー
 tui.tools.configured_masked	設定済み（マスク済み）
 tui.tools.not_set_enter_edit	未設定 ([Enter] で編集)
@@ -4099,7 +4113,7 @@ gui_m.dialog.filter_mp4_mov	MP4 / MOV 動画
 gui_m.dialog.filter_cleanerml	CleanerML XML
 gui_m.dialog.filter_winapp2	Winapp2 INI
 gui_m.dialog.filter_dataset	データセットパック
-gui_m.dialog.filter_pcap	PCAP キャプチャ
+gui_m.dialog.filter_pcap	PCAP / フローサマリーキャプチャ
 gui_m.dialog.filter_ddrescue_map	ddrescue マップファイル
 gui_m.dialog.filter_carver_rules	カービングルール TOML
 gui_m.dialog.filter_rma_bundle	RMA 診断バンドル
@@ -5083,7 +5097,6 @@ cli.quarantine.col_path	パス
 cli.quarantine.finding_detail	  理由: {reason} | アクション: {action}
 cli.telemetry.missing_trim_report	バックエンドが SSD TRIM/ベンチマークレポートを出力しませんでした
 cli.telemetry.mode_kernel	ゼロドライバーカーネルモード
-cli.telemetry.mode_cap_net_raw	Linux パケットキャプチャ (CAP_NET_RAW)
 cli.telemetry.mode_unavailable	利用不可
 cli.telemetry.bandwidth_title	ライブプロセス帯域幅 ({ts} | モード: {mode})
 cli.telemetry.throughput_line	合計スループット: RX {rx}/s | TX {tx}/s
@@ -5138,7 +5151,7 @@ cli.telemetry.boot_gantt_heading	\n== 起動フェーズガント ==
 cli.telemetry.slowest_services_heading	\n== 低速サービス ({count}) ==
 cli.telemetry.boot_critical_tag	 [クリティカル]
 cli.telemetry.critical_chain_heading	\n== クリティカルチェーン ==
-cli.network.pcap_exported	PCAP をエクスポートしました: {path} (パケット: {packets}、バイト: {bytes})
+cli.network.pcap_exported	合成フローサマリー PCAP をエクスポートしました: {path}（レコード数: {packets}、バイト数: {bytes}）
 cli.network.ecmp_header	ECMP マルチパストレースルート: {target} (ツール: {tool}、フロー: {flows}、個別経路: {paths}、ECMP 検出: {detected})
 cli.network.divergent_hops	分岐ホップ (TTL): {hops}
 cli.network.no_hops	(ホップ応答は記録されませんでした)
@@ -6817,6 +6830,7 @@ monitor.view_tree	プロセスツリー
 monitor.window_hint	表示範囲
 key.hw_net	HW/通信
 ecmp.status_divergent	分岐経路
+ecmp.status_fallback	単一ホップ TCP フォールバック
 ecmp.status_single	単一経路
 ecmp.target_placeholder	宛先 IP またはホスト (例: 1.1.1.1)
 locks.col_handle	ハンドル / FD
@@ -6929,3 +6943,386 @@ agent_storage.custom_days_hint	最小経過日数を入力してください (�
 agent_storage.custom_days_invalid	0 以上の整数日数を入力してください (例: 15、0 で全期間)。
 agent_storage.none_cleanable_filtered	現在のフィルターに一致するクリーン可能なエージェントデータがありません。
 agent_storage.filter_empty	現在の経過日数または検索フィルターに一致するエージェントデータがありません。
+opt.linux_pkg_cache.title	安全な Linux パッケージキャッシュ整理
+opt.linux_pkg_cache.explain	キャッシュされた APT (.deb)、DNF/libdnf5 (.rpm + メタデータ)、および参照されていない Flatpak ランタイム/SDK を安全に回収します。インストール済みパッケージは保持され、必要に応じてメタデータは自動再取得されます。
+opt.win_delivery_optimization.title	Windows 配信の最適化キャッシュ
+opt.win_delivery_optimization.explain	Microsoft 標準の Delete-DeliveryOptimizationCache コマンドレットで Windows Update の P2P キャッシュを安全に削除します。必要なファイルは Windows Update が自動で再取得します。
+opt.win_crash_dumps.title	Windows クラッシュダンプの整理
+opt.win_crash_dumps.explain	デバッグ完了後に古いカーネル MEMORY.DMP、Minidump、およびアプリの CrashDumps から空き容量を回収するための案内です。
+opt.win_wer_queue.title	Windows エラー報告 (WER) キュー
+opt.win_wer_queue.explain	Windows の診断機能を無効化せずに、蓄積した Windows エラー報告のアーカイブパッケージを整理するための案内です。
+opt.win_shader_cache.title	DirectX・GPU シェーダーキャッシュのリセット
+opt.win_shader_cache.explain	肥大化した DirectX および GPU ベンダーのシェーダーキャッシュを安全にリセットします。次回の 3D アプリやゲーム起動時に自動で再コンパイルされます。
+opt.win_update_download.title	Windows Update ダウンロードキャッシュ
+opt.win_update_download.explain	実行中の更新を中断せずに、ディスククリーンアップ経由で SoftwareDistribution\Download に残った更新ファイルを整理するための案内です。
+opt.win_storage_sense.title	Windows ストレージセンサーと一時ファイル整理
+opt.win_storage_sense.explain	一時フォルダーが 1 GiB を超えた場合に Windows ストレージセンサーを有効化し、古い一時ファイルを自動整理することを推奨します。
+opt.win_defender_cache.title	Defender スキャン履歴とサポートログ
+opt.win_defender_cache.explain	リアルタイム保護や検疫項目に影響を与えずに、肥大化した Defender のスキャン履歴と診断ログを整理するための案内です。
+# M2 ux-ia
+ui_mode.show_power_tools_chip	パワーを表示 (+{count})
+monitor.auto_tab.fleet_remote	ホームラボ・フリート
+gui.deeplink.open_space_lens	Space Lens で開く
+gui.deeplink.filter_in_cleaner	クリーナーで確認
+gui.deeplink.open_in_agents	エージェントツリーで開く
+gui.jump.privacy_hint	クリーナー → プライバシーと衛生で一元管理されます。
+gui.jump.open_privacy_cleaner	プライバシーを開く
+gui.jump.probalance_hint	モニター → 自動化・起動で一元管理されます。
+gui.jump.open_probalance_monitor	モニターで ProBalance を開く
+gui.jump.audit_chain_hint	BLAKE3 監査チェーン検証はジャンクレーダー → 監査ログで管理されます。
+gui.jump.open_audit_radar	監査チェーンを開く
+gui.jump.smart_hint	SMART 診断・TRIM 計測・RMA エクスポート・ストレージプールはモニター → ハードウェアに集約されています。
+gui.jump.open_smart_monitor	ストレージと SMART を開く
+gui.jump.fleet_hint	ホームラボフリート・SSH 解析・一括リモート更新はモニター → 自動化に集約されています。
+gui.jump.open_fleet_monitor	ホームラボを開く
+gui_m.audit.chain_title	BLAKE3 監査チェーン
+gui.palette.cat_recipes	ガイド付きレシピ
+gui.recipe.section_title	ガイド付きレシピ
+gui.recipe.section_subtitle	目的別のワークフローで最適なツールへ直接移動しスキャンします。
+gui.recipe.launch_cta	ワークフローを開始 →
+gui.recipe.reclaim_dev_title	開発・Docker・AI 容量を解放
+gui.recipe.reclaim_dev_desc	古いビルドキャッシュ、Docker レイヤー、ローカルモデルを安全に整理。
+gui.recipe.harden_mcp_title	コーディングエージェントと MCP を強化
+gui.recipe.harden_mcp_desc	MCP の秘密情報、危険なツール連携、ファイアウォール警告を監査。
+gui.recipe.diagnose_growth_title	急速なディスク増加を診断
+gui.recipe.diagnose_growth_desc	書き込み原因と枯渇予測を特定し、Space Lens へ直接ジャンプ。
+gui.recipe.evacuate_drive_title	故障前ドライブ退避
+gui.recipe.evacuate_drive_desc	SMART 状態を確認し、読み取り専用の退避・イメージ作成ウィザードを起動。
+gui.recipe.audit_fleet_title	ホームラボフリート監査
+gui.recipe.audit_fleet_desc	リモートノードの健全性、SMART/ZFS、署名済みクリーンアップ提案を確認。
+gui.onboarding.persona_heading	ワークスペースの焦点を選択
+gui.onboarding.persona_subtitle	プリセットは初期表示とレシピ順を調整します（いつでも変更可能）。
+gui.onboarding.persona_dev_title	開発者
+gui.onboarding.persona_dev_desc	開発キャッシュ、Docker、Git 衛生向けの標準ワークスペース。
+gui.onboarding.persona_ai_title	AI オペレーション
+gui.onboarding.persona_ai_desc	コーディングエージェント、MCP セキュリティ、ローカルモデル重視。
+gui.onboarding.persona_homelab_title	ホームラボ
+gui.onboarding.persona_homelab_desc	フリート管理・SMART/ZFS・リモート SSH を備えたパワーモード。
+gui.onboarding.persona_full_title	フルパワー
+gui.onboarding.persona_full_desc	フォレンジック・ネットワーク・復元・自動化の全ツールを表示。
+gui_m.fleet.import_ssh_btn	SSH 設定をインポート
+gui_m.fleet.import_tailscale_btn	Tailscale をインポート
+gui_m.fleet.import_done	フリートホストを {imported} 件インポート（合計 {total}）
+gui_m.policy_code.title	Policy-as-Code
+gui_m.policy_code.subtitle	`.broomie-policy.toml` の検証と現行設定との差分確認を行います。
+gui_m.policy_code.path_label	ポリシーファイルパス
+gui_m.policy_code.path_placeholder	.broomie-policy.toml
+gui_m.policy_code.validate_btn	ポリシーを検証
+gui_m.policy_code.diff_btn	現行設定と差分比較
+gui_m.policy_code.status_valid	有効なポリシー
+gui_m.policy_code.status_invalid	無効なポリシー
+gui_m.policy_code.valid_ok	ポリシーは有効です: {path}
+gui_m.policy_code.valid_err	ポリシー検証で {count} 件のエラー
+gui_m.policy_code.diff_done	ポリシー差分: {count} 項目変更
+gui_m.envelope.sign_title	ポリシーエンベロープに署名
+gui_m.envelope.sign_subtitle	ローカル署名付きの自律クリーンアップ許可範囲を作成します（安全項目のみ・日次上限・期限付き）。
+gui_m.envelope.sign_id_label	エンベロープ ID
+gui_m.envelope.sign_id_placeholder	daily-safe-caches
+gui_m.envelope.sign_cats_label	許可カテゴリ
+gui_m.envelope.sign_cats_placeholder	system_cache,dev_global
+gui_m.envelope.sign_max_mb_label	上限 MiB/日
+gui_m.envelope.sign_days_label	有効日数
+gui_m.envelope.sign_require_snap	CoW スナップショット必須
+gui_m.envelope.sign_btn	署名して発行
+gui_m.envelope.signed_status	ポリシーエンベロープ `{id}` に署名しました
+gui_m.rules_pack.title	コミュニティルールパック同期
+gui_m.rules_pack.subtitle	Ed25519 署名と SHA-256 を検証してからオプトインルールパックを導入します。
+gui_m.rules_pack.source_label	パックファイル / URL
+gui_m.rules_pack.source_placeholder	/path/to/pack.tar.gz または https://...
+gui_m.rules_pack.pubkey_label	固定 Ed25519 公開鍵（任意）
+gui_m.rules_pack.pubkey_placeholder	64文字の16進公開鍵
+gui_m.rules_pack.dry_run_btn	検証（ドライラン）
+gui_m.rules_pack.sync_btn	検証してインストール
+gui_m.rules_pack.sync_done	ルールパック `{name}` を同期（{count} 件）
+# M2 cli-tui
+cli.agents.firewall_header	MCP ランタイムファイアウォール (検査済み MCP サーバー: {inspected}、アラート: {alerts}、テレメトリ: {mode})
+cli.agents.firewall_no_alerts	MCP の動作違反は検出されませんでした。
+cli.agents.firewall_alert_row	[{severity}] {server} (pid {pid}、違反 pid {offending}、ハーネス {harness}) {violation}: {target}
+cli.agents.firewall_alert_detail	{detail} | ヒント: {hint} | ソース: {source}
+cli.agents.firewall_kind_credential_read	機密認証情報の読み取り
+cli.agents.firewall_kind_public_socket	予期しないパブリック送信ソケット
+cli.agents.firewall_kind_shell_spawn	予期しないシェル起動
+tui.first_run.title	Broomie へようこそ
+tui.first_run.hint	Tab/1-9 セクション切替 · ↑↓ 移動 · Space 選択 · s スキャン · Ctrl+P コマンドパレット · ? ヘルプ · q 終了
+tui.first_run.dismiss	[Esc/d] 閉じる
+
+# M2 mcp-ergo
+mcp_setup.title	ワンクリック MCP クライアント設定
+mcp_setup.subtitle	自動 CoW バックアップ付きで、AI コーディングエージェントを Broomie の厳格な読み取り専用 MCP サーバーに接続します。
+mcp_setup.profile_label	ツールセットプロファイル
+mcp_setup.profile_core	Core (12)
+mcp_setup.profile_dev	Dev (15)
+mcp_setup.profile_security	Security (14)
+mcp_setup.profile_recovery	Recovery (12)
+mcp_setup.profile_full	Full (66)
+mcp_setup.status_configured	設定済み
+mcp_setup.status_detected	検出済み
+mcp_setup.status_not_detected	未検出
+mcp_setup.install_btn	インストール
+mcp_setup.update_btn	更新
+mcp_setup.uninstall_btn	アンインストール
+mcp_setup.dry_run_btn	プレビュー (Dry Run)
+mcp_setup.install_all_btn	検出済みをすべて設定
+mcp_setup.cow_backup_note	すべての設定変更の前にタイムスタンプ付き Copy-on-Write バックアップを作成します。
+mcp_setup.active_profile_badge	プロファイル: {profile}
+mcp_setup.cli_header	{mode_tag}MCP クライアント設定 (--profile {profile}, コマンド: {command})
+mcp_setup.cli_backup_dir	バックアップ先: {path}
+mcp_setup.cli_target_line	  [{outcome}] {client} ({path})
+mcp_setup.cli_backup_note	    バックアップ: {path} ({kind})
+mcp_setup.cli_cow_kind	CoW reflink
+mcp_setup.cli_copy_kind	タイムスタンプ付きコピー
+mcp_setup.cli_outcome_would_install	インストール予定
+mcp_setup.cli_outcome_installed	インストール済み
+mcp_setup.cli_outcome_updated	更新済み
+mcp_setup.cli_outcome_up_to_date	最新
+mcp_setup.cli_outcome_would_uninstall	削除予定
+mcp_setup.cli_outcome_uninstalled	削除済み
+mcp_setup.cli_outcome_not_configured	未設定
+mcp_setup.cli_outcome_skipped	スキップ (未検出)
+explainer.trust.why_safe	安全な理由
+explainer.trust.why_not_safe	注意事項
+explainer.trust.rebuild_cost	再構築コスト
+explainer.trust.never_touches	保護対象
+explainer.trust.provenance	出典
+explainer.provenance.os_standard	OS 標準
+explainer.provenance.vendor_docs	ベンダー公式
+explainer.provenance.broomie_rule	Broomie ルール
+explainer.provenance.app_blueprint	アプリ設計図
+explainer.provenance.community_dataset	コミュニティデータ
+explainer.provenance.local_override	ローカル上書き
+explainer.provenance.heuristic	オフライン推定
+explainer.provenance.ai_assisted	AI 補助
+explainer.badge.safe_yes	削除・停止しても安全
+explainer.badge.safe_no	維持または事前確認を推奨
+datasets.pack_homebrew_zap	Homebrew Cask zap アプリブループリント
+datasets.catalog_title	署名済み厳選カタログ（1 クリック導入）
+datasets.catalog_desc	カタログの取得は明示的なクリック時のみ実行され、Minisign + SHA-256 で厳格に検証されます。
+datasets.sync_btn	署名済みパックを同期
+datasets.sig_required_badge	Minisign + SHA-256
+cli.secret_run.flight_failed	セッション前の Agent Flight Recorder チェックポイント取得に失敗しました: {error}
+cli.sandbox_run.missing_command	sandbox-run には `--` の後にターゲットコマンドが必要です
+cli.sandbox_run.cwd_failed	sandbox-run の現在の作業ディレクトリ解決に失敗しました: {error}
+cli.sandbox_run.paths_failed	sandbox-run のユーザー標準パス解決に失敗しました: {error}
+cli.sandbox_run.policy_failed	サンドボックスポリシーが拒否されました: {error}
+cli.sandbox_run.flight_failed	セッション前の Agent Flight Recorder チェックポイント取得に失敗しました: {error}
+cli.sandbox_run.spawn_failed	サンドボックスコマンド '{program}' の起動に失敗しました: {error}
+cli.sandbox_run.wait_panicked	sandbox-run 待機タスクがパニックしました: {error}
+cli.sandbox_run.dry_run_header	サンドボックスドライラン計画 ({backend} / {os})
+cli.sandbox_run.dry_run_cwd	  作業ディレクトリ (RW): {cwd}
+cli.sandbox_run.dry_run_worktree	  Git ワークツリー (RW): {path}
+cli.sandbox_run.dry_run_write_paths	  書き込み許可         : {count} 件
+cli.sandbox_run.dry_run_read_paths	  読み取り許可         : {count} 件 (+ システムランタイム)
+cli.sandbox_run.dry_run_denied_paths	  機密保護拒否         : {count} 件
+cli.sandbox_run.dry_run_flight	  Flight チェックポイント: 有効 (起動前にワークスペースをスナップショット)
+cli.sandbox_run.dry_run_command	  実行コマンド         : {command}
+cli.agents.usage_mcp_tax_header	== サーバー別 Turn-1 MCP コンテキスト税 ==
+mcp_tax.empty	Claude、Cursor、Zed、Codex、Windsurf、Antigravity の設定に MCP サーバーが見つかりません。
+mcp_tax.observed_badge	{sessions} セッション/7日
+mcp_tax.projected_badge	推定値
+mcp_tax.row_metrics	{tools} ツール · {tokens} tok ({share}%) · ${usd}/週
+mcp_tax.source_baseline	固定スキーマ
+mcp_tax.source_heuristic	ヒューリスティック
+mcp_tax.source_profile	プロファイル
+mcp_tax.subtitle	インストール済み MCP サーバーごとの Turn-1 ツールスキーマトークンと週間 USD コストの推定。
+mcp_tax.summary_badge	{servers} サーバー · {tokens} Turn-1 tok · ${usd}/週
+mcp_tax.title	Turn-1 MCP コンテキスト税
+agent_ingest.title	ローカルホスト Agent テレメトリ＆ループ監視
+agent_ingest.subtitle	オプトインの 127.0.0.1 OTLP/フック受信、リポジトリ別 USD 帰属、コンテキスト飽和、スタックループ検出。
+agent_ingest.refresh_btn	セッションを更新
+agent_ingest.endpoint_badge	ループバック API: {addr}
+agent_ingest.empty	受信済みの OTLP/フックセッションはまだありません。`broomie agents ingest` を実行してローカルスパンを記録してください。
+agent_ingest.loops_title	スタック Agent ループ警告
+agent_ingest.loops_none	スタックした Agent の失敗ループは検出されませんでした。
+agent_ingest.pause_btn	Agent を一時停止
+agent_ingest.rewind_btn	フライトレコーダーで巻き戻し
+agent_ingest.inspect_flight_btn	フライトレコーダーを開く
+agent_ingest.repo_usd_title	リポジトリ／ブランチ別 USD 帰属
+agent_ingest.sessions_title	受信済みセッション＆コンテキスト飽和
+agent_ingest.ctx_normal	コンテキスト {pct}%
+agent_ingest.ctx_warning	コンテキスト {pct}% (高)
+agent_ingest.ctx_critical	コンテキスト {pct}% (危険)
+agent_ingest.compacted_badge	圧縮 {count}回
+cli.agents.ingest_readonly_blocked	読み取り専用モードではエージェントテレメトリ受信は無効です
+cli.agents.ingest_listening	Broomie Agent Telemetry Ingest がループバック http://{addr} で待機中
+cli.agents.ingest_endpoints	  エンドポイント: POST /v1/traces (OTLP JSON), POST /v1/hooks (ライフサイクルフック), GET /healthz
+cli.agents.sessions_header	受信済みエージェントセッション ({sessions}) — {tokens} トークン, ${usd}, スタックループ警告 {alerts}件
+cli.agents.sessions_empty	(記録されたエージェントテレメトリセッションはまだありません)
+cli.agents.sessions_repo_header	リポジトリ／ブランチ別 USD 帰属:
+cli.agents.sessions_alerts_header	有効なスタック Agent ループ警告:
+settings.context_menus_section	ファイルマネージャーのコンテキストメニュー
+settings.context_menus_toggle	ユーザースコープのコンテキストメニュー
+settings.context_menus_desc	管理者・root権限なしで右クリック操作（完全アンインストール、Space Lensで調査、フォルダー重複排除）を追加します。
+settings.context_menus_actions_label	アクション
+settings.context_menus_actions_value	完全アンインストール · Space Lensで調査 · フォルダー重複排除
+settings.context_menus_status_installed	インストール済み（ユーザースコープ）
+settings.context_menus_status_partial	一部インストール済み
+settings.context_menus_status_disabled	未インストール
+settings.context_menus_installed_toast	ユーザースコープのコンテキストメニューをインストールしました。
+settings.context_menus_uninstalled_toast	ユーザースコープのコンテキストメニューを削除しました。
+cli.integrations.title	ユーザースコープ ファイルマネージャー コンテキストメニュー{mode_tag}
+cli.integrations.field_os	  OS:       {value}
+cli.integrations.field_status	  状態:     {value}
+cli.integrations.field_exe	  実行ファイル: {value}
+cli.integrations.field_detail	  詳細:     {value}
+cli.integrations.status_installed	インストール済み
+cli.integrations.status_partial	一部インストール済み
+cli.integrations.status_disabled	未インストール
+cli.integrations.read_only_refused	読み取り専用モードではコンテキストメニューを変更できません（--dry-run で再実行してください）
+
+gui_m.ai.live_llm_title	稼働中のローカル LLM ランタイム
+gui_m.ai.live_llm_probe_btn	ライブランタイムを確認
+gui_m.ai.live_llm_opt_in_hint	オプトインのローカル検査のみ（起動時プローブなし）：ollama ps、lms ps、docker model ps、llama-server、vllm、mlx_lm.server を確認します。
+gui_m.ai.live_llm_empty	現在ロードされているローカル LLM モデルはありません。
+gui_m.ai.live_llm_summary	{count} ロード済み · {idle} アイドル · VRAM {vram} · RAM {ram}
+gui_m.ai.live_llm_unload_btn	アンロード
+gui_m.ai.live_llm_unloaded	{model} ({runtime}) をアンロードしました
+gui_m.ai.vram_advisor_title	KV キャッシュ & MLX VRAM 計算機
+gui_m.ai.vram_ctx_label	コンテキスト
+gui_m.ai.vram_kv_quant_label	KV 量子化
+gui_m.ai.vram_parallel_label	並列スロット
+gui_m.ai.wired_headroom_pill	Unified Wired 空き容量: {bytes}
+gui_m.triggers.metric_idle_llm_vram	アイドル LLM VRAM 負荷 (%)
+datasets.winapp2_trim_installed_label	Winapp2.ini をインストール済みアプリに自動トリミング
+datasets.winapp2_trim_installed_hint	DetectFile または対象パスがこのマシンに存在しない Winapp2.ini セクションをスキップします。
+cli.rules.winapp2_trimmed	トリミング済み（ホスト未インストール）: {count}
+
+cli.backups.drill_prompt	{tool} を使って {repo} 上でサンドボックス復元ドリルを実行しますか（ソースへの書き込み 0）？ [y/N]: 
+cli.backups.drill_aborted	バックアップ復元ドリルを中止しました
+cli.backups.drill_header	バックアップ復元ドリル{mode_tag} [{tool}] {repo} -> {status} (RTO {rto}ms, 検証={verified}, blake3={blake3})
+cli.backups.key_ready	復号キー準備完了
+cli.backups.key_not_ready	復号キー未準備
+cli.backups.coverage_header	3-2-1 カバレッジ監査: {status} · コピー={copies} · メディア種別={media} · オフサイト={offsite} · ギャップ={gaps}
+cli.backups.compliant	準拠
+cli.backups.non_compliant	非準拠
+cli.smart.history_header	S.M.A.R.T. 時系列履歴: {drives} 台のドライブで {samples} サンプル · {extended} 拡張レポート
+cli.smart.surface_header	O_RDONLY 表面遅延 [{source}]: {scanned}/{total} · 正常={healthy} · 中程度={moderate} · 低速={slow} · 重大={critical} · 最大={max_ms}ms · サーマル停止={pauses}
+cli.recover.snapshot_history_header	統合スナップショット履歴 "{pattern}": {snapshots} 個のスナップショットから {versions} 件
+recovery.snapshots.history_title	統合ファイル履歴・クロススナップショット差分
+recovery.snapshots.history_placeholder	グロブまたは正規表現フィルター（例: *.rs, .ssh/*）...
+recovery.snapshots.history_regex	正規表現
+recovery.snapshots.history_search_btn	履歴を検索
+recovery.snapshots.history_empty	Snapper、ZFS、APFS、VSS、Timeshift スナップショットを横断検索するパターンを入力してください。
+recovery.snapshots.diff_base_placeholder	ベーススナップショット ID
+recovery.snapshots.diff_target_placeholder	ターゲットスナップショット ID
+recovery.snapshots.unified_diff_btn	統合差分
+recovery.snapshots.restore_one_btn	復元
+gui_m.backup.coverage_btn	3-2-1 監査
+gui_m.backup.drill_dry_btn	復元ドリル（ドライラン）
+gui_m.backup.drill_repo_placeholder	バックアップリポジトリ / データセットパス...
+gui_m.backup.compliant	3-2-1 準拠（{copies} コピー、{media} 媒体、{offsite} オフサイト）
+gui_m.backup.non_compliant	3-2-1 ギャップ（{copies} コピー、{media} 媒体、{offsite} オフサイト）
+gui_m.backup.drill_summary	最新ドリル [{tool}]: {status} · RTO {rto}ms · BLAKE3 {blake3}/{verified}
+monitor.smart.history_btn	SMART 履歴・ログ
+monitor.smart.surface_scan_btn	O_RDONLY 表面スキャン
+monitor.smart.surface_placeholder	O_RDONLY 遅延スキャン用のデバイスまたは .img パス...
+monitor.smart.velocity_label	摩耗速度・推定寿命
+monitor.smart.velocity_fmt	{samples} サンプル ({days}日) · {wear_rate}%/30日 · 推定残り {eta}
+monitor.smart.extended_label	NVMe 2.0 / セルフテスト
+monitor.smart.extended_fmt	エラー: {errors} · セルフテスト: {tests}
+monitor.smart.usb_bridge_hint	USB UASP ブリッジ検出: {flag} で再試行してください
+monitor.smart.surface_title	O_RDONLY 表面読み取り遅延ヒートマップ
+monitor.smart.surface_summary	{scanned} / {total} · 最大 {max_ms}ms · p95 {p95_ms}ms · サーマル一時停止 {pauses}
+monitor.smart.surface_buckets	<50ms: {healthy} · 50-200ms: {moderate} · 200ms-1s: {slow} · >1s/EIO: {critical}
+gui_m.fleet.storage_matrix	ストレージ & プールマトリックス
+gui_m.fleet.disk_mute	ミュート
+gui_m.fleet.disk_unmute	ミュート解除
+gui_m.fleet.disk_archive	アーカイブ
+gui_m.fleet.disk_unarchive	復元
+gui_m.fleet.drill_ready	ドリル {status} · RTO {rto}ms · BLAKE3 {blake3}
+recovery.triage.title	何が起きましたか？
+recovery.triage.subtitle	データ損失の状況を選択すると、最も安全な読み取り専用 (O_RDONLY) ワークフローへ移動します。
+recovery.triage.deleted_title	誤ってファイルを削除した
+recovery.triage.deleted_desc	ゴミ箱、1クリック元に戻す、CoW ボールト、または未使用領域からの復元を確認します。
+recovery.triage.formatted_title	フォーマット済み / パーティション消失
+recovery.triage.formatted_desc	ディスクを変更せずに失われた GPT/MBR やスーパーブロックを検索します。
+recovery.triage.failing_title	故障中 / 動作が遅いドライブ
+recovery.triage.failing_desc	スキャン前に耐障害性の高い 4 フェーズ ddrescue .img クローンを作成します。
+recovery.triage.corrupted_title	破損した動画・DB・仮想ディスク
+recovery.triage.corrupted_desc	MP4/MOV 修復、SQLite/Git 救出、VHD/VHDX/QCOW2/VMDK/DMG/E01 のスキャンを行います。
+recovery.triage.toggle_hide	ガイドを隠す
+recovery.triage.toggle_show	何が起きましたか？
+recovery.filter.hide_noise_corrupt	OS/NSRL ノイズと破損率 >50% を非表示
+recovery.export.custody_manifest	証跡マニフェスト recovery_manifest.json を出力 (BLAKE3・エクステント・O_RDONLY)
+recovery.export.manifest_written	証跡マニフェストを出力しました: {path}
+recovery.preview.live_badge	ライブプレビュー
+recovery.unlock.inline_drawer_title	暗号化ボリュームを RAM 内でロック解除 (ディスク書き込みゼロ)
+recovery.unlock.inline_drawer_btn	RAM 内でロック解除
+recovery.heatmap.click_hint	セクタビンをクリックすると影響を受けるファイルを表示します
+recovery.heatmap.bin_selected	ビン #{bin} (0x{start}..0x{end}): 不良 {bad} — 影響ファイル {count} 件
+recovery.heatmap.no_affected	このセクタビンに交差する復元候補はありません。
+recovery.hex.search_placeholder	Hex (50 4B 03 04) または ASCII を検索...
+recovery.hex.search_btn	検索
+recovery.hex.mode_hex	Hex
+recovery.hex.mode_ascii	ASCII
+recovery.hex.entropy_label	エントロピー:
+recovery.hex.overlays_title	構造オーバーレイ解析
+recovery.hex.no_overlays	このオフセットには MBR・GPT・NTFS MFT・ext4・ZIP・MP4・SQLite ヘッダがありません。
+recovery.hex.hits_label	検索ヒット ({count}):
+cli.recover.raid_solve_header	自動ブラインド RAID ソルバー [読み取り専用]: ディスク={disks} | 評価={evaluated} | 上位={shown}
+cli.recover.raid_solve_empty	ランク付けできる RAID ジオメトリ候補がありませんでした。
+cli.recover.raid_solve_row	  #{rank} [{conf}%] レベル={level} レイアウト={layout} チャンク={chunk} 順序={order} パリティ={parity}% 連続性={cont}% fs={fs}
+cli.recover.raid_solve_cmd	      実行: {cmd}
+cli.recover.bscan_exported	ポータブル .bscan をエクスポートしました [0o600]: {path} | 候補={count} | 再開位置={offset} | blake3={blake3}
+cli.recover.bscan_redacted	  注意: RAM 内の復号鍵・ロック解除トークンはポータブル .bscan から除外されました。
+cli.recover.bscan_imported	ポータブル .bscan を検証しました [BLAKE3 OK]: セッション={session} | fs={fs} | 候補={count} | スキャン={scanned}/{total} | 再開位置={offset}
+cli.recover.remote_scan_header	リモート SSH NAS スキャン [読み取り専用]: uri={uri} | fs={fs} | サイズ={size} | 候補={count}
+cli.recover.remote_export_done	リモート SSH ローカル抽出: 成功={ok} スキップ={skip} 失敗={fail} バイト={bytes} -> {dest}
+gui_m.fleet.containers	上位コンテナ
+gui_m.fleet.gpus	GPU
+monitor.spike.title	スパイク時点プロセス再生
+monitor.spike.inspect_btn	スパイク
+monitor.spike.clear_btn	クリア
+monitor.spike.jump_forensics	因果フォレンジックを開く
+monitor.spike.empty	このサンプルに記録されたプロセスはありません。
+monitor.media.title	カメラ・マイク使用インジケーター
+monitor.media.camera_active	カメラ使用中
+monitor.media.mic_active	マイク使用中
+monitor.media.idle	カメラ・マイク未使用
+monitor.mad.badge	MAD 異常
+network.group.title	グループ化
+network.group.app	アプリ
+network.group.domain	ドメイン
+network.group.asn	ASN
+network.group.country	国
+network.dns_posture.title	DNS 暗号化状態
+network.dns_posture.encrypted	暗号化 (DoH/DoT)
+network.dns_posture.plaintext	平文 UDP:53
+network.dns_posture.stub	ループバックスタブ
+network.col_exposure	公開範囲
+network.exposure.loopback	ループバック
+network.exposure.lan	LAN 0.0.0.0
+network.exposure.ts_serve	Tailscale Serve
+network.exposure.ts_funnel	公開 Funnel
+ecmp.jitter_label	ジッター
+sleep.restore_all_btn	すべて復元
+cli.sleep.restore_all_prompt	スリープ中の全アプリと OS バックグラウンドサービスを復元しますか？
+cli.sleep.restore_all_action	スリープ中の全アプリ復元
+cli.sleep.restore_all_aborted	ユーザーにより一括復元が中止されました。
+cli.sleep.restore_all_summary	App Sleep 一括復元: アプリ={apps} ユニット={units} 失敗={failures}
+cli.analyze.rclone_conflict	リモート rclone: 解析はローカルスナップショット、--packages、--breakdown、または --btrfs-* フラグと併用できません
+cli.analyze.rclone_header	リモート rclone 解析 (読み取り専用): {uri} (合計: {total}, 見かけ: {apparent}, 基準: {basis}, {files}, {dirs})
+cli.analyze.rclone_truncated	警告: rclone lsjson の出力が {limit} の安全上限に達したため切り詰められました。
+cli.upgrade.dec_skipped_version	スキップ ({version})
+cli.upgrade.skipped_version_saved	スキップ対象バージョンを保存しました: {spec}
+cli.upgrade.invalid_skip_spec	--skip-version の指定 '{spec}' が無効です。<pkg>@<version> または <manager>:<pkg>@<version> 形式で指定してください
+cli.upgrade.locksmith_line	  Locksmith [{manager}:{name}] ロック中のプロセス: {holders}
+cli.upgrade.release_notes_line	  リリースノート: {notes}
+space_lens.query_placeholder	ライブフィルタ: age>6m size>100mb ext:mp4 *.log
+space_lens.query_matches	一致 {files} ファイル ({bytes})
+media_dupes.badge_sharpest	最も鮮明
+media_dupes.badge_blurry	ブレあり
+media_dupes.badge_overexposed	露出オーバー
+media_dupes.badge_underexposed	露出アンダー
+gui.apps.skip_this_version	このバージョンをスキップ
+gui.apps.skipped_version_badge	{version} をスキップ済み
+gui.apps.skipped_version_status	{manager}:{name}@{version} をスキップしました
+gui.apps.release_notes_btn	リリースノート
+gui.apps.release_notes_loading	リリースノートを読み込み中...
+gui.apps.release_notes_empty	リリースノートはありません。
+gui.disk.quick_look_readonly	書き込みなしプレビュー
+gui.disk.rclone_placeholder	rclone:remote/prefix (読み取り専用)
+gui.disk.rclone_scan_btn	リモートをスキャン
+gui.disk.rclone_scanning	{target} 経由でリモートオブジェクトを計算中...
+gui.disk.rclone_scan_ready	読み取り専用リモートツリー準備完了: {target}
+gui.disk.rclone_title	リモートストレージ計測 (rclone)
+gui.disk.rclone_readonly_badge	読み取り専用リモート (rclone)

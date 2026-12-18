@@ -363,6 +363,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
                 ready_count: 0,
                 skipped_pinned_count: 0,
                 skipped_cooldown_count: 0,
+                skipped_version_count: 0,
                 manual_only_count: 0,
             }),
             dry_run: true,
@@ -1429,6 +1430,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
                 argv: Vec::new(),
                 released_at: None,
                 release_notes_url: None,
+                release_notes: None,
                 requires_elevation: false,
                 semver_bucket: Default::default(),
             },
@@ -1439,6 +1441,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         ready_count: 1,
         skipped_pinned_count: 0,
         skipped_cooldown_count: 0,
+        skipped_version_count: 0,
         manual_only_count: 0,
     });
     state.apply_action(Action::ToggleUpgradeDryRun);
@@ -2246,6 +2249,7 @@ fn ui10_explainer_cache_is_bounded_with_deterministic_eviction() {
         source: "local".to_string(),
         used_network: false,
         ai_note: None,
+        trust: Default::default(),
     };
 
     for i in 0..(super::state::EXPLAINER_CACHE_CAP + 20) {
@@ -2323,6 +2327,7 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
                     argv: Vec::new(),
                     released_at: None,
                     release_notes_url: None,
+                    release_notes: None,
                     requires_elevation: false,
                     semver_bucket: Default::default(),
                 },
@@ -2334,6 +2339,7 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
         ready_count: count,
         skipped_pinned_count: 0,
         skipped_cooldown_count: 0,
+        skipped_version_count: 0,
         manual_only_count: 0,
     };
 
@@ -2409,4 +2415,104 @@ fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay
     state.mark_logs_selection_dirty();
     state.apply_action(Action::SelectLogsJobsOverlayTab(LogsJobsOverlayTab::Logs));
     assert_eq!(state.logs_selected, 0);
+}
+
+#[test]
+fn tui_explainer_keeps_offline_default_and_wires_alt_n_ask_ai() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{ExplainerKind, PlainEnglishExplanation, ScanSummary};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "c-1".to_string(),
+            cleaner_id: "unlisted.custom.cache".to_string(),
+            label: "Custom Cache".to_string(),
+            path: tmp.path().join("cache"),
+            allowed_root: Some(PathBuf::from("/tmp")),
+            size_bytes: 1024,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        }],
+        total_bytes: 1024,
+        selected_bytes: 0,
+        duration_ms: 1,
+    }));
+
+    // 1. `[N]` triggers offline default (`use_ai_fallback: false`).
+    let action_n = crate::action::map_key_event(
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(action_n, Action::ExplainSelectedItem);
+    let eff_offline = state.apply_action(action_n);
+    assert!(eff_offline.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExplainEntity {
+            kind: ExplainerKind::Cleaner,
+            identifier,
+            use_ai_fallback: false,
+            ..
+        }) if identifier == "unlisted.custom.cache"
+    )));
+
+    state.apply_event(CoreEvent::EntityExplained(Box::new(
+        PlainEnglishExplanation {
+            kind: ExplainerKind::Cleaner,
+            identifier: "unlisted.custom.cache".to_string(),
+            title: "unlisted.custom.cache".to_string(),
+            summary: "Offline summary".to_string(),
+            category: "cleaner".to_string(),
+            safe_to_disable_or_clean: false,
+            safety_notes: "Review first".to_string(),
+            source: "heuristic".to_string(),
+            used_network: false,
+            ai_note: None,
+            trust: Default::default(),
+        },
+    )));
+
+    // 2. `[Alt+N]` shows helpful hint and does not dispatch network fallback while LLM is off.
+    let action_alt_n =
+        crate::action::map_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), &state);
+    assert_eq!(action_alt_n, Action::ExplainSelectedItemWithAi);
+    let eff_disabled = state.apply_action(action_alt_n.clone());
+    assert!(eff_disabled.is_empty());
+    assert!(
+        state
+            .status_banner
+            .as_ref()
+            .is_some_and(|b| b.message.contains("BYOK"))
+    );
+
+    // 3. When LLM/explainer opt-in is enabled, `[Alt+N]` dispatches `use_ai_fallback: true`.
+    state.config.llm.enabled = true;
+    let eff_ai = state.apply_action(action_alt_n);
+    assert!(eff_ai.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExplainEntity {
+            kind: ExplainerKind::Cleaner,
+            identifier,
+            use_ai_fallback: true,
+            ..
+        }) if identifier == "unlisted.custom.cache"
+    )));
 }

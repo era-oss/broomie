@@ -128,6 +128,7 @@ fn m0_mcp_structured_tracing_audit_records_ok_invalid_params_cancelled_and_timeo
             let timeout_opts = McpExecutionOptions {
                 tool_timeout: Some(Duration::from_millis(30)),
                 path_jail: McpPathJailConfig::default(),
+                ..Default::default()
             };
             let timeout_res = call_tool_rpc_cancellable_with_options(
                 TOOL_SYSTEM_HEALTH,
@@ -142,6 +143,7 @@ fn m0_mcp_structured_tracing_audit_records_ok_invalid_params_cancelled_and_timeo
             let ok_opts = McpExecutionOptions {
                 tool_timeout: Some(Duration::from_secs(5)),
                 path_jail: McpPathJailConfig::default(),
+                ..Default::default()
             };
             let ok_res = call_tool_rpc_cancellable_with_options(
                 TOOL_LIST_SNAPSHOTS,

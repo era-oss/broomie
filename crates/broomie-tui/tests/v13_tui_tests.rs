@@ -607,6 +607,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
                         argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: UpgradeSemverBucket::Patch,
                     },
@@ -622,6 +623,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
                         argv: vec!["brew".into(), "upgrade".into(), "node".into()],
                         released_at: None,
                         release_notes_url: None,
+                        release_notes: None,
                         requires_elevation: false,
                         semver_bucket: UpgradeSemverBucket::Major,
                     },
@@ -631,6 +633,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
             ready_count: 2,
             skipped_pinned_count: 0,
             skipped_cooldown_count: 0,
+            skipped_version_count: 0,
             manual_only_count: 0,
         },
     )));
@@ -654,6 +657,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
             source: "embedded".to_string(),
             used_network: false,
             ai_note: None,
+            trust: Default::default(),
         },
     )));
     state.last_emitted_script_path = Some(PathBuf::from("/tmp/broomie-cleanup.sh"));

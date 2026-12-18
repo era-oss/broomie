@@ -10,6 +10,8 @@ min_version: 2.0.0
 pre-commit:
   jobs:
     - name: verify
+      env:
+        NEXTEST_SHOW_PROGRESS: counter
       run: mise run verify
 
 pre-push:
@@ -17,6 +19,8 @@ pre-push:
     - name: advisory-db
       run: mise run audit:update-db
     - name: verify
+      env:
+        NEXTEST_SHOW_PROGRESS: counter
       run: mise run verify -- --reuse-verified-tree
 
 # A pull or merge can change mise tools, Rust components or Cargo manifests.

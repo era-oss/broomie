@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy};
-use broomie_core::cleaners::GitRepoOptimizePreset;
+use broomie_core::cleaners::{GitRepoOptimizePreset, KvCacheQuant};
+use broomie_core::monitor::LocalLlmRuntimeKind;
 use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
-    VirtualRaidLayout, VirtualRaidLevel,
+    SnapshotProvider, VirtualRaidLayout, VirtualRaidLevel,
 };
 use broomie_core::{
-    AutoStartMode, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol, ScanProfile,
-    UpdateChannel,
+    AutoStartMode, BackupDrillToolKind, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol,
+    ScanProfile, UpdateChannel,
 };
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -186,6 +187,11 @@ pub enum Commands {
     Recover(RecoverArgs),
     /// Run the read-only MCP server over stdio or opt-in authenticated Streamable HTTP (JSON-RPC 2.0)
     Mcp(McpServeArgs),
+    /// Execute a command inside Broomie's unprivileged OS-native sandbox (Landlock/bwrap, Seatbelt, Restricted Token + Job Object)
+    #[command(name = "sandbox-run")]
+    SandboxRun(SandboxRunArgs),
+    /// Wrap a third-party stdio MCP server with BLAKE3 schema-pinning, injection/stego scanning, and toxic-flow defense
+    McpGuard(McpGuardArgs),
     /// Execute a command with an OS Keychain secret injected into its environment
     SecretRun(SecretRunArgs),
     /// Manage the opt-in minimal-privilege broomie-helper service
@@ -219,10 +225,13 @@ pub enum Commands {
     CiClean(CiCleanArgs),
     /// Inspect zero-port SSH homelab fleet status, cleanup proposals, and import targets
     Fleet(FleetArgs),
-    /// Inspect local backup freshness, stale locks, and restore readiness (read-only)
+    /// Inspect local backup freshness, run opt-in restore drills, and audit 3-2-1 coverage
+    #[command(alias = "backup")]
     Backups(BackupsArgs),
     /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
     Skill(SkillArgs),
+    /// Manage opt-in user-scope OS integrations (file-manager context menus)
+    Integrations(IntegrationsArgs),
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
     /// Generate a deterministic man(1) roff manual page
@@ -290,6 +299,9 @@ pub enum RulesSubcommand {
         /// Transpile and lint rules without installing to Broomie's data directory
         #[arg(long)]
         dry_run: bool,
+        /// Auto-trim Winapp2.ini sections to applications detected on this host
+        #[arg(long)]
+        trim_installed: bool,
         /// Skip interactive confirmation prompt when installing
         #[arg(short = 'y', long)]
         yes: bool,
@@ -541,6 +553,50 @@ pub enum PlanSubcommand {
 }
 
 #[derive(Debug, Args)]
+pub struct SandboxRunArgs {
+    /// Additional read-only path(s) allowed inside the sandbox (repeatable)
+    #[arg(long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
+    /// Additional read-write path(s) allowed inside the sandbox (repeatable)
+    #[arg(long = "allow-write", value_name = "PATH")]
+    pub allow_write: Vec<PathBuf>,
+    /// Capture a pre-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+    #[arg(long)]
+    pub flight: bool,
+    /// Disable network access inside the sandbox where supported by the OS backend
+    #[arg(long)]
+    pub deny_network: bool,
+    /// Print the validated sandbox execution plan (backend, paths, profile) without spawning the command
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Command and arguments to execute inside the sandbox (passed after `--`)
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpGuardArgs {
+    /// Server baseline ID, server name, or 64-char BLAKE3 schema digest to pin against
+    #[arg(long, value_name = "ID")]
+    pub pin: String,
+    /// Optional JSON pin file mapping server IDs to pinned BLAKE3 schema digests
+    #[arg(long, value_name = "PATH")]
+    pub pin_file: Option<PathBuf>,
+    /// Block dangerous-sink / sensitive-read tool calls after untrusted input or poisoned responses
+    #[arg(long)]
+    pub block_toxic_flow: bool,
+    /// Record metadata-only guard block events to telemetry.db
+    #[arg(long)]
+    pub audit: bool,
+    /// Log alerts to stderr without blocking frames or writing to telemetry.db
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Wrapped stdio MCP server command and arguments (passed after `--`)
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct SecretRunArgs {
     /// Keychain service identifier (1..=128 ASCII [A-Za-z0-9._:/-])
     #[arg(long)]
@@ -551,6 +607,21 @@ pub struct SecretRunArgs {
     /// Environment variable name to inject (must match [A-Za-z_][A-Za-z0-9_]*; defaults to --key)
     #[arg(long = "env", value_name = "VAR")]
     pub env_var: Option<String>,
+    /// Run the wrapped command inside Broomie's unprivileged OS-native sandbox
+    #[arg(long)]
+    pub sandbox: bool,
+    /// Capture a pre-session CoW Agent Flight Recorder checkpoint of the workspace before launching
+    #[arg(long)]
+    pub flight: bool,
+    /// Additional read-only path(s) allowed when `--sandbox` is enabled (repeatable)
+    #[arg(long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
+    /// Additional read-write path(s) allowed when `--sandbox` is enabled (repeatable)
+    #[arg(long = "allow-write", value_name = "PATH")]
+    pub allow_write: Vec<PathBuf>,
+    /// Redact injected secret values (raw, Base64, URL-encoded) from child stdout and stderr streams
+    #[arg(long)]
+    pub redact_output: bool,
     /// Command and arguments to execute (passed after `--`)
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -752,6 +823,60 @@ pub struct DevModelsArgs {
     pub yes: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum KvQuantArg {
+    #[default]
+    #[value(name = "fp16")]
+    Fp16,
+    #[value(name = "q8_0")]
+    Q8_0,
+    #[value(name = "q4_0")]
+    Q4_0,
+}
+
+impl From<KvQuantArg> for KvCacheQuant {
+    fn from(value: KvQuantArg) -> Self {
+        match value {
+            KvQuantArg::Fp16 => Self::Fp16,
+            KvQuantArg::Q8_0 => Self::Q8_0,
+            KvQuantArg::Q4_0 => Self::Q4_0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LocalLlmRuntimeArg {
+    #[value(name = "ollama")]
+    Ollama,
+    #[value(name = "lms")]
+    Lms,
+}
+
+impl From<LocalLlmRuntimeArg> for LocalLlmRuntimeKind {
+    fn from(value: LocalLlmRuntimeArg) -> Self {
+        match value {
+            LocalLlmRuntimeArg::Ollama => Self::Ollama,
+            LocalLlmRuntimeArg::Lms => Self::LmStudio,
+        }
+    }
+}
+
+fn parse_vram_ctx_tokens(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let val = match trimmed.as_str() {
+        "8k" => 8192,
+        "32k" => 32768,
+        "128k" => 131_072,
+        other => other.parse::<u64>().map_err(|_| {
+            format!("invalid context length '{raw}' (expected e.g. 8192, 32768, 131072)")
+        })?,
+    };
+    if !(1..=2_097_152).contains(&val) {
+        return Err("context length must be between 1 and 2097152 tokens".to_string());
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DevSubcommand {
     /// Inspect local AI/LLM models, VRAM fit (--vram-fit), or CoW reflink dedupe (--dedupe)
@@ -839,6 +964,36 @@ pub enum DevSubcommand {
     /// Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
     #[command(name = "nix-pins")]
     NixPins,
+    /// Opt-in live inspection of currently loaded local LLM models (ollama ps, lms ps, docker model ps, llama-server, vllm, mlx_lm.server)
+    #[command(name = "llm-status")]
+    LlmStatus,
+    /// Safely unload a resident local LLM model via non-shell CLI (`ollama stop` / `lms unload`)
+    #[command(name = "llm-unload")]
+    LlmUnload {
+        /// Local LLM runtime (`ollama` or `lms`)
+        #[arg(value_enum)]
+        runtime: LocalLlmRuntimeArg,
+        /// Model name/identifier to unload (strictly sanitized; never passed to a shell)
+        model: String,
+        /// Validate the unload command without executing it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Estimate GGUF / Apple Silicon MLX model VRAM footprint across context windows, KV-cache quantizations, and parallel slots
+    #[command(name = "vram-advisor")]
+    VramAdvisor {
+        /// Path to a GGUF file, .safetensors file, or Apple Silicon MLX model directory
+        path: PathBuf,
+        /// Target context window in tokens (`8192`, `32768`, `131072`)
+        #[arg(long, value_name = "TOKENS", value_parser = parse_vram_ctx_tokens)]
+        ctx: Option<u64>,
+        /// KV-cache quantization format (`fp16`, `q8_0`, `q4_0`)
+        #[arg(long, value_enum, default_value_t = KvQuantArg::Fp16)]
+        kv_quant: KvQuantArg,
+        /// Concurrent inference request slots (`OLLAMA_NUM_PARALLEL`)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=64))]
+        parallel: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -876,7 +1031,7 @@ impl From<DiskSizeBasisArg> for DiskSizeBasis {
 
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
-    /// Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
+    /// Target directory, file path, remote `ssh://[user@]host[:port]/path`, or read-only `rclone:<remote>/<path>` URI to analyze (defaults to current working directory)
     pub path: Option<PathBuf>,
     /// Maximum number of top entries and large files to display
     #[arg(long, default_value_t = 20, conflicts_with = "detach")]
@@ -1110,6 +1265,23 @@ pub enum AgentsSubcommand {
     Flight(AgentsFlightArgs),
     /// Evaluate coding-agent storage quotas and protected worktrees/active sessions (read-only)
     Quotas,
+    /// Sample the MCP runtime behavioral firewall for credential reads, public sockets, and shell spawns (read-only)
+    Firewall,
+    /// Start the opt-in localhost-only (127.0.0.1 / ::1) OTLP JSON & lifecycle hook ingest server
+    Ingest {
+        /// Loopback port to listen on
+        #[arg(long, default_value_t = 43180)]
+        port: u16,
+        /// Loopback bind address (127.0.0.1 or ::1; non-loopback addresses are rejected)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+    /// Inspect ingested agent telemetry sessions, per-repo USD attribution, and stuck-loop alerts
+    Sessions {
+        /// Maximum number of ingested sessions to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1427,7 +1599,7 @@ pub struct StatusArgs {
     /// Include live per-process and per-host network bandwidth telemetry
     #[arg(long, conflicts_with = "prometheus")]
     pub bandwidth: bool,
-    /// Opt-in packet-capable probe when sampling bandwidth (falls back safely if unavailable)
+    /// Include an explicit diagnostic note confirming zero-driver kernel socket counters are active (no raw wire packet capture)
     #[arg(long, conflicts_with = "prometheus")]
     pub packet_probe: bool,
     /// Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
@@ -1456,7 +1628,7 @@ pub struct TelemetryArgs {
 pub enum TelemetrySubcommand {
     /// Sample live per-process and per-host network bandwidth
     Bandwidth {
-        /// Opt-in packet-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
+        /// Include an explicit diagnostic note confirming zero-driver kernel socket counters are active (no raw wire packet capture)
         #[arg(long)]
         packet_probe: bool,
     },
@@ -1523,6 +1695,34 @@ pub enum SmartSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Query Scrutiny-class S.M.A.R.T. time-series history, velocity, NVMe 2.0 logs, and USB bridge diagnostics
+    History {
+        /// Optional device ID filter (e.g. /dev/nvme0n1)
+        #[arg(long, value_name = "DEVICE")]
+        device: Option<String>,
+        /// Maximum number of history samples to retrieve
+        #[arg(long, default_value_t = 90, value_name = "N")]
+        limit: usize,
+    },
+    /// Strictly read-only (O_RDONLY) sequential surface read-latency profiler with thermal pause
+    #[command(name = "surface-scan")]
+    SurfaceScan {
+        /// Block device or disk image path (strictly O_RDONLY, zero writes)
+        #[arg(value_name = "SOURCE")]
+        source: PathBuf,
+        /// Read chunk size in bytes (4 KiB .. 16 MiB)
+        #[arg(long, default_value_t = 1_048_576, value_name = "BYTES")]
+        chunk_bytes: usize,
+        /// Target heatmap resolution bins (1 .. 512)
+        #[arg(long, default_value_t = 64, value_name = "BINS")]
+        bins: usize,
+        /// Optional maximum byte span to sample
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// Starting byte offset
+        #[arg(long, default_value_t = 0, value_name = "BYTES")]
+        start_offset: u64,
     },
 }
 
@@ -1749,6 +1949,12 @@ pub struct UpgradeArgs {
     /// Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
     #[arg(long = "pin", value_name = "PKG")]
     pub pin: Vec<String>,
+    /// Skip a specific `package@version` or `manager:package@version` persistently in config
+    #[arg(long = "skip-version", value_name = "PKG@VER")]
+    pub skip_version: Vec<String>,
+    /// Include previously skipped package versions during this upgrade run
+    #[arg(long = "include-skipped")]
+    pub include_skipped: bool,
     /// Minimum release age in days required before upgrading (supply-chain cooldown)
     #[arg(long, value_name = "N")]
     pub min_age_days: Option<u32>,
@@ -1760,7 +1966,7 @@ pub struct UpgradeArgs {
         long = "remote",
         value_name = "HOST_SPEC",
         num_args = 1..,
-        conflicts_with_all = ["manager", "exclude_manager", "pin", "min_age_days", "snapshot"]
+        conflicts_with_all = ["manager", "exclude_manager", "pin", "skip_version", "include_skipped", "min_age_days", "snapshot"]
     )]
     pub remote: Vec<String>,
     /// Optional non-shell pre-upgrade hook command to run on each remote host before upgrading
@@ -2121,6 +2327,15 @@ pub enum RecoverSubcommand {
     },
     /// Read bounded read-only hex bytes from a recovery source device, disk image, or unlocked:// URI
     Hex(RecoverHexArgs),
+    /// Interactive read-only hex/structure inspector with entropy sparkline, MBR/GPT/MFT/ext4/ZIP/MP4/SQLite overlays, and bounded hex/ASCII search
+    #[command(name = "hex-inspect")]
+    HexInspect(RecoverHexInspectArgs),
+    /// Pure-Rust O_RDONLY SQLite forensic salvage (B-tree, freelist, companion -wal/-shm -> new .sqlite or .sql on another drive)
+    #[command(name = "sqlite")]
+    Sqlite(RecoverSqliteArgs),
+    /// Pure-Rust O_RDONLY Git loose object & .pack stream forensic salvage onto a separate drive
+    #[command(name = "git-salvage")]
+    GitSalvage(RecoverGitSalvageArgs),
     /// Check whether a destination directory resides on a physically separate drive from SOURCE
     #[command(name = "check-dest")]
     CheckDest(RecoverCheckDestArgs),
@@ -2137,6 +2352,15 @@ pub enum RecoverSubcommand {
     /// Assemble and scan a strictly read-only Virtual Software RAID / NAS array
     #[command(name = "raid-scan")]
     RaidScan(RecoverRaidScanArgs),
+    /// Automatically rank candidate RAID geometries when mdadm/LVM superblocks are wiped
+    #[command(name = "raid-solve")]
+    RaidSolve(RecoverRaidSolveArgs),
+    /// Export or import deterministic, BLAKE3-verified portable .bscan scan sessions
+    #[command(name = "session")]
+    Session(RecoverPortableSessionArgs),
+    /// Scan and optionally extract locally from a remote NAS disk/image over hardened read-only SSH
+    #[command(name = "remote-scan")]
+    RemoteScan(RecoverRemoteScanArgs),
     /// Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or -)
     #[command(name = "rollback-snapshot")]
     RollbackSnapshot {
@@ -2147,6 +2371,9 @@ pub enum RecoverSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Search unified point-in-time file history across Snapper/ZFS/APFS/VSS/Timeshift or diff two snapshots
+    #[command(name = "snapshot-history")]
+    SnapshotHistory(RecoverSnapshotHistoryArgs),
 }
 
 impl RecoverSubcommand {
@@ -2392,6 +2619,90 @@ pub struct RecoverHexArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RecoverHexInspectArgs {
+    /// Read-only source file, block device, disk image, or virtual disk (VHD/VHDX/QCOW2/VMDK/DMG/E01)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Byte offset to inspect (supports human sizes like 512, 4K, 1M)
+    #[arg(long, default_value_t = 0, value_parser = parse_human_size)]
+    pub offset: u64,
+    /// Window length in bytes (16..=65536)
+    #[arg(long, default_value_t = 512)]
+    pub length: usize,
+    /// Optional hex byte pattern to search for (e.g., "50 4B 03 04")
+    #[arg(long = "search-hex", value_name = "HEX")]
+    pub search_hex: Option<String>,
+    /// Optional ASCII/UTF-8 substring to search for
+    #[arg(long = "search-ascii", value_name = "TEXT")]
+    pub search_ascii: Option<String>,
+    /// Case-insensitive matching for --search-ascii
+    #[arg(long, short = 'i')]
+    pub ignore_case: bool,
+    /// Number of byte-entropy sparkline bins across the source (1..=64)
+    #[arg(long, default_value_t = 32)]
+    pub entropy_bins: usize,
+    /// Maximum byte span to scan during search (default: 16M, max: 64M)
+    #[arg(long, default_value = "16M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub max_scan_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SqliteSalvageFormatArg {
+    Sqlite,
+    Sql,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSqliteArgs {
+    /// Source SQLite database path (opened strictly O_RDONLY; companion -wal/-shm inspected read-only)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Output .sqlite or .sql file path (must reside on a separate physical drive)
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Explicit output format (auto-inferred from --out extension if omitted)
+    #[arg(long, value_enum)]
+    pub format: Option<SqliteSalvageFormatArg>,
+    /// File collision policy when destination already exists
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Preview salvaged tables/rows without writing output file
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverGitSalvageArgs {
+    /// Source deleted/damaged .git directory, raw disk image, or virtual disk (opened strictly O_RDONLY)
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Destination directory on a separate physical drive for salvaged Git objects & reconstructed trees
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// File collision policy when destination files already exist
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Maximum byte span to scan when SOURCE is a raw disk image (default: 256M)
+    #[arg(long, default_value = "256M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub max_scan_bytes: u64,
+    /// Preview salvaged Git objects without writing output files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RecoverCheckDestArgs {
     /// Read-only source block device, disk image, or unlocked:// URI
     #[arg(value_name = "SOURCE")]
@@ -2531,6 +2842,96 @@ pub struct RecoverRaidScanArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RecoverRaidSolveArgs {
+    /// Member disk or image paths to analyze read-only (repeatable, at least 2)
+    #[arg(long = "disk", required = true, num_args = 1.., value_name = "PATH")]
+    pub disks: Vec<PathBuf>,
+    /// Candidate stripe chunk sizes to probe (comma-separated, e.g. 16K,64K,128K; default: 16K..1M)
+    #[arg(long = "chunk-sizes", value_delimiter = ',', value_parser = parse_human_size, value_name = "BYTES")]
+    pub chunk_sizes: Vec<u64>,
+    /// Candidate member data start offset in bytes (repeatable, default: 0)
+    #[arg(long = "data-offset", value_parser = parse_human_size, value_name = "BYTES")]
+    pub data_offsets: Vec<u64>,
+    /// Maximum disk-ordering permutations to evaluate (capped at 720)
+    #[arg(long, default_value_t = 720, value_name = "N")]
+    pub max_permutations: usize,
+    /// Number of top ranked candidate geometries to report
+    #[arg(long, default_value_t = 5, value_name = "N")]
+    pub top: usize,
+    /// Logical sector size in bytes
+    #[arg(long, default_value_t = 512, value_name = "BYTES")]
+    pub sector_size: u32,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverPortableSessionArgs {
+    #[command(subcommand)]
+    pub command: RecoverPortableSessionSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoverPortableSessionSubcommand {
+    /// Export a recovery session (or @summary.json) into a deterministic, BLAKE3-verified .bscan bundle
+    Export {
+        /// Saved recovery session ID or `@FILE` path to a JSON scan summary
+        #[arg(value_name = "SESSION_OR_JSON")]
+        source: String,
+        /// Output path for the portable .bscan bundle (written atomically with 0o600 permissions)
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Verify BLAKE3 integrity and inspect/import a portable .bscan session bundle
+    Import {
+        /// Path to the portable .bscan file
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Optional path to write the verified decoded JSON bundle (0o600 no-clobber)
+        #[arg(long, value_name = "FILE")]
+        out_json: Option<PathBuf>,
+        /// Maximum candidate rows displayed in table output
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverRemoteScanArgs {
+    /// Remote SSH NAS source URI (`ssh://[user@]host[:port]/abs/path`)
+    #[arg(value_name = "SSH_URI")]
+    pub uri: String,
+    /// Scan mode (unused-space metadata + carving, or full raw carving)
+    #[arg(long, value_enum, default_value_t = ScanModeArg::Unused)]
+    pub mode: ScanModeArg,
+    /// Comma-separated media categories to include
+    #[arg(long, value_delimiter = ',')]
+    pub types: Vec<MediaCategoryArg>,
+    /// Optional SSH private key identity file (`-i`)
+    #[arg(long, value_name = "KEY_FILE")]
+    pub identity: Option<PathBuf>,
+    /// Bounded SSH block read window size (e.g. 64K, 1M; max 4M)
+    #[arg(long, default_value = "1M", value_parser = parse_human_size, value_name = "BYTES")]
+    pub chunk_size: u64,
+    /// SSH connection timeout in seconds
+    #[arg(long, default_value_t = 15, value_name = "SECS")]
+    pub connect_timeout: u16,
+    /// Optional cap on total recovery candidates collected
+    #[arg(long, value_name = "N")]
+    pub max_candidates: Option<usize>,
+    /// Optional local directory to extract recovered candidates (remote destinations are blocked)
+    #[arg(long, value_name = "LOCAL_DIR")]
+    pub export_to: Option<PathBuf>,
+    /// Optional path to save scan results as a portable .bscan bundle
+    #[arg(long, value_name = "FILE")]
+    pub save_bscan: Option<PathBuf>,
+    /// Simulate local extraction without writing recovered files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when extracting files locally
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RecoverUndoArgs {
     /// Specific Broomie clean session ID to undo (defaults to most recent)
     #[arg(long)]
@@ -2566,6 +2967,51 @@ pub struct RecoverTrashArgs {
     /// Skip interactive confirmation prompt when restoring
     #[arg(short = 'y', long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapshotProviderArg {
+    Snapper,
+    Timeshift,
+    Zfs,
+    #[value(name = "apfs")]
+    ApfsTimeMachine,
+    #[value(name = "vss")]
+    WindowsVss,
+}
+
+impl From<SnapshotProviderArg> for SnapshotProvider {
+    fn from(value: SnapshotProviderArg) -> Self {
+        match value {
+            SnapshotProviderArg::Snapper => Self::Snapper,
+            SnapshotProviderArg::Timeshift => Self::Timeshift,
+            SnapshotProviderArg::Zfs => Self::Zfs,
+            SnapshotProviderArg::ApfsTimeMachine => Self::ApfsTimeMachine,
+            SnapshotProviderArg::WindowsVss => Self::WindowsVss,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSnapshotHistoryArgs {
+    /// Glob or regex pattern matching file paths across snapshots (default `*`)
+    #[arg(default_value = "*", value_name = "PATTERN")]
+    pub pattern: String,
+    /// Treat PATTERN as a regular expression instead of a glob
+    #[arg(long)]
+    pub regex: bool,
+    /// Filter snapshots by provider
+    #[arg(long, value_enum)]
+    pub provider: Option<SnapshotProviderArg>,
+    /// Maximum file versions to return
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub limit: usize,
+    /// Base snapshot ID for unified cross-snapshot diff
+    #[arg(long, value_name = "BASE_ID", requires = "diff_target")]
+    pub diff_base: Option<String>,
+    /// Target snapshot ID for unified cross-snapshot diff
+    #[arg(long, value_name = "TARGET_ID", requires = "diff_base")]
+    pub diff_target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2667,6 +3113,9 @@ pub struct RecoverExportArgs {
     /// Optional in-RAM unlocked/RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
+    /// Write chain-of-custody recovery_manifest.json (BLAKE3 digests, offsets, O_RDONLY attestation) alongside exported files
+    #[arg(long)]
+    pub manifest: bool,
     /// Preview export without writing files
     #[arg(long)]
     pub dry_run: bool,
@@ -2818,13 +3267,13 @@ pub enum NetworkSubcommand {
     },
     /// Sample first-seen outbound binary, Wi-Fi Evil-Twin, and new LAN device anomaly alerts
     Anomalies,
-    /// Export a bounded libpcap (.pcap) snapshot of active flows without raw sockets
+    /// Export a bounded Synthetic Flow-Summary libpcap (.pcap) snapshot of active flows (flow telemetry metadata, not raw wire capture)
     #[command(name = "pcap-export")]
     PcapExport {
         /// Destination .pcap file path
         #[arg(value_name = "OUT_PATH")]
         out_path: PathBuf,
-        /// Maximum number of packet records to write
+        /// Maximum number of synthetic flow-summary records to write
         #[arg(long, default_value_t = 1000, value_name = "N")]
         max_packets: usize,
     },
@@ -2838,7 +3287,7 @@ pub enum NetworkSubcommand {
         #[arg(long, default_value_t = 100, value_name = "N")]
         limit: usize,
     },
-    /// Run an ECMP multi-flow traceroute to detect divergent network paths
+    /// Run an ECMP multi-flow traceroute (or honest SingleHopTcpFallback RTT probe if traceroute tools are absent)
     Ecmp {
         /// Target hostname or IPv4/IPv6 address
         #[arg(value_name = "TARGET")]
@@ -2959,12 +3408,14 @@ pub enum SleepSubcommand {
         #[arg(long = "unit", value_name = "UNIT")]
         units: Vec<String>,
     },
-    /// Resume a previously slept application (SIGCONT / NtResumeProcess)
+    /// Resume a previously slept application (SIGCONT / NtResumeProcess) and its OS service units
     Wake {
         /// Application group ID
         #[arg(value_name = "APP_ID")]
         app_id: String,
     },
+    /// Restore all currently slept applications and persisted OS background service units
+    RestoreAll,
 }
 
 #[derive(Debug, Args)]
@@ -3224,10 +3675,54 @@ pub struct BackupsArgs {
     pub command: BackupsSubcommand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BackupDrillToolArg {
+    Restic,
+    Borg,
+    Kopia,
+    #[value(name = "time-machine")]
+    TimeMachine,
+    Snapper,
+    Zfs,
+}
+
+impl From<BackupDrillToolArg> for BackupDrillToolKind {
+    fn from(value: BackupDrillToolArg) -> Self {
+        match value {
+            BackupDrillToolArg::Restic => Self::Restic,
+            BackupDrillToolArg::Borg => Self::Borg,
+            BackupDrillToolArg::Kopia => Self::Kopia,
+            BackupDrillToolArg::TimeMachine => Self::TimeMachine,
+            BackupDrillToolArg::Snapper => Self::Snapper,
+            BackupDrillToolArg::Zfs => Self::Zfs,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum BackupsSubcommand {
     /// Audit local backup freshness, stale repository locks, and restore readiness (read-only)
     Status,
+    /// Execute an opt-in sandboxed restore drill (3 sample files, BLAKE3 verified, auto-cleaned)
+    Drill {
+        /// Backup tool to drill
+        #[arg(long, value_enum)]
+        tool: BackupDrillToolArg,
+        /// Repository URL/path or local snapshot root/dataset
+        #[arg(long, value_name = "REPO_OR_VOLUME")]
+        repo: String,
+        /// Optional explicit snapshot identifier (defaults to latest)
+        #[arg(long, value_name = "ID")]
+        snapshot: Option<String>,
+        /// Preview sample selection and key readiness without executing a restore
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Audit 3-2-1 backup posture and check exclude rules against developer crown jewels (read-only)
+    Audit,
 }
 
 #[derive(Debug, Args)]
@@ -3533,8 +4028,69 @@ pub enum McpTransportArg {
     StreamableHttp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpProfileArg {
+    /// Health, cleanup, and disk essentials (12 tools)
+    Core,
+    /// Developer caches, worktrees, coding agents, sockets/ports, and AI models (15 tools)
+    Dev,
+    /// Persistence, secrets, MCP security, firewall, audit, quarantine, and PUP (14 tools)
+    Security,
+    /// Trash, snapshots, vault, partitions, SMART, backups, and storage pools (12 tools)
+    Recovery,
+    /// All 66 strictly read-only MCP tools (default)
+    #[default]
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpClientArg {
+    /// Configure all detected installed AI coding-agent clients (default)
+    #[default]
+    All,
+    /// Claude Code (~/.claude.json) and Claude Desktop
+    Claude,
+    /// Cursor (~/.cursor/mcp.json)
+    Cursor,
+    /// OpenAI Codex (~/.codex/config.toml)
+    Codex,
+    /// Windsurf (~/.codeium/windsurf/mcp_config.json)
+    Windsurf,
+    /// Zed (~/.config/zed/settings.json)
+    Zed,
+    /// Antigravity (~/.gemini/antigravity/mcp_config.json)
+    Antigravity,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpSubcommand {
+    /// Configure installed AI coding-agent clients to launch Broomie's read-only MCP server (with CoW backup)
+    Install(McpInstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpInstallArgs {
+    /// Target AI coding-agent client (`claude`, `cursor`, `codex`, `windsurf`, `zed`, `antigravity`, or `all`)
+    #[arg(long, value_enum, default_value_t = McpClientArg::All)]
+    pub client: McpClientArg,
+    /// Curated MCP toolset profile written into client configs (`core`, `dev`, `security`, `recovery`, or `full`)
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+    pub profile: McpProfileArg,
+    /// Preview config changes without modifying any files or creating backups
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove Broomie's MCP server entry from client configs (creating CoW backups first)
+    #[arg(long)]
+    pub uninstall: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct McpServeArgs {
+    #[command(subcommand)]
+    pub command: Option<McpSubcommand>,
+    /// Curated read-only MCP toolset profile (`core`, `dev`, `security`, `recovery`, or `full`)
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+    pub profile: McpProfileArg,
     /// MCP server transport (`stdio` or opt-in `streamable-http`)
     #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
     pub transport: McpTransportArg,
@@ -3775,4 +4331,41 @@ pub fn parse_duration_hours(raw: &str) -> Result<i64, String> {
         ));
     }
     Ok(hours)
+}
+
+#[derive(Debug, Args)]
+pub struct IntegrationsArgs {
+    #[command(subcommand)]
+    pub command: IntegrationsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IntegrationsSubcommand {
+    /// Manage strictly user-scope file-manager context menus (Finder Quick Actions, Dolphin/Nautilus, Explorer HKCU)
+    #[command(name = "context-menu")]
+    ContextMenu(ContextMenuArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ContextMenuArgs {
+    #[command(subcommand)]
+    pub command: ContextMenuSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContextMenuSubcommand {
+    /// Install opt-in user-scope file-manager context menus (Deep Uninstall, Space Lens, Dedupe Folder)
+    Install {
+        /// Preview targets and locations without writing files or registry keys
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove Broomie user-scope file-manager context menus
+    Uninstall {
+        /// Preview removals without deleting files or registry keys
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect user-scope file-manager context menu installation status
+    Status,
 }

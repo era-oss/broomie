@@ -13,13 +13,36 @@ use crate::events::WslVhdxCompactReport;
 use super::{
     OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
     OptimizationRule, OptimizationSeverity, OptimizationSummary, OptimizeContext, PROBE_TIMEOUT,
-    TEN_GIB, elevation_if_user, format_gib, format_mib, has_in_path, probe_command_output,
+    TEN_GIB, dir_size_bounded, elevation_if_user, format_gib, format_mib, has_in_path,
+    probe_command_output,
 };
 
 const WINDOWS_EXPLORER_CACHE_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
 const WINDOWS_WINSXS_MIN_RECLAIM_BYTES: u64 = 512 * 1024 * 1024;
 const WINDOWS_HIBERFIL_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WINDOWS_VSS_LARGE_ALLOCATED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const WINDOWS_DELIVERY_OPT_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+const WINDOWS_CRASH_DUMPS_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+const WINDOWS_WER_QUEUE_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+const WINDOWS_SHADER_CACHE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+const WINDOWS_UPDATE_DOWNLOAD_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+const WINDOWS_TEMP_STORAGE_SENSE_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+const WINDOWS_DEFENDER_CACHE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+
+fn windows_system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn windows_program_data() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
 
 /// Parses `fsutil behavior query DisableDeleteNotify` output on Windows.
 /// Returns `Some(true)` if TRIM is disabled (`DisableDeleteNotify != 0`), `Some(false)` if enabled (`0`),
@@ -995,6 +1018,648 @@ impl OptimizationRule for WindowsHibernationDisableRule {
         let hw = broomie_monitor::sample_hardware_health();
         let has_battery = hw.battery.map(|b| b.present);
         build_hibernation_disable_recommendation(&hiberfil_path, meta.len(), has_battery)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.delivery_optimization_cache` recommendation when Windows Update Delivery
+/// Optimization cache directories exceed 256 MiB.
+pub fn build_delivery_optimization_cache_recommendation(
+    profile: &PlatformProfile,
+    cache_dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_DELIVERY_OPT_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = cache_dirs
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(dir, bytes)| format!("{} ({})", dir.display(), format_mib(*bytes)))
+        .collect();
+    evidence.push(format!(
+        "Total Delivery Optimization cache footprint: {}",
+        format_mib(total_bytes)
+    ));
+
+    let severity = if total_bytes >= 2 * 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+
+    let args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        "Delete-DeliveryOptimizationCache -Force".to_string(),
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let requires_elevation = elevation_if_user(
+        profile,
+        "powershell.exe",
+        &arg_refs,
+        "Clear Windows Update Delivery Optimization cache",
+    );
+
+    Some(OptimizationRecommendation {
+        id: "win.delivery_optimization_cache".to_string(),
+        title: format!(
+            "Clear Windows Delivery Optimization Cache ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::Storage,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Windows Update peer-to-peer Delivery Optimization cache holds {} of cached update payloads.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Delivery Optimization caches large Windows Update and Store chunks for peer sharing and often retains gigabytes after updates finish.".to_string(),
+            expected_outcome: "Runs Microsoft's built-in `Delete-DeliveryOptimizationCache -Force` cmdlet to safely purge cached update payloads.".to_string(),
+            rollback_note: Some("Safe, reversible cache cleanup; Windows Update automatically re-downloads any needed packages on demand.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "powershell.exe".to_string(),
+            args,
+            requires_elevation,
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsDeliveryOptimizationCacheRule;
+
+impl OptimizationRule for WindowsDeliveryOptimizationCacheRule {
+    fn id(&self) -> &'static str {
+        "win.delivery_optimization_cache"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let sys_root = windows_system_root();
+        let candidates = [
+            sys_root.join(r"SoftwareDistribution\DeliveryOptimization\Cache"),
+            sys_root.join(
+                r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
+            ),
+        ];
+        let mut measured = Vec::new();
+        let mut total = 0u64;
+        for dir in candidates {
+            let bytes = dir_size_bounded(&dir, 4);
+            if bytes > 0 {
+                total = total.saturating_add(bytes);
+                measured.push((dir, bytes));
+            }
+        }
+        build_delivery_optimization_cache_recommendation(ctx.profile, &measured, total)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Measures `.dmp` crash dump files across a kernel dump file and crash dump directories,
+/// returning `(total_bytes, file_count, per_source_breakdown)`.
+pub fn measure_windows_crash_dumps(
+    kernel_dump: &Path,
+    dump_dirs: &[PathBuf],
+) -> (u64, usize, Vec<(PathBuf, u64)>) {
+    let mut total = 0u64;
+    let mut count = 0usize;
+    let mut sources = Vec::new();
+
+    if let Ok(meta) = std::fs::symlink_metadata(kernel_dump)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        total = total.saturating_add(meta.len());
+        count += 1;
+        sources.push((kernel_dump.to_path_buf(), meta.len()));
+    }
+
+    for dir in dump_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut dir_bytes = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dmp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dmp"));
+            if !is_dmp {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                dir_bytes = dir_bytes.saturating_add(meta.len());
+                count += 1;
+            }
+        }
+        if dir_bytes > 0 {
+            total = total.saturating_add(dir_bytes);
+            sources.push((dir.clone(), dir_bytes));
+        }
+    }
+
+    (total, count, sources)
+}
+
+/// Builds the `win.crash_dumps_prune` advisory recommendation when Windows crash dumps exceed 256 MiB.
+pub fn build_crash_dumps_prune_recommendation(
+    sources: &[(PathBuf, u64)],
+    total_bytes: u64,
+    dump_count: usize,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_CRASH_DUMPS_THRESHOLD_BYTES || dump_count == 0 {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = sources
+        .iter()
+        .map(|(p, b)| format!("{} ({})", p.display(), format_mib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Matched {dump_count} crash dump file(s) totaling {}",
+        format_mib(total_bytes)
+    ));
+
+    let severity = if total_bytes >= 2 * 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+
+    Some(OptimizationRecommendation {
+        id: "win.crash_dumps_prune".to_string(),
+        title: format!("Prune Stale Windows Crash Dumps ({})", format_mib(total_bytes)),
+        category: OptimizationCategory::Storage,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Windows kernel/application crash dumps (`MEMORY.DMP`, Minidump, CrashDumps) occupy {}.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Full memory dumps and application `.dmp` files often stay on disk long after a crash, trapping gigabytes of SSD capacity.".to_string(),
+            expected_outcome: "Removing old crash dump files reclaims storage without affecting installed apps or system stability.".to_string(),
+            rollback_note: Some("Diagnostic artifacts only; Windows automatically generates new crash dumps if future crashes occur.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Open Windows Disk Cleanup (`cleanmgr`), click \"Clean up system files\", and select \"System error memory dump files\" and \"System error minidump files\".".to_string(),
+                "Review and delete unneeded application dumps in `%LOCALAPPDATA%\\CrashDumps` once debugging is complete.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so active kernel or application dumps needed for troubleshooting are never deleted automatically.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsCrashDumpsPruneRule;
+
+impl OptimizationRule for WindowsCrashDumpsPruneRule {
+    fn id(&self) -> &'static str {
+        "win.crash_dumps_prune"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let sys_root = windows_system_root();
+        let kernel_dump = sys_root.join("MEMORY.DMP");
+        let local_dumps = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%/CrashDumps")
+            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local/CrashDumps"));
+        let dump_dirs = [sys_root.join("Minidump"), local_dumps];
+        let (total, count, sources) = measure_windows_crash_dumps(&kernel_dump, &dump_dirs);
+        build_crash_dumps_prune_recommendation(&sources, total, count)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.wer_queue_cleanup` advisory recommendation when Windows Error Reporting queues
+/// and archives exceed 100 MiB.
+pub fn build_wer_queue_cleanup_recommendation(
+    dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_WER_QUEUE_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = dirs
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(d, b)| format!("{} ({})", d.display(), format_mib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Total Windows Error Reporting archive/queue size: {}",
+        format_mib(total_bytes)
+    ));
+
+    Some(OptimizationRecommendation {
+        id: "win.wer_queue_cleanup".to_string(),
+        title: format!(
+            "Clean Windows Error Reporting (WER) Queue ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Windows Error Reporting (`WER\\ReportQueue` / `ReportArchive`) stores {} of queued and archived crash reports.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Accumulated WER report packages contain duplicate crash snapshots that grow over time without improving system diagnostics.".to_string(),
+            expected_outcome: "Clears archived WER queues safely to reclaim disk space while keeping error reporting enabled.".to_string(),
+            rollback_note: Some("Safe and reversible; Windows Error Reporting automatically recreates report folders when needed.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Open Windows Disk Cleanup (`cleanmgr`) or Settings -> System -> Storage -> Temporary files and check \"Windows Error Reporting files\".".to_string(),
+                "Or inspect and clear stale subdirectories under `%ProgramData%\\Microsoft\\Windows\\WER\\ReportArchive` and `%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive`.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so recent diagnostic report queues can be reviewed before clearing.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsErrorReportingQueueRule;
+
+impl OptimizationRule for WindowsErrorReportingQueueRule {
+    fn id(&self) -> &'static str {
+        "win.wer_queue_cleanup"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let prog_data = windows_program_data();
+        let local_wer = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%/Microsoft/Windows/WER")
+            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local/Microsoft/Windows/WER"));
+        let candidates = [
+            prog_data.join(r"Microsoft\Windows\WER\ReportQueue"),
+            prog_data.join(r"Microsoft\Windows\WER\ReportArchive"),
+            local_wer.join("ReportQueue"),
+            local_wer.join("ReportArchive"),
+        ];
+        let mut measured = Vec::new();
+        let mut total = 0u64;
+        for dir in candidates {
+            let bytes = dir_size_bounded(&dir, 4);
+            if bytes > 0 {
+                total = total.saturating_add(bytes);
+                measured.push((dir, bytes));
+            }
+        }
+        build_wer_queue_cleanup_recommendation(&measured, total)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.shader_cache_reset` advisory recommendation when DirectX / GPU shader caches
+/// exceed 512 MiB.
+pub fn build_shader_cache_reset_recommendation(
+    dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_SHADER_CACHE_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = dirs
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(d, b)| format!("{} ({})", d.display(), format_mib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Total DirectX / GPU shader cache size: {}",
+        format_mib(total_bytes)
+    ));
+
+    Some(OptimizationRecommendation {
+        id: "win.shader_cache_reset".to_string(),
+        title: format!(
+            "Reset Oversized DirectX & GPU Shader Caches ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "DirectX (`D3DSCache`) and GPU vendor shader caches occupy {}.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Orphaned compiled shaders from uninstalled games and older graphics versions waste gigabytes and can cause stale pipeline stutter.".to_string(),
+            expected_outcome: "Clearing stale shader caches reclaims disk space and lets Windows/GPU drivers compile clean shaders on next launch.".to_string(),
+            rollback_note: Some("Fully reversible cache reset; shaders rebuild automatically the first time each 3D app or game starts.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Close running 3D apps and games first so shader cache files are not locked.".to_string(),
+                "Run Windows Disk Cleanup (`cleanmgr`) and check \"DirectX Shader Cache\", or use Settings -> System -> Storage -> Temporary files.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so active GPU shader files held by running 3D workloads are never cleared mid-session.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsDirectXShaderCacheRule;
+
+impl OptimizationRule for WindowsDirectXShaderCacheRule {
+    fn id(&self) -> &'static str {
+        "win.shader_cache_reset"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let local_app_data = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%")
+            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local"));
+        let candidates = [
+            local_app_data.join("D3DSCache"),
+            local_app_data.join("NVIDIA/DXCache"),
+            local_app_data.join("NVIDIA/GLCache"),
+            local_app_data.join("AMD/DxCache"),
+            local_app_data.join("Intel/ShaderCache"),
+        ];
+        let mut measured = Vec::new();
+        let mut total = 0u64;
+        for dir in candidates {
+            let bytes = dir_size_bounded(&dir, 4);
+            if bytes > 0 {
+                total = total.saturating_add(bytes);
+                measured.push((dir, bytes));
+            }
+        }
+        build_shader_cache_reset_recommendation(&measured, total)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.update_download_cache` advisory recommendation when
+/// `%SystemRoot%\SoftwareDistribution\Download` exceeds 512 MiB.
+pub fn build_update_download_cache_recommendation(
+    download_dir: &Path,
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_UPDATE_DOWNLOAD_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let severity = if total_bytes >= 2 * 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+
+    Some(OptimizationRecommendation {
+        id: "win.update_download_cache".to_string(),
+        title: format!(
+            "Clean Windows Update Download Cache ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::Storage,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "`{}` retains {} of downloaded Windows Update installer payloads.",
+                download_dir.display(),
+                format_mib(total_bytes)
+            ),
+            evidence: vec![format!(
+                "{} ({})",
+                download_dir.display(),
+                format_mib(total_bytes)
+            )],
+            why_it_matters: "Leftover update packages in SoftwareDistribution\\Download persist after completed or retried updates and can consume several gigabytes.".to_string(),
+            expected_outcome: "Clears stale downloaded update payloads safely after pausing Windows Update services or via Windows Disk Cleanup.".to_string(),
+            rollback_note: Some("Safe and reversible; Windows Update re-downloads any pending updates automatically on the next check.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Recommended: Open Windows Disk Cleanup (`cleanmgr`) -> \"Clean up system files\" -> check \"Windows Update Cleanup\".".to_string(),
+                "Or from an elevated Command Prompt (when no update is installing): `net stop wuauserv && net stop bits`, clear `%SystemRoot%\\SoftwareDistribution\\Download`, then `net start bits && net start wuauserv`.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so an in-progress Windows Update installation is never interrupted.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsUpdateDownloadCacheRule;
+
+impl OptimizationRule for WindowsUpdateDownloadCacheRule {
+    fn id(&self) -> &'static str {
+        "win.update_download_cache"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let download_dir = windows_system_root().join(r"SoftwareDistribution\Download");
+        let total = dir_size_bounded(&download_dir, 4);
+        build_update_download_cache_recommendation(&download_dir, total)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.storage_sense_advisory` recommendation when Windows Temp directories exceed 1 GiB.
+pub fn build_storage_sense_advisory_recommendation(
+    temp_dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_TEMP_STORAGE_SENSE_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = temp_dirs
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(d, b)| format!("{} ({})", d.display(), format_gib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Combined Windows Temp footprint: {}",
+        format_gib(total_bytes)
+    ));
+
+    Some(OptimizationRecommendation {
+        id: "win.storage_sense_advisory".to_string(),
+        title: format!(
+            "Enable Windows Storage Sense & Trim Temp Folders ({})",
+            format_gib(total_bytes)
+        ),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Windows user/system Temp directories hold {} of unpruned temporary files.",
+                format_gib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Without automated Storage Sense cleanup, orphaned installers and build artifacts accumulate in Temp folders and slow backups and antivirus scans.".to_string(),
+            expected_outcome: "Enabling Storage Sense automatically ages out old Temp and Recycle Bin items safely on a schedule.".to_string(),
+            rollback_note: Some("Reversible anytime in Settings -> System -> Storage -> Storage Sense.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Open Windows Settings -> System -> Storage -> Storage Sense and enable automatic temporary file cleanup.".to_string(),
+                "Configure \"Delete temporary files that my apps aren't using\" and run Broomie Cleaner to preview stale Temp items safely.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so Windows Storage Sense schedule and retention preferences stay under user control.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsStorageSenseAdvisoryRule;
+
+impl OptimizationRule for WindowsStorageSenseAdvisoryRule {
+    fn id(&self) -> &'static str {
+        "win.storage_sense_advisory"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let user_temp = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%/Temp")
+            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local/Temp"));
+        let sys_temp = windows_system_root().join("Temp");
+        let mut measured = Vec::new();
+        let mut total = 0u64;
+        for dir in [user_temp, sys_temp] {
+            let bytes = dir_size_bounded(&dir, 3);
+            if bytes > 0 {
+                total = total.saturating_add(bytes);
+                measured.push((dir, bytes));
+            }
+        }
+        build_storage_sense_advisory_recommendation(&measured, total)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.defender_scan_cache` advisory recommendation when Microsoft Defender scan
+/// history and support diagnostic logs exceed 256 MiB.
+pub fn build_defender_scan_cache_recommendation(
+    dirs: &[(PathBuf, u64)],
+    total_bytes: u64,
+) -> Option<OptimizationRecommendation> {
+    if total_bytes < WINDOWS_DEFENDER_CACHE_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = dirs
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(d, b)| format!("{} ({})", d.display(), format_mib(*b)))
+        .collect();
+    evidence.push(format!(
+        "Total Defender scan history & support log size: {}",
+        format_mib(total_bytes)
+    ));
+
+    Some(OptimizationRecommendation {
+        id: "win.defender_scan_cache".to_string(),
+        title: format!(
+            "Prune Windows Defender Scan History & Support Logs ({})",
+            format_mib(total_bytes)
+        ),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Microsoft Defender `Scans\\History` and `Support` diagnostic logs occupy {}.",
+                format_mib(total_bytes)
+            ),
+            evidence,
+            why_it_matters: "Frequent developer builds and scans accumulate historical Defender scan logs and diagnostic files without affecting live protection.".to_string(),
+            expected_outcome: "Pruning old Defender scan history and support logs reclaims space while leaving real-time protection and quarantine untouched.".to_string(),
+            rollback_note: Some("Safe and reversible; Defender creates fresh scan history entries automatically on subsequent scans and never disables protection.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Open Windows Disk Cleanup (`cleanmgr`) -> \"Clean up system files\" -> select \"Microsoft Defender Antivirus\".".to_string(),
+                "Do NOT disable Tamper Protection or delete `Quarantine`; only clear stale scan history logs if needed.".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so Tamper Protection and quarantined threat records remain intact.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsDefenderScanCacheRule;
+
+impl OptimizationRule for WindowsDefenderScanCacheRule {
+    fn id(&self) -> &'static str {
+        "win.defender_scan_cache"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let prog_data = windows_program_data();
+        let candidates = [
+            prog_data.join(r"Microsoft\Windows Defender\Scans\History"),
+            prog_data.join(r"Microsoft\Windows Defender\Support"),
+        ];
+        let mut measured = Vec::new();
+        let mut total = 0u64;
+        for dir in candidates {
+            let bytes = dir_size_bounded(&dir, 4);
+            if bytes > 0 {
+                total = total.saturating_add(bytes);
+                measured.push((dir, bytes));
+            }
+        }
+        build_defender_scan_cache_recommendation(&measured, total)
             .into_iter()
             .collect()
     }

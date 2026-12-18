@@ -110,11 +110,36 @@ pub fn render<S: GuiHost>(
             )
     };
 
+    let hidden_power = SettingsTab::ALL
+        .iter()
+        .filter(|tab| !tab.visible_in(state.ui_mode))
+        .count();
+    let trailing_controls = if let Some(power_chip) =
+        crate::components::inspector::show_power_tools_chip(
+            theme,
+            lang,
+            "settings-show-power-chip",
+            hidden_power,
+            state.ui_mode.is_power(),
+            dispatch,
+        ) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .child(power_chip)
+            .child(header_controls)
+    } else {
+        header_controls
+    };
+
     let top_bar = hub_tabs_bar_with_badges(
         theme,
         "settings-tabs",
         &tab_items,
-        Some(header_controls),
+        Some(trailing_controls),
         reduced_motion,
         dispatch,
     );
@@ -1623,6 +1648,12 @@ fn render_smart_care_rules_tab<S: GuiHost>(
     );
 
     let policy_envelopes_card = render_policy_envelopes_card(state, theme, dispatch);
+    let sign_policy_envelope_card =
+        crate::views::policy_rules::render_sign_policy_envelope_card(state, theme, dispatch);
+    let policy_as_code_card =
+        crate::views::policy_rules::render_policy_as_code_card(state, theme, dispatch);
+    let community_rule_pack_card =
+        crate::views::policy_rules::render_community_rule_pack_card(state, theme, dispatch);
 
     let mut rules_tab = col()
         .w_full()
@@ -1630,6 +1661,9 @@ fn render_smart_care_rules_tab<S: GuiHost>(
         .gap(16.0)
         .child(smart_care_group)
         .child(policy_envelopes_card)
+        .child(sign_policy_envelope_card)
+        .child(policy_as_code_card)
+        .child(community_rule_pack_card)
         .child(agents_upgrade_group);
     if state.ui_mode == crate::state::GuiUiMode::Power {
         rules_tab = rules_tab.child(security_card).child(rules_linter_card);
@@ -1982,6 +2016,73 @@ fn render_daemon_startup_tab<S: GuiHost>(
         autostart_rows,
     );
 
+    // User-Scope File-Manager Context Menus (zero root/admin)
+    let ctx_enabled = state
+        .context_menu_status
+        .as_ref()
+        .is_some_and(|st| st.installed);
+    let mut ctx_rows = vec![setting_row(
+        theme,
+        "settings-context-menus-row",
+        tr(lang, "settings.context_menus_toggle"),
+        Some(tr(lang, "settings.context_menus_desc").to_string()),
+        Switch::new(ctx_enabled)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleContextMenus);
+            })
+            .build(k)
+            .label(tr(lang, "settings.context_menus_toggle"))
+            .key("settings-context-menus-switch"),
+    )];
+    let mut ctx_details = col()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(6.0)
+        .child(kv_row(
+            theme,
+            tr(lang, "settings.context_menus_actions_label"),
+            tr(lang, "settings.context_menus_actions_value"),
+            false,
+        ));
+    if let Some(st) = &state.context_menu_status {
+        let status_key = if st.installed {
+            "settings.context_menus_status_installed"
+        } else if st.partially_installed {
+            "settings.context_menus_status_partial"
+        } else {
+            "settings.context_menus_status_disabled"
+        };
+        ctx_details = ctx_details.child(kv_row(
+            theme,
+            tr(lang, "settings.autostart_mechanism"),
+            tr(lang, status_key),
+            false,
+        ));
+        if !st.targets.is_empty() {
+            let locations = st
+                .targets
+                .iter()
+                .map(|t| t.location.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ctx_details = ctx_details.child(kv_row(
+                theme,
+                tr(lang, "tools.autostart_location_label"),
+                locations,
+                true,
+            ));
+        }
+    }
+    ctx_rows.push(ctx_details);
+    let context_menus_group = grouped_section(
+        theme,
+        "settings-context-menus-box",
+        tr(lang, "settings.context_menus_section"),
+        ctx_rows,
+    );
+
     // Background Daemon & System Tray
     let timeout_options = [
         (60u64, "60s"),
@@ -2224,6 +2325,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(autostart_group)
+        .child(context_menus_group)
         .child(daemon_tray_group)
         .child(crate::views::settings_llm::render_llm_byok_section(
             state, theme, dispatch,
@@ -3045,19 +3147,30 @@ fn render_datasets_tab<S: GuiHost>(
         (DatasetPackKind::Winapp2Ini, "Winapp2.ini"),
         (
             DatasetPackKind::NsrlBloomFilter,
-            "NSRL Bloom Filter (nsrl_bloom.bin)",
+            "NSRL Bloom (nsrl_bloom.bin)",
         ),
+        (DatasetPackKind::HomebrewCaskZap, "Homebrew Cask zap"),
+        (DatasetPackKind::PupSignatures, "PUP Signatures Pack"),
     ];
     let kind_labels: Vec<&str> = kinds.iter().map(|(_, lbl)| *lbl).collect();
     let kind_idx = kinds
         .iter()
         .position(|(kd, _)| *kd == state.dataset_selected_kind);
 
-    let embedded_packs: [(&str, Option<&str>, &[DatasetPackKind]); 7] = [
+    let embedded_packs: [(&str, Option<&str>, &[DatasetPackKind]); 8] = [
         ("datasets.pack_services_ports", Some("6,000+"), &[]),
         ("datasets.pack_app_blueprints", Some("300+"), &[]),
-        ("datasets.pack_explainer_db", None, &[]),
-        ("datasets.pack_pup_signatures", None, &[]),
+        ("datasets.pack_explainer_db", Some("500+"), &[]),
+        (
+            "datasets.pack_pup_signatures",
+            None,
+            &[DatasetPackKind::PupSignatures],
+        ),
+        (
+            "datasets.pack_homebrew_zap",
+            None,
+            &[DatasetPackKind::HomebrewCaskZap],
+        ),
         (
             "datasets.pack_winapp2",
             None,
@@ -3165,6 +3278,147 @@ fn render_datasets_tab<S: GuiHost>(
         }
         body = body.child(r);
     }
+
+    let winapp2_trim_switch = Switch::new(state.config.winapp2_trim_installed)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleWinapp2TrimInstalled);
+        })
+        .build(k)
+        .label(tr(lang, "datasets.winapp2_trim_installed_label"))
+        .key("settings-datasets-winapp2-trim-switch");
+
+    body = body.child(
+        col()
+            .key("settings-datasets-winapp2-trim-box")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        text(tr(lang, "datasets.winapp2_trim_installed_label"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    )
+                    .child(winapp2_trim_switch),
+            )
+            .child(
+                text(tr(lang, "datasets.winapp2_trim_installed_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+    );
+
+    let mut catalog_col = col()
+        .key("settings-datasets-catalog-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(tr(lang, "datasets.catalog_title"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(tr(lang, "datasets.catalog_desc"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+
+    for entry in broomie_core::curated_dataset_catalog() {
+        let entry_kind = entry.kind;
+        let installed = state
+            .dataset_statuses
+            .iter()
+            .any(|ds| ds.kind == entry_kind && ds.installed);
+        let st_key = if installed {
+            "datasets.status_installed"
+        } else {
+            "datasets.status_not_installed"
+        };
+        let mut header_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .shrink()
+            .child(
+                text(&entry.name)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(neutral_badge(theme, tr(lang, st_key)))
+            .child(neutral_badge(theme, &entry.version))
+            .child(neutral_badge(theme, &entry.license));
+        if entry.signature_required {
+            header_row = header_row.child(status_pill(
+                theme,
+                tr(lang, "datasets.sig_required_badge"),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            ));
+        }
+        header_row = header_row.child(
+            Button::new(tr(lang, "datasets.sync_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SyncCatalogDatasetPack(entry_kind));
+                })
+                .build(k)
+                .key(format!(
+                    "settings-datasets-catalog-sync-{}",
+                    entry_kind.as_str()
+                )),
+        );
+
+        let catalog_row = col()
+            .key(format!("settings-datasets-catalog-{}", entry_kind.as_str()))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(header_row)
+            .child(
+                text(&entry.description)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        catalog_col = catalog_col.child(catalog_row);
+    }
+
+    body = body.child(catalog_col);
 
     body = body
         .child(
@@ -3506,6 +3760,47 @@ mod tests {
             let report = audit_runtime_layout(&audit_rt, vp);
             assert_eq!(report.toolbar_count, 1, "[{label}] toolbar_count");
             assert_eq!(report.empty_toolbars, 0, "[{label}] empty_toolbars");
+            assert!(
+                report.overflow_elements.is_empty(),
+                "[{label}] overflows: {:#?}",
+                report.overflow_elements
+            );
+            assert!(
+                report.debug_leak_texts.is_empty(),
+                "[{label}] debug leaks: {:#?}",
+                report.debug_leak_texts
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_datasets_curated_catalog_and_narrow_layout_audit() {
+        let mut base = build_settings_mock_state().await;
+        base.ui_mode = crate::GuiUiMode::Power;
+        base.settings_tab = SettingsTab::Datasets;
+        base.ui_font_scale = 1.15;
+
+        for (label, lang) in [
+            ("datasets-960-en", Language::En),
+            ("datasets-960-vi", Language::Vi),
+        ] {
+            let mut st = base.clone();
+            st.config.lang = lang;
+            st.settings_draft.lang = lang;
+            let mut rt = Runtime::new(st, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert!(rt.find("settings-datasets-catalog-section").is_some());
+            assert!(
+                rt.find("settings-datasets-catalog-sync-pup_signatures")
+                    .is_some()
+            );
+            assert!(
+                rt.find("settings-datasets-catalog-sync-homebrew_cask_zap")
+                    .is_some()
+            );
+            let report = audit_runtime_layout(&rt, (960.0, 620.0));
             assert!(
                 report.overflow_elements.is_empty(),
                 "[{label}] overflows: {:#?}",
