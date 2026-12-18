@@ -597,6 +597,19 @@ crate::i18n_table! {
     "gui_m.envelope.listed_status" => { en: "Policy envelopes: {count} ({mode})", vi: "Policy envelopes: {count} ({mode})" },
     "gui_m.envelope.dry_run_status" => { en: "Envelope '{id}' dry-run: {eligible}/{candidates} eligible, {remaining} daily budget remaining", vi: "Chạy thử '{id}': {eligible}/{candidates} hợp lệ, còn lại {remaining} hạn mức ngày" },
     "gui_m.envelope.revoked_status" => { en: "Revoked policy envelope '{id}'", vi: "Đã thu hồi phong bì chính sách '{id}'" },
+    "gui_m.ai.live_llm_title" => { en: "Live Local LLM Runtimes", vi: "LLM cục bộ đang chạy" },
+    "gui_m.ai.live_llm_probe_btn" => { en: "Probe Live Runtimes", vi: "Quét runtime đang chạy" },
+    "gui_m.ai.live_llm_opt_in_hint" => { en: "Opt-in local inspection only (zero startup probes): checks ollama ps, lms ps, docker model ps, llama-server, vllm, and mlx_lm.server.", vi: "Chỉ kiểm tra cục bộ khi bật thủ công (không quét lúc khởi động): ollama ps, lms ps, docker model ps, llama-server, vllm và mlx_lm.server." },
+    "gui_m.ai.live_llm_empty" => { en: "No loaded local LLM models detected right now.", vi: "Hiện chưa phát hiện mô hình LLM cục bộ nào đang nạp." },
+    "gui_m.ai.live_llm_summary" => { en: "{count} resident · {idle} idle · VRAM {vram} · RAM {ram}", vi: "{count} đang nạp · {idle} rảnh · VRAM {vram} · RAM {ram}" },
+    "gui_m.ai.live_llm_unload_btn" => { en: "Unload", vi: "Gỡ nạp" },
+    "gui_m.ai.live_llm_unloaded" => { en: "Unloaded {model} ({runtime})", vi: "Đã gỡ nạp {model} ({runtime})" },
+    "gui_m.ai.vram_advisor_title" => { en: "KV-Cache & MLX VRAM Calculator", vi: "Bộ tính VRAM KV-Cache & MLX" },
+    "gui_m.ai.vram_ctx_label" => { en: "Context", vi: "Ngữ cảnh" },
+    "gui_m.ai.vram_kv_quant_label" => { en: "KV Quant", vi: "Lượng tử KV" },
+    "gui_m.ai.vram_parallel_label" => { en: "Parallel Slots", vi: "Luồng song song" },
+    "gui_m.ai.wired_headroom_pill" => { en: "Unified Wired Headroom: {bytes}", vi: "Dư địa Unified Wired: {bytes}" },
+    "gui_m.triggers.metric_idle_llm_vram" => { en: "Idle LLM VRAM Pressure (%)", vi: "Áp lực VRAM LLM rảnh (%)" },
 }
 
 crate::i18n_plural_table! {

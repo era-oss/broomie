@@ -861,6 +861,9 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
         | CoreCommand::AssessAiModelsVramFit
+        | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
+        | CoreCommand::InspectLiveLocalLlms
+        | CoreCommand::UnloadLocalLlmModel { .. }
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
         | CoreCommand::ListAgentIngestSessions { .. }
@@ -1945,6 +1948,24 @@ impl RealCoreBackend {
             CoreCommand::AuditBackups => self.cmd_audit_backups(events).await,
             CoreCommand::AssessAiModelsVramFit => {
                 self.cmd_assess_ai_models_vram_fit(events, cancel).await
+            }
+            CoreCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            } => {
+                self.cmd_assess_ai_models_vram_fit_with_options(options, model_path, events, cancel)
+                    .await
+            }
+            CoreCommand::InspectLiveLocalLlms => {
+                self.cmd_inspect_live_local_llms(events, cancel).await
+            }
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => {
+                self.cmd_unload_local_llm_model(runtime, model_name, dry_run, events, cancel)
+                    .await
             }
             CoreCommand::DedupeAiModelWeights { clusters, dry_run } => {
                 self.cmd_dedupe_ai_model_weights(clusters, dry_run, events, cancel)

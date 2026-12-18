@@ -223,6 +223,7 @@ fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
                     ],
                     SettingsTab::DaemonStartup => &[
                         "settings-autostart-box",
+                        "settings-context-menus-box",
                         "settings-daemon-tray",
                         "settings-daemon-control",
                     ],
@@ -5496,6 +5497,170 @@ fn font_scale_115_narrow_agents_ingest_panel() {
             st.widgets.inspector_pane.set_open(false);
             assert_font_scale_115_narrow_clean(
                 &format!("115x-agents-ingest-panel-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_settings_context_menus() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::platform::context_menus::{
+            ContextMenuOs, ContextMenuStatus, ContextMenuTargetStatus,
+        };
+        use broomie_gui::{GuiUiMode, SettingsTab};
+
+        let base = build_rich_mock_state().await;
+        let sample_status = ContextMenuStatus {
+            os: ContextMenuOs::Linux,
+            installed: true,
+            partially_installed: false,
+            dry_run: false,
+            broomie_exe: "/home/developer/Applications/Broomie/broomie".to_string(),
+            targets: vec![
+                ContextMenuTargetStatus {
+                    backend: "linux_dolphin".to_string(),
+                    action: "all".to_string(),
+                    location: "/home/developer/.local/share/kio/servicemenus/broomie.desktop"
+                        .to_string(),
+                    installed: true,
+                },
+                ContextMenuTargetStatus {
+                    backend: "linux_nautilus".to_string(),
+                    action: "deep_uninstall".to_string(),
+                    location:
+                        "/home/developer/.local/share/nautilus/scripts/Broomie-Deep-Uninstall"
+                            .to_string(),
+                    installed: true,
+                },
+            ],
+            detail: "installed: 2/2 user-scope context menu targets installed".to_string(),
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.ui_mode = GuiUiMode::Power;
+            st.settings_tab = SettingsTab::DaemonStartup;
+            st.context_menu_status = Some(sample_status.clone());
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-settings-context-menus-{lang:?}"),
+                st,
+                lang,
+            );
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_dev_ai_live_llm_and_vram_panel() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_core::cleaners::{
+            GgufMetadata, GgufVramAssessment, HostMemoryBudget, KvCacheQuant, ModelWeightFormat,
+            VramCalculationOptions, VramFitStatus, VramFootprintEstimate,
+        };
+        use broomie_core::monitor::{LiveLocalLlmSnapshot, LocalLlmRuntimeKind, ResidentLlmModel};
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::DevCachesSubView;
+
+        let base = build_rich_mock_state().await;
+        let live_snap = LiveLocalLlmSnapshot {
+            captured_at: chrono::Utc::now(),
+            models: vec![
+                ResidentLlmModel {
+                    runtime: LocalLlmRuntimeKind::Ollama,
+                    model_name: "llama3.1:8b-instruct-q4_K_M".into(),
+                    model_id: Some("421824199950".into()),
+                    resident_vram_bytes: Some(5_200_000_000),
+                    resident_ram_bytes: Some(0),
+                    total_size_bytes: 5_200_000_000,
+                    gpu_layer_percent: Some(100),
+                    cpu_layer_percent: Some(0),
+                    layer_split_label: Some("100% GPU".into()),
+                    keep_alive_ttl: Some("4 minutes from now".into()),
+                    keep_alive_remaining_secs: Some(240),
+                    idle_duration_secs: Some(120),
+                    context_length: Some(8192),
+                    pid: None,
+                    unload_supported: true,
+                },
+                ResidentLlmModel {
+                    runtime: LocalLlmRuntimeKind::LmStudio,
+                    model_name: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit".into(),
+                    model_id: None,
+                    resident_vram_bytes: Some(4_300_000_000),
+                    resident_ram_bytes: Some(0),
+                    total_size_bytes: 4_300_000_000,
+                    gpu_layer_percent: Some(100),
+                    cpu_layer_percent: Some(0),
+                    layer_split_label: Some("100% GPU".into()),
+                    keep_alive_ttl: Some("1800s".into()),
+                    keep_alive_remaining_secs: Some(1800),
+                    idle_duration_secs: Some(300),
+                    context_length: Some(32768),
+                    pid: None,
+                    unload_supported: true,
+                },
+            ],
+            total_resident_vram_bytes: 9_500_000_000,
+            total_resident_ram_bytes: 0,
+            idle_models_count: 2,
+            runtimes_probed: vec!["ollama".into(), "lms".into()],
+            notes: Vec::new(),
+        };
+
+        let gib = 1024 * 1024 * 1024u64;
+        let budget = HostMemoryBudget::from_telemetry(Some(16 * gib), Some(16 * gib), true)
+            .with_wired_memory(Some(3 * gib))
+            .with_options(VramCalculationOptions {
+                context_length: Some(32768),
+                kv_cache_quant: KvCacheQuant::Q8_0,
+                parallel_slots: 2,
+            });
+        let vram_rep = broomie_core::AiModelsVramReport {
+            budget,
+            assessments: vec![GgufVramAssessment {
+                path: std::path::PathBuf::from("/Users/dev/.cache/mlx/Qwen2.5-Coder-7B-4bit"),
+                metadata: GgufMetadata {
+                    model_format: ModelWeightFormat::MlxSafetensors,
+                    model_name: Some("Qwen2.5-Coder-7B-Instruct-4bit".into()),
+                    quantization: Some("MLX-4bit-g64".into()),
+                    ..Default::default()
+                },
+                footprint: VramFootprintEstimate {
+                    weights_bytes: 4 * gib,
+                    kv_cache_bytes: gib,
+                    runtime_overhead_bytes: 320 * 1024 * 1024,
+                    total_estimated_bytes: 5 * gib + 320 * 1024 * 1024,
+                    effective_context_length: 32768,
+                    kv_cache_quant: KvCacheQuant::Q8_0,
+                    parallel_slots: 2,
+                    per_slot_kv_cache_bytes: 512 * 1024 * 1024,
+                },
+                fit_status: VramFitStatus::FitsInVram,
+                summary: "Fits in VRAM: est. 5440 MiB total (4096 MiB weights + 1024 MiB Q8_0 KV @ 32768 ctx × 2 slots) vs 13312 MiB VRAM budget".into(),
+            }],
+            redundant_groups: Vec::new(),
+        };
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "dev-caches");
+            st.ui_mode = GuiUiMode::Power;
+            st.dev_caches_subview = DevCachesSubView::AiModels;
+            st.vram_advisor_ctx = 32768;
+            st.vram_advisor_kv_quant = KvCacheQuant::Q8_0;
+            st.vram_advisor_parallel = 2;
+            st.live_local_llms = Some(Box::new(live_snap.clone()));
+            st.ai_models_vram = Some(Box::new(vram_rep.clone()));
+            st.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-dev-ai-live-llm-vram-{lang:?}"),
                 st,
                 lang,
             );

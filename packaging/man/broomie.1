@@ -404,6 +404,40 @@ Skip interactive confirmation prompt
 .TP
 \fBbroomie dev nix\-pins\fR
 Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
+.TP
+\fBbroomie dev llm\-status\fR
+Opt\-in live inspection of currently loaded local LLM models (ollama ps, lms ps, docker model ps, llama\-server, vllm, mlx_lm.server)
+.TP
+\fBbroomie dev llm\-unload\fR
+Safely unload a resident local LLM model via non\-shell CLI (`ollama stop` / `lms unload`)
+.RS
+.TP
+\fIRUNTIME\fR
+Local LLM runtime (`ollama` or `lms`)
+.TP
+\fIMODEL\fR
+Model name/identifier to unload (strictly sanitized; never passed to a shell)
+.TP
+\fB\-\-dry\-run\fR
+Validate the unload command without executing it
+.RE
+.TP
+\fBbroomie dev vram\-advisor\fR
+Estimate GGUF / Apple Silicon MLX model VRAM footprint across context windows, KV\-cache quantizations, and parallel slots
+.RS
+.TP
+\fIPATH\fR
+Path to a GGUF file, .safetensors file, or Apple Silicon MLX model directory
+.TP
+\fB\-\-ctx\fR \fITOKENS\fR
+Target context window in tokens (`8192`, `32768`, `131072`)
+.TP
+\fB\-\-kv\-quant\fR \fIKV_QUANT\fR
+KV\-cache quantization format (`fp16`, `q8_0`, `q4_0`)
+.TP
+\fB\-\-parallel\fR \fIPARALLEL\fR
+Concurrent inference request slots (`OLLAMA_NUM_PARALLEL`)
+.RE
 .RE
 .TP
 \fBbroomie audit\fR
@@ -3292,6 +3326,35 @@ Install directly into a custom skills directory instead of standard harness loca
 .TP
 \fB\-\-dry\-run\fR
 Preview destination paths without writing files
+.RE
+.RE
+.TP
+\fBbroomie integrations\fR
+Manage opt\-in user\-scope OS integrations (file\-manager context menus)
+.RS
+.TP
+\fBbroomie integrations context\-menu\fR
+Manage strictly user\-scope file\-manager context menus (Finder Quick Actions, Dolphin/Nautilus, Explorer HKCU)
+.RS
+.TP
+\fBbroomie integrations context\-menu install\fR
+Install opt\-in user\-scope file\-manager context menus (Deep Uninstall, Space Lens, Dedupe Folder)
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview targets and locations without writing files or registry keys
+.RE
+.TP
+\fBbroomie integrations context\-menu uninstall\fR
+Remove Broomie user\-scope file\-manager context menus
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview removals without deleting files or registry keys
+.RE
+.TP
+\fBbroomie integrations context\-menu status\fR
+Inspect user\-scope file\-manager context menu installation status
 .RE
 .RE
 .TP

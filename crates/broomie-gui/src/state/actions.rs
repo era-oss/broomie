@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{
     BatchUninstallItem, DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy,
 };
-use broomie_core::cleaners::RiskLevel;
-use broomie_core::monitor::{ForensicsRemediationAction, ReapAction};
+use broomie_core::cleaners::{KvCacheQuant, RiskLevel};
+use broomie_core::monitor::{ForensicsRemediationAction, LocalLlmRuntimeKind, ReapAction};
 use broomie_core::platform::CloudProvider;
 use broomie_core::recovery::{
     ConflictPolicy, MdatStrategy, MediaCategory, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
@@ -121,6 +121,8 @@ pub enum GuiAction {
     SmartCareRunSafeFixes,
     ToggleAutoStart,
     SetAutoStartMode(AutoStartMode),
+    RefreshContextMenus,
+    ToggleContextMenus,
 
     // Cleaner & External Volume
     SetCleanerCategoryFilter(CleanerCategoryFilter),
@@ -1120,6 +1122,14 @@ pub enum GuiAction {
     },
     RefreshBackupAudit,
     AssessAiModelsVramFit,
+    SetVramAdvisorContext(u64),
+    SetVramAdvisorKvQuant(KvCacheQuant),
+    SetVramAdvisorParallel(u64),
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: LocalLlmRuntimeKind,
+        model_name: String,
+    },
     DedupeAllAiModelWeights,
     EvaluateAgentQuotas,
     RefreshAgentIngestSessions,

@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use broomie_platform::{ProcessInfo, ProcessInspector};
 use chrono::{DateTime, Utc};
@@ -1045,8 +1046,503 @@ pub fn normalize_windows_open_file_observations(
     out
 }
 
+/// `Microsoft-Windows-Kernel-Network` ETW provider GUID (`{7dd42a49-5329-4832-8dfd-43d979153a88}`).
+pub const WINDOWS_MCP_ETW_KERNEL_NETWORK_GUID_U128: u128 = 0x7dd42a49_5329_4832_8dfd_43d979153a88;
+/// `Microsoft-Windows-Kernel-File` ETW provider GUID (`{edd08927-9cc4-4e65-b970-c2560fb5c289}`).
+pub const WINDOWS_MCP_ETW_KERNEL_FILE_GUID_U128: u128 = 0xedd08927_9cc4_4e65_b970_c2560fb5c289;
+
+fn decode_utf16le_nul_str(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// Decodes a `Microsoft-Windows-Kernel-File` ETW `EVENT_RECORD` (`FileCreate`=12,
+/// `CreateNewFile`=30, `NameCreate`=10) into a normalized [`McpRuntimeObservation`].
+///
+/// Resolves `\Device\HarddiskVolume...`, `\\?\C:\...`, `\??\C:\...`, and `C:\...` paths while
+/// filtering out non-filesystem devices (pipes, sockets, console).
+pub fn parse_windows_etw_file_open_observation(
+    event_id: u16,
+    header_pid: u32,
+    is_64bit: bool,
+    payload: &[u8],
+    volume_map: &[(String, String)],
+) -> Option<McpRuntimeObservation> {
+    let ptr_size: usize = if is_64bit { 8 } else { 4 };
+    let path_offset = match event_id {
+        12 | 30 => ptr_size * 2 + 16,
+        10 => ptr_size,
+        _ => return None,
+    };
+    if payload.len() <= path_offset + 2 {
+        return None;
+    }
+    let raw_path = decode_utf16le_nul_str(&payload[path_offset..])?;
+    let resolved = resolve_windows_nt_device_path(&raw_path, volume_map)?;
+    Some(McpRuntimeObservation {
+        pid: header_pid,
+        kind: McpTelemetryEventKind::FileOpen,
+        target: resolved,
+        source: "windows_etw_file".to_string(),
+    })
+}
+
+/// Decodes a `Microsoft-Windows-Kernel-Network` ETW `EVENT_RECORD` (TCP/UDP IPv4/IPv6) into an
+/// [`McpRuntimeObservation`] targeting `ip:port` / `[ip]:port`.
+pub fn parse_windows_etw_network_connect_observation(
+    event_id: u16,
+    header_pid: u32,
+    payload: &[u8],
+) -> Option<McpRuntimeObservation> {
+    let ev = crate::network::parse_windows_etw_network_record(event_id, header_pid, payload)?;
+    if ev.remote_port == 0 {
+        return None;
+    }
+    let target = if ev.is_ipv6 {
+        format!("[{}]:{}", ev.remote_addr, ev.remote_port)
+    } else {
+        format!("{}:{}", ev.remote_addr, ev.remote_port)
+    };
+    Some(McpRuntimeObservation {
+        pid: ev.pid,
+        kind: McpTelemetryEventKind::SocketConnect,
+        target,
+        source: "windows_etw_net".to_string(),
+    })
+}
+
+/// Bounded ring buffer retaining transient ETW file-open and network-connect observations
+/// between `sample_mcp_firewall` polls, prioritizing security-relevant events under pressure.
+#[derive(Debug)]
+pub struct McpEtwObservationRing {
+    cap: usize,
+    inner: Mutex<VecDeque<McpRuntimeObservation>>,
+}
+
+impl McpEtwObservationRing {
+    /// Creates a bounded ring with capacity `cap` (minimum 1).
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            inner: Mutex::new(VecDeque::with_capacity(cap.min(512))),
+        }
+    }
+
+    /// Appends an observation, evicting the oldest low-interest entry when full.
+    pub fn push(&self, obs: McpRuntimeObservation) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if guard.len() >= self.cap {
+            let evict_pos = guard.iter().position(|existing| match existing.kind {
+                McpTelemetryEventKind::FileOpen | McpTelemetryEventKind::FileLock => {
+                    !is_sensitive_credential_path(&existing.target, None)
+                }
+                McpTelemetryEventKind::SocketConnect => {
+                    !is_public_or_external_endpoint(&existing.target)
+                }
+                McpTelemetryEventKind::ProcessExec => false,
+            });
+            if let Some(pos) = evict_pos {
+                let _ = guard.remove(pos);
+            } else {
+                let _ = guard.pop_front();
+            }
+        }
+        guard.push_back(obs);
+    }
+
+    /// Drains all buffered observations belonging to `pids` (preserving entries for other PIDs).
+    pub fn drain_for_pids(&self, pids: &[u32]) -> Vec<McpRuntimeObservation> {
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let target_set: HashSet<u32> = pids.iter().copied().collect();
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut retained = VecDeque::with_capacity(guard.len());
+        while let Some(obs) = guard.pop_front() {
+            if target_set.contains(&obs.pid) {
+                matched.push(obs);
+            } else {
+                retained.push_back(obs);
+            }
+        }
+        *guard = retained;
+        matched
+    }
+
+    /// Returns the number of currently buffered observations.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` when empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_mcp_etw {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
+        EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
+        OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+        PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION,
+        WNODE_FLAG_TRACED_GUID,
+    };
+    use windows_sys::core::GUID;
+
+    const SESSION_NAME: &str = "BroomieMcpFirewallEtw";
+    const INVALID_TRACE_HANDLE: u64 = u64::MAX;
+    const EVENT_HEADER_FLAG_64_BIT_HEADER: u16 = 0x0040;
+    const KERNEL_FILE_KEYWORD_FILENAME_AND_CREATE: u64 = 0x0000_0000_0000_0090;
+    const NET_GUID: GUID = GUID::from_u128(WINDOWS_MCP_ETW_KERNEL_NETWORK_GUID_U128);
+    const FILE_GUID: GUID = GUID::from_u128(WINDOWS_MCP_ETW_KERNEL_FILE_GUID_U128);
+
+    fn guids_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn alloc_props(props_size: usize, wide_name: &[u16]) -> (Vec<u64>, usize) {
+        let name_bytes = std::mem::size_of_val(wide_name);
+        let total = props_size.saturating_add(name_bytes);
+        let mut buf = vec![0u64; total.div_ceil(std::mem::size_of::<u64>())];
+        if !wide_name.is_empty() {
+            // SAFETY: `buf` has at least `props_size + name_bytes` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    wide_name.as_ptr().cast::<u8>(),
+                    buf.as_mut_ptr().cast::<u8>().add(props_size),
+                    name_bytes,
+                );
+            }
+        }
+        (buf, total)
+    }
+
+    fn build_volume_map() -> Vec<(String, String)> {
+        let mut volume_map = Vec::new();
+        let mut dos_buf = [0u16; 512];
+        for letter in b'A'..=b'Z' {
+            let drive_str = format!("{}:", letter as char);
+            let drive_w: [u16; 3] = [u16::from(letter), u16::from(b':'), 0];
+            // SAFETY: `drive_w` is NUL-terminated and `dos_buf` holds 512 UTF-16 code units.
+            let len = unsafe {
+                QueryDosDeviceW(drive_w.as_ptr(), dos_buf.as_mut_ptr(), dos_buf.len() as u32)
+            } as usize;
+            if len > 0 {
+                let end = dos_buf[..len.min(dos_buf.len())]
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(len.min(dos_buf.len()));
+                let nt_name = String::from_utf16_lossy(&dos_buf[..end]);
+                if !nt_name.is_empty() {
+                    volume_map.push((nt_name, drive_str));
+                }
+            }
+        }
+        volume_map
+    }
+
+    struct McpEtwState {
+        ring: McpEtwObservationRing,
+        volume_map: Vec<(String, String)>,
+        stop: AtomicBool,
+    }
+
+    unsafe extern "system" fn buffer_cb(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+        if logfile.is_null() {
+            return 0;
+        }
+        // SAFETY: `logfile.Context` points to `Arc<McpEtwState>` owned by the consumer thread.
+        let ptr = unsafe { (*logfile).Context };
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `ptr` remains live until `ProcessTrace` returns.
+        let state = unsafe { &*(ptr as *const McpEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            0
+        } else {
+            1
+        }
+    }
+
+    unsafe extern "system" fn record_cb(record: *mut EVENT_RECORD) {
+        if record.is_null() {
+            return;
+        }
+        // SAFETY: `record` is provided by ETW `ProcessTrace`.
+        let rec = unsafe { &*record };
+        if rec.UserContext.is_null() || rec.UserData.is_null() || rec.UserDataLength == 0 {
+            return;
+        }
+        // SAFETY: `UserContext` points to `McpEtwState` kept alive by the consumer thread.
+        let state = unsafe { &*(rec.UserContext as *const McpEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: `UserData` is valid for `UserDataLength` bytes during the callback.
+        let payload = unsafe {
+            std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength))
+        };
+        let pid = rec.EventHeader.ProcessId;
+        let event_id = rec.EventHeader.EventDescriptor.Id;
+        if guids_eq(&rec.EventHeader.ProviderId, &FILE_GUID) {
+            let is_64bit = (rec.EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) != 0;
+            if let Some(obs) = parse_windows_etw_file_open_observation(
+                event_id,
+                pid,
+                is_64bit,
+                payload,
+                &state.volume_map,
+            ) {
+                state.ring.push(obs);
+            }
+        } else if guids_eq(&rec.EventHeader.ProviderId, &NET_GUID)
+            && let Some(obs) = parse_windows_etw_network_connect_observation(event_id, pid, payload)
+        {
+            state.ring.push(obs);
+        }
+    }
+
+    struct WindowsMcpEtwSession {
+        session_name_wide: Vec<u16>,
+        control_handle: CONTROLTRACE_HANDLE,
+        trace_handle: PROCESSTRACE_HANDLE,
+        state: Arc<McpEtwState>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WindowsMcpEtwSession {
+        fn start() -> Option<Self> {
+            let session_name_wide: Vec<u16> = SESSION_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) = alloc_props(props_size, &session_name_wide);
+
+            let init_props = |buf: &mut [u64]| {
+                // SAFETY: `buf` is 8-byte aligned and sized for `EVENT_TRACE_PROPERTIES`.
+                let props = unsafe { &mut *(buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>()) };
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                props.Wnode.ClientContext = 1;
+                props.BufferSize = 64;
+                props.MinimumBuffers = 2;
+                props.MaximumBuffers = 8;
+                props.FlushTimer = 1;
+                props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                props.LoggerNameOffset = props_size as u32;
+            };
+
+            init_props(&mut backing);
+            let mut control_handle = CONTROLTRACE_HANDLE { Value: 0 };
+            // SAFETY: Starting read-only ETW trace session (returns ERROR_ACCESS_DENIED when non-Admin).
+            let mut rc = unsafe {
+                StartTraceW(
+                    &mut control_handle,
+                    session_name_wide.as_ptr(),
+                    backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                )
+            };
+            if rc == ERROR_ALREADY_EXISTS {
+                let (mut stop_buf, _) = alloc_props(props_size, &session_name_wide);
+                init_props(&mut stop_buf);
+                // SAFETY: Stop stale session before retry.
+                unsafe {
+                    let _ = ControlTraceW(
+                        CONTROLTRACE_HANDLE { Value: 0 },
+                        session_name_wide.as_ptr(),
+                        stop_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                init_props(&mut backing);
+                // SAFETY: Retry `StartTraceW`.
+                rc = unsafe {
+                    StartTraceW(
+                        &mut control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                    )
+                };
+            }
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+
+            // SAFETY: Enable read-only Kernel-Network and Kernel-File providers.
+            let rc_net = unsafe {
+                EnableTraceEx2(
+                    control_handle,
+                    &NET_GUID,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    u64::MAX,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            // SAFETY: Enable read-only Kernel-File provider (Create/FileName).
+            let rc_file = unsafe {
+                EnableTraceEx2(
+                    control_handle,
+                    &FILE_GUID,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    KERNEL_FILE_KEYWORD_FILENAME_AND_CREATE,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc_net != ERROR_SUCCESS && rc_file != ERROR_SUCCESS {
+                // SAFETY: Neither provider enabled; stop session cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let state = Arc::new(McpEtwState {
+                ring: McpEtwObservationRing::new(4096),
+                volume_map: build_volume_map(),
+                stop: AtomicBool::new(false),
+            });
+
+            let mut logger_name_mut = session_name_wide.clone();
+            let mut logfile = EVENT_TRACE_LOGFILEW {
+                LoggerName: logger_name_mut.as_mut_ptr(),
+                Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                    ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
+                        | PROCESS_TRACE_MODE_EVENT_RECORD,
+                },
+                Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                    EventRecordCallback: Some(record_cb),
+                },
+                BufferCallback: Some(buffer_cb),
+                Context: Arc::as_ptr(&state) as *mut c_void,
+                ..EVENT_TRACE_LOGFILEW::default()
+            };
+
+            // SAFETY: Opening trace handle for live ETW consumption.
+            let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+            if trace_handle.Value == INVALID_TRACE_HANDLE {
+                // SAFETY: `OpenTraceW` failed; stop trace cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let thread_state = Arc::clone(&state);
+            let h_val = trace_handle.Value;
+            let worker = std::thread::Builder::new()
+                .name("broomie-mcp-etw".to_string())
+                .spawn(move || {
+                    let _keep = thread_state;
+                    let handles = [PROCESSTRACE_HANDLE { Value: h_val }];
+                    // SAFETY: `handles[0]` is a valid ETW handle and `_keep` outlives `ProcessTrace`.
+                    unsafe {
+                        let _ =
+                            ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null());
+                    }
+                })
+                .ok()?;
+
+            Some(Self {
+                session_name_wide,
+                control_handle,
+                trace_handle,
+                state,
+                worker: Some(worker),
+            })
+        }
+    }
+
+    impl Drop for WindowsMcpEtwSession {
+        fn drop(&mut self) {
+            self.state.stop.store(true, Ordering::Relaxed);
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) = alloc_props(props_size, &self.session_name_wide);
+            // SAFETY: Cleanly stop and close ETW trace session on drop.
+            unsafe {
+                let props = &mut *(backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>());
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.LoggerNameOffset = props_size as u32;
+                let _ = ControlTraceW(
+                    self.control_handle,
+                    self.session_name_wide.as_ptr(),
+                    props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                let _ = CloseTrace(self.trace_handle);
+            }
+            if let Some(worker) = self.worker.take() {
+                drop(worker.join());
+            }
+        }
+    }
+
+    static SESSION: OnceLock<Option<WindowsMcpEtwSession>> = OnceLock::new();
+
+    pub fn drain_for_pids(pids: &[u32]) -> Vec<McpRuntimeObservation> {
+        // Opt-in only when privileged/Admin; returns empty cleanly on unprivileged hosts.
+        let Some(session) = SESSION.get_or_init(WindowsMcpEtwSession::start).as_ref() else {
+            return Vec::new();
+        };
+        session.state.ring.drain_for_pids(pids)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn collect_os_fd_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
+    let mut etw_obs = windows_mcp_etw::drain_for_pids(pids);
+    let handle_obs = collect_windows_handle_observations(pids);
+    etw_obs.extend(handle_obs);
+    etw_obs
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservation> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -1696,5 +2192,132 @@ mod tests {
         assert_eq!(capped.len(), 1);
         assert!(is_windows_pipe_hang_access_mask(0x0012_019f));
         assert!(!is_windows_pipe_hang_access_mask(0x0012_0081));
+    }
+
+    #[test]
+    fn windows_etw_file_and_network_parsers_feed_mcp_firewall_cross_platform() {
+        let vol_map = vec![
+            (r"\Device\HarddiskVolume3".to_string(), "C:".to_string()),
+            (r"\Device\HarddiskVolume10".to_string(), "D:".to_string()),
+        ];
+
+        // 1. ETW FileCreate (event 12, 64-bit) accessing ~/.aws/credentials via NT volume path.
+        let nt_cred = r"\Device\HarddiskVolume3\Users\Alice\.aws\credentials";
+        let mut file_payload = vec![0u8; 32];
+        for u in nt_cred.encode_utf16().chain(std::iter::once(0u16)) {
+            file_payload.extend_from_slice(&u.to_le_bytes());
+        }
+        let file_obs =
+            parse_windows_etw_file_open_observation(12, 500, true, &file_payload, &vol_map)
+                .expect("decode etw file open");
+        assert_eq!(file_obs.pid, 500);
+        assert_eq!(file_obs.kind, McpTelemetryEventKind::FileOpen);
+        assert_eq!(file_obs.target, r"C:\Users\Alice\.aws\credentials");
+        assert_eq!(file_obs.source, "windows_etw_file");
+
+        // Direct C:\ path in NameCreate (event 10, 32-bit)
+        let dos_env = r"C:\Users\Alice\proj\.env";
+        let mut name_payload = vec![0u8; 4];
+        for u in dos_env.encode_utf16().chain(std::iter::once(0u16)) {
+            name_payload.extend_from_slice(&u.to_le_bytes());
+        }
+        let env_obs =
+            parse_windows_etw_file_open_observation(10, 500, false, &name_payload, &vol_map)
+                .expect("decode etw name create");
+        assert_eq!(env_obs.target, dos_env);
+
+        // Pipe / non-filesystem paths must be filtered out
+        let mut pipe_payload = vec![0u8; 32];
+        for u in r"\Device\NamedPipe\mcp"
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+        {
+            pipe_payload.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(
+            parse_windows_etw_file_open_observation(12, 500, true, &pipe_payload, &vol_map)
+                .is_none()
+        );
+
+        // 2. ETW Kernel-Network IPv4 TCP Connect (event 12) to public IP 1.1.1.1:443
+        let mut net_v4 = [0u8; 20];
+        net_v4[0..4].copy_from_slice(&500u32.to_le_bytes());
+        net_v4[8..12].copy_from_slice(&[1, 1, 1, 1]);
+        net_v4[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        net_v4[16..18].copy_from_slice(&443u16.to_be_bytes());
+        net_v4[18..20].copy_from_slice(&54321u16.to_be_bytes());
+        let net_obs = parse_windows_etw_network_connect_observation(12, 500, &net_v4)
+            .expect("decode etw net connect");
+        assert_eq!(net_obs.kind, McpTelemetryEventKind::SocketConnect);
+        assert_eq!(net_obs.target, "1.1.1.1:443");
+        assert_eq!(net_obs.source, "windows_etw_net");
+
+        // 3. Ring prioritizes sensitive/public observations under eviction and filters by PID
+        let ring = McpEtwObservationRing::new(2);
+        ring.push(file_obs.clone());
+        ring.push(McpRuntimeObservation {
+            pid: 500,
+            kind: McpTelemetryEventKind::FileOpen,
+            target: r"C:\Temp\benign.txt".to_string(),
+            source: "windows_etw_file".to_string(),
+        });
+        ring.push(net_obs.clone());
+        assert_eq!(ring.len(), 2);
+        let drained = ring.drain_for_pids(&[500]);
+        assert_eq!(drained.len(), 2);
+        assert!(ring.is_empty());
+
+        // 4. End-to-end MCP firewall evaluation flags both ETW violations cleanly
+        let snapshot = AgentTreeSnapshot {
+            captured_at: Utc::now(),
+            roots: vec![AgentNode {
+                pid: 500,
+                ppid: Some(400),
+                pgid: Some(500),
+                name: "local-fs-mcp".to_string(),
+                harness_id: "claude".to_string(),
+                role: AgentRole::McpServer,
+                state: crate::agents::classifier::AgentState::Active,
+                reason: "running".to_string(),
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                cpu_percent: 0.5,
+                memory_bytes: 1024,
+                age_secs: 30,
+                start_time_secs: 100,
+                children: Vec::new(),
+            }],
+            total_agents: 1,
+            active_count: 1,
+            zombie_count: 0,
+            orphan_count: 0,
+            runaway_count: 0,
+            duplicate_mcp_alerts: Vec::new(),
+        };
+        let profile = McpDeclaredCapabilityProfile {
+            server_id: "local-fs".to_string(),
+            server_name: "local-fs-mcp".to_string(),
+            is_read_only: true,
+            allow_public_network: false,
+            ..Default::default()
+        };
+        let home = PathBuf::from(r"C:\Users\Alice");
+        let report = evaluate_mcp_firewall(&snapshot, &[], &[profile], &drained, &[], Some(&home));
+        assert!(
+            report.alerts.iter().any(|a| {
+                a.violation_kind == McpViolationKind::SensitiveCredentialRead
+                    && a.telemetry_source == "windows_etw_file"
+            }),
+            "expected SensitiveCredentialRead alert from Windows ETW file event"
+        );
+        assert!(
+            report.alerts.iter().any(|a| {
+                a.violation_kind == McpViolationKind::UnexpectedPublicOutboundSocket
+                    && a.telemetry_source == "windows_etw_net"
+            }),
+            "expected UnexpectedPublicOutboundSocket alert from Windows ETW network event"
+        );
     }
 }

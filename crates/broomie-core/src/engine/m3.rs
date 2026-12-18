@@ -4,12 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use broomie_cleaners::{
     AiModelDuplicateCluster, AiModelEntry, AiModelReflinkDedupeReport, AiModelReflinkStatus,
-    CleanItem, CleanMethod, CleanerCategory, HostMemoryBudget, RiskLevel, assess_gguf_inventory,
-    dedupe_ai_model_weights_reflink, detect_redundant_quantizations, scan_ai_models,
+    CleanItem, CleanMethod, CleanerCategory, HostMemoryBudget, RiskLevel, VramCalculationOptions,
+    assess_gguf_file, assess_gguf_inventory, dedupe_ai_model_weights_reflink,
+    detect_redundant_quantizations, scan_ai_models,
 };
 use broomie_monitor::{
-    AgentQuotaReport, AlertSeverity, DeepSensorsSnapshot, audit_backups, evaluate_agent_quotas,
-    sample_deep_sensors,
+    AgentQuotaReport, AlertSeverity, DeepSensorsSnapshot, LiveLocalLlmSnapshot, LlmUnloadOutcome,
+    LocalLlmRuntimeKind, audit_backups, evaluate_agent_quotas, inspect_live_local_llms,
+    sample_deep_sensors, unload_local_llm_model,
 };
 use broomie_platform::{KeychainBackend, OsKeychainBackend};
 use broomie_recovery::SnapshotRef;
@@ -114,6 +116,42 @@ pub fn assess_ai_models_vram_from_parts(
     sensors: &DeepSensorsSnapshot,
     system_ram_bytes: Option<u64>,
 ) -> AiModelsVramReport {
+    assess_ai_models_vram_from_parts_with_options(
+        models,
+        sensors,
+        system_ram_bytes,
+        None,
+        VramCalculationOptions::default(),
+    )
+}
+
+/// Joins local AI model inventory metadata with host GPU VRAM / Apple Unified Memory telemetry,
+/// wired-memory headroom, selectable context length, KV-cache quantization, and parallel slots.
+#[must_use]
+pub fn assess_ai_models_vram_from_parts_with_options(
+    models: &[AiModelEntry],
+    sensors: &DeepSensorsSnapshot,
+    system_ram_bytes: Option<u64>,
+    wired_memory_bytes: Option<u64>,
+    options: VramCalculationOptions,
+) -> AiModelsVramReport {
+    let budget = build_vram_budget(sensors, system_ram_bytes, wired_memory_bytes, options);
+    let assessments = assess_gguf_inventory(models, &budget);
+    let redundant_groups = detect_redundant_quantizations(models, &assessments);
+
+    AiModelsVramReport {
+        budget,
+        assessments,
+        redundant_groups,
+    }
+}
+
+fn build_vram_budget(
+    sensors: &DeepSensorsSnapshot,
+    system_ram_bytes: Option<u64>,
+    wired_memory_bytes: Option<u64>,
+    options: VramCalculationOptions,
+) -> HostMemoryBudget {
     let is_unified_memory = sensors.apple_silicon.is_some();
     let dedicated_vram = sensors
         .gpus
@@ -127,15 +165,9 @@ pub fn assess_ai_models_vram_from_parts(
         None
     });
 
-    let budget = HostMemoryBudget::from_telemetry(vram_bytes, system_ram_bytes, is_unified_memory);
-    let assessments = assess_gguf_inventory(models, &budget);
-    let redundant_groups = detect_redundant_quantizations(models, &assessments);
-
-    AiModelsVramReport {
-        budget,
-        assessments,
-        redundant_groups,
-    }
+    HostMemoryBudget::from_telemetry(vram_bytes, system_ram_bytes, is_unified_memory)
+        .with_wired_memory(is_unified_memory.then_some(wired_memory_bytes).flatten())
+        .with_options(options)
 }
 
 fn collect_cluster_target_paths(clusters: &[AiModelDuplicateCluster]) -> (Vec<PathBuf>, u64) {
@@ -398,16 +430,36 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
+        self.cmd_assess_ai_models_vram_fit_with_options(
+            VramCalculationOptions::default(),
+            None,
+            events,
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn cmd_assess_ai_models_vram_fit_with_options(
+        &self,
+        options: VramCalculationOptions,
+        model_path: Option<PathBuf>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
         let paths = self.paths.clone();
         let inspector = self.inspector.clone();
-        let system_ram_bytes = self
-            .sample_resources_snapshot()
-            .await
-            .ok()
+        let res_snap = self.sample_resources_snapshot().await.ok();
+        let system_ram_bytes = res_snap
+            .as_ref()
             .map(|r| r.mem_total_bytes)
+            .filter(|&b| b > 0);
+        let wired_memory_bytes = res_snap
+            .as_ref()
+            .and_then(|r| r.memory_composition.as_ref())
+            .map(|c| c.wired_bytes)
             .filter(|&b| b > 0);
         let report =
             tokio::task::spawn_blocking(move || -> Result<AiModelsVramReport, BroomieError> {
@@ -415,20 +467,82 @@ impl RealCoreBackend {
                     return Err(BroomieError::Cancelled);
                 }
                 let sensors = sample_deep_sensors(inspector.as_ref());
+                if let Some(target_path) = model_path {
+                    let budget =
+                        build_vram_budget(&sensors, system_ram_bytes, wired_memory_bytes, options);
+                    let assessment = assess_gguf_file(&target_path, &budget).map_err(|e| {
+                        BroomieError::Other(format!(
+                            "failed to inspect model path '{}': {e}",
+                            target_path.display()
+                        ))
+                    })?;
+                    return Ok(AiModelsVramReport {
+                        budget,
+                        assessments: vec![assessment],
+                        redundant_groups: Vec::new(),
+                    });
+                }
                 let inventory = scan_ai_models(&paths, &cancel);
                 if cancel.is_cancelled() {
                     return Err(BroomieError::Cancelled);
                 }
-                Ok(assess_ai_models_vram_from_parts(
+                Ok(assess_ai_models_vram_from_parts_with_options(
                     &inventory.models,
                     &sensors,
                     system_ram_bytes,
+                    wired_memory_bytes,
+                    options,
                 ))
             })
             .await
             .map_err(|e| BroomieError::Other(format!("AI VRAM assessment join error: {e}")))??;
 
         Self::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_live_local_llms(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let inspector = self.inspector.clone();
+        let snapshot: LiveLocalLlmSnapshot = tokio::task::spawn_blocking(move || {
+            let sensors = sample_deep_sensors(inspector.as_ref());
+            inspect_live_local_llms(Some(&sensors))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("live local LLM inspect join error: {e}")))?;
+        Self::emit(&events, CoreEvent::LiveLocalLlmsReady(Box::new(snapshot))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_unload_local_llm_model(
+        &self,
+        runtime: LocalLlmRuntimeKind,
+        model_name: String,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if !dry_run && self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot unload resident LLM models in read-only mode".to_string(),
+            ));
+        }
+        let outcome: LlmUnloadOutcome = tokio::task::spawn_blocking(move || {
+            unload_local_llm_model(runtime, &model_name, dry_run)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("LLM unload join error: {e}")))?
+        .map_err(|e| BroomieError::Other(e.to_string()))?;
+        Self::emit(&events, CoreEvent::LocalLlmModelUnloaded(Box::new(outcome))).await;
         Ok(())
     }
 

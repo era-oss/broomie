@@ -1889,8 +1889,45 @@ fn build_tools() -> Vec<ToolDefinition> {
         ),
         ro_tool(
             TOOL_GGUF_VRAM_ADVISOR,
-            "Strictly read-only local AI/GGUF model VRAM & unified-memory fit advisor assessing per-model memory fit and redundant quantizations. Never deduplicates or deletes model files.",
-            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            "Strictly read-only local AI/GGUF/MLX model VRAM & unified-memory fit advisor assessing per-model memory fit (with selectable context window, KV-cache quant, and parallel slots) and redundant quantizations. Never deduplicates or deletes model files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PAGINATION_LIMIT,
+                        "description": format!("Maximum number of items to return, accepted range 1..={MAX_PAGINATION_LIMIT} (default: {DEFAULT_PAGINATION_LIMIT}).")
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of items to skip for pagination (default: 0)."
+                    },
+                    "context_length": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2097152,
+                        "description": "Optional target context window in tokens (e.g. 8192, 32768, 131072)."
+                    },
+                    "kv_cache_quant": {
+                        "type": "string",
+                        "enum": ["fp16", "q8_0", "q4_0"],
+                        "description": "Optional KV-cache quantization format: fp16, q8_0, or q4_0 (default: fp16)."
+                    },
+                    "parallel_slots": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "Optional OLLAMA_NUM_PARALLEL concurrent request slots (default: 1)."
+                    },
+                    "model_path": {
+                        "type": "string",
+                        "description": "Optional path to a specific GGUF file, .safetensors file, or MLX model directory."
+                    }
+                },
+                "additionalProperties": false
+            }),
             paginated_output_schema(
                 serde_json::from_value(json!({
                     "budget": { "type": "object" },
@@ -2576,9 +2613,9 @@ async fn dispatch_tool(
                 Box::pin(handle_verify_audit_chain(arguments, backend, cancel))
             }
             TOOL_BACKUP_HEALTH => Box::pin(handle_backup_health(arguments, backend, cancel)),
-            TOOL_GGUF_VRAM_ADVISOR => {
-                Box::pin(handle_gguf_vram_advisor(arguments, backend, cancel))
-            }
+            TOOL_GGUF_VRAM_ADVISOR => Box::pin(handle_gguf_vram_advisor(
+                arguments, backend, cancel, path_jail,
+            )),
             TOOL_AGENT_QUOTAS => Box::pin(handle_agent_quotas(arguments, backend, cancel)),
             TOOL_FORECAST_DISK => Box::pin(handle_forecast_disk(arguments, backend, cancel)),
             TOOL_POOL_HEALTH => Box::pin(handle_pool_health(arguments, backend, cancel)),
@@ -6381,6 +6418,17 @@ async fn handle_backup_health(
     .await
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GgufVramAdvisorArgs {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    context_length: Option<u64>,
+    kv_cache_quant: Option<String>,
+    parallel_slots: Option<u64>,
+    model_path: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct GgufVramAdvisorOutput {
     #[serde(flatten)]
@@ -6395,11 +6443,54 @@ async fn handle_gguf_vram_advisor(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
-    let args: PaginationArgs = parse_args(arguments, TOOL_GGUF_VRAM_ADVISOR)?;
+    let args: GgufVramAdvisorArgs = parse_args(arguments, TOOL_GGUF_VRAM_ADVISOR)?;
     let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_GGUF_VRAM_ADVISOR)?;
+    let kv_cache_quant = match args.kv_cache_quant.as_deref() {
+        Some(raw) => broomie_core::cleaners::KvCacheQuant::parse(raw).ok_or_else(|| {
+            McpError::InvalidParams(format!(
+                "invalid kv_cache_quant '{raw}' (expected fp16, q8_0, or q4_0)"
+            ))
+        })?,
+        None => broomie_core::cleaners::KvCacheQuant::Fp16,
+    };
+    let parallel_slots = args.parallel_slots.unwrap_or(1).clamp(1, 64);
+    let model_path = match args.model_path.as_deref() {
+        Some(raw) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            Some(validate_read_only_path_with_config(
+                Path::new(raw),
+                false,
+                &home,
+                "model_path",
+                TOOL_GGUF_VRAM_ADVISOR,
+                path_jail,
+            )?)
+        }
+        None => None,
+    };
 
-    let events = run_command(backend, CoreCommand::AssessAiModelsVramFit, cancel).await?;
+    let cmd = if args.context_length.is_none()
+        && args.kv_cache_quant.is_none()
+        && args.parallel_slots.is_none()
+        && model_path.is_none()
+    {
+        CoreCommand::AssessAiModelsVramFit
+    } else {
+        CoreCommand::AssessAiModelsVramFitWithOptions {
+            options: broomie_core::cleaners::VramCalculationOptions {
+                context_length: args.context_length,
+                kv_cache_quant,
+                parallel_slots,
+            },
+            model_path,
+        }
+    };
+
+    let events = run_command(backend, cmd, cancel).await?;
     let mut report: AiModelsVramReport = events
         .into_iter()
         .find_map(|ev| match ev {

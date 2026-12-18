@@ -1554,6 +1554,9 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::VerifyAuditChain
         | CoreCommand::AuditBackups
         | CoreCommand::AssessAiModelsVramFit
+        | CoreCommand::AssessAiModelsVramFitWithOptions { .. }
+        | CoreCommand::InspectLiveLocalLlms
+        | CoreCommand::UnloadLocalLlmModel { .. }
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
         | CoreCommand::ListAgentIngestSessions { .. }
@@ -7042,6 +7045,89 @@ impl MockCoreBackend {
                     redundant_groups: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path: _,
+            } => {
+                let report = AiModelsVramReport {
+                    budget: HostMemoryBudget::from_telemetry(
+                        Some(24 * 1024 * 1024 * 1024),
+                        Some(64 * 1024 * 1024 * 1024),
+                        false,
+                    )
+                    .with_options(options),
+                    assessments: Vec::new(),
+                    redundant_groups: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InspectLiveLocalLlms => {
+                let snap = broomie_monitor::LiveLocalLlmSnapshot {
+                    captured_at: Utc::now(),
+                    models: vec![broomie_monitor::ResidentLlmModel {
+                        runtime: broomie_monitor::LocalLlmRuntimeKind::Ollama,
+                        model_name: "llama3.1:8b-instruct-q4_K_M".to_string(),
+                        model_id: Some("421824199950".to_string()),
+                        resident_vram_bytes: Some(5_200_000_000),
+                        resident_ram_bytes: Some(0),
+                        total_size_bytes: 5_200_000_000,
+                        gpu_layer_percent: Some(100),
+                        cpu_layer_percent: Some(0),
+                        layer_split_label: Some("100% GPU".to_string()),
+                        keep_alive_ttl: Some("4 minutes from now".to_string()),
+                        keep_alive_remaining_secs: Some(240),
+                        idle_duration_secs: Some(60),
+                        context_length: Some(8192),
+                        pid: None,
+                        unload_supported: true,
+                    }],
+                    total_resident_vram_bytes: 5_200_000_000,
+                    total_resident_ram_bytes: 0,
+                    idle_models_count: 1,
+                    runtimes_probed: vec!["ollama".to_string()],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::LiveLocalLlmsReady(Box::new(snap))).await;
+                Ok(())
+            }
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot unload resident LLM models in read-only mode".to_string(),
+                    ));
+                }
+                let sanitized = broomie_monitor::validate_unload_model_name(&model_name)
+                    .map_err(|e| BroomieError::Other(e.to_string()))?;
+                let outcome = broomie_monitor::LlmUnloadOutcome {
+                    runtime,
+                    model_name: sanitized.clone(),
+                    dry_run,
+                    unloaded: !dry_run,
+                    command_preview: format!(
+                        "{} {} {sanitized}",
+                        runtime.as_str(),
+                        if runtime == broomie_monitor::LocalLlmRuntimeKind::LmStudio {
+                            "unload"
+                        } else {
+                            "stop"
+                        }
+                    ),
+                    detail: if dry_run {
+                        "Dry-run mock unload validated".to_string()
+                    } else {
+                        "Mock model unloaded".to_string()
+                    },
+                };
+                RealCoreBackend::emit(&events, CoreEvent::LocalLlmModelUnloaded(Box::new(outcome)))
                     .await;
                 Ok(())
             }

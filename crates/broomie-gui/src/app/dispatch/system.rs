@@ -1292,6 +1292,9 @@ pub(super) fn try_dispatch_headless(
             )
             .to_string();
         }
+        GuiAction::RefreshContextMenus | GuiAction::ToggleContextMenus => {
+            gui.context_menu_busy = true;
+        }
         GuiAction::CopyText {
             text: payload,
             toast_message,
@@ -1812,6 +1815,90 @@ pub(super) fn try_dispatch_live(
                 TaskSlot::Startup,
                 CoreCommand::SetAutoStart { enabled, mode },
             );
+        }
+        GuiAction::RefreshContextMenus => {
+            let paths = s.backend.paths();
+            let exe = std::env::current_exe()
+                .map(|p| broomie_core::platform::context_menus::resolve_broomie_cli_exe(&p))
+                .unwrap_or_else(|_| PathBuf::from("broomie"));
+            let handle = s.app_handle.clone();
+            s.rt_handle.spawn_blocking(move || {
+                let res = broomie_core::platform::context_menus::context_menu_status(&paths, &exe);
+                handle.update(move |st: &mut RuneAppState, _tx: &mut Tx| {
+                    st.gui.context_menu_busy = false;
+                    if let Ok(status) = res {
+                        st.gui.context_menu_status = Some(status);
+                    }
+                });
+            });
+        }
+        GuiAction::ToggleContextMenus => {
+            if s.backend.is_read_only() {
+                s.gui.context_menu_busy = false;
+                let lang = s.gui.active_lang();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "settings.context_menus_section"),
+                    tr(lang, "cli.integrations.read_only_refused"),
+                    None,
+                );
+                return DispatchOutcome::Handled;
+            }
+            let target_install = !s
+                .gui
+                .context_menu_status
+                .as_ref()
+                .is_some_and(|st| st.installed);
+            let paths = s.backend.paths();
+            let exe = std::env::current_exe()
+                .map(|p| broomie_core::platform::context_menus::resolve_broomie_cli_exe(&p))
+                .unwrap_or_else(|_| PathBuf::from("broomie"));
+            let handle = s.app_handle.clone();
+            s.rt_handle.spawn_blocking(move || {
+                let res = if target_install {
+                    broomie_core::platform::context_menus::install_context_menus(
+                        &paths, &exe, false,
+                    )
+                } else {
+                    broomie_core::platform::context_menus::uninstall_context_menus(
+                        &paths, &exe, false,
+                    )
+                };
+                handle.update(move |st: &mut RuneAppState, _tx: &mut Tx| {
+                    st.gui.context_menu_busy = false;
+                    let lang = st.gui.active_lang();
+                    match res {
+                        Ok(status) => {
+                            let installed = status.installed;
+                            st.gui.context_menu_status = Some(status);
+                            let msg = tr(
+                                lang,
+                                if installed {
+                                    "settings.context_menus_installed_toast"
+                                } else {
+                                    "settings.context_menus_uninstalled_toast"
+                                },
+                            )
+                            .to_string();
+                            st.gui.status_message = msg.clone();
+                            st.gui.push_toast(
+                                GuiToastLevel::Success,
+                                tr(lang, "settings.context_menus_section"),
+                                msg,
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            st.gui.push_toast(
+                                GuiToastLevel::Error,
+                                tr(lang, "settings.context_menus_section"),
+                                err.to_string(),
+                                None,
+                            );
+                        }
+                    }
+                });
+            });
         }
         GuiAction::SaveSettings => {
             let cfg = s.gui.settings_draft.clone();

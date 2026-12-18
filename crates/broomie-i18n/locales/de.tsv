@@ -7149,3 +7149,36 @@ cli.agents.sessions_header	Erfasste Agent-Sitzungen ({sessions}) — {tokens} To
 cli.agents.sessions_empty	(noch keine erfassten Agent-Telemetriesitzungen)
 cli.agents.sessions_repo_header	USD-Zuordnung nach Repo / Branch:
 cli.agents.sessions_alerts_header	Aktive Stuck-Agent-Schleifenwarnungen:
+settings.context_menus_section	Dateimanager-Kontextmenüs
+settings.context_menus_toggle	Benutzerbezogene Kontextmenüs
+settings.context_menus_desc	Optionale Rechtsklick-Aktionen (Tiefen-Deinstallation, In Space Lens prüfen, Ordner deduplizieren) ohne Root- oder Admin-Rechte.
+settings.context_menus_actions_label	Aktionen
+settings.context_menus_actions_value	Tiefen-Deinstallation · In Space Lens prüfen · Ordner deduplizieren
+settings.context_menus_status_installed	Installiert (Benutzerebene)
+settings.context_menus_status_partial	Teilweise installiert
+settings.context_menus_status_disabled	Nicht installiert
+settings.context_menus_installed_toast	Benutzerbezogene Dateimanager-Kontextmenüs installiert.
+settings.context_menus_uninstalled_toast	Benutzerbezogene Dateimanager-Kontextmenüs entfernt.
+cli.integrations.title	Benutzerbezogene Dateimanager-Kontextmenüs{mode_tag}
+cli.integrations.field_os	  OS:       {value}
+cli.integrations.field_status	  Status:   {value}
+cli.integrations.field_exe	  Programm: {value}
+cli.integrations.field_detail	  Details:  {value}
+cli.integrations.status_installed	installiert
+cli.integrations.status_partial	teilweise installiert
+cli.integrations.status_disabled	nicht installiert
+cli.integrations.read_only_refused	Kontextmenüs können im schreibgeschützten Modus nicht geändert werden (mit --dry-run erneut versuchen)
+
+gui_m.ai.live_llm_title	Aktive lokale LLM-Runtimes
+gui_m.ai.live_llm_probe_btn	Aktive Runtimes prüfen
+gui_m.ai.live_llm_opt_in_hint	Nur optionale lokale Prüfung (keine Start-Abfragen): prüft ollama ps, lms ps, docker model ps, llama-server, vllm und mlx_lm.server.
+gui_m.ai.live_llm_empty	Derzeit sind keine geladenen lokalen LLM-Modelle erkannt worden.
+gui_m.ai.live_llm_summary	{count} resident · {idle} inaktiv · VRAM {vram} · RAM {ram}
+gui_m.ai.live_llm_unload_btn	Entladen
+gui_m.ai.live_llm_unloaded	{model} ({runtime}) entladen
+gui_m.ai.vram_advisor_title	KV-Cache- & MLX-VRAM-Rechner
+gui_m.ai.vram_ctx_label	Kontext
+gui_m.ai.vram_kv_quant_label	KV-Quant
+gui_m.ai.vram_parallel_label	Parallele Slots
+gui_m.ai.wired_headroom_pill	Unified Wired Headroom: {bytes}
+gui_m.triggers.metric_idle_llm_vram	Inaktiver LLM-VRAM-Druck (%)

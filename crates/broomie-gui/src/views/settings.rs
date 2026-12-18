@@ -2016,6 +2016,73 @@ fn render_daemon_startup_tab<S: GuiHost>(
         autostart_rows,
     );
 
+    // User-Scope File-Manager Context Menus (zero root/admin)
+    let ctx_enabled = state
+        .context_menu_status
+        .as_ref()
+        .is_some_and(|st| st.installed);
+    let mut ctx_rows = vec![setting_row(
+        theme,
+        "settings-context-menus-row",
+        tr(lang, "settings.context_menus_toggle"),
+        Some(tr(lang, "settings.context_menus_desc").to_string()),
+        Switch::new(ctx_enabled)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleContextMenus);
+            })
+            .build(k)
+            .label(tr(lang, "settings.context_menus_toggle"))
+            .key("settings-context-menus-switch"),
+    )];
+    let mut ctx_details = col()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(6.0)
+        .child(kv_row(
+            theme,
+            tr(lang, "settings.context_menus_actions_label"),
+            tr(lang, "settings.context_menus_actions_value"),
+            false,
+        ));
+    if let Some(st) = &state.context_menu_status {
+        let status_key = if st.installed {
+            "settings.context_menus_status_installed"
+        } else if st.partially_installed {
+            "settings.context_menus_status_partial"
+        } else {
+            "settings.context_menus_status_disabled"
+        };
+        ctx_details = ctx_details.child(kv_row(
+            theme,
+            tr(lang, "settings.autostart_mechanism"),
+            tr(lang, status_key),
+            false,
+        ));
+        if !st.targets.is_empty() {
+            let locations = st
+                .targets
+                .iter()
+                .map(|t| t.location.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ctx_details = ctx_details.child(kv_row(
+                theme,
+                tr(lang, "tools.autostart_location_label"),
+                locations,
+                true,
+            ));
+        }
+    }
+    ctx_rows.push(ctx_details);
+    let context_menus_group = grouped_section(
+        theme,
+        "settings-context-menus-box",
+        tr(lang, "settings.context_menus_section"),
+        ctx_rows,
+    );
+
     // Background Daemon & System Tray
     let timeout_options = [
         (60u64, "60s"),
@@ -2258,6 +2325,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(autostart_group)
+        .child(context_menus_group)
         .child(daemon_tray_group)
         .child(crate::views::settings_llm::render_llm_byok_section(
             state, theme, dispatch,

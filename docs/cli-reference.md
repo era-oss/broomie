@@ -128,6 +128,9 @@ Scan and clean developer toolchains, `$HOME` project build artifacts, AI models,
 - `broomie dev worktree-create <REPO> <BRANCH> [--path <DIR>] [--base <REF>] [--existing-branch] [--no-cow]` — Create an isolated AI-agent Git worktree with CoW dependency seeding.
 - `broomie dev worktree-prune <REPO> [--dry-run] [-y]` — Safely prune stale/orphaned worktrees (protects primary, locked, dirty, unpushed, and active worktrees).
 - `broomie dev nix-pins` — Inspect `/nix/var/nix/gcroots/auto` GC-root pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) and `/nix/store` byte footprints.
+- `broomie dev llm-status [--json]` — Opt-in live inspection of loaded local LLM runtimes (`ollama ps`, `lms ps`, `docker model ps`, `llama-server`, `vllm`, `mlx_lm.server`): resident VRAM, GPU/CPU layer split, `keep_alive` TTL, and idle duration.
+- `broomie dev llm-unload <ollama|lms> <MODEL> [--dry-run]` — Safely unload a resident local LLM model (`ollama stop` / `lms unload`) with strict model-name sanitization and zero shell invocation.
+- `broomie dev vram-advisor <PATH> [--ctx 8192|32768|131072] [--kv-quant fp16|q8_0|q4_0] [--parallel <N>] [--json]` — Estimate GGUF v2/v3 or Apple Silicon MLX (`config.json` + `*.safetensors`) memory footprint across context lengths, KV-cache quantizations, parallel slots, and unified-memory wired headroom.
 
 ### `broomie hygiene-deep`
 Deep developer and media hygiene pack.
@@ -328,9 +331,10 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*
 - `broomie skill install [--harness claude|codex|cursor|antigravity|all | --dir <PATH>] [--dry-run]` — Install Broomie's embedded official Agent Skill (`SKILL.md`) into standard harness skill directories or a custom directory.
+- `broomie integrations context-menu {status | install [--dry-run] | uninstall [--dry-run]}` — Inspect, install, or remove strictly user-scope file-manager context menus (macOS Finder Quick Actions, Linux Dolphin/Nautilus, Windows Explorer `HKCU`).
 - `broomie completions <bash|zsh|fish|powershell|elvish>` — Generate shell completions.
 - `broomie manpage` — Generate deterministic `man(1)` roff manual page on stdout.
 
 ## Related Guides
 
-- [MCP & Helper Guide](mcp-and-helper-guide.md) · [Recovery & Homelab Guide](recovery-and-homelab-guide.md) · [Safety Model](safety-model.md) · [Vietnamese CLI Reference](vi/cli-reference.md)
+- [Integrations & Launchers](integrations.md) · [MCP & Helper Guide](mcp-and-helper-guide.md) · [Recovery & Homelab Guide](recovery-and-homelab-guide.md) · [Safety Model](safety-model.md) · [Vietnamese CLI Reference](vi/cli-reference.md)

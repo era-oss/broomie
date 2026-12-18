@@ -7150,3 +7150,36 @@ cli.agents.sessions_header	Sessions Agent collectées ({sessions}) — {tokens} 
 cli.agents.sessions_empty	(aucune session de télémétrie agent enregistrée)
 cli.agents.sessions_repo_header	Attribution USD par Dépôt / Branche :
 cli.agents.sessions_alerts_header	Alertes actives de boucle Agent bloquée :
+settings.context_menus_section	Menus contextuels du gestionnaire de fichiers
+settings.context_menus_toggle	Menus contextuels utilisateur
+settings.context_menus_desc	Actions contextuelles optionnelles (Désinstallation profonde, Inspecter dans Space Lens, Dédupliquer le dossier) sans privilèges root ou admin.
+settings.context_menus_actions_label	Actions
+settings.context_menus_actions_value	Désinstallation profonde · Inspecter dans Space Lens · Dédupliquer le dossier
+settings.context_menus_status_installed	Installé (portée utilisateur)
+settings.context_menus_status_partial	Partiellement installé
+settings.context_menus_status_disabled	Non installé
+settings.context_menus_installed_toast	Menus contextuels du gestionnaire de fichiers installés.
+settings.context_menus_uninstalled_toast	Menus contextuels du gestionnaire de fichiers supprimés.
+cli.integrations.title	Menus contextuels du gestionnaire de fichiers (utilisateur){mode_tag}
+cli.integrations.field_os	  OS :      {value}
+cli.integrations.field_status	  Statut :  {value}
+cli.integrations.field_exe	  Binaire : {value}
+cli.integrations.field_detail	  Détail :  {value}
+cli.integrations.status_installed	installé
+cli.integrations.status_partial	partiellement installé
+cli.integrations.status_disabled	non installé
+cli.integrations.read_only_refused	impossible de modifier les menus contextuels en mode lecture seule (relancez avec --dry-run)
+
+gui_m.ai.live_llm_title	Runtimes LLM locaux actifs
+gui_m.ai.live_llm_probe_btn	Sonder les runtimes actifs
+gui_m.ai.live_llm_opt_in_hint	Inspection locale sur demande uniquement (aucune sonde au démarrage) : vérifie ollama ps, lms ps, docker model ps, llama-server, vllm et mlx_lm.server.
+gui_m.ai.live_llm_empty	Aucun modèle LLM local chargé détecté pour le moment.
+gui_m.ai.live_llm_summary	{count} résidents · {idle} inactifs · VRAM {vram} · RAM {ram}
+gui_m.ai.live_llm_unload_btn	Décharger
+gui_m.ai.live_llm_unloaded	{model} ({runtime}) déchargé
+gui_m.ai.vram_advisor_title	Calculateur VRAM KV-Cache & MLX
+gui_m.ai.vram_ctx_label	Contexte
+gui_m.ai.vram_kv_quant_label	Quant KV
+gui_m.ai.vram_parallel_label	Slots parallèles
+gui_m.ai.wired_headroom_pill	Marge Unified Wired : {bytes}
+gui_m.triggers.metric_idle_llm_vram	Pression VRAM LLM inactif (%)

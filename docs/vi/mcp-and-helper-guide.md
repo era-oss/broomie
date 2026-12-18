@@ -142,8 +142,11 @@ Các `--client` được hỗ trợ: `claude`, `cursor`, `codex`, `windsurf`, `z
 ### Kiến trúc Bảo mật của `broomie-helper`
 
 - **Đúng 4 RPC Nghiệp vụ + `Ping`**:
-  1. `Ping` — Kiểm tra phiên bản giao thức (`HELPER_PROTOCOL_VERSION`) và khả năng eBPF.
-  2. `StreamEbpfEvents` — Đọc luồng sự kiện runtime có giới hạn (`ProcessExec`, `FileOpen`, `SocketConnect`) ở chế độ kiểm tra tải thử eBPF + dự phòng `/proc` `UserSpaceFallback` trung thực (bộ thu ringbuf CO-RE sẽ bổ sung ở Mốc 3).
+  1. `Ping` — Kiểm tra phiên bản giao thức (`HELPER_PROTOCOL_VERSION`) và khả năng eBPF/ETW.
+  2. `StreamEbpfEvents` — Đọc luồng sự kiện runtime chỉ đọc có giới hạn (`ProcessExec`, `FileOpen`, `SocketConnect`; `max_events <= 4096`, `timeout_ms <= 30_000`):
+     - **Linux (`>= 5.8` + BTF + `CAP_BPF`/`CAP_PERFMON` hoặc `CAP_SYS_ADMIN`)**: chương trình `BPF_PROG_TYPE_TRACEPOINT` CO-RE thuần Rust (`sched:sched_process_exec`, `syscalls:sys_enter_openat`, `sock:inet_sock_set_state`) dùng `BPF_MAP_TYPE_RINGBUF` (`bpf(BPF_MAP_CREATE)` + `BPF_PROG_LOAD` + `perf_event_open` / `BPF_LINK_CREATE` / `PERF_EVENT_IOC_SET_BPF`) và đọc ringbuf `mmap` không chặn (`EbpfProbeMode::CoreEbpfActive`).
+     - **Windows (Ngữ cảnh Đặc quyền / Dịch vụ)**: phiên tiêu thụ ETW thời gian thực chỉ đọc (`StartTraceW` / `EnableTraceEx2` / `OpenTraceW` / `ProcessTrace`, dừng sạch bằng `ControlTraceW(EVENT_TRACE_CONTROL_STOP)` khi đóng) đăng ký `Microsoft-Windows-Kernel-Network` và `Microsoft-Windows-Kernel-File` (`EbpfProbeMode::CoreEbpfActive`), đồng thời cấp dữ liệu mở tệp và kết nối mạng ngắn hạn cho MCP Firewall và telemetry Mạng.
+     - **Tự động `UserSpaceFallback`**: hạ cấp mượt mà không lỗi sang `/proc` + `NETLINK_SOCK_DIAG` (Linux), `libproc`/`lsof` (macOS), hoặc IP Helper / kiểm tra handle (Windows không quyền Admin) khi thiếu `CAP_BPF`/`CAP_PERFMON`, kernel `< 5.8`, bị chặn gắn tracepoint hoặc thiếu quyền ETW.
   3. `InspectSystemLocks` — Kiểm tra tiến trình đang giữ khóa tệp ở cấp hệ thống (chỉ đọc).
   4. `AdjustPrioritySafe` — Chỉ hạ mức ưu tiên CPU (`cpu_nice >= current_nice`, kẹp trong `0..=19`) và **từ chối tuyệt đối** nâng ưu tiên, cross-UID (trừ `peer_uid == 0`), sai `start_time_secs` (chống tái sử dụng PID), `pid <= 1`, tiến trình chính mình/tiến trình cha, realtime, âm thanh hoặc compositor.
   5. `ReadPrivilegedSensors` — Đọc cảm biến phần cứng đặc quyền (chỉ đọc).

@@ -1240,6 +1240,12 @@ pub(super) fn try_dispatch_live(
                 let _ =
                     s.try_spawn_scan_cmd(TaskSlot::Startup, CoreCommand::GetHelperStatus, false);
             }
+            if tab == crate::state::SettingsTab::DaemonStartup
+                && s.gui.context_menu_status.is_none()
+                && !s.gui.context_menu_busy
+            {
+                dispatch_live(s, tx, GuiAction::RefreshContextMenus);
+            }
         }
         GuiAction::ExecutePaletteAction(act) => {
             s.gui.command_palette.open = false;

@@ -363,6 +363,11 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::RollbackPreMutationSnapshot { .. }
         | GuiAction::RefreshBackupAudit
         | GuiAction::AssessAiModelsVramFit
+        | GuiAction::SetVramAdvisorContext(_)
+        | GuiAction::SetVramAdvisorKvQuant(_)
+        | GuiAction::SetVramAdvisorParallel(_)
+        | GuiAction::InspectLiveLocalLlms
+        | GuiAction::UnloadLocalLlmModel { .. }
         | GuiAction::DedupeAllAiModelWeights
         | GuiAction::EvaluateAgentQuotas
         | GuiAction::RefreshAgentIngestSessions
@@ -586,10 +591,89 @@ pub(super) fn try_dispatch_live(
             DispatchOutcome::Handled
         }
         GuiAction::AssessAiModelsVramFit => {
+            let options = broomie_core::cleaners::VramCalculationOptions {
+                context_length: Some(s.gui.vram_advisor_ctx),
+                kv_cache_quant: s.gui.vram_advisor_kv_quant,
+                parallel_slots: s.gui.vram_advisor_parallel.max(1),
+            };
             let _ = s.try_spawn_scan_cmd(
                 TaskSlot::DevAiModels,
-                CoreCommand::AssessAiModelsVramFit,
+                CoreCommand::AssessAiModelsVramFitWithOptions {
+                    options,
+                    model_path: None,
+                },
                 true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::SetVramAdvisorContext(ctx) => {
+            s.gui.vram_advisor_ctx = ctx.max(1);
+            let options = broomie_core::cleaners::VramCalculationOptions {
+                context_length: Some(s.gui.vram_advisor_ctx),
+                kv_cache_quant: s.gui.vram_advisor_kv_quant,
+                parallel_slots: s.gui.vram_advisor_parallel.max(1),
+            };
+            s.spawn_command(
+                TaskSlot::DevAiModels,
+                CoreCommand::AssessAiModelsVramFitWithOptions {
+                    options,
+                    model_path: None,
+                },
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::SetVramAdvisorKvQuant(kv_quant) => {
+            s.gui.vram_advisor_kv_quant = kv_quant;
+            let options = broomie_core::cleaners::VramCalculationOptions {
+                context_length: Some(s.gui.vram_advisor_ctx),
+                kv_cache_quant: s.gui.vram_advisor_kv_quant,
+                parallel_slots: s.gui.vram_advisor_parallel.max(1),
+            };
+            s.spawn_command(
+                TaskSlot::DevAiModels,
+                CoreCommand::AssessAiModelsVramFitWithOptions {
+                    options,
+                    model_path: None,
+                },
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::SetVramAdvisorParallel(parallel) => {
+            s.gui.vram_advisor_parallel = parallel.clamp(1, 64);
+            let options = broomie_core::cleaners::VramCalculationOptions {
+                context_length: Some(s.gui.vram_advisor_ctx),
+                kv_cache_quant: s.gui.vram_advisor_kv_quant,
+                parallel_slots: s.gui.vram_advisor_parallel.max(1),
+            };
+            s.spawn_command(
+                TaskSlot::DevAiModels,
+                CoreCommand::AssessAiModelsVramFitWithOptions {
+                    options,
+                    model_path: None,
+                },
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::InspectLiveLocalLlms => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::DevAiModels,
+                CoreCommand::InspectLiveLocalLlms,
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::UnloadLocalLlmModel {
+            runtime,
+            model_name,
+        } => {
+            s.gui.busy = true;
+            s.spawn_command(
+                TaskSlot::DevAiModels,
+                CoreCommand::UnloadLocalLlmModel {
+                    runtime,
+                    model_name,
+                    dry_run: false,
+                },
             );
             DispatchOutcome::Handled
         }

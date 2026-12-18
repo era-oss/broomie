@@ -200,6 +200,11 @@ pub enum DiskCommand {
         custom_roots: Vec<PathBuf>,
     },
     AssessAiModelsVramFit,
+    AssessAiModelsVramFitWithOptions {
+        options: VramCalculationOptions,
+        #[serde(default)]
+        model_path: Option<PathBuf>,
+    },
     DedupeAiModelWeights {
         #[serde(default)]
         clusters: Option<Vec<AiModelDuplicateCluster>>,
@@ -362,6 +367,13 @@ impl From<DiskCommand> for CoreCommand {
             DiskCommand::WipeFreeSpace { options } => Self::WipeFreeSpace { options },
             DiskCommand::ScanPupThreats { custom_roots } => Self::ScanPupThreats { custom_roots },
             DiskCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
+            DiskCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            } => Self::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            },
             DiskCommand::DedupeAiModelWeights { clusters, dry_run } => {
                 Self::DedupeAiModelWeights { clusters, dry_run }
             }
@@ -530,6 +542,13 @@ impl TryFrom<CoreCommand> for DiskCommand {
                 Ok(Self::ScanPupThreats { custom_roots })
             }
             CoreCommand::AssessAiModelsVramFit => Ok(Self::AssessAiModelsVramFit),
+            CoreCommand::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            } => Ok(Self::AssessAiModelsVramFitWithOptions {
+                options,
+                model_path,
+            }),
             CoreCommand::DedupeAiModelWeights { clusters, dry_run } => {
                 Ok(Self::DedupeAiModelWeights { clusters, dry_run })
             }

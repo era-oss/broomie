@@ -308,7 +308,8 @@ fn classify_trigger_alert(alert: &TriggerAlertEvent) -> Option<(NotificationUrge
         TriggerMetric::CpuPercent
         | TriggerMetric::BatteryPercent
         | TriggerMetric::BackupStaleHours
-        | TriggerMetric::DiskDaysRemaining => (alert.action_kind
+        | TriggerMetric::DiskDaysRemaining
+        | TriggerMetric::IdleLlmVramPressurePercent => (alert.action_kind
             == TriggerActionKind::OsNotification)
             .then_some((NotificationUrgency::Normal, false)),
     }

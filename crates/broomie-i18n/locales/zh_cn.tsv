@@ -7150,3 +7150,36 @@ cli.agents.sessions_header	已接收 Agent 会话 ({sessions}) — {tokens} toke
 cli.agents.sessions_empty	(尚未记录任何 Agent 遥测会话)
 cli.agents.sessions_repo_header	按仓库 / 分支 USD 归因:
 cli.agents.sessions_alerts_header	活动 Agent 死循环告警:
+settings.context_menus_section	文件管理器右键菜单
+settings.context_menus_toggle	用户级右键菜单
+settings.context_menus_desc	无需 root 或管理员权限即可启用右键操作（深度卸载、在 Space Lens 中查看、文件夹去重）。
+settings.context_menus_actions_label	操作
+settings.context_menus_actions_value	深度卸载 · 在 Space Lens 中查看 · 文件夹去重
+settings.context_menus_status_installed	已安装（用户级）
+settings.context_menus_status_partial	部分安装
+settings.context_menus_status_disabled	未安装
+settings.context_menus_installed_toast	已安装用户级文件管理器右键菜单。
+settings.context_menus_uninstalled_toast	已移除用户级文件管理器右键菜单。
+cli.integrations.title	用户级文件管理器右键菜单{mode_tag}
+cli.integrations.field_os	  系统:     {value}
+cli.integrations.field_status	  状态:     {value}
+cli.integrations.field_exe	  程序:     {value}
+cli.integrations.field_detail	  详情:     {value}
+cli.integrations.status_installed	已安装
+cli.integrations.status_partial	部分安装
+cli.integrations.status_disabled	未安装
+cli.integrations.read_only_refused	只读模式下无法修改右键菜单（请使用 --dry-run 重试）
+
+gui_m.ai.live_llm_title	本地运行中的 LLM 运行时
+gui_m.ai.live_llm_probe_btn	探测运行中模型
+gui_m.ai.live_llm_opt_in_hint	仅在手动触发时本地检查（启动零探测）：检查 ollama ps、lms ps、docker model ps、llama-server、vllm 与 mlx_lm.server。
+gui_m.ai.live_llm_empty	当前未检测到已加载的本地 LLM 模型。
+gui_m.ai.live_llm_summary	{count} 常驻 · {idle} 空闲 · 显存 {vram} · 内存 {ram}
+gui_m.ai.live_llm_unload_btn	卸载
+gui_m.ai.live_llm_unloaded	已卸载 {model} ({runtime})
+gui_m.ai.vram_advisor_title	KV-Cache 与 MLX 显存计算器
+gui_m.ai.vram_ctx_label	上下文
+gui_m.ai.vram_kv_quant_label	KV 量化
+gui_m.ai.vram_parallel_label	并发槽位
+gui_m.ai.wired_headroom_pill	统一内存 Wired 余量：{bytes}
+gui_m.triggers.metric_idle_llm_vram	空闲 LLM 显存压力 (%)

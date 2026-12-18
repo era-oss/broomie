@@ -115,6 +115,9 @@ Quét và dọn dẹp toolchain lập trình, build artifact dự án trong `$HO
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — Khử trùng lặp bằng CoW-reflink cho `node_modules`, `.venv`, và `target` giống nhau giữa các worktree anh em (không bao giờ hạ cấp sang hardlink).
 - `broomie dev worktree-create <REPO> <BRANCH> [--path <DIR>] [--base <REF>] [--existing-branch] [--no-cow]` — Tạo Git worktree cô lập cho AI agent có gieo phụ thuộc qua CoW.
 - `broomie dev worktree-prune <REPO> [--dry-run] [-y]` — Dọn an toàn worktree cũ/mồ côi (bảo vệ worktree chính, bị khóa, có thay đổi chưa commit, chưa push hoặc đang hoạt động).
+- `broomie dev llm-status [--json]` — Kiểm tra theo yêu cầu các mô hình LLM cục bộ đang nạp (`ollama ps`, `lms ps`, `docker model ps`, `llama-server`, `vllm`, `mlx_lm.server`): VRAM đang giữ, tỉ lệ GPU/CPU, `keep_alive` TTL và thời gian rảnh.
+- `broomie dev llm-unload <ollama|lms> <MODEL> [--dry-run]` — Gỡ nạp an toàn mô hình LLM đang nạp (`ollama stop` / `lms unload`) với kiểm tra tên mô hình chặt chẽ, không qua shell.
+- `broomie dev vram-advisor <PATH> [--ctx 8192|32768|131072] [--kv-quant fp16|q8_0|q4_0] [--parallel <N>] [--json]` — Ước tính mức VRAM cho GGUF v2/v3 hoặc Apple Silicon MLX (`config.json` + `*.safetensors`) theo ngữ cảnh, lượng tử hóa KV-cache, số luồng song song và dư địa unified wired.
 
 ### `broomie hygiene-deep`
 Gói vệ sinh chuyên sâu cho lập trình viên và media.
@@ -302,9 +305,10 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] [--sandbox] [--flight] [--allow-read <PATH>] [--allow-write <PATH>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua biến môi trường tiến trình con, có thể xâu chuỗi với điểm khôi phục CoW `Agent Flight Recorder` (`--flight`) và hộp cát gốc OS (`--sandbox`).
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Quản lý dịch vụ tùy chọn tối giản quyền `broomie-helper`.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(lưu ý: `daemon attach --json` truyền dòng NDJSON tức thì từng sự kiện một)*
+- `broomie integrations context-menu {status | install [--dry-run] | uninstall [--dry-run]}` — Kiểm tra, cài đặt hoặc gỡ bỏ menu ngữ cảnh trình quản lý tệp ở phạm vi người dùng (macOS Finder Quick Actions, Linux Dolphin/Nautilus, Windows Explorer `HKCU`).
 - `broomie completions <bash|zsh|fish|powershell|elvish>` — Sinh script tự động hoàn thành lệnh cho shell.
 - `broomie manpage` — Sinh trang hướng dẫn `man(1)` roff xác định ra stdout.
 
 ## Tài liệu Liên quan
 
-- [Hướng dẫn MCP & Helper](mcp-and-helper-guide.md) · [Hướng dẫn Khôi phục & Homelab](recovery-and-homelab-guide.md) · [Mô hình An toàn](safety-model.md) · [English CLI Reference](../cli-reference.md)
+- [Tích hợp Trình khởi chạy & Menu Ngữ cảnh](integrations.md) · [Hướng dẫn MCP & Helper](mcp-and-helper-guide.md) · [Hướng dẫn Khôi phục & Homelab](recovery-and-homelab-guide.md) · [Mô hình An toàn](safety-model.md) · [English CLI Reference](../cli-reference.md)

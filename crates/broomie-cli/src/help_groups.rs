@@ -104,6 +104,7 @@ pub(crate) const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "config",
             "diagnostics",
             "datasets",
+            "integrations",
             "completions",
             "manpage",
             "help",

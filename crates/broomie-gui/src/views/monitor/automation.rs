@@ -878,6 +878,10 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
                 TriggerMetric::NvmeTempCelsius,
                 tr(lang, "triggers.metric_nvme_temp_c"),
             ),
+            (
+                TriggerMetric::IdleLlmVramPressurePercent,
+                tr(lang, "gui_m.triggers.metric_idle_llm_vram"),
+            ),
         ];
         let cur_metric_lbl = metrics
             .iter()

@@ -470,7 +470,11 @@ impl TaskKind {
             CoreCommand::ListLlmModels { .. } => Self::ListLlmModels,
             CoreCommand::VerifyAuditChain => Self::VerifyAuditChain,
             CoreCommand::AuditBackups => Self::AuditBackups,
-            CoreCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
+            CoreCommand::AssessAiModelsVramFit
+            | CoreCommand::AssessAiModelsVramFitWithOptions { .. } => Self::AssessAiModelsVramFit,
+            CoreCommand::InspectLiveLocalLlms | CoreCommand::UnloadLocalLlmModel { .. } => {
+                Self::AssessAiModelsVramFit
+            }
             CoreCommand::DedupeAiModelWeights { .. } => Self::DedupeAiModelWeights,
             CoreCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
             CoreCommand::ListAgentIngestSessions { .. } => Self::ListAgentIngestSessions,

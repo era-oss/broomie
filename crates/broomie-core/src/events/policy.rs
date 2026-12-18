@@ -285,9 +285,11 @@ impl CoreCommand {
             Self::AuditBackups
             | Self::ForecastDiskExhaustion { .. }
             | Self::InspectStoragePools => CommandPolicy::read_only(CommandDomain::Monitor),
-            Self::AssessAiModelsVramFit | Self::InspectNixGcRoots => {
-                CommandPolicy::read_only(CommandDomain::Disk)
-            }
+            Self::AssessAiModelsVramFit
+            | Self::AssessAiModelsVramFitWithOptions { .. }
+            | Self::InspectNixGcRoots => CommandPolicy::read_only(CommandDomain::Disk),
+            Self::InspectLiveLocalLlms => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::UnloadLocalLlmModel { .. } => CommandPolicy::mutating(CommandDomain::Monitor),
             Self::EvaluateAgentQuotas | Self::ListAgentIngestSessions { .. } => {
                 CommandPolicy::read_only(CommandDomain::Agents)
             }
@@ -1360,9 +1362,17 @@ impl CoreCommand {
                 "broomie_monitor::backups",
                 "Monitor / Backups -> AuditBackups",
             ),
-            Self::AssessAiModelsVramFit => (
+            Self::AssessAiModelsVramFit | Self::AssessAiModelsVramFitWithOptions { .. } => (
                 "broomie_cleaners::dev::gguf",
                 "Dev / AI Models -> AssessAiModelsVramFit",
+            ),
+            Self::InspectLiveLocalLlms => (
+                "broomie_monitor::local_llm",
+                "Dev / AI Models -> InspectLiveLocalLlms",
+            ),
+            Self::UnloadLocalLlmModel { .. } => (
+                "broomie_monitor::local_llm",
+                "Dev / AI Models -> UnloadLocalLlmModel",
             ),
             Self::DedupeAiModelWeights { .. } => (
                 "broomie_cleaners::dev::ai_models",

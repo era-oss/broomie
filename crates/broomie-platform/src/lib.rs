@@ -6,6 +6,7 @@
 
 pub mod cloud;
 pub mod cmd;
+pub mod context_menus;
 pub mod cow;
 pub mod crypto_sign;
 pub mod detect;

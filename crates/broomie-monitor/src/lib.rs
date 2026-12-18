@@ -16,6 +16,7 @@ pub mod forecast;
 pub mod hardware;
 pub mod health;
 pub mod junk_radar;
+pub mod local_llm;
 pub mod mmdb;
 pub mod network;
 pub mod network_anomalies;
@@ -127,6 +128,13 @@ pub use junk_radar::{
     build_junk_report, capture_hot_dir_snapshots, capture_hot_dir_snapshots_with_options,
     collect_watch_candidates, install_radar_timer, radar_timer_status, uninstall_radar_timer,
 };
+pub use local_llm::{
+    LiveLocalLlmSnapshot, LlmUnloadOutcome, LocalLlmCommandRunner, LocalLlmRuntimeKind,
+    ResidentLlmModel, SystemLocalLlmCommandRunner, correlate_llm_processes,
+    inspect_live_local_llms, inspect_live_local_llms_with, is_resident_model_idle,
+    parse_docker_model_ps_output, parse_lms_ps_output, parse_ollama_ps_output,
+    unload_local_llm_model, unload_local_llm_model_with_runner, validate_unload_model_name,
+};
 pub use mmdb::{
     GeoIpAsnInfo, MmdbMetadata, MmdbReader, discover_local_mmdb_paths, is_local_or_private_ip,
     is_public_ip, lookup_merged, normalize_ip_for_mmdb, parse_and_lookup_ip,
@@ -231,5 +239,6 @@ pub use sentinel::{
 pub use triggers::{
     ALLOWED_TRIGGER_HOOK_PRESETS, TriggerActionKind, TriggerAlertEvent, TriggerComparator,
     TriggerEvaluationContext, TriggerEvaluator, TriggerMetric, ValidatedTriggerHook,
-    default_public_ip_trigger_rule, execute_validated_trigger_hook, validate_trigger_hook_target,
+    default_idle_llm_vram_trigger_rule, default_public_ip_trigger_rule,
+    execute_validated_trigger_hook, validate_trigger_hook_target,
 };

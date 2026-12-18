@@ -1167,6 +1167,9 @@ impl RealCoreBackend {
         let needs_disk_forecast = enabled_metrics
             .iter()
             .any(|m| matches!(m, TriggerMetric::DiskDaysRemaining));
+        let needs_idle_llm_vram = enabled_metrics
+            .iter()
+            .any(|m| matches!(m, TriggerMetric::IdleLlmVramPressurePercent));
 
         let owned_hardware = if needs_hardware {
             self.cached_or_sample_hardware().await
@@ -1200,6 +1203,19 @@ impl RealCoreBackend {
             None
         };
 
+        let idle_llm_probe = if needs_idle_llm_vram {
+            let inspector = self.inspector.clone();
+            tokio::task::spawn_blocking(move || {
+                let sensors = broomie_monitor::sample_deep_sensors(inspector.as_ref());
+                let llm_snap = broomie_monitor::inspect_live_local_llms(Some(&sensors));
+                (llm_snap, sensors)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+
         let now = Utc::now();
         let mut ctx =
             TriggerEvaluationContext::from_snapshots(resources, hw_ref, &smart_reports, now);
@@ -1207,6 +1223,9 @@ impl RealCoreBackend {
         ctx.public_ip = public_ip;
         if let Some(ref forecast) = disk_forecast {
             ctx = ctx.with_disk_forecast(forecast);
+        }
+        if let Some((ref llm_snap, ref sensors)) = idle_llm_probe {
+            ctx = ctx.with_local_llm_snapshot(llm_snap, Some(sensors), 60);
         }
 
         let fired = {

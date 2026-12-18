@@ -995,6 +995,27 @@ fn derive_ollama_model_name(manifests_dir: &Path, manifest_path: &Path) -> Strin
     }
 }
 
+fn extract_mlx_config_quant(cfg_path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(cfg_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if let Some(bits) = val
+        .get("quantization")
+        .or_else(|| val.get("quantization_config"))
+        .and_then(|q| q.get("bits"))
+        .and_then(|b| b.as_u64())
+    {
+        return Some(format!("{bits}bit"));
+    }
+    if let Some(dtype) = val.get("torch_dtype").and_then(|v| v.as_str()) {
+        return extract_quant_hint(dtype);
+    }
+    None
+}
+
 fn extract_ollama_config_quant(cfg_path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(cfg_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -1285,7 +1306,10 @@ fn scan_weight_tree(
         };
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let model_name = rel.to_string_lossy().replace('\\', "/");
-        let quant = extract_quant_hint(&model_name);
+        let quant = extract_quant_hint(&model_name).or_else(|| {
+            path.parent()
+                .and_then(|parent| extract_mlx_config_quant(&parent.join("config.json")))
+        });
 
         let entry = AiModelEntry {
             id: make_item_id(runtime_prefix, &path.to_string_lossy()),

@@ -212,6 +212,12 @@ pub enum MonitorCommand {
     ExportBootProfileCsv {
         path: PathBuf,
     },
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: LocalLlmRuntimeKind,
+        model_name: String,
+        dry_run: bool,
+    },
 }
 
 impl From<MonitorCommand> for CoreCommand {
@@ -303,6 +309,16 @@ impl From<MonitorCommand> for CoreCommand {
             MonitorCommand::SampleSocketInspection => Self::SampleSocketInspection,
             MonitorCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
             MonitorCommand::ExportBootProfileCsv { path } => Self::ExportBootProfileCsv { path },
+            MonitorCommand::InspectLiveLocalLlms => Self::InspectLiveLocalLlms,
+            MonitorCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => Self::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            },
         }
     }
 }
@@ -398,6 +414,16 @@ impl TryFrom<CoreCommand> for MonitorCommand {
             CoreCommand::SampleSocketInspection => Ok(Self::SampleSocketInspection),
             CoreCommand::SampleBootProfileDeltas => Ok(Self::SampleBootProfileDeltas),
             CoreCommand::ExportBootProfileCsv { path } => Ok(Self::ExportBootProfileCsv { path }),
+            CoreCommand::InspectLiveLocalLlms => Ok(Self::InspectLiveLocalLlms),
+            CoreCommand::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            } => Ok(Self::UnloadLocalLlmModel {
+                runtime,
+                model_name,
+                dry_run,
+            }),
             other => Err(other),
         }
     }
@@ -478,6 +504,8 @@ pub enum MonitorEvent {
         path: PathBuf,
         bytes_written: u64,
     },
+    LiveLocalLlmsReady(Box<LiveLocalLlmSnapshot>),
+    LocalLlmModelUnloaded(Box<LlmUnloadOutcome>),
     AutomationEventRecorded(AutomationEvent),
 }
 
@@ -574,6 +602,8 @@ impl From<MonitorEvent> for CoreEvent {
                 path,
                 bytes_written,
             },
+            MonitorEvent::LiveLocalLlmsReady(v0) => Self::LiveLocalLlmsReady(v0),
+            MonitorEvent::LocalLlmModelUnloaded(v0) => Self::LocalLlmModelUnloaded(v0),
             MonitorEvent::AutomationEventRecorded(v0) => Self::AutomationEventRecorded(v0),
         }
     }
@@ -674,6 +704,8 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 path,
                 bytes_written,
             }),
+            CoreEvent::LiveLocalLlmsReady(v0) => Ok(Self::LiveLocalLlmsReady(v0)),
+            CoreEvent::LocalLlmModelUnloaded(v0) => Ok(Self::LocalLlmModelUnloaded(v0)),
             CoreEvent::AutomationEventRecorded(v0) => Ok(Self::AutomationEventRecorded(v0)),
             other => Err(other),
         }

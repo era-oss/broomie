@@ -7149,3 +7149,36 @@ cli.agents.sessions_header	受信済みエージェントセッション ({sessi
 cli.agents.sessions_empty	(記録されたエージェントテレメトリセッションはまだありません)
 cli.agents.sessions_repo_header	リポジトリ／ブランチ別 USD 帰属:
 cli.agents.sessions_alerts_header	有効なスタック Agent ループ警告:
+settings.context_menus_section	ファイルマネージャーのコンテキストメニュー
+settings.context_menus_toggle	ユーザースコープのコンテキストメニュー
+settings.context_menus_desc	管理者・root権限なしで右クリック操作（完全アンインストール、Space Lensで調査、フォルダー重複排除）を追加します。
+settings.context_menus_actions_label	アクション
+settings.context_menus_actions_value	完全アンインストール · Space Lensで調査 · フォルダー重複排除
+settings.context_menus_status_installed	インストール済み（ユーザースコープ）
+settings.context_menus_status_partial	一部インストール済み
+settings.context_menus_status_disabled	未インストール
+settings.context_menus_installed_toast	ユーザースコープのコンテキストメニューをインストールしました。
+settings.context_menus_uninstalled_toast	ユーザースコープのコンテキストメニューを削除しました。
+cli.integrations.title	ユーザースコープ ファイルマネージャー コンテキストメニュー{mode_tag}
+cli.integrations.field_os	  OS:       {value}
+cli.integrations.field_status	  状態:     {value}
+cli.integrations.field_exe	  実行ファイル: {value}
+cli.integrations.field_detail	  詳細:     {value}
+cli.integrations.status_installed	インストール済み
+cli.integrations.status_partial	一部インストール済み
+cli.integrations.status_disabled	未インストール
+cli.integrations.read_only_refused	読み取り専用モードではコンテキストメニューを変更できません（--dry-run で再実行してください）
+
+gui_m.ai.live_llm_title	稼働中のローカル LLM ランタイム
+gui_m.ai.live_llm_probe_btn	ライブランタイムを確認
+gui_m.ai.live_llm_opt_in_hint	オプトインのローカル検査のみ（起動時プローブなし）：ollama ps、lms ps、docker model ps、llama-server、vllm、mlx_lm.server を確認します。
+gui_m.ai.live_llm_empty	現在ロードされているローカル LLM モデルはありません。
+gui_m.ai.live_llm_summary	{count} ロード済み · {idle} アイドル · VRAM {vram} · RAM {ram}
+gui_m.ai.live_llm_unload_btn	アンロード
+gui_m.ai.live_llm_unloaded	{model} ({runtime}) をアンロードしました
+gui_m.ai.vram_advisor_title	KV キャッシュ & MLX VRAM 計算機
+gui_m.ai.vram_ctx_label	コンテキスト
+gui_m.ai.vram_kv_quant_label	KV 量子化
+gui_m.ai.vram_parallel_label	並列スロット
+gui_m.ai.wired_headroom_pill	Unified Wired 空き容量: {bytes}
+gui_m.triggers.metric_idle_llm_vram	アイドル LLM VRAM 負荷 (%)

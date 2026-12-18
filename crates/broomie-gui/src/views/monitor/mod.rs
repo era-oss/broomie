@@ -834,6 +834,9 @@ pub(super) fn format_trigger_metric_label(lang: Language, raw: &str) -> String {
         Some(TriggerMetric::SwapPercent) => tr(lang, "triggers.metric_swap_percent").to_string(),
         Some(TriggerMetric::DiskFreeGib) => tr(lang, "triggers.metric_disk_free_gib").to_string(),
         Some(TriggerMetric::NvmeTempCelsius) => tr(lang, "triggers.metric_nvme_temp_c").to_string(),
+        Some(TriggerMetric::IdleLlmVramPressurePercent) => {
+            tr(lang, "gui_m.triggers.metric_idle_llm_vram").to_string()
+        }
         _ => raw.to_string(),
     }
 }

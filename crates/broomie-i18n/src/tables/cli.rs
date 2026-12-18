@@ -5534,6 +5534,33 @@ crate::i18n_table! {
     "cli.envelope.revoked" => {
         en: "Revoked policy envelope '{id}'.",
         vi: "Đã thu hồi phong bì chính sách '{id}'."
+    },
+    "cli.integrations.title" => {
+        en: "User-Scope File-Manager Context Menus{mode_tag}",
+        vi: "Menu ngữ cảnh trình quản lý tệp (Phạm vi người dùng){mode_tag}"
+    },
+    "cli.integrations.field_os" => {
+        en: "  OS:       {value}",
+        vi: "  HĐH:      {value}"
+    },
+    "cli.integrations.field_status" => {
+        en: "  Status:   {value}",
+        vi: "  Trạng thái: {value}"
+    },
+    "cli.integrations.field_exe" => {
+        en: "  Binary:   {value}",
+        vi: "  Tệp chạy: {value}"
+    },
+    "cli.integrations.field_detail" => {
+        en: "  Detail:   {value}",
+        vi: "  Chi tiết: {value}"
+    },
+    "cli.integrations.status_installed" => { en: "installed", vi: "đã cài đặt" },
+    "cli.integrations.status_partial" => { en: "partially installed", vi: "cài đặt một phần" },
+    "cli.integrations.status_disabled" => { en: "not installed", vi: "chưa cài đặt" },
+    "cli.integrations.read_only_refused" => {
+        en: "cannot modify context menus in read-only mode (re-run with --dry-run)",
+        vi: "không thể chỉnh sửa menu ngữ cảnh ở chế độ chỉ đọc (hãy chạy lại với --dry-run)"
     }
 }
 

@@ -952,6 +952,17 @@ pub enum CoreCommand {
     VerifyAuditChain,
     AuditBackups,
     AssessAiModelsVramFit,
+    AssessAiModelsVramFitWithOptions {
+        options: broomie_cleaners::VramCalculationOptions,
+        #[serde(default)]
+        model_path: Option<PathBuf>,
+    },
+    InspectLiveLocalLlms,
+    UnloadLocalLlmModel {
+        runtime: broomie_monitor::LocalLlmRuntimeKind,
+        model_name: String,
+        dry_run: bool,
+    },
     DedupeAiModelWeights {
         #[serde(default)]
         clusters: Option<Vec<AiModelDuplicateCluster>>,
@@ -1425,6 +1436,8 @@ pub enum CoreEvent {
     AuditChainVerified(AuditChainVerificationReport),
     BackupsAudited(Box<BackupHealthReport>),
     AiModelsVramAssessed(Box<AiModelsVramReport>),
+    LiveLocalLlmsReady(Box<broomie_monitor::LiveLocalLlmSnapshot>),
+    LocalLlmModelUnloaded(Box<broomie_monitor::LlmUnloadOutcome>),
     AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
     AgentIngestSessionsReady(Box<crate::agent_ingest::AgentIngestReport>),

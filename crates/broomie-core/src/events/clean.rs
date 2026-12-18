@@ -865,6 +865,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::CheckUpdate { .. } => Some("scan.update_check"),
         CoreCommand::AuditBackups => Some("audit.backups"),
         CoreCommand::AssessAiModelsVramFit => Some("scan.ai_models_vram"),
+        CoreCommand::InspectLiveLocalLlms => Some("scan.live_local_llms"),
         CoreCommand::VerifyAuditChain => Some("verify.audit_chain"),
         CoreCommand::EvaluateAgentQuotas => Some("scan.agent_quotas"),
         CoreCommand::ListAgentIngestSessions { .. } => Some("scan.agent_ingest_sessions"),

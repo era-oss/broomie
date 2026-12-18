@@ -23,6 +23,7 @@ pub mod forensics;
 pub mod helper;
 pub mod history;
 pub mod hygiene_deep;
+pub mod integrations;
 pub mod manpage;
 pub mod mcp;
 pub mod mcp_guard;
@@ -957,6 +958,9 @@ async fn execute_cli_with_policies_inner(
             Box::pin(backups::run_backups(args, json, &backend, out)).await
         }
         Some(Commands::Skill(args)) => Box::pin(skill::run_skill(args, json, &backend, out)).await,
+        Some(Commands::Integrations(args)) => {
+            Box::pin(integrations::run_integrations(args, json, &backend, out)).await
+        }
         Some(Commands::Recover(args)) => {
             Box::pin(recover::run_recover(
                 args, json, &backend, standalone, confirm, password, out,

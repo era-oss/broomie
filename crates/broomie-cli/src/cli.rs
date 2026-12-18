@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy};
-use broomie_core::cleaners::GitRepoOptimizePreset;
+use broomie_core::cleaners::{GitRepoOptimizePreset, KvCacheQuant};
+use broomie_core::monitor::LocalLlmRuntimeKind;
 use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
     VirtualRaidLayout, VirtualRaidLevel,
@@ -228,6 +229,8 @@ pub enum Commands {
     Backups(BackupsArgs),
     /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
     Skill(SkillArgs),
+    /// Manage opt-in user-scope OS integrations (file-manager context menus)
+    Integrations(IntegrationsArgs),
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
     /// Generate a deterministic man(1) roff manual page
@@ -816,6 +819,60 @@ pub struct DevModelsArgs {
     pub yes: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum KvQuantArg {
+    #[default]
+    #[value(name = "fp16")]
+    Fp16,
+    #[value(name = "q8_0")]
+    Q8_0,
+    #[value(name = "q4_0")]
+    Q4_0,
+}
+
+impl From<KvQuantArg> for KvCacheQuant {
+    fn from(value: KvQuantArg) -> Self {
+        match value {
+            KvQuantArg::Fp16 => Self::Fp16,
+            KvQuantArg::Q8_0 => Self::Q8_0,
+            KvQuantArg::Q4_0 => Self::Q4_0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LocalLlmRuntimeArg {
+    #[value(name = "ollama")]
+    Ollama,
+    #[value(name = "lms")]
+    Lms,
+}
+
+impl From<LocalLlmRuntimeArg> for LocalLlmRuntimeKind {
+    fn from(value: LocalLlmRuntimeArg) -> Self {
+        match value {
+            LocalLlmRuntimeArg::Ollama => Self::Ollama,
+            LocalLlmRuntimeArg::Lms => Self::LmStudio,
+        }
+    }
+}
+
+fn parse_vram_ctx_tokens(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let val = match trimmed.as_str() {
+        "8k" => 8192,
+        "32k" => 32768,
+        "128k" => 131_072,
+        other => other.parse::<u64>().map_err(|_| {
+            format!("invalid context length '{raw}' (expected e.g. 8192, 32768, 131072)")
+        })?,
+    };
+    if !(1..=2_097_152).contains(&val) {
+        return Err("context length must be between 1 and 2097152 tokens".to_string());
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DevSubcommand {
     /// Inspect local AI/LLM models, VRAM fit (--vram-fit), or CoW reflink dedupe (--dedupe)
@@ -903,6 +960,36 @@ pub enum DevSubcommand {
     /// Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
     #[command(name = "nix-pins")]
     NixPins,
+    /// Opt-in live inspection of currently loaded local LLM models (ollama ps, lms ps, docker model ps, llama-server, vllm, mlx_lm.server)
+    #[command(name = "llm-status")]
+    LlmStatus,
+    /// Safely unload a resident local LLM model via non-shell CLI (`ollama stop` / `lms unload`)
+    #[command(name = "llm-unload")]
+    LlmUnload {
+        /// Local LLM runtime (`ollama` or `lms`)
+        #[arg(value_enum)]
+        runtime: LocalLlmRuntimeArg,
+        /// Model name/identifier to unload (strictly sanitized; never passed to a shell)
+        model: String,
+        /// Validate the unload command without executing it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Estimate GGUF / Apple Silicon MLX model VRAM footprint across context windows, KV-cache quantizations, and parallel slots
+    #[command(name = "vram-advisor")]
+    VramAdvisor {
+        /// Path to a GGUF file, .safetensors file, or Apple Silicon MLX model directory
+        path: PathBuf,
+        /// Target context window in tokens (`8192`, `32768`, `131072`)
+        #[arg(long, value_name = "TOKENS", value_parser = parse_vram_ctx_tokens)]
+        ctx: Option<u64>,
+        /// KV-cache quantization format (`fp16`, `q8_0`, `q4_0`)
+        #[arg(long, value_enum, default_value_t = KvQuantArg::Fp16)]
+        kv_quant: KvQuantArg,
+        /// Concurrent inference request slots (`OLLAMA_NUM_PARALLEL`)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=64))]
+        parallel: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -3917,4 +4004,41 @@ pub fn parse_duration_hours(raw: &str) -> Result<i64, String> {
         ));
     }
     Ok(hours)
+}
+
+#[derive(Debug, Args)]
+pub struct IntegrationsArgs {
+    #[command(subcommand)]
+    pub command: IntegrationsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IntegrationsSubcommand {
+    /// Manage strictly user-scope file-manager context menus (Finder Quick Actions, Dolphin/Nautilus, Explorer HKCU)
+    #[command(name = "context-menu")]
+    ContextMenu(ContextMenuArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ContextMenuArgs {
+    #[command(subcommand)]
+    pub command: ContextMenuSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContextMenuSubcommand {
+    /// Install opt-in user-scope file-manager context menus (Deep Uninstall, Space Lens, Dedupe Folder)
+    Install {
+        /// Preview targets and locations without writing files or registry keys
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove Broomie user-scope file-manager context menus
+    Uninstall {
+        /// Preview removals without deleting files or registry keys
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect user-scope file-manager context menu installation status
+    Status,
 }

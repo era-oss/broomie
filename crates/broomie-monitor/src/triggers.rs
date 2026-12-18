@@ -19,7 +19,9 @@ use crate::backups::BackupHealthReport;
 use crate::error::MonitorError;
 use crate::forecast::DiskForecastReport;
 use crate::hardware::{HardwareHealthSnapshot, SmartHealthGrade, SmartPredictiveReport};
+use crate::local_llm::{LiveLocalLlmSnapshot, is_resident_model_idle};
 use crate::resources::ResourceSnapshot;
+use crate::sensors::DeepSensorsSnapshot;
 
 /// Allowlisted non-destructive internal trigger hook preset names.
 pub const ALLOWED_TRIGGER_HOOK_PRESETS: &[&str] = &[
@@ -126,11 +128,13 @@ pub enum TriggerMetric {
     BackupStaleHours,
     /// Predicted days remaining until soonest volume disk exhaustion (`< threshold` warns early).
     DiskDaysRemaining,
+    /// RAM/VRAM pressure percentage (`0.0..=100.0`) when idle resident LLM models are pinning VRAM.
+    IdleLlmVramPressurePercent,
 }
 
 impl TriggerMetric {
-    /// All 11 supported trigger metric variants.
-    pub const ALL: [Self; 11] = [
+    /// All 12 supported trigger metric variants.
+    pub const ALL: [Self; 12] = [
         Self::CpuPercent,
         Self::RamPercent,
         Self::SwapPercent,
@@ -142,6 +146,7 @@ impl TriggerMetric {
         Self::PublicIpChanged,
         Self::BackupStaleHours,
         Self::DiskDaysRemaining,
+        Self::IdleLlmVramPressurePercent,
     ];
 
     /// Canonical snake_case identifier persisted in `trigger_rules.metric`.
@@ -158,6 +163,7 @@ impl TriggerMetric {
             Self::PublicIpChanged => "public_ip_changed",
             Self::BackupStaleHours => "backup_stale_hours",
             Self::DiskDaysRemaining => "disk_days_remaining",
+            Self::IdleLlmVramPressurePercent => "idle_llm_vram_pressure_percent",
         }
     }
 
@@ -177,6 +183,10 @@ impl TriggerMetric {
                 Some(Self::BackupStaleHours)
             }
             "disk_days_remaining" | "disk_eta_days" | "disk_days" => Some(Self::DiskDaysRemaining),
+            "idle_llm_vram_pressure_percent"
+            | "idle_llm_vram"
+            | "llm_vram_pressure"
+            | "vram_pressure_percent" => Some(Self::IdleLlmVramPressurePercent),
             _ => None,
         }
     }
@@ -554,6 +564,14 @@ pub struct TriggerEvaluationContext {
     pub backup_stale_hours: Option<f64>,
     /// Minimum predicted days remaining until disk exhaustion (`TriggerMetric::DiskDaysRemaining`).
     pub disk_days_remaining: Option<f64>,
+    /// GPU VRAM utilization percentage (`0..=100`), if reported by GPU sensors.
+    pub vram_percent: Option<f64>,
+    /// Number of idle resident LLM models currently pinning VRAM/unified memory.
+    pub idle_llm_models_count: usize,
+    /// Total VRAM bytes currently pinned by idle resident LLM models.
+    pub idle_llm_vram_bytes: u64,
+    /// Model names of idle resident LLMs pinning VRAM.
+    pub idle_llm_model_names: Vec<String>,
 }
 
 impl TriggerEvaluationContext {
@@ -626,6 +644,10 @@ impl TriggerEvaluationContext {
             public_ip_opt_in: false,
             backup_stale_hours: None,
             disk_days_remaining: None,
+            vram_percent: None,
+            idle_llm_models_count: 0,
+            idle_llm_vram_bytes: 0,
+            idle_llm_model_names: Vec::new(),
         }
     }
 
@@ -641,6 +663,70 @@ impl TriggerEvaluationContext {
     pub fn with_disk_forecast(mut self, report: &DiskForecastReport) -> Self {
         self.disk_days_remaining = report.min_days_remaining;
         self
+    }
+
+    /// Populates idle-LLM VRAM pinning context and GPU VRAM utilization from
+    /// [`LiveLocalLlmSnapshot`] and optional [`DeepSensorsSnapshot`].
+    #[must_use]
+    pub fn with_local_llm_snapshot(
+        mut self,
+        snapshot: &LiveLocalLlmSnapshot,
+        sensors: Option<&DeepSensorsSnapshot>,
+        idle_threshold_secs: u64,
+    ) -> Self {
+        let gpu_vram_pct = sensors.and_then(|s| {
+            s.gpus
+                .iter()
+                .filter_map(|g| match (g.vram_used_bytes, g.vram_total_bytes) {
+                    (Some(used), Some(total)) if total > 0 => {
+                        Some((used as f64 / total as f64) * 100.0)
+                    }
+                    _ => None,
+                })
+                .reduce(f64::max)
+        });
+        self.vram_percent = gpu_vram_pct;
+
+        let idle_models: Vec<_> = snapshot
+            .models
+            .iter()
+            .filter(|m| {
+                m.resident_vram_bytes.unwrap_or(0) > 0
+                    && is_resident_model_idle(m, idle_threshold_secs)
+            })
+            .collect();
+        self.idle_llm_models_count = idle_models.len();
+        self.idle_llm_vram_bytes = idle_models
+            .iter()
+            .filter_map(|m| m.resident_vram_bytes)
+            .fold(0u64, u64::saturating_add);
+        self.idle_llm_model_names = idle_models
+            .iter()
+            .map(|m| format!("{}:{}", m.runtime.as_str(), m.model_name))
+            .collect();
+        self
+    }
+}
+
+/// Returns the default opt-in `IdleLlmVramPressurePercent` rule template (`enabled: false`,
+/// fires when idle resident LLM models pin VRAM and RAM/VRAM pressure exceeds `85%`).
+pub fn default_idle_llm_vram_trigger_rule(now_ms: i64) -> TriggerRuleRecord {
+    TriggerRuleRecord {
+        id: "builtin-idle-llm-vram-pressure".to_string(),
+        name: "Idle LLM Pinning VRAM >85% (Opt-In)".to_string(),
+        enabled: false,
+        metric: TriggerMetric::IdleLlmVramPressurePercent
+            .as_str()
+            .to_string(),
+        comparator: TriggerComparator::Gt.as_str().to_string(),
+        threshold_value: 85.0,
+        sustained_secs: 60,
+        action_kind: TriggerActionKind::OsNotification.as_str().to_string(),
+        action_target: None,
+        cooldown_secs: 300,
+        last_triggered_ms: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
     }
 }
 
@@ -800,6 +886,27 @@ impl TriggerEvaluator {
                 self.sustained_since.remove(&rule.id);
             }
             self.last_fired_at.insert(rule.id.clone(), ctx.now);
+            let detail = if metric == TriggerMetric::IdleLlmVramPressurePercent
+                && !ctx.idle_llm_model_names.is_empty()
+            {
+                let mib = ctx.idle_llm_vram_bytes / (1024 * 1024);
+                format!(
+                    "{} ({:.1}%) {} threshold ({:.1}%) for >= {}s — {} idle model(s) pinning {} MiB VRAM: {}",
+                    metric,
+                    observed,
+                    comparator,
+                    rule.threshold_value,
+                    rule.sustained_secs,
+                    ctx.idle_llm_models_count,
+                    mib,
+                    ctx.idle_llm_model_names.join(", ")
+                )
+            } else {
+                format!(
+                    "{} ({:.1}) {} threshold ({:.1}) for >= {}s",
+                    metric, observed, comparator, rule.threshold_value, rule.sustained_secs
+                )
+            };
             fired.push(TriggerAlertEvent {
                 id: format!("{}:{}", rule.id, ctx.now.timestamp_millis()),
                 rule_id: rule.id.clone(),
@@ -812,10 +919,7 @@ impl TriggerEvaluator {
                 action_target: rule.action_target.clone(),
                 triggered_at: ctx.now,
                 title: rule.name.clone(),
-                detail: format!(
-                    "{} ({:.1}) {} threshold ({:.1}) for >= {}s",
-                    metric, observed, comparator, rule.threshold_value, rule.sustained_secs
-                ),
+                detail,
             });
         }
 
@@ -860,6 +964,18 @@ fn extract_metric_value(metric: TriggerMetric, ctx: &TriggerEvaluationContext) -
         TriggerMetric::PublicIpChanged => None,
         TriggerMetric::BackupStaleHours => ctx.backup_stale_hours,
         TriggerMetric::DiskDaysRemaining => ctx.disk_days_remaining,
+        TriggerMetric::IdleLlmVramPressurePercent => {
+            if ctx.idle_llm_models_count > 0 && ctx.idle_llm_vram_bytes > 0 {
+                match (ctx.ram_percent, ctx.vram_percent) {
+                    (Some(r), Some(v)) => Some(r.max(v)),
+                    (Some(r), None) => Some(r),
+                    (None, Some(v)) => Some(v),
+                    (None, None) => None,
+                }
+            } else {
+                Some(0.0)
+            }
+        }
     }
 }
 
@@ -1161,5 +1277,62 @@ mod tests {
             );
             assert!(res_timeout.is_err());
         }
+    }
+
+    #[test]
+    fn idle_llm_vram_pressure_trigger_requires_idle_resident_model_and_pressure() {
+        use crate::local_llm::{LocalLlmRuntimeKind, ResidentLlmModel};
+        let t0 = Utc::now();
+        let mut rule = default_idle_llm_vram_trigger_rule(t0.timestamp_millis());
+        assert!(
+            !rule.enabled,
+            "idle LLM VRAM trigger must be opt-in by default"
+        );
+        rule.enabled = true;
+        rule.sustained_secs = 0;
+
+        let mut eval = TriggerEvaluator::new();
+        // High RAM pressure (91%), but NO idle LLM pinning VRAM -> must NOT fire.
+        let ctx_no_llm = TriggerEvaluationContext {
+            now: t0,
+            ram_percent: Some(91.0),
+            ..Default::default()
+        };
+        assert!(
+            eval.evaluate(std::slice::from_ref(&rule), &ctx_no_llm)
+                .is_empty()
+        );
+
+        // Idle LLM pinning 5 GiB VRAM + 91% RAM pressure -> fires!
+        let snap = LiveLocalLlmSnapshot {
+            captured_at: t0,
+            models: vec![ResidentLlmModel {
+                runtime: LocalLlmRuntimeKind::Ollama,
+                model_name: "llama3.1:8b".into(),
+                model_id: None,
+                resident_vram_bytes: Some(5 * 1024 * 1024 * 1024),
+                resident_ram_bytes: Some(0),
+                total_size_bytes: 5 * 1024 * 1024 * 1024,
+                gpu_layer_percent: Some(100),
+                cpu_layer_percent: Some(0),
+                layer_split_label: Some("100% GPU".into()),
+                keep_alive_ttl: Some("2m".into()),
+                keep_alive_remaining_secs: Some(120),
+                idle_duration_secs: Some(180),
+                context_length: Some(8192),
+                pid: None,
+                unload_supported: true,
+            }],
+            total_resident_vram_bytes: 5 * 1024 * 1024 * 1024,
+            total_resident_ram_bytes: 0,
+            idle_models_count: 1,
+            runtimes_probed: vec!["ollama".into()],
+            notes: Vec::new(),
+        };
+        let ctx_with_llm = ctx_no_llm.with_local_llm_snapshot(&snap, None, 60);
+        let fired = eval.evaluate(&[rule], &ctx_with_llm);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].metric, TriggerMetric::IdleLlmVramPressurePercent);
+        assert!(fired[0].detail.contains("llama3.1:8b"));
     }
 }

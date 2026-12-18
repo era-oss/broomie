@@ -92,6 +92,56 @@ impl GuiState {
                 self.mark_section_loaded(GuiSection::DevCaches);
                 self.busy = false;
             }
+            CoreEvent::LiveLocalLlmsReady(snapshot) => {
+                self.live_local_llms = Some(snapshot.clone());
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.ai.live_llm_summary",
+                    &[
+                        ("count", &snapshot.models.len().to_string()),
+                        ("idle", &snapshot.idle_models_count.to_string()),
+                        ("vram", &format_bytes(snapshot.total_resident_vram_bytes)),
+                        ("ram", &format_bytes(snapshot.total_resident_ram_bytes)),
+                    ],
+                );
+                self.busy = false;
+            }
+            CoreEvent::LocalLlmModelUnloaded(outcome) => {
+                self.last_llm_unload = Some((**outcome).clone());
+                if outcome.unloaded {
+                    if let Some(snap) = self.live_local_llms.as_deref_mut() {
+                        snap.models.retain(|m| {
+                            !(m.runtime == outcome.runtime && m.model_name == outcome.model_name)
+                        });
+                        snap.total_resident_vram_bytes = snap
+                            .models
+                            .iter()
+                            .filter_map(|m| m.resident_vram_bytes)
+                            .fold(0u64, u64::saturating_add);
+                        snap.total_resident_ram_bytes = snap
+                            .models
+                            .iter()
+                            .filter_map(|m| m.resident_ram_bytes)
+                            .fold(0u64, u64::saturating_add);
+                    }
+                    let msg = tr_fmt(
+                        lang,
+                        "gui_m.ai.live_llm_unloaded",
+                        &[
+                            ("model", &outcome.model_name),
+                            ("runtime", outcome.runtime.display_name()),
+                        ],
+                    );
+                    self.status_message = msg.clone();
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "gui_m.ai.live_llm_title").to_string(),
+                        msg,
+                        None,
+                    );
+                }
+                self.busy = false;
+            }
             CoreEvent::AiModelWeightsDeduped(report) => {
                 let cloned = report.cloned_files.to_string();
                 let saved = format_bytes(report.reclaimed_bytes);

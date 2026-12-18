@@ -496,4 +496,22 @@ async fn v13_all_41_tools_round_trip_cleanly_on_mock_backend() {
             "tool {name} failed on MockCoreBackend: {resp}"
         );
     }
+
+    let param_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 999,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_GGUF_VRAM_ADVISOR,
+                "arguments": { "context_length": 32768, "kv_cache_quant": "q8_0", "parallel_slots": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        param_resp["result"]["isError"], false,
+        "parameterized {TOOL_GGUF_VRAM_ADVISOR} failed: {param_resp}"
+    );
 }

@@ -10,9 +10,10 @@ use broomie_core::cleaners::dev::git_hygiene::{
 };
 use broomie_core::cleaners::{
     AgentStorageKind, AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport,
-    AiModelReflinkStatus, CleanItem, GitHygieneReport, NixGcRootPinKind, NixGcRootPinReport,
-    VramFitStatus, agent_storage_to_clean_items,
+    AiModelReflinkStatus, CleanItem, GitHygieneReport, KvCacheQuant, NixGcRootPinKind,
+    NixGcRootPinReport, VramCalculationOptions, VramFitStatus, agent_storage_to_clean_items,
 };
+use broomie_core::monitor::{LiveLocalLlmSnapshot, LlmUnloadOutcome};
 use broomie_core::platform::{ProcessInspector, SysProcessBackend};
 use broomie_core::{
     AiModelsVramReport, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
@@ -82,6 +83,18 @@ pub async fn run_dev_subcommand(
             run_dev_worktree_prune(repo, dry_run, yes, json, backend, confirm, out).await
         }
         DevSubcommand::NixPins => run_dev_nix_pins(json, backend, out).await,
+        DevSubcommand::LlmStatus => run_dev_llm_status(json, backend, out).await,
+        DevSubcommand::LlmUnload {
+            runtime,
+            model,
+            dry_run,
+        } => run_dev_llm_unload(runtime.into(), model, dry_run, json, backend, out).await,
+        DevSubcommand::VramAdvisor {
+            path,
+            ctx,
+            kv_quant,
+            parallel,
+        } => run_dev_vram_advisor(path, ctx, kv_quant.into(), parallel, json, backend, out).await,
     }
 }
 
@@ -277,6 +290,204 @@ fn write_ai_models_vram_human(
             )
             .into_diagnostic()?;
         }
+    }
+    Ok(())
+}
+
+async fn run_dev_llm_status(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::InspectLiveLocalLlms).await?;
+    let snapshot: LiveLocalLlmSnapshot = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::LiveLocalLlmsReady(s) => Some(*s),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "LiveLocalLlmsReady")],
+                )
+            )
+        })?;
+    if json {
+        return write_json(out, &snapshot);
+    }
+
+    writeln!(
+        out,
+        "Live Local LLMs ({} resident, {} idle, VRAM {}, RAM {})",
+        snapshot.models.len(),
+        snapshot.idle_models_count,
+        format_bytes(snapshot.total_resident_vram_bytes),
+        format_bytes(snapshot.total_resident_ram_bytes),
+    )
+    .into_diagnostic()?;
+    if snapshot.models.is_empty() {
+        writeln!(out, "  No resident local LLM models detected.").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{} {} {:>10} {:>16} {:>12} IDLE",
+        pad_display("RUNTIME", 16),
+        pad_display("MODEL", 30),
+        "VRAM",
+        "SPLIT",
+        "KEEP_ALIVE",
+    )
+    .into_diagnostic()?;
+    for m in &snapshot.models {
+        let vram = m
+            .resident_vram_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        let split = m.layer_split_label.as_deref().unwrap_or("-");
+        let ttl = m.keep_alive_ttl.as_deref().unwrap_or("-");
+        let idle = m
+            .idle_duration_secs
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "-".to_string());
+        writeln!(
+            out,
+            "{} {} {:>10} {:>16} {:>12} {}",
+            pad_display(m.runtime.display_name(), 16),
+            pad_display(&truncate(&m.model_name, 30), 30),
+            vram,
+            truncate(split, 16),
+            truncate(ttl, 12),
+            idle,
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_dev_llm_unload(
+    runtime: broomie_core::monitor::LocalLlmRuntimeKind,
+    model: String,
+    dry_run: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(
+        backend,
+        CoreCommand::UnloadLocalLlmModel {
+            runtime,
+            model_name: model,
+            dry_run,
+        },
+    )
+    .await?;
+    let outcome: LlmUnloadOutcome = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::LocalLlmModelUnloaded(res) => Some(*res),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "LocalLlmModelUnloaded")],
+                )
+            )
+        })?;
+    if json {
+        return write_json(out, &outcome);
+    }
+    writeln!(
+        out,
+        "{} [{}] {} -> {}",
+        if outcome.dry_run {
+            "[dry-run]"
+        } else if outcome.unloaded {
+            "[unloaded]"
+        } else {
+            "[failed]"
+        },
+        outcome.runtime.display_name(),
+        outcome.model_name,
+        outcome.command_preview,
+    )
+    .into_diagnostic()?;
+    if !outcome.detail.is_empty() {
+        writeln!(out, "  {}", outcome.detail).into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_dev_vram_advisor(
+    path: PathBuf,
+    ctx: Option<u64>,
+    kv_quant: KvCacheQuant,
+    parallel: u64,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let resolved = resolve_cwd_path(path)?;
+    let options = VramCalculationOptions {
+        context_length: ctx,
+        kv_cache_quant: kv_quant,
+        parallel_slots: parallel.max(1),
+    };
+    let events = run_command(
+        backend,
+        CoreCommand::AssessAiModelsVramFitWithOptions {
+            options,
+            model_path: Some(resolved),
+        },
+    )
+    .await?;
+    let report: AiModelsVramReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AiModelsVramAssessed(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AiModelsVramAssessed")],
+                )
+            )
+        })?;
+    if json {
+        return write_json(out, &report);
+    }
+    write_ai_models_vram_human(out, &report)?;
+    for a in &report.assessments {
+        writeln!(
+            out,
+            "  [{}] {} | KV {} @ {} ctx x {} slots = {} | overhead {} | total {}",
+            a.metadata.model_format.display_name(),
+            a.metadata.quantization.as_deref().unwrap_or("unknown"),
+            a.footprint.kv_cache_quant.display_name(),
+            a.footprint.effective_context_length,
+            a.footprint.parallel_slots,
+            format_bytes(a.footprint.kv_cache_bytes),
+            format_bytes(a.footprint.runtime_overhead_bytes),
+            format_bytes(a.footprint.total_estimated_bytes),
+        )
+        .into_diagnostic()?;
+    }
+    if let Some(headroom) = report.budget.wired_headroom_bytes() {
+        writeln!(
+            out,
+            "  Apple Silicon unified-memory wired headroom: {}",
+            format_bytes(headroom),
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }

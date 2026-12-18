@@ -1568,14 +1568,18 @@ fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 #[cfg(target_os = "windows")]
 fn sample_windows_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
     let native = sample_windows_sockets_native(pid_to_name);
-    resolve_native_or_fallback_sockets(native, pid_to_name, || {
+    let mut summaries = resolve_native_or_fallback_sockets(native, pid_to_name, || {
         let Some(raw) =
             run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
         else {
             return Vec::new();
         };
         parse_windows_netstat_ano(&raw)
-    })
+    });
+    if let Some(etw_events) = drain_active_windows_etw_network_events() {
+        merge_windows_etw_events_into_socket_summaries(&etw_events, pid_to_name, &mut summaries);
+    }
+    summaries
 }
 
 // ---------------------------------------------------------------------------
@@ -3330,24 +3334,55 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
+    let etw_events = if enable_packet_probe {
+        try_collect_windows_etw_network_events()
+    } else {
+        None
+    };
+    let etw_active = etw_events.is_some();
+
     let mut fallback_note = if enable_packet_probe {
-        Some(
-            "Raw wire packet / ETW stream capture is not active; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats kernel socket counters."
-                .to_string(),
-        )
+        if etw_active {
+            Some(
+                "Windows read-only ETW Kernel-Network session active alongside IP Helper counters."
+                    .to_string(),
+            )
+        } else {
+            Some(
+                "Windows ETW Kernel-Network session requires elevation; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats kernel socket counters."
+                    .to_string(),
+            )
+        }
     } else {
         None
     };
 
-    if let Some((observations, estats_enabled)) =
+    if let Some((mut observations, estats_enabled)) =
         collect_windows_iphelper_bandwidth_observations(pid_to_name)
     {
-        if !estats_enabled && fallback_note.is_none() {
+        if let Some(events) = etw_events {
+            merge_windows_etw_events_into_bandwidth_samples(
+                &events,
+                pid_to_name,
+                &mut observations,
+            );
+        }
+        if !estats_enabled && !etw_active && fallback_note.is_none() {
             fallback_note = Some(
                 "Windows TCP EStats collection requires elevation on some connections; socket endpoints collected via GetExtendedTcpTable."
                     .to_string(),
             );
         }
+        return (
+            BandwidthCaptureMode::KernelZeroDriver,
+            fallback_note,
+            observations,
+        );
+    }
+
+    if let Some(events) = etw_events {
+        let mut observations = Vec::new();
+        merge_windows_etw_events_into_bandwidth_samples(&events, pid_to_name, &mut observations);
         return (
             BandwidthCaptureMode::KernelZeroDriver,
             fallback_note,
@@ -3631,64 +3666,263 @@ pub fn parse_windows_tcp_estats_data_rod(raw: &[u8]) -> Option<(u64, u64)> {
     Some((data_bytes_in, data_bytes_out))
 }
 
+/// `Microsoft-Windows-Kernel-Network` ETW provider GUID (`{7dd42a49-5329-4832-8dfd-43d979153a88}`).
+pub const WINDOWS_ETW_KERNEL_NETWORK_GUID_U128: u128 = 0x7dd42a49_5329_4832_8dfd_43d979153a88;
+
+/// Decoded `Microsoft-Windows-Kernel-Network` ETW `EVENT_RECORD` observation (IPv4/IPv6 TCP/UDP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsEtwNetworkEvent {
+    /// Owning process ID.
+    pub pid: u32,
+    /// Transport protocol (`Tcp` or `Udp`).
+    pub protocol: SocketProtocol,
+    /// Whether addresses are IPv6.
+    pub is_ipv6: bool,
+    /// Local IP address string.
+    pub local_addr: String,
+    /// Local port in host byte order.
+    pub local_port: u16,
+    /// Remote peer IP address string.
+    pub remote_addr: String,
+    /// Remote peer port in host byte order.
+    pub remote_port: u16,
+    /// Bytes received in this event (0 for send/connect events).
+    pub rx_bytes: u64,
+    /// Bytes sent in this event (0 for recv/connect events).
+    pub tx_bytes: u64,
+}
+
+/// Decodes a `Microsoft-Windows-Kernel-Network` ETW `EVENT_RECORD` payload into a structured
+/// [`WindowsEtwNetworkEvent`], supporting TCP/UDP IPv4 (10, 11, 12, 15, 42, 43) and
+/// IPv6 (26, 27, 28, 31, 58, 59) events.
+pub fn parse_windows_etw_network_record(
+    event_id: u16,
+    header_pid: u32,
+    payload: &[u8],
+) -> Option<WindowsEtwNetworkEvent> {
+    let (is_ipv6, protocol, is_recv, is_data) = match event_id {
+        10 => (false, SocketProtocol::Tcp, false, true),
+        11 => (false, SocketProtocol::Tcp, true, true),
+        12 | 15 => (false, SocketProtocol::Tcp, false, false),
+        42 => (false, SocketProtocol::Udp, false, true),
+        43 => (false, SocketProtocol::Udp, true, true),
+        26 => (true, SocketProtocol::Tcp, false, true),
+        27 => (true, SocketProtocol::Tcp, true, true),
+        28 | 31 => (true, SocketProtocol::Tcp, false, false),
+        58 => (true, SocketProtocol::Udp, false, true),
+        59 => (true, SocketProtocol::Udp, true, true),
+        _ => return None,
+    };
+
+    if !is_ipv6 {
+        if payload.len() < 20 {
+            return None;
+        }
+        let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+        let pid = if header_pid > 0 { header_pid } else { ev_pid };
+        let size = if is_data {
+            u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?))
+        } else {
+            0
+        };
+        let remote_addr =
+            Ipv4Addr::new(payload[8], payload[9], payload[10], payload[11]).to_string();
+        let local_addr =
+            Ipv4Addr::new(payload[12], payload[13], payload[14], payload[15]).to_string();
+        let remote_port = u16::from_be_bytes([payload[16], payload[17]]);
+        let local_port = u16::from_be_bytes([payload[18], payload[19]]);
+        let (rx_bytes, tx_bytes) = if is_recv { (size, 0) } else { (0, size) };
+        Some(WindowsEtwNetworkEvent {
+            pid,
+            protocol,
+            is_ipv6: false,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            rx_bytes,
+            tx_bytes,
+        })
+    } else {
+        if payload.len() < 44 {
+            return None;
+        }
+        let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+        let pid = if header_pid > 0 { header_pid } else { ev_pid };
+        let size = if is_data {
+            u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?))
+        } else {
+            0
+        };
+        let d6: [u8; 16] = payload[8..24].try_into().ok()?;
+        let s6: [u8; 16] = payload[24..40].try_into().ok()?;
+        let remote_addr = Ipv6Addr::from(d6).to_string();
+        let local_addr = Ipv6Addr::from(s6).to_string();
+        let remote_port = u16::from_be_bytes([payload[40], payload[41]]);
+        let local_port = u16::from_be_bytes([payload[42], payload[43]]);
+        let (rx_bytes, tx_bytes) = if is_recv { (size, 0) } else { (0, size) };
+        Some(WindowsEtwNetworkEvent {
+            pid,
+            protocol,
+            is_ipv6: true,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            rx_bytes,
+            tx_bytes,
+        })
+    }
+}
+
 /// Decodes a `Microsoft-Windows-Kernel-Network` TCP/UDP ETW event payload into a cumulative-delta
-/// [`BandwidthRawSample`], supporting IPv4 (opcodes 10/11) and IPv6 (opcodes 26/27).
+/// [`BandwidthRawSample`], supporting IPv4 (10/11/12/15/42/43) and IPv6 (26/27/28/31/58/59).
 pub fn parse_windows_etw_network_event(
     event_id: u16,
     pid: u32,
     process_name: &str,
     payload: &[u8],
 ) -> Option<BandwidthRawSample> {
-    // Event IDs in Microsoft-Windows-Kernel-Network:
-    // 10 = TCP/IPv4 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;4]@8, saddr: [u8;4]@12, dport: u16BE@16, sport: u16BE@18)
-    // 11 = TCP/IPv4 Data Received
-    // 26 = TCP/IPv6 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;16]@8, saddr: [u8;16]@24, dport: u16BE@40, sport: u16BE@42)
-    // 27 = TCP/IPv6 Data Received
-    match event_id {
-        10 | 11 => {
-            if payload.len() < 20 {
-                return None;
-            }
-            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
-            let effective_pid = if pid > 0 { pid } else { ev_pid };
-            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
-            let daddr = Ipv4Addr::new(payload[8], payload[9], payload[10], payload[11]).to_string();
-            let dport = u16::from_be_bytes([payload[16], payload[17]]);
-            let (rx_bytes, tx_bytes) = if event_id == 11 { (size, 0) } else { (0, size) };
-            Some(BandwidthRawSample {
-                pid: effective_pid,
-                process_name: process_name.to_string(),
-                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
-                remote_port: (dport > 0).then_some(dport),
-                rx_bytes,
-                tx_bytes,
-                active_sockets: 1,
-            })
+    let ev = parse_windows_etw_network_record(event_id, pid, payload)?;
+    Some(BandwidthRawSample {
+        pid: ev.pid,
+        process_name: process_name.to_string(),
+        remote_host: (!is_unspecified_remote_host(&ev.remote_addr)).then_some(ev.remote_addr),
+        remote_port: (ev.remote_port > 0).then_some(ev.remote_port),
+        rx_bytes: ev.rx_bytes,
+        tx_bytes: ev.tx_bytes,
+        active_sockets: 1,
+    })
+}
+
+/// Merges transient Windows ETW network observations into `observations` so short-lived
+/// connections and UDP/TCP byte transfers captured between IP Helper polls are attributed cleanly.
+pub fn merge_windows_etw_events_into_bandwidth_samples(
+    events: &[WindowsEtwNetworkEvent],
+    pid_to_name: &HashMap<u32, String>,
+    observations: &mut Vec<BandwidthRawSample>,
+) {
+    type EtwBandwidthKey = (u32, Option<String>, Option<u16>);
+    let mut agg: HashMap<EtwBandwidthKey, (u64, u64)> = HashMap::new();
+    for ev in events {
+        if !pid_to_name.contains_key(&ev.pid) {
+            continue;
         }
-        26 | 27 => {
-            if payload.len() < 44 {
-                return None;
-            }
-            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
-            let effective_pid = if pid > 0 { pid } else { ev_pid };
-            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
-            let mut addr_bytes = [0u8; 16];
-            addr_bytes.copy_from_slice(&payload[8..24]);
-            let daddr = Ipv6Addr::from(addr_bytes).to_string();
-            let dport = u16::from_be_bytes([payload[40], payload[41]]);
-            let (rx_bytes, tx_bytes) = if event_id == 27 { (size, 0) } else { (0, size) };
-            Some(BandwidthRawSample {
-                pid: effective_pid,
-                process_name: process_name.to_string(),
-                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
-                remote_port: (dport > 0).then_some(dport),
-                rx_bytes,
-                tx_bytes,
-                active_sockets: 1,
-            })
-        }
-        _ => None,
+        let remote_host =
+            (!is_unspecified_remote_host(&ev.remote_addr)).then(|| ev.remote_addr.clone());
+        let remote_port = (ev.remote_port > 0).then_some(ev.remote_port);
+        let entry = agg
+            .entry((ev.pid, remote_host, remote_port))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(ev.rx_bytes);
+        entry.1 = entry.1.saturating_add(ev.tx_bytes);
     }
+
+    for ((pid, remote_host, remote_port), (rx_bytes, tx_bytes)) in agg {
+        let Some(process_name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        if let Some(existing) = observations.iter_mut().find(|obs| {
+            obs.pid == pid && obs.remote_host == remote_host && obs.remote_port == remote_port
+        }) {
+            if existing.rx_bytes == 0 && existing.tx_bytes == 0 {
+                existing.rx_bytes = rx_bytes;
+                existing.tx_bytes = tx_bytes;
+            }
+        } else {
+            observations.push(BandwidthRawSample {
+                pid,
+                process_name: process_name.clone(),
+                remote_host,
+                remote_port,
+                rx_bytes,
+                tx_bytes,
+                active_sockets: 1,
+            });
+        }
+    }
+}
+
+/// Merges transient Windows ETW network connections into [`ProcessSocketSummary`] entries so
+/// short-lived outbound endpoints are preserved alongside `GetExtendedTcpTable` snapshots.
+pub fn merge_windows_etw_events_into_socket_summaries(
+    events: &[WindowsEtwNetworkEvent],
+    pid_to_name: &HashMap<u32, String>,
+    summaries: &mut Vec<ProcessSocketSummary>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let mut by_pid: HashMap<u32, usize> = summaries
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.pid, idx))
+        .collect();
+
+    for ev in events {
+        let Some(name) = pid_to_name.get(&ev.pid) else {
+            continue;
+        };
+        let endpoint = if !is_unspecified_remote_host(&ev.remote_addr) && ev.remote_port > 0 {
+            Some(if ev.is_ipv6 {
+                format!("[{}]:{}", ev.remote_addr, ev.remote_port)
+            } else {
+                format!("{}:{}", ev.remote_addr, ev.remote_port)
+            })
+        } else {
+            None
+        };
+
+        if let Some(&idx) = by_pid.get(&ev.pid) {
+            let summary = &mut summaries[idx];
+            if ev.local_port > 0 && !summary.local_ports.contains(&ev.local_port) {
+                summary.local_ports.push(ev.local_port);
+                summary.local_ports.sort_unstable();
+            }
+            if let Some(ep) = endpoint
+                && !summary.remote_endpoints.contains(&ep)
+            {
+                summary.remote_endpoints.push(ep);
+                summary.remote_endpoints.sort();
+                match ev.protocol {
+                    SocketProtocol::Tcp => summary.tcp_established += 1,
+                    SocketProtocol::Udp => summary.udp_sockets += 1,
+                }
+            }
+        } else if endpoint.is_some() || ev.local_port > 0 {
+            let mut local_ports = Vec::new();
+            if ev.local_port > 0 {
+                local_ports.push(ev.local_port);
+            }
+            let mut remote_endpoints = Vec::new();
+            let (tcp_established, udp_sockets) = if let Some(ep) = endpoint {
+                remote_endpoints.push(ep);
+                match ev.protocol {
+                    SocketProtocol::Tcp => (1, 0),
+                    SocketProtocol::Udp => (0, 1),
+                }
+            } else {
+                match ev.protocol {
+                    SocketProtocol::Tcp => (0, 0),
+                    SocketProtocol::Udp => (0, 1),
+                }
+            };
+            let idx = summaries.len();
+            summaries.push(ProcessSocketSummary {
+                pid: ev.pid,
+                process_name: name.clone(),
+                tcp_established,
+                tcp_listen: 0,
+                udp_sockets,
+                local_ports,
+                remote_endpoints,
+                enriched_remotes: Vec::new(),
+            });
+            by_pid.insert(ev.pid, idx);
+        }
+    }
+
+    sort_summaries(summaries);
 }
 
 /// Summarizes Windows TCP/UDP table rows into [`ProcessSocketSummary`] entries.
@@ -3897,7 +4131,7 @@ pub fn enrich_nettop_rows_with_endpoints(
 
 /// Allocates 8-byte-aligned backing storage for an `EVENT_TRACE_PROPERTIES` header followed by a
 /// null-terminated UTF-16 logger name at byte offset `props_size`, returning `(backing, total_bytes)`.
-#[cfg(test)]
+#[cfg(any(target_os = "windows", test))]
 fn allocate_aligned_etw_properties_backing(
     props_size: usize,
     wide_name: &[u16],
@@ -3918,6 +4152,306 @@ fn allocate_aligned_etw_properties_backing(
         }
     }
     (backing, total_bytes)
+}
+
+#[cfg(target_os = "windows")]
+mod windows_net_etw {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
+        EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
+        OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+        PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION,
+        WNODE_FLAG_TRACED_GUID,
+    };
+    use windows_sys::core::GUID;
+
+    const SESSION_NAME: &str = "BroomieMonitorNetEtw";
+    const INVALID_TRACE_HANDLE: u64 = u64::MAX;
+    const MAX_BUFFERED_NET_EVENTS: usize = 4096;
+    const NET_PROVIDER_GUID: GUID = GUID::from_u128(WINDOWS_ETW_KERNEL_NETWORK_GUID_U128);
+
+    struct NetEtwState {
+        events: Mutex<VecDeque<WindowsEtwNetworkEvent>>,
+        stop: AtomicBool,
+    }
+
+    unsafe extern "system" fn buffer_cb(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+        if logfile.is_null() {
+            return 0;
+        }
+        // SAFETY: `logfile.Context` points to `Arc<NetEtwState>` owned by the consumer thread.
+        let ptr = unsafe { (*logfile).Context };
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `ptr` remains live until `ProcessTrace` exits.
+        let state = unsafe { &*(ptr as *const NetEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            0
+        } else {
+            1
+        }
+    }
+
+    unsafe extern "system" fn record_cb(record: *mut EVENT_RECORD) {
+        if record.is_null() {
+            return;
+        }
+        // SAFETY: `record` is provided by ETW `ProcessTrace`.
+        let rec = unsafe { &*record };
+        if rec.UserContext.is_null() || rec.UserData.is_null() || rec.UserDataLength == 0 {
+            return;
+        }
+        // SAFETY: `UserContext` points to `NetEtwState` kept alive by the consumer thread.
+        let state = unsafe { &*(rec.UserContext as *const NetEtwState) };
+        if state.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let g = &rec.EventHeader.ProviderId;
+        if g.data1 != NET_PROVIDER_GUID.data1
+            || g.data2 != NET_PROVIDER_GUID.data2
+            || g.data3 != NET_PROVIDER_GUID.data3
+            || g.data4 != NET_PROVIDER_GUID.data4
+        {
+            return;
+        }
+        // SAFETY: `UserData` is valid for `UserDataLength` bytes during the callback.
+        let payload = unsafe {
+            std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength))
+        };
+        if let Some(ev) = parse_windows_etw_network_record(
+            rec.EventHeader.EventDescriptor.Id,
+            rec.EventHeader.ProcessId,
+            payload,
+        ) && let Ok(mut q) = state.events.lock()
+        {
+            if q.len() >= MAX_BUFFERED_NET_EVENTS {
+                let _ = q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub struct WindowsNetworkEtwSession {
+        session_name_wide: Vec<u16>,
+        control_handle: CONTROLTRACE_HANDLE,
+        trace_handle: PROCESSTRACE_HANDLE,
+        state: Arc<NetEtwState>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WindowsNetworkEtwSession {
+        fn start() -> Option<Self> {
+            let session_name_wide: Vec<u16> = SESSION_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) =
+                allocate_aligned_etw_properties_backing(props_size, &session_name_wide);
+
+            let init_props = |buf: &mut [u64]| {
+                // SAFETY: `buf` is 8-byte aligned and large enough for `EVENT_TRACE_PROPERTIES`.
+                let props = unsafe { &mut *(buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>()) };
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                props.Wnode.ClientContext = 1;
+                props.BufferSize = 64;
+                props.MinimumBuffers = 2;
+                props.MaximumBuffers = 8;
+                props.FlushTimer = 1;
+                props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                props.LoggerNameOffset = props_size as u32;
+            };
+
+            init_props(&mut backing);
+            let mut control_handle = CONTROLTRACE_HANDLE { Value: 0 };
+            // SAFETY: `backing` holds initialized `EVENT_TRACE_PROPERTIES` + wide logger name.
+            let mut rc = unsafe {
+                StartTraceW(
+                    &mut control_handle,
+                    session_name_wide.as_ptr(),
+                    backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                )
+            };
+            if rc == ERROR_ALREADY_EXISTS {
+                let (mut stop_buf, _) =
+                    allocate_aligned_etw_properties_backing(props_size, &session_name_wide);
+                init_props(&mut stop_buf);
+                // SAFETY: Stopping stale session before retry.
+                unsafe {
+                    let _ = ControlTraceW(
+                        CONTROLTRACE_HANDLE { Value: 0 },
+                        session_name_wide.as_ptr(),
+                        stop_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                init_props(&mut backing);
+                // SAFETY: Retrying `StartTraceW` after cleanup.
+                rc = unsafe {
+                    StartTraceW(
+                        &mut control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                    )
+                };
+            }
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+
+            // SAFETY: Enabling read-only `Microsoft-Windows-Kernel-Network` provider.
+            let rc_en = unsafe {
+                EnableTraceEx2(
+                    control_handle,
+                    &NET_PROVIDER_GUID,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    u64::MAX,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc_en != ERROR_SUCCESS {
+                // SAFETY: Provider enable failed; stop trace cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let state = Arc::new(NetEtwState {
+                events: Mutex::new(VecDeque::with_capacity(256)),
+                stop: AtomicBool::new(false),
+            });
+
+            let mut logger_name_mut = session_name_wide.clone();
+            let mut logfile = EVENT_TRACE_LOGFILEW {
+                LoggerName: logger_name_mut.as_mut_ptr(),
+                Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                    ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
+                        | PROCESS_TRACE_MODE_EVENT_RECORD,
+                },
+                Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                    EventRecordCallback: Some(record_cb),
+                },
+                BufferCallback: Some(buffer_cb),
+                Context: Arc::as_ptr(&state) as *mut c_void,
+                ..EVENT_TRACE_LOGFILEW::default()
+            };
+
+            // SAFETY: `logfile` references valid NUL-terminated logger name and live `state`.
+            let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+            if trace_handle.Value == INVALID_TRACE_HANDLE {
+                // SAFETY: `OpenTraceW` failed; stop trace cleanly.
+                unsafe {
+                    let _ = ControlTraceW(
+                        control_handle,
+                        session_name_wide.as_ptr(),
+                        backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return None;
+            }
+
+            let thread_state = Arc::clone(&state);
+            let h_val = trace_handle.Value;
+            let worker = std::thread::Builder::new()
+                .name("broomie-net-etw".to_string())
+                .spawn(move || {
+                    let _keep = thread_state;
+                    let handles = [PROCESSTRACE_HANDLE { Value: h_val }];
+                    // SAFETY: `handles[0]` is opened by `OpenTraceW` and `_keep` outlives `ProcessTrace`.
+                    unsafe {
+                        let _ =
+                            ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null());
+                    }
+                })
+                .ok()?;
+
+            Some(Self {
+                session_name_wide,
+                control_handle,
+                trace_handle,
+                state,
+                worker: Some(worker),
+            })
+        }
+
+        fn drain(&self) -> Vec<WindowsEtwNetworkEvent> {
+            let Ok(mut q) = self.state.events.lock() else {
+                return Vec::new();
+            };
+            q.drain(..).collect()
+        }
+    }
+
+    impl Drop for WindowsNetworkEtwSession {
+        fn drop(&mut self) {
+            self.state.stop.store(true, Ordering::Relaxed);
+            let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+            let (mut backing, total_bytes) =
+                allocate_aligned_etw_properties_backing(props_size, &self.session_name_wide);
+            // SAFETY: Cleanly stop and close ETW trace session on drop.
+            unsafe {
+                let props = &mut *(backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>());
+                *props = EVENT_TRACE_PROPERTIES::default();
+                props.Wnode.BufferSize = total_bytes as u32;
+                props.LoggerNameOffset = props_size as u32;
+                let _ = ControlTraceW(
+                    self.control_handle,
+                    self.session_name_wide.as_ptr(),
+                    props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                let _ = CloseTrace(self.trace_handle);
+            }
+            if let Some(worker) = self.worker.take() {
+                drop(worker.join());
+            }
+        }
+    }
+
+    static SESSION: OnceLock<Option<WindowsNetworkEtwSession>> = OnceLock::new();
+
+    pub fn try_collect() -> Option<Vec<WindowsEtwNetworkEvent>> {
+        let session = SESSION
+            .get_or_init(WindowsNetworkEtwSession::start)
+            .as_ref()?;
+        Some(session.drain())
+    }
+
+    pub fn drain_if_active() -> Option<Vec<WindowsEtwNetworkEvent>> {
+        let session = SESSION.get()?.as_ref()?;
+        Some(session.drain())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_collect_windows_etw_network_events() -> Option<Vec<WindowsEtwNetworkEvent>> {
+    windows_net_etw::try_collect()
+}
+
+#[cfg(target_os = "windows")]
+fn drain_active_windows_etw_network_events() -> Option<Vec<WindowsEtwNetworkEvent>> {
+    windows_net_etw::drain_if_active()
 }
 
 #[cfg(target_os = "windows")]
@@ -4819,7 +5353,9 @@ n*:5353
         etw_payload[0..4].copy_from_slice(&4242u32.to_le_bytes());
         etw_payload[4..8].copy_from_slice(&4096u32.to_le_bytes());
         etw_payload[8..12].copy_from_slice(&[1, 1, 1, 1]);
+        etw_payload[12..16].copy_from_slice(&[192, 168, 1, 50]);
         etw_payload[16..18].copy_from_slice(&443u16.to_be_bytes());
+        etw_payload[18..20].copy_from_slice(&50505u16.to_be_bytes());
         let ev = parse_windows_etw_network_event(11, 0, "curl.exe", &etw_payload)
             .expect("etw recv event");
         assert_eq!(ev.pid, 4242);
@@ -4827,6 +5363,59 @@ n*:5353
         assert_eq!(ev.tx_bytes, 0);
         assert_eq!(ev.remote_host.as_deref(), Some("1.1.1.1"));
         assert_eq!(ev.remote_port, Some(443));
+
+        // Structured ETW IPv4 TCP Connect (event 12) + IPv6 UDP Send (event 58) + merge into summaries/bandwidth
+        let rec_v4 =
+            parse_windows_etw_network_record(12, 4242, &etw_payload).expect("etw connect record");
+        assert_eq!(rec_v4.protocol, SocketProtocol::Tcp);
+        assert_eq!(rec_v4.local_port, 50505);
+        assert_eq!(rec_v4.remote_addr, "1.1.1.1");
+        assert_eq!(rec_v4.rx_bytes, 0);
+        assert_eq!(rec_v4.tx_bytes, 0);
+
+        let mut etw_v6 = [0u8; 44];
+        etw_v6[0..4].copy_from_slice(&4242u32.to_le_bytes());
+        etw_v6[4..8].copy_from_slice(&1200u32.to_le_bytes());
+        etw_v6[8..24]
+            .copy_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets());
+        etw_v6[24..40].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        etw_v6[40..42].copy_from_slice(&53u16.to_be_bytes());
+        etw_v6[42..44].copy_from_slice(&60053u16.to_be_bytes());
+        let rec_v6 = parse_windows_etw_network_record(58, 0, &etw_v6).expect("etw udp6 send");
+        assert_eq!(rec_v6.protocol, SocketProtocol::Udp);
+        assert!(rec_v6.is_ipv6);
+        assert_eq!(rec_v6.tx_bytes, 1200);
+        assert_eq!(rec_v6.remote_port, 53);
+
+        let mut pid_map = HashMap::new();
+        pid_map.insert(4242, "curl.exe".to_string());
+        let mut summaries = Vec::new();
+        merge_windows_etw_events_into_socket_summaries(
+            &[rec_v4.clone(), rec_v6.clone()],
+            &pid_map,
+            &mut summaries,
+        );
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].tcp_established, 1);
+        assert_eq!(summaries[0].udp_sockets, 1);
+        assert!(
+            summaries[0]
+                .remote_endpoints
+                .contains(&"1.1.1.1:443".to_string())
+        );
+        assert!(
+            summaries[0]
+                .remote_endpoints
+                .contains(&"[2606:4700:4700::1111]:53".to_string())
+        );
+
+        let mut bw = Vec::new();
+        merge_windows_etw_events_into_bandwidth_samples(&[rec_v4, rec_v6], &pid_map, &mut bw);
+        assert_eq!(bw.len(), 2);
+        assert!(
+            bw.iter()
+                .any(|s| s.tx_bytes == 1200 && s.remote_port == Some(53))
+        );
     }
 
     #[test]
