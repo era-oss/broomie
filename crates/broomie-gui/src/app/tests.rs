@@ -9079,6 +9079,86 @@ fn hygiene_stale_days_and_toggle_backfill_missing_builtin_profiles() {
         .expect("daily-safe backfilled into settings_draft");
     assert!(daily.enabled);
     assert_eq!(daily.interval_hours, 48);
+
+    // ToggleHygieneProfileCategory persists a canonical category list into config + draft.
+    rt.update(|s, tx| {
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::ToggleHygieneProfileCategory {
+                profile_name: "daily-safe".to_string(),
+                category: broomie_core::cleaners::CleanerCategory::Privacy,
+            },
+        );
+    });
+    let daily_cfg = rt
+        .state
+        .config
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "daily-safe")
+        .expect("daily-safe in config");
+    assert!(
+        daily_cfg
+            .categories
+            .contains(&broomie_core::cleaners::CleanerCategory::Privacy)
+    );
+    assert!(
+        rt.state
+            .settings_draft
+            .hygiene_profiles
+            .iter()
+            .find(|p| p.name == "daily-safe")
+            .expect("daily-safe in draft")
+            .categories
+            .contains(&broomie_core::cleaners::CleanerCategory::Privacy)
+    );
+
+    // Minimum-one guard and unsupported category rejection.
+    rt.update(|s, tx| {
+        for p in &mut s.settings_draft.hygiene_profiles {
+            if p.name == "daily-safe" {
+                p.categories = vec![broomie_core::cleaners::CleanerCategory::System];
+            }
+        }
+        for p in &mut s.config.hygiene_profiles {
+            if p.name == "daily-safe" {
+                p.categories = vec![broomie_core::cleaners::CleanerCategory::System];
+            }
+        }
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::ToggleHygieneProfileCategory {
+                profile_name: "daily-safe".to_string(),
+                category: broomie_core::cleaners::CleanerCategory::System,
+            },
+        );
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::ToggleHygieneProfileCategory {
+                profile_name: "daily-safe".to_string(),
+                category: broomie_core::cleaners::CleanerCategory::Remnant,
+            },
+        );
+    });
+    let daily_min = rt
+        .state
+        .config
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "daily-safe")
+        .expect("daily-safe");
+    assert_eq!(
+        daily_min.categories,
+        vec![broomie_core::cleaners::CleanerCategory::System]
+    );
+    assert!(
+        rt.state
+            .status_message
+            .contains("Keep at least one category")
+    );
 }
 
 #[test]

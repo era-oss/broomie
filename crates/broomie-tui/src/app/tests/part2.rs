@@ -900,6 +900,67 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     }
     assert_eq!(state.hygiene_profile_selected, 3);
 
+    // Category cursor + toggle must dispatch SetHygieneProfileCategories with canonical order.
+    assert_eq!(state.hygiene_category_selected, 0);
+    state.apply_action(Action::CycleHygieneCategory { dir: 1 });
+    assert_eq!(state.hygiene_category_selected, 1);
+    state.apply_action(Action::CycleHygieneCategory { dir: -1 });
+    assert_eq!(state.hygiene_category_selected, 0);
+    let cat_eff = state.apply_action(Action::ToggleHygieneCategory);
+    assert!(cat_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SetHygieneProfileCategories {
+            profile_name,
+            categories,
+        }) if profile_name == "dev-cache-sweep"
+            && categories.contains(&broomie_core::cleaners::CleanerCategory::System)
+    )));
+
+    // Minimum-one category guard keeps a category selected and shows the note.
+    if let Some(prof) = state
+        .config
+        .hygiene_profiles
+        .iter_mut()
+        .find(|p| p.name == "dev-cache-sweep")
+    {
+        prof.categories = vec![broomie_core::cleaners::CleanerCategory::System];
+    } else {
+        let mut prof = broomie_core::default_dev_cache_sweep_profile();
+        prof.categories = vec![broomie_core::cleaners::CleanerCategory::System];
+        state.config.hygiene_profiles.push(prof);
+    }
+    state.hygiene_category_selected = 0;
+    let guard_eff = state.apply_action(Action::ToggleHygieneCategory);
+    assert!(
+        !guard_eff.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::SetHygieneProfileCategories { .. })
+        )),
+        "must not dispatch an empty category selection"
+    );
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Keep at least one category"))
+            || state
+                .status_banner
+                .as_ref()
+                .is_some_and(|b| b.message.contains("Keep at least one category"))
+    );
+    if let Some(prof) = state
+        .config
+        .hygiene_profiles
+        .iter_mut()
+        .find(|p| p.name == "dev-cache-sweep")
+    {
+        prof.categories = vec![
+            broomie_core::cleaners::CleanerCategory::DevGlobal,
+            broomie_core::cleaners::CleanerCategory::DevProject,
+            broomie_core::cleaners::CleanerCategory::AiAgent,
+        ];
+    }
+
     // Cycle cadence 72h -> 168h
     let cadence_eff = state.apply_action(Action::CycleHygieneCadence);
     assert!(cadence_eff.iter().any(|e| matches!(

@@ -41,6 +41,49 @@ pub const DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS: u64 = 7;
 /// Standard schedule cadence presets (hours): Daily (`24h`), Every 3 days (`72h`), Weekly (`168h`).
 pub const HYGIENE_CADENCE_HOURS: [u64; 3] = [24, 72, 168];
 
+/// Categories that scheduled auto-hygiene profiles may include. Every profile remains
+/// strictly limited to `RiskLevel::Safe`, non-elevated, non-active items at run time.
+pub const HYGIENE_SCHEDULE_CATEGORIES: [CleanerCategory; 7] = [
+    CleanerCategory::System,
+    CleanerCategory::Browser,
+    CleanerCategory::App,
+    CleanerCategory::DevGlobal,
+    CleanerCategory::DevProject,
+    CleanerCategory::Privacy,
+    CleanerCategory::AiAgent,
+];
+
+/// Returns `true` when `category` is supported by scheduled auto-hygiene profiles.
+#[must_use]
+pub fn is_hygiene_schedule_category(category: CleanerCategory) -> bool {
+    HYGIENE_SCHEDULE_CATEGORIES.contains(&category)
+}
+
+/// Normalizes a user-supplied category selection into canonical order without duplicates.
+/// Rejects empty selections and unsupported categories (`Remnant`, `Duplicate`, `Disk`).
+pub fn normalize_hygiene_categories(
+    categories: &[CleanerCategory],
+) -> Result<Vec<CleanerCategory>, crate::error::BroomieError> {
+    if categories
+        .iter()
+        .any(|cat| !is_hygiene_schedule_category(*cat))
+    {
+        return Err(crate::error::BroomieError::Other(
+            "auto-hygiene only supports safe data categories (System, Browser, App, DevGlobal, DevProject, Privacy, AiAgent)".to_string(),
+        ));
+    }
+    let normalized: Vec<CleanerCategory> = HYGIENE_SCHEDULE_CATEGORIES
+        .into_iter()
+        .filter(|cat| categories.contains(cat))
+        .collect();
+    if normalized.is_empty() {
+        return Err(crate::error::BroomieError::Other(
+            "auto-hygiene profile must include at least one safe category".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Scheduled opt-in auto-hygiene profile restricting automated runs to safe items within
 /// specific categories and optional byte budgets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +145,7 @@ impl HygieneProfile {
 pub fn default_dev_cache_sweep_profile() -> HygieneProfile {
     HygieneProfile {
         name: DEV_CACHE_SWEEP_PROFILE_NAME.to_string(),
-        description: "Periodic permanent sweep for mise prune, Go build cache, Rust incremental/cargo sweep, Zig/Moon caches & stale agent scratch (>24h)".to_string(),
+        description: "Periodic permanent sweep for mise prune, Go build cache, Zig/Moon/Nx/Turbo caches & stale agent scratch (>24h)".to_string(),
         enabled: false,
         interval_hours: DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
         categories: vec![
@@ -1069,7 +1112,7 @@ impl BroomieConfig {
     ) -> Result<(), BroomieError> {
         if keychain.is_available() {
             sync_secrets_to_keychain(keychain, self).map_err(|err| {
-                BroomieError::Other(format!("keychain secret save failed: {err}"))
+                crate::error::BroomieError::Other(format!("keychain secret save failed: {err}"))
             })?;
         }
         write_config_toml_atomic(&paths.broomie_config_path(), self)
@@ -1300,7 +1343,7 @@ fn write_config_toml_atomic(
     if let Ok(meta) = std::fs::symlink_metadata(cfg_path)
         && meta.file_type().is_symlink()
     {
-        return Err(BroomieError::Other(format!(
+        return Err(crate::error::BroomieError::Other(format!(
             "refusing to write config through symlink {}",
             cfg_path.display()
         )));

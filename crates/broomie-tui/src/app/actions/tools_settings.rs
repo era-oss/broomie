@@ -8,7 +8,7 @@ use crate::theme::next_theme;
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, PromptAction, PromptModal, SettingsRow,
-    StatusLevel, TuiEffect,
+    StatusLevel, TuiEffect, clamp_index,
 };
 
 impl AppState {
@@ -517,6 +517,41 @@ impl AppState {
             },
         });
         Vec::new()
+    }
+
+    pub(super) fn toggle_hygiene_profile_category(
+        &mut self,
+        prof: &broomie_core::config::HygieneProfile,
+    ) -> Vec<TuiEffect> {
+        let cats = &broomie_core::HYGIENE_SCHEDULE_CATEGORIES;
+        let cat = cats[clamp_index(self.hygiene_category_selected, cats.len())];
+        if !broomie_core::is_hygiene_schedule_category(cat) {
+            return Vec::new();
+        }
+        let mut categories = prof.categories.clone();
+        if let Some(pos) = categories.iter().position(|c| c == &cat) {
+            if categories.len() <= 1 {
+                self.set_banner(
+                    StatusLevel::Info,
+                    tr(self.language, "hygiene.category_min_one"),
+                );
+                return Vec::new();
+            }
+            categories.remove(pos);
+        } else {
+            categories.push(cat);
+        }
+        let Ok(normalized) = broomie_core::normalize_hygiene_categories(&categories) else {
+            return Vec::new();
+        };
+        self.config_dirty = true;
+        self.start_busy(BusyOp::HygieneTimer, None);
+        vec![TuiEffect::DispatchCore(
+            CoreCommand::SetHygieneProfileCategories {
+                profile_name: prof.name.clone(),
+                categories: normalized,
+            },
+        )]
     }
 
     pub(super) fn toggle_hygiene_profile_timer(

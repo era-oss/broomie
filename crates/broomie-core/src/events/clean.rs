@@ -177,6 +177,10 @@ pub enum CleanCommand {
         #[serde(default)]
         stale_days: Option<u64>,
     },
+    SetHygieneProfileCategories {
+        profile_name: String,
+        categories: Vec<CleanerCategory>,
+    },
     InspectActiveCleanBlockers {
         items: Vec<CleanItem>,
     },
@@ -311,6 +315,13 @@ impl From<CleanCommand> for CoreCommand {
                 enabled,
                 interval_hours,
                 stale_days,
+            },
+            CleanCommand::SetHygieneProfileCategories {
+                profile_name,
+                categories,
+            } => Self::SetHygieneProfileCategories {
+                profile_name,
+                categories,
             },
             CleanCommand::InspectActiveCleanBlockers { items } => {
                 Self::InspectActiveCleanBlockers { items }
@@ -471,6 +482,13 @@ impl TryFrom<CoreCommand> for CleanCommand {
                 enabled,
                 interval_hours,
                 stale_days,
+            }),
+            CoreCommand::SetHygieneProfileCategories {
+                profile_name,
+                categories,
+            } => Ok(Self::SetHygieneProfileCategories {
+                profile_name,
+                categories,
             }),
             CoreCommand::InspectActiveCleanBlockers { items } => {
                 Ok(Self::InspectActiveCleanBlockers { items })

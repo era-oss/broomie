@@ -910,6 +910,32 @@ impl AppState {
                     effects.extend(self.toggle_hygiene_profile_timer(&prof));
                 }
             }
+            Action::CycleHygieneCategory { dir } => {
+                let len = broomie_core::HYGIENE_SCHEDULE_CATEGORIES.len();
+                let idx = clamp_index(self.hygiene_category_selected, len);
+                let next = if dir < 0 {
+                    (idx + len - 1) % len
+                } else {
+                    (idx + 1) % len
+                };
+                self.hygiene_category_selected = next;
+                self.set_banner(
+                    StatusLevel::Info,
+                    tr(
+                        self.language,
+                        "tui.tools.auto_hygiene_profiles_scheduled_time",
+                    ),
+                );
+            }
+            Action::ToggleHygieneCategory => {
+                let profiles = self.hygiene_profiles_list();
+                if let Some(prof) = profiles
+                    .get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    .cloned()
+                {
+                    effects.extend(self.toggle_hygiene_profile_category(&prof));
+                }
+            }
             Action::ToggleDevCacheSweepSchedule => {
                 self.active_tab = TabId::Optimize;
                 self.switch_tools_subview(ToolsSubView::Optimize);

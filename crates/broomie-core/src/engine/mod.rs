@@ -725,6 +725,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::InstallHygieneTimer { .. }
         | CoreCommand::UninstallHygieneTimer { .. }
         | CoreCommand::SetHygieneSchedule { .. }
+        | CoreCommand::SetHygieneProfileCategories { .. }
         | CoreCommand::ScanExternalVolume { .. }
         | CoreCommand::CheckUpdate { .. }
         | CoreCommand::ApplyUpdate { .. }
@@ -1187,6 +1188,13 @@ impl RealCoreBackend {
                     events,
                 )
                 .await
+            }
+            CoreCommand::SetHygieneProfileCategories {
+                profile_name,
+                categories,
+            } => {
+                self.cmd_set_hygiene_profile_categories(profile_name, categories, events)
+                    .await
             }
             CoreCommand::ScanExternalVolume { root } => {
                 self.cmd_scan_external_volume(root, events, cancel).await

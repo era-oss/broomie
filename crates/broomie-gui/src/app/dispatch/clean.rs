@@ -1466,6 +1466,23 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 );
             }
         }
+        GuiAction::ToggleHygieneProfileCategory { profile_name, .. } => {
+            if let Some(prof) = s
+                .gui
+                .ensured_draft_hygiene_profiles()
+                .into_iter()
+                .find(|p| p.name == profile_name)
+                && let Ok(normalized) = broomie_core::normalize_hygiene_categories(&prof.categories)
+            {
+                s.spawn_command(
+                    TaskSlot::Hygiene,
+                    CoreCommand::SetHygieneProfileCategories {
+                        profile_name,
+                        categories: normalized,
+                    },
+                );
+            }
+        }
         GuiAction::RunHygieneProfile {
             profile_name,
             dry_run,

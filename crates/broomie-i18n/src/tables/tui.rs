@@ -138,7 +138,7 @@ crate::i18n_table! {
     "tui.tools.filtered" => { en: "Filtered", vi: "Đã lọc" },
     "tui.tools.auto_hygiene_profiles_scheduled_time" => { en: "Auto-Hygiene Profiles & Scheduled Timers", vi: "Hồ sơ Tự động dọn & Hẹn giờ nền" },
     "tui.tools.timer_off" => { en: "Timer OFF", vi: "Hẹn giờ TẮT" },
-    "tui.tools.g_cycle_profile_g_cadence" => { en: "[g] Cycle Profile · [G] Cadence · [p] Run Live · [P] Dry-Run · [n] Toggle Timer", vi: "[g] Đổi hồ sơ · [G] Chu kỳ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ" },
+    "tui.tools.g_cycle_profile_g_cadence" => { en: "[g] Profile · [G] Cadence · [n] Timer · [h/l] Category · [c] Toggle · [p] Run · [P] Dry-Run", vi: "[g] Hồ sơ · [G] Chu kỳ · [n] Hẹn giờ · [h/l] Nhóm · [c] Bật/tắt · [p] Chạy · [P] Chạy thử" },
     "tui.tools.macos_touch_id_sudo_pam" => { en: "macOS Touch ID sudo (pam_tid.so)", vi: "macOS Touch ID cho sudo (pam_tid.so)" },
     "tui.tools.enabled_in_etc_pam_d" => { en: "  Enabled in /etc/pam.d/sudo_local", vi: "  Đã bật trong /etc/pam.d/sudo_local" },
     "tui.tools.disabled_press_u_to_enable" => { en: "  Disabled (press [u] to enable / [U] dry-run)", vi: "  Đang tắt (nhấn [u] để bật / [U] chạy thử)" },

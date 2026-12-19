@@ -1385,6 +1385,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::InstallHygieneTimer { .. }
         | CoreCommand::UninstallHygieneTimer { .. }
         | CoreCommand::SetHygieneSchedule { .. }
+        | CoreCommand::SetHygieneProfileCategories { .. }
         | CoreCommand::ScanExternalVolume { .. }
         | CoreCommand::CheckUpdate { .. }
         | CoreCommand::ApplyUpdate { .. }
@@ -2870,58 +2871,37 @@ impl MockCoreBackend {
                         "hygiene profile `{profile_name}` is disabled; enable it in config (`enabled = true`) or pass `dry_run = true` to simulate"
                     )));
                 }
-                let selected = if hygiene_profile.is_dev_cache_sweep() {
-                    self.items
-                        .iter()
-                        .filter(|item| {
-                            item.requires_elevation.is_none()
-                                && item.active_pids.is_empty()
-                                && !matches!(
-                                    item.activity,
-                                    Some(ProjectActivityStatus::Active { .. })
-                                )
-                                && matches!(
-                                    item.category,
-                                    CleanerCategory::DevGlobal
-                                        | CleanerCategory::DevProject
-                                        | CleanerCategory::AiAgent
-                                )
-                                && (item.risk == RiskLevel::Safe
-                                    || item.path.file_name().and_then(|n| n.to_str())
-                                        == Some(".zig-cache")
-                                    || item.path.ends_with(".moon/cache")
-                                    || item.path.ends_with(".nx/cache")
-                                    || item.path.ends_with(".nx/workspace-data")
-                                    || item.path.ends_with(".turbo/cache")
-                                    || item.cleaner_id == "dev.rust.sweep")
-                        })
-                        .cloned()
-                        .collect()
-                } else {
-                    select_hygiene_items(&self.items, &hygiene_profile)
-                };
+                let selected = select_hygiene_items(&self.items, &hygiene_profile);
                 let mode = hygiene_profile.effective_deletion_mode(dry_run);
                 let mut summary = self
                     .mock_execute_clean(&selected, mode, false, &events)
                     .await;
                 if hygiene_profile.is_dev_cache_sweep() {
+                    let include_dev_global = hygiene_profile
+                        .categories
+                        .contains(&CleanerCategory::DevGlobal);
                     let sim_outcome = if mode == DeletionMode::DryRun {
                         "DryRun"
                     } else {
                         "Deleted"
                     };
-                    for (item_id, path_suffix, sim_bytes) in [
+                    for (item_id, path_suffix, sim_bytes, category) in [
                         (
                             "dev_sweep.mise_prune",
                             ".local/share/mise/installs",
                             256 * 1024 * 1024u64,
+                            CleanerCategory::DevGlobal,
                         ),
                         (
                             "dev_sweep.go_clean_cache",
                             ".cache/go-build",
                             384 * 1024 * 1024u64,
+                            CleanerCategory::DevGlobal,
                         ),
                     ] {
+                        if !include_dev_global || !hygiene_profile.categories.contains(&category) {
+                            continue;
+                        }
                         summary.succeeded_count += 1;
                         summary.freed_bytes = summary.freed_bytes.saturating_add(sim_bytes);
                         summary.outcomes.push(crate::events::CleanItemOutcome {
@@ -3219,6 +3199,31 @@ impl MockCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::SetHygieneProfileCategories {
+                profile_name,
+                categories,
+            } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let normalized = crate::config::normalize_hygiene_categories(&categories)?;
+                let updated_cfg = {
+                    let mut guard = self.config.write().map_err(|_| {
+                        BroomieError::Other("mock config write lock poisoned".to_string())
+                    })?;
+                    let prof = guard
+                        .hygiene_profiles
+                        .iter_mut()
+                        .find(|p| p.name == profile_name)
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "hygiene profile `{profile_name}` not found"
+                            ))
+                        })?;
+                    prof.categories = normalized;
+                    guard.clone()
+                };
+                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(updated_cfg)).await;
                 Ok(())
             }
             CoreCommand::ScanExternalVolume { root } => {

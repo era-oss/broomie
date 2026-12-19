@@ -1553,6 +1553,48 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 )
             };
         }
+        GuiAction::ToggleHygieneProfileCategory {
+            profile_name,
+            category,
+        } => {
+            if !broomie_core::is_hygiene_schedule_category(*category) {
+                return;
+            }
+            let mut rejected_too_few = false;
+            let mut toggle = |profiles: &mut Vec<broomie_core::config::HygieneProfile>,
+                              dirty: bool| {
+                ensure_builtin_hygiene_profiles(profiles);
+                for p in profiles.iter_mut() {
+                    if &p.name != profile_name {
+                        continue;
+                    }
+                    if let Some(pos) = p.categories.iter().position(|c| c == category) {
+                        if p.categories.len() <= 1 {
+                            rejected_too_few = true;
+                            continue;
+                        }
+                        p.categories.remove(pos);
+                    } else {
+                        p.categories.push(*category);
+                    }
+                    if let Ok(normalized) =
+                        broomie_core::normalize_hygiene_categories(&p.categories)
+                    {
+                        p.categories = normalized;
+                        if dirty {
+                            gui.settings_dirty = true;
+                        }
+                    }
+                }
+            };
+            toggle(&mut gui.config.hygiene_profiles, false);
+            toggle(&mut gui.settings_draft.hygiene_profiles, true);
+            if rejected_too_few {
+                let lang = gui.active_lang();
+                gui.status_message = tr(lang, "hygiene.category_min_one").to_string();
+            }
+            gui.refresh_dev_sweep_steps();
+        }
         GuiAction::SetHygieneStaleDays {
             profile_name,
             stale_days,

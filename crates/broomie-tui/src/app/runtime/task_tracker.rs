@@ -299,7 +299,8 @@ impl TaskKind {
             CoreCommand::HygieneTimerStatus { .. } => Self::HygieneTimerStatus,
             CoreCommand::InstallHygieneTimer { .. }
             | CoreCommand::UninstallHygieneTimer { .. }
-            | CoreCommand::SetHygieneSchedule { .. } => Self::HygieneTimerSet,
+            | CoreCommand::SetHygieneSchedule { .. }
+            | CoreCommand::SetHygieneProfileCategories { .. } => Self::HygieneTimerSet,
             CoreCommand::CheckUpdate { .. } => Self::UpdateCheck,
             CoreCommand::ApplyUpdate { .. } => Self::UpdateApply,
             CoreCommand::GetTouchIdStatus => Self::TouchIdStatus,

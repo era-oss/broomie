@@ -492,7 +492,11 @@ hygiene.profile_weekly_dev_desc	グローバル開発ツールチェーン、古
 hygiene.profile_privacy_safe	プライバシー保護
 hygiene.profile_privacy_safe_desc	プライバシーおよびブラウザーキャッシュ成果物の毎週安全なクリーンアップ
 hygiene.profile_dev_cache_sweep	開発キャッシュスイープ
-hygiene.profile_dev_cache_sweep_desc	mise prune、Go ビルドキャッシュ、Rust incremental/cargo sweep、Zig/Moon キャッシュ、古いエージェント一時ファイル (>24h) の定期完全削除
+hygiene.profile_dev_cache_sweep_desc	mise prune、Go ビルドキャッシュ、Zig/Moon/Nx/Turbo キャッシュ、古いエージェント一時ファイル (>24h) の定期完全削除。安全とマークされた項目のみ削除します。
+hygiene.tui_cat_hint	[c] カテゴリ · [h/l] 移動
+hygiene.category_min_one	このスケジュールには少なくとも 1 つのカテゴリを選択してください。
+hygiene.categories_label	安全なジャンクカテゴリ
+hygiene.safe_only_note	安全とマークされた項目のみ自動削除され、中程度/注意/昇格/使用中の項目はスケジュールされません。
 hygiene.enabled	有効
 hygiene.interval_hours	間隔（時間）
 hygiene.dry_run	ドライラン
@@ -517,7 +521,6 @@ hygiene.not_scheduled	未スケジュール
 hygiene.included_steps	含まれるステップ
 hygiene.step_mise	`mise prune -y` を実行して mise ダウンロード/HTTP キャッシュをクリーンアップ
 hygiene.step_go	`go clean -cache` を実行して golangci-lint キャッシュをクリーンアップ
-hygiene.step_cargo	古い Rust target incremental/deps/build キャッシュをスイープ
 hygiene.step_zig_moon	古い .zig-cache、.moon/cache、.nx/cache、グローバル Zig キャッシュをクリーンアップ
 hygiene.step_agent_global	古い AI エージェント一時ファイル (>24h) と安全なグローバル開発キャッシュをクリーンアップ
 hygiene.tool_ready	インストール済み
@@ -2309,7 +2312,7 @@ tui.tools.enter_apply_p_pin_e	[Enter] 適用 · [p] 固定 · [e] バンドル �
 tui.tools.filtered	絞り込み済み
 tui.tools.auto_hygiene_profiles_scheduled_time	自動ハイジーンプロファイルと定期タイマー
 tui.tools.timer_off	タイマー オフ
-tui.tools.g_cycle_profile_g_cadence	[g] プロファイル切替 · [G] 間隔 · [p] 本番実行 · [P] ドライラン · [n] タイマー切替
+tui.tools.g_cycle_profile_g_cadence	[g] プロファイル · [G] 間隔 · [n] タイマー · [h/l] カテゴリ · [c] 切替 · [p] 実行 · [P] ドライラン
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  /etc/pam.d/sudo_local で有効
 tui.tools.disabled_press_u_to_enable	  無効（[u] で有効化 / [U] でドライラン）
