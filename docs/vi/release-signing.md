@@ -80,7 +80,7 @@ Do các bản Broomie đã cài xác minh `sha256.sum.minisig` bằng khóa côn
 
 ### 2.4 Secret & Variable cho Đẩy Gói Tự động Lên Kho Upstream
 
-Sau khi `publish` tạo GitHub Release và chạy `scripts/release/update_packaging_manifests.py --backfill-checksums` + `--check --require-real-checksums` (từ chối mọi mã hash giả `000000...` hoặc thiếu MSI `ProductCode`), năm job song song (`publish-homebrew`, `publish-winget`, `publish-scoop`, `publish-aur`, `publish-flathub`) sẽ mở PR hoặc đẩy manifest khi `publish_registries == 'true'`.
+Sau khi `publish` tạo GitHub Release và chạy `scripts/release/update_packaging_manifests.py --backfill-checksums` + `--check --require-real-checksums` (từ chối mọi mã hash giả `000000...` hoặc thiếu MSI `ProductCode`), `scripts/release/check_registry_targets.sh` kiểm tra secret sẵn có cho năm job song song (`publish-homebrew`, `publish-winget`, `publish-scoop`, `publish-aur`, `publish-flathub`) khi `publish_registries == 'true'`.
 
 | Kho gói | Job | Secret | Variable tùy chọn (Mặc định) | Đích cập nhật |
 | :--- | :--- | :--- | :--- | :--- |
@@ -91,7 +91,7 @@ Sau khi `publish` tạo GitHub Release và chạy `scripts/release/update_packag
 | **Flathub** | `publish-flathub` | `FLATHUB_TOKEN` (PAT quyền `public_repo` / PR) | `FLATHUB_REPO` (`flathub/dev.broomie.app`), `FLATHUB_FORK_REPO` (tùy chọn) | PR cập nhật `dev.broomie.app.yml` + `dev.broomie.app.metainfo.xml` |
 | **Backfill PR nội bộ** | `publish` | `GITHUB_TOKEN` | `BROOMIE_OPEN_BACKFILL_PR` (`false`) | Tùy chọn mở PR `chore/release-backfill-<tag>` vào `main` |
 
-Khi `publish_registries` bật mà thiếu token của kho nào, job của kho đó sẽ báo lỗi ngay lập tức (`::error::Missing required secret ...`) và không làm ảnh hưởng đến các kho khác hay bản GitHub Release đã phát hành.
+Mặc định với các bản phát hành gắn tag (khi `BROOMIE_REGISTRY_POLICY` chưa đặt hoặc là `optional`), kho nào chưa cấu hình secret sẽ được bỏ qua gọn gàng kèm cảnh báo `::warning::` và ghi chú trong summary để workflow Release vẫn xanh thay vì báo lỗi đỏ. Đặt biến repository `BROOMIE_REGISTRY_POLICY=required` nếu muốn bắt buộc fail-closed khi thiếu bất kỳ secret nào. Lệnh chạy thủ công `workflow_dispatch` với `publish_registries: true` mặc định áp dụng `required` trừ khi bạn đặt rõ `BROOMIE_REGISTRY_POLICY=optional`. Các script xuất bản trực tiếp (`publish_github_pr_registry.sh`, `publish_aur.sh`, `publish_winget.ps1`) vẫn luôn fail-closed nếu gọi trực tiếp mà thiếu secret.
 
 ---
 

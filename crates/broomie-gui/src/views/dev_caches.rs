@@ -2483,7 +2483,10 @@ fn render_agent_storage_tab<S: GuiHost>(
             .child(
                 text(format!("{} ({kind_label})", entry.agent_name))
                     .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
             );
         if entry.can_vacuum {
             top = top.child(
@@ -3325,7 +3328,10 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .child(
                     text(repo.repo_root.display().to_string())
                         .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(status_pill(
                     theme,

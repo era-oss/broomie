@@ -132,6 +132,63 @@ if env -i PATH="$PATH" TAG=v1.6.1 AUR_SSH_PRIVATE_KEY=dummy bash scripts/release
   exit 1
 fi
 
+# Verify check_registry_targets.sh skips unconfigured registries by default on tag pushes,
+# emits true only for configured secrets, and fails closed under required/manual dispatch.
+reg_script="$PWD/scripts/release/check_registry_targets.sh"
+: > "$GITHUB_OUTPUT"
+: > "$GITHUB_STEP_SUMMARY"
+env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+  PUBLISH_REGISTRIES=true EVENT_NAME=push \
+  bash "$reg_script" >"$tmp/reg.log" 2>&1
+for key in homebrew winget scoop aur flathub; do
+  if ! grep -qx "publish_${key}=false" "$GITHUB_OUTPUT"; then
+    echo "error: expected publish_${key}=false when secret missing under default optional policy" >&2
+    cat "$GITHUB_OUTPUT" "$tmp/reg.log" >&2
+    exit 1
+  fi
+done
+if ! grep -q "Skipping Homebrew Tap publishing" "$tmp/reg.log"; then
+  echo "error: expected warning annotation when skipping unconfigured registry" >&2
+  cat "$tmp/reg.log" >&2
+  exit 1
+fi
+
+: > "$GITHUB_OUTPUT"
+env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+  PUBLISH_REGISTRIES=true EVENT_NAME=push HOMEBREW_TAP_TOKEN=dummy \
+  bash "$reg_script" >"$tmp/reg.log" 2>&1
+grep -qx "publish_homebrew=true" "$GITHUB_OUTPUT"
+grep -qx "publish_winget=false" "$GITHUB_OUTPUT"
+
+: > "$GITHUB_OUTPUT"
+env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+  PUBLISH_REGISTRIES=true EVENT_NAME=push VAR_REGISTRY_POLICY=required \
+  bash "$reg_script" >"$tmp/reg.log" 2>&1
+for key in homebrew winget scoop aur flathub; do
+  grep -qx "publish_${key}=true" "$GITHUB_OUTPUT"
+done
+
+: > "$GITHUB_OUTPUT"
+env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+  PUBLISH_REGISTRIES=true EVENT_NAME=workflow_dispatch INPUT_PUBLISH_REGISTRIES=true \
+  bash "$reg_script" >"$tmp/reg.log" 2>&1
+for key in homebrew winget scoop aur flathub; do
+  grep -qx "publish_${key}=true" "$GITHUB_OUTPUT"
+done
+
+: > "$GITHUB_OUTPUT"
+env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+  PUBLISH_REGISTRIES=false EVENT_NAME=push HOMEBREW_TAP_TOKEN=dummy \
+  bash "$reg_script" >"$tmp/reg.log" 2>&1
+grep -qx "publish_homebrew=false" "$GITHUB_OUTPUT"
+
+if env -i PATH="$PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
+  PUBLISH_REGISTRIES=true VAR_REGISTRY_POLICY=bogus \
+  bash "$reg_script" 2>"$tmp/reg.log"; then
+  echo 'error: check_registry_targets.sh accepted invalid BROOMIE_REGISTRY_POLICY' >&2
+  exit 1
+fi
+
 # Verify bump_version.sh updates Cargo.toml and re-reads the bumped version in post-bump check_all.
 bump_repo="$tmp/bump-repo"
 bump_bin="$tmp/bump-bin"

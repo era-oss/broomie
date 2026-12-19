@@ -745,7 +745,11 @@ fn finalize_and_export(
     let safe_dest = if let Some(out_root) = dest_dir
         && !options.dry_run
     {
-        Some(canonicalize_safe_restore_prefix(out_root)?)
+        let canonical = canonicalize_safe_restore_prefix(out_root)?;
+        Some(validate_safe_restore_target(
+            &canonical,
+            &options.forbidden_prefixes,
+        )?)
     } else {
         None
     };
@@ -1184,6 +1188,81 @@ mod tests {
             .join(&commit_hex[..12])
             .join("main.rs");
         assert_eq!(std::fs::read(recon_file)?, blob1_data);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_salvage_handles_symlinked_os_prefix_and_rejects_forbidden_symlink_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let blob_data = b"symlink-safe salvage\n";
+        let (blob_z, blob_sha, _) = make_loose_zlib(GitObjectKind::Blob, blob_data);
+        let mut tree_payload = Vec::new();
+        tree_payload.extend_from_slice(b"100644 hello.txt\0");
+        tree_payload.extend_from_slice(&blob_sha);
+        let (tree_z, _, tree_hex) = make_loose_zlib(GitObjectKind::Tree, &tree_payload);
+        let commit_payload = format!(
+            "tree {tree_hex}\nauthor Dev <dev@example.com> 1700000000 +0000\ncommitter Dev <dev@example.com> 1700000000 +0000\n\nSymlink prefix test\n"
+        );
+        let (commit_z, _, commit_hex) =
+            make_loose_zlib(GitObjectKind::Commit, commit_payload.as_bytes());
+
+        let mut disk = vec![0u8; 4096];
+        disk[256..256 + blob_z.len()].copy_from_slice(&blob_z);
+        disk[768..768 + tree_z.len()].copy_from_slice(&tree_z);
+        disk[1280..1280 + commit_z.len()].copy_from_slice(&commit_z);
+
+        let root = TempDir::new()?;
+        let real_base = root.path().join("private_var");
+        std::fs::create_dir(&real_base)?;
+        let alias = root.path().join("var_alias");
+        symlink(&real_base, &alias)?;
+
+        // Simulates macOS `/var/folders/...` where `/var -> /private/var` with a new tail dir.
+        let nested_out = alias.join("folders").join("out");
+        let mut store = SalvageStore::default();
+        scan_reader_into_store(&MemorySource::new(disk.clone()), 1024 * 1024, &mut store)?;
+        let exp = finalize_and_export(
+            Path::new("virtual://symlink_prefix.img"),
+            Some(&nested_out),
+            &GitSalvageOptions {
+                allow_unknown_destination: true,
+                ..GitSalvageOptions::default()
+            },
+            store,
+        )?;
+        assert_eq!(exp.reconstructed_files, 1);
+        assert_eq!(
+            std::fs::read(
+                nested_out
+                    .join("reconstructed")
+                    .join(&commit_hex[..12])
+                    .join("hello.txt")
+            )?,
+            blob_data
+        );
+
+        // Symlink resolving into a forbidden prefix must still be rejected fail-closed.
+        let forbidden_real = root.path().join("forbidden_real");
+        std::fs::create_dir(&forbidden_real)?;
+        let forbidden_alias = root.path().join("forbidden_alias");
+        symlink(&forbidden_real, &forbidden_alias)?;
+        let mut store2 = SalvageStore::default();
+        scan_reader_into_store(&MemorySource::new(disk), 1024 * 1024, &mut store2)?;
+        let err = finalize_and_export(
+            Path::new("virtual://symlink_forbidden.img"),
+            Some(&forbidden_alias.join("sub")),
+            &GitSalvageOptions {
+                allow_unknown_destination: true,
+                forbidden_prefixes: vec![std::fs::canonicalize(&forbidden_real)?],
+                ..GitSalvageOptions::default()
+            },
+            store2,
+        )
+        .expect_err("symlink pointing into forbidden prefix must fail closed");
+        assert!(matches!(err, RecoveryError::UnsafeTargetPath { .. }));
         Ok(())
     }
 }

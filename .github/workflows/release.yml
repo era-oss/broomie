@@ -73,6 +73,11 @@ jobs:
       require_notarization: ${{ steps.policy.outputs.require_notarization }}
       is_prerelease: ${{ steps.policy.outputs.is_prerelease }}
       publish_registries: ${{ steps.policy.outputs.publish_registries }}
+      publish_homebrew: ${{ steps.registries.outputs.publish_homebrew }}
+      publish_winget: ${{ steps.registries.outputs.publish_winget }}
+      publish_scoop: ${{ steps.registries.outputs.publish_scoop }}
+      publish_aur: ${{ steps.registries.outputs.publish_aur }}
+      publish_flathub: ${{ steps.registries.outputs.publish_flathub }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,6 +164,20 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
             echo "publish_registries=${publish_registries}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve configured package registries
+        id: registries
+        env:
+          PUBLISH_REGISTRIES: ${{ steps.policy.outputs.publish_registries }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH_REGISTRIES: ${{ inputs.publish_registries }}
+          VAR_REGISTRY_POLICY: ${{ vars.BROOMIE_REGISTRY_POLICY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          FLATHUB_TOKEN: ${{ secrets.FLATHUB_TOKEN }}
+        run: bash scripts/release/check_registry_targets.sh
 
       - name: Preflight signing credentials before building
         if: steps.policy.outputs.signing_policy == 'required'
@@ -1183,7 +1202,7 @@ jobs:
   publish-homebrew:
     name: Publish Homebrew Tap PR
     needs: [plan, publish]
-    if: needs.plan.outputs.publish_registries == 'true'
+    if: needs.plan.outputs.publish_homebrew == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1219,7 +1238,7 @@ jobs:
   publish-winget:
     name: Publish WinGet PR
     needs: [plan, publish]
-    if: needs.plan.outputs.publish_registries == 'true'
+    if: needs.plan.outputs.publish_winget == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1254,7 +1273,7 @@ jobs:
   publish-scoop:
     name: Publish Scoop Bucket PR
     needs: [plan, publish]
-    if: needs.plan.outputs.publish_registries == 'true'
+    if: needs.plan.outputs.publish_scoop == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1289,7 +1308,7 @@ jobs:
   publish-aur:
     name: Publish AUR Package
     needs: [plan, publish]
-    if: needs.plan.outputs.publish_registries == 'true'
+    if: needs.plan.outputs.publish_aur == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1322,7 +1341,7 @@ jobs:
   publish-flathub:
     name: Publish Flathub PR
     needs: [plan, publish]
-    if: needs.plan.outputs.publish_registries == 'true'
+    if: needs.plan.outputs.publish_flathub == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

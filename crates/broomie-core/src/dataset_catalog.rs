@@ -265,8 +265,13 @@ mod tests {
             .is_err()
         );
 
-        // Tampered signature fails closed.
-        let bad_sig = sig.replace('A', "B");
+        // Tampered signature fails closed (deterministically mutate the base64 signature line).
+        let mut lines: Vec<String> = sig.lines().map(str::to_string).collect();
+        let sig_line = &mut lines[1];
+        let replacement = if sig_line.starts_with('A') { 'B' } else { 'A' };
+        sig_line.replace_range(..1, &replacement.to_string());
+        let bad_sig = lines.join("\n");
+        assert_ne!(bad_sig, sig);
         assert!(
             verify_signed_dataset_payload(payload, Some(&sha), Some(&bad_sig), Some(&pubkey), true)
                 .is_err()

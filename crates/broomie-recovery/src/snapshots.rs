@@ -771,6 +771,7 @@ pub fn restore_discovered_snapshot_items(
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    let safe_dest = validate_safe_restore_target(&safe_dest, forbidden_prefixes)?;
     let display_root = if snapshot.provider == SnapshotProvider::ApfsTimeMachine {
         Path::new(&snapshot.volume)
     } else {
@@ -800,6 +801,7 @@ pub fn restore_snapshot_items(
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    let safe_dest = validate_safe_restore_target(&safe_dest, forbidden_prefixes)?;
     restore_snapshot_paths(
         snapshot_root,
         snapshot_root,
@@ -3872,6 +3874,7 @@ fn restore_tree_from_readonly_snapshot(
     }
     let safe_dest = validate_safe_restore_target(dest_path, &[])?;
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    let safe_dest = validate_safe_restore_target(&safe_dest, &[])?;
 
     if src_meta.is_file() {
         let parent = safe_dest

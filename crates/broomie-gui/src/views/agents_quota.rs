@@ -83,19 +83,27 @@ pub(crate) fn render_agent_quota_guard_card<S: GuiHost>(
                         .child(
                             text(format!("{} · {:?}", viol.harness_id, viol.resource_kind))
                                 .font(k.ty.small_medium)
-                                .color(k.c.warning.fg),
+                                .color(k.c.warning.fg)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(
                             text(&viol.summary)
                                 .font(k.ty.small)
                                 .color(k.c.text_base)
-                                .truncate(),
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(spacer())
                         .child(
                             text(format_bytes_localized(lang, viol.reclaimable_bytes))
                                 .font(k.ty.mono)
-                                .color(k.c.text_muted),
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
                         ),
                 );
             }
@@ -125,14 +133,18 @@ pub(crate) fn render_agent_quota_guard_card<S: GuiHost>(
                         text(format!("{} — {}", prot.harness_id, prot.path.display()))
                             .font(k.ty.mono)
                             .color(k.c.text_base)
-                            .truncate(),
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     )
                     .child(spacer())
                     .child(
                         text(&prot.detail)
                             .font(k.ty.small)
                             .color(k.c.text_muted)
-                            .truncate(),
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     ),
             );
         }
