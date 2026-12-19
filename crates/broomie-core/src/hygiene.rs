@@ -3,10 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use broomie_cleaners::fs_util::{is_excluded, matching_process_pids, measure_path};
-use broomie_cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
-    cargo_sweep_items_for_target_with_cancel,
-};
+use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel};
 use broomie_monitor::{OsTimerCommandRunner, TimerCommandRunner, TimerStatus};
 use broomie_platform::{OsKind, PlatformProfile, ProcessInfo, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -984,10 +981,9 @@ pub fn inspect_dev_cache_sweep_steps(stale_days: u64) -> Vec<DevCacheSweepStepIn
 
 /// Dependency-injected variant of [`inspect_dev_cache_sweep_steps`] for testing.
 pub fn inspect_dev_cache_sweep_steps_with_runner(
-    stale_days: u64,
+    _stale_days: u64,
     runner: &dyn HygieneCliRunner,
 ) -> Vec<DevCacheSweepStepInfo> {
-    let days = stale_days.max(1);
     vec![
         DevCacheSweepStepInfo {
             id: "mise_prune".to_string(),
@@ -1000,12 +996,6 @@ pub fn inspect_dev_cache_sweep_steps_with_runner(
             command_hint: Some("go clean -cache".to_string()),
             tool_program: Some("go".to_string()),
             tool_available: runner.is_available("go"),
-        },
-        DevCacheSweepStepInfo {
-            id: "cargo_sweep".to_string(),
-            command_hint: Some(format!("cargo sweep --time {days}")),
-            tool_program: Some("cargo".to_string()),
-            tool_available: true,
         },
         DevCacheSweepStepInfo {
             id: "zig_moon_caches".to_string(),
@@ -1157,11 +1147,12 @@ fn is_dev_sweep_project_cache(item: &CleanItem) -> bool {
 /// Builds a safety-guarded [`DevCacheSweepPlan`] from pre-scanned developer/agent items.
 ///
 /// Enforces:
-/// - Always `FileDelete` targets only (never deletes source code, `.git`, `.env`, `sessions.db`,
-///   `brain/*/*.md`, or active PIDs)
+/// - Always `RiskLevel::Safe`, `FileDelete` targets only (never deletes source code, `.git`,
+///   `.env`, `sessions.db`, `brain/*/*.md`, or active PIDs)
+/// - Honors `hygiene_profile.categories` (`DevGlobal` gates the `mise prune`/`go clean -cache`
+///   CLI steps, `DevProject` gates stale project caches, `AiAgent` gates safe agent caches)
 /// - Optional CLI steps (`mise prune -y`, `go clean -cache`) gracefully skipped when absent from
 ///   PATH, active, or running inside an isolated test home without an injected CLI runner
-/// - Native `cargo sweep` across discovered Rust `target/` trees older than `stale_days`
 /// - Stale project `.zig-cache` / `.moon/cache` / `.nx/{cache,workspace-data}` / `.turbo/cache` (`>= stale_days`)
 /// - Safe global dev caches and stale AI agent scratch (`brain/*/scratch` > 24h)
 #[allow(clippy::too_many_arguments)]
@@ -1180,6 +1171,16 @@ pub fn build_dev_cache_sweep_plan(
     let stale_days = hygiene_profile.effective_stale_days(fallback_idle_days);
     let now = std::time::SystemTime::now();
 
+    let include_dev_global = hygiene_profile
+        .categories
+        .contains(&CleanerCategory::DevGlobal);
+    let include_dev_project = hygiene_profile
+        .categories
+        .contains(&CleanerCategory::DevProject);
+    let include_ai_agent = hygiene_profile
+        .categories
+        .contains(&CleanerCategory::AiAgent);
+
     // 1. Optional `mise prune -y` step
     let mise_measure_path = resolve_env_dir_if_scoped("MISE_DATA_DIR", "installs", paths)
         .or_else(|| {
@@ -1196,7 +1197,9 @@ pub fn build_dev_cache_sweep_plan(
         .unwrap_or_else(|| paths.home.join(".local/share/mise"));
     let mise_active = matching_process_pids(procs, &["mise".to_string()]);
     let mise_available = cli_runner.is_available("mise");
-    let mise_skip_reason = if !mise_available {
+    let mise_skip_reason = if !include_dev_global {
+        Some("DevGlobal category not included in this profile; skipped".to_string())
+    } else if !mise_available {
         Some("Tool `mise` not installed on PATH; skipped".to_string())
     } else if !allow_live_cli {
         Some("Skipped `mise prune -y` in isolated non-home test environment".to_string())
@@ -1226,7 +1229,9 @@ pub fn build_dev_cache_sweep_plan(
         .unwrap_or_else(|| paths.cache_dir.join("go-build"));
     let go_active = matching_process_pids(procs, &["go".to_string(), "gopls".to_string()]);
     let go_available = cli_runner.is_available("go");
-    let go_skip_reason = if !go_available {
+    let go_skip_reason = if !include_dev_global {
+        Some("DevGlobal category not included in this profile; skipped".to_string())
+    } else if !go_available {
         Some("Tool `go` not installed on PATH; skipped".to_string())
     } else if !allow_live_cli {
         Some("Skipped `go clean -cache` in isolated non-home test environment".to_string())
@@ -1266,11 +1271,9 @@ pub fn build_dev_cache_sweep_plan(
         },
     ];
 
-    // 3. Collect FileDelete targets + Rust project roots for native cargo sweep.
+    // 3. Collect FileDelete targets honoring the profile's category selection.
     let mut candidate_items = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut rust_roots: Vec<PathBuf> = Vec::new();
-    let mut seen_rust_roots: HashSet<PathBuf> = HashSet::new();
 
     for item in scanned {
         if cancel.is_cancelled() {
@@ -1287,28 +1290,11 @@ pub fn build_dev_cache_sweep_plan(
         }
 
         match item.category {
-            CleanerCategory::DevProject => {
-                if item.cleaner_id == "dev.projects"
-                    && item.path.file_name().and_then(|n| n.to_str()) == Some("target")
-                    && let Some(project_root) = item.path.parent()
-                    && std::fs::symlink_metadata(project_root.join("Cargo.toml"))
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                    && seen_rust_roots.insert(project_root.to_path_buf())
-                {
-                    rust_roots.push(project_root.to_path_buf());
+            CleanerCategory::DevProject => {}
+            CleanerCategory::DevGlobal => {
+                if !include_dev_global {
                     continue;
                 }
-                if is_dev_sweep_project_cache(item)
-                    && matches!(item.method, CleanMethod::FileDelete)
-                    && artifact_age_days(&item.path, now)
-                        .or_else(|| item_idle_days(item))
-                        .is_some_and(|days| days >= stale_days)
-                    && seen_paths.insert(item.path.clone())
-                {
-                    candidate_items.push(item.clone());
-                }
-            }
-            CleanerCategory::DevGlobal => {
                 if item.risk != RiskLevel::Safe || !matches!(item.method, CleanMethod::FileDelete) {
                     continue;
                 }
@@ -1323,6 +1309,23 @@ pub fn build_dev_cache_sweep_plan(
                 }
             }
             CleanerCategory::AiAgent => {
+                if !include_ai_agent {
+                    continue;
+                }
+                if item.risk != RiskLevel::Safe || !matches!(item.method, CleanMethod::FileDelete) {
+                    continue;
+                }
+                if seen_paths.insert(item.path.clone()) {
+                    candidate_items.push(item.clone());
+                }
+            }
+            CleanerCategory::System
+            | CleanerCategory::Browser
+            | CleanerCategory::App
+            | CleanerCategory::Privacy => {
+                if !hygiene_profile.categories.contains(&item.category) {
+                    continue;
+                }
                 if item.risk != RiskLevel::Safe || !matches!(item.method, CleanMethod::FileDelete) {
                     continue;
                 }
@@ -1334,20 +1337,33 @@ pub fn build_dev_cache_sweep_plan(
         }
     }
 
-    for rust_root in rust_roots {
-        if cancel.is_cancelled() {
-            return Err(BroomieError::Cancelled);
-        }
-        let sweep_items = cargo_sweep_items_for_target_with_cancel(&rust_root, stale_days, cancel)
-            .map_err(|e| BroomieError::Other(e.to_string()))?;
-        for sweep_item in sweep_items {
-            if guard.is_protected_path(&sweep_item.path)
-                || is_dev_sweep_excluded(&sweep_item.path, excludes)
-                || !seen_paths.insert(sweep_item.path.clone())
+    // `DevProject` only includes regenerable **Safe** project caches (e.g. `.zig-cache`,
+    // `.moon/cache`, `.turbo/cache`). Stale `Moderate` cargo artifacts are intentionally excluded
+    // so scheduled cleanup can never auto-delete non-Safe items.
+    if include_dev_project {
+        for item in scanned {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            if item.category != CleanerCategory::DevProject
+                || item.risk != RiskLevel::Safe
+                || !matches!(item.method, CleanMethod::FileDelete)
+                || item.requires_elevation.is_some()
+                || !item.active_pids.is_empty()
+                || matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+                || guard.is_protected_path(&item.path)
+                || is_dev_sweep_excluded(&item.path, excludes)
             {
                 continue;
             }
-            candidate_items.push(sweep_item);
+            if is_dev_sweep_project_cache(item)
+                && artifact_age_days(&item.path, now)
+                    .or_else(|| item_idle_days(item))
+                    .is_some_and(|days| days >= stale_days)
+                && seen_paths.insert(item.path.clone())
+            {
+                candidate_items.push(item.clone());
+            }
         }
     }
 
@@ -1594,17 +1610,15 @@ Status:                               Ready\n";
                 available: vec!["mise"],
             },
         );
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 4);
         assert_eq!(steps[0].id, "mise_prune");
         assert_eq!(steps[0].command_hint.as_deref(), Some("mise prune -y"));
         assert!(steps[0].tool_available);
         assert_eq!(steps[1].id, "go_clean_cache");
         assert_eq!(steps[1].command_hint.as_deref(), Some("go clean -cache"));
         assert!(!steps[1].tool_available);
-        assert_eq!(
-            steps[2].command_hint.as_deref(),
-            Some("cargo sweep --time 7")
-        );
+        assert_eq!(steps[2].id, "zig_moon_caches");
+        assert_eq!(steps[3].id, "agent_scratch_and_global");
 
         let tmp = TempDir::new().expect("tempdir");
         let cfg_path = tmp.path().join("config.toml");

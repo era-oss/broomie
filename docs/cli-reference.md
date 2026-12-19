@@ -77,6 +77,7 @@ Manage scheduled auto-hygiene profiles (`daily-safe`, `weekly-dev`, `dev-cache-s
 - `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--dry-run] [-y]` *(defaults to `daily-safe`)*
 - `broomie hygiene uninstall-timer [--profile <NAME>] [--dry-run] [-y]` *(defaults to `daily-safe`)*
 - `broomie hygiene status [--profile <NAME>]` *(defaults to `dev-cache-sweep`)*
+- Every scheduled run only ever selects `Safe`, non-elevated, non-active items. Per-profile categories (`System`, `Browser`, `App`, `DevGlobal`, `DevProject`, `Privacy`, `AiAgent`) are configured in the GUI (`Optimize -> Hygiene`) or TUI (`Optimize`, `h`/`l` to move, `c` to toggle) and persisted through `CoreCommand::SetHygieneProfileCategories`; `dev-cache-sweep` cleans `mise prune`, Go build cache, stale safe project caches (`.zig-cache`, `.moon/cache`, `.nx`, `.turbo/cache`), and stale AI agent scratch (>24h), never `Moderate` Rust `target/` cargo artifacts.
 
 ### `broomie rules`
 Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.

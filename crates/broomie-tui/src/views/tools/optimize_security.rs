@@ -12,9 +12,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Ro
 
 use crate::app::{AppState, FocusPane, clamp_index};
 use crate::components::widgets::{
-    compute_viewport_window, display_width, format_bytes_for, format_optimization_category_label,
-    format_optimization_risk_label, format_optimization_severity_tag, render_inline_search_bar,
-    render_windowed_list, render_windowed_table, truncate_display,
+    compute_viewport_window, display_width, format_bytes_for, format_category_label,
+    format_optimization_category_label, format_optimization_risk_label,
+    format_optimization_severity_tag, render_inline_search_bar, render_windowed_list,
+    render_windowed_table, truncate_display,
 };
 use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
@@ -1510,7 +1511,6 @@ pub(super) fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str 
     match step_id {
         "mise_prune" => tr(lang, "hygiene.step_mise"),
         "go_clean_cache" => tr(lang, "hygiene.step_go"),
-        "cargo_sweep" => tr(lang, "hygiene.step_cargo"),
         "zig_moon_caches" => tr(lang, "hygiene.step_zig_moon"),
         "agent_scratch_and_global" => tr(lang, "hygiene.step_agent_global"),
         _ => tr(lang, "hygiene.included_steps"),
@@ -1564,6 +1564,37 @@ pub(super) fn append_optimize_extra_sections(
             ),
             Span::styled(format!("({})", prof.name), palette.muted_style()),
         ]));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "hygiene.safe_only_note")),
+            Style::default().fg(palette.info),
+        )));
+        let cats = &broomie_core::HYGIENE_SCHEDULE_CATEGORIES;
+        let cat_idx = clamp_index(state.hygiene_category_selected, cats.len());
+        let mut cat_spans = vec![Span::styled(
+            format!("  {}: ", tr(lang, "hygiene.categories_label")),
+            palette.muted_style(),
+        )];
+        for (idx, &cat) in cats.iter().enumerate() {
+            let active = prof.categories.contains(&cat);
+            let marker = if active { "☑" } else { "☐" };
+            let label = format!("{marker} {}", format_category_label(cat, lang));
+            let style = if idx == cat_idx {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else if active {
+                Style::default().fg(palette.success)
+            } else {
+                palette.muted_style()
+            };
+            cat_spans.push(Span::styled(label, style));
+            cat_spans.push(Span::raw("  "));
+        }
+        lines.push(Line::from(cat_spans));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "hygiene.tui_cat_hint")),
+            Style::default().fg(palette.info),
+        )));
 
         let (timer_lbl, timer_style) = match timer {
             Some(t) if t.installed && t.active == Some(true) => (
@@ -1616,7 +1647,6 @@ pub(super) fn append_optimize_extra_sections(
                 [
                     "mise_prune",
                     "go_clean_cache",
-                    "cargo_sweep",
                     "zig_moon_caches",
                     "agent_scratch_and_global",
                 ]

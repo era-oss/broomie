@@ -2,7 +2,7 @@
 
 <img src="../../assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie (`v2.0.1`)
+# Broomie (`v2.1.0`)
 
 **Bộ công cụ Rust đa nền tảng để dọn dẹp hệ thống & cache lập trình viên, khôi phục dữ liệu 4 tầng (Giai đoạn A/B/C), giám sát tài nguyên trực tiếp, xử lý tiến trình coding agent treo, phân tích ổ đĩa, tiện ích Homelab và máy chủ MCP chỉ đọc an toàn — đi kèm GUI GPU bản địa, TUI và CLI.**
 
@@ -33,7 +33,7 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 
 ## Kiến trúc 13 Crate & Giao diện Sidebar 5 Nhóm
 
-Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.0.1`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
+Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.1.0`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
 
 - **Tầng 0**: `broomie-platform` (đường dẫn `StandardPaths`, nâng quyền cục bộ, tiến trình, CoW `try_cow_clone_file`, Keychain OS, SHA-256) · `broomie-storage` (SQLite nhúng `SCHEMA_V15`, WAL + `ReaderPool`, `query_only = ON` khi chỉ đọc).
 - **Tầng 0.5**: `broomie-helper` (daemon tối giản quyền **tùy chọn 100%**, xác thực ngang hàng `SO_PEERCRED`/`LOCAL_PEERCRED` và SDDL Windows, đúng 4 RPC hẹp + `Ping`, kiểm tra tải thử eBPF trên Linux + dự phòng `/proc` `UserSpaceFallback`).
@@ -56,7 +56,7 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.0.1
 
 ---
 
-## Tính năng nổi bật (`v0.10.0` – `v2.0.1`)
+## Tính năng nổi bật (`v0.10.0` – `v2.1.0`)
 
 ### Dọn dẹp Thông minh, Dữ liệu Lai & Bảo mật Quy tắc
 - **Smart Care & Dọn dẹp Lai**: Kết hợp mô-đun Rust với quy tắc TOML (`rules/`) và bộ kiểm lỗi **`Winapp2.ini` nghiêm ngặt** (kiểm tra SHA-256 tùy chọn, **không bao giờ** chuyển `RegKey#` thành công cụ dọn registry, chặn mẫu đường dẫn người dùng quá rộng như `C:\Users\*`, `$HOME/*`).
@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
 
 # Ghim phiên bản cụ thể
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v2.0.1
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v2.1.0
 ```
 
 ```powershell

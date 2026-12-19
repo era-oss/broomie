@@ -14,9 +14,9 @@ use broomie_analyzer::{
     WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_cleaners::{
-    AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CloudStorageSummary,
-    DomainStorageEntry, NixGcRootPinReport, ScanFilter, Winapp2ImportReport, WipeFreeSpaceOptions,
-    WipeFreeSpaceReport,
+    AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CleanerCategory,
+    CloudStorageSummary, DomainStorageEntry, NixGcRootPinReport, ScanFilter, Winapp2ImportReport,
+    WipeFreeSpaceOptions, WipeFreeSpaceReport,
 };
 use broomie_monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
@@ -288,6 +288,10 @@ pub enum CoreCommand {
         interval_hours: u64,
         #[serde(default)]
         stale_days: Option<u64>,
+    },
+    SetHygieneProfileCategories {
+        profile_name: String,
+        categories: Vec<CleanerCategory>,
     },
     ScanExternalVolume {
         root: PathBuf,

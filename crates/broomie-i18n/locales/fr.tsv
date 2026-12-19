@@ -178,7 +178,11 @@ hygiene.profile_weekly_dev_desc	Nettoyage sûr hebdomadaire des chaînes d'outil
 hygiene.profile_privacy_safe	Confidentialité sûre
 hygiene.profile_privacy_safe_desc	Nettoyage sûr hebdomadaire des artefacts de confidentialité et de cache navigateur
 hygiene.profile_dev_cache_sweep	Balayage des caches Dev
-hygiene.profile_dev_cache_sweep_desc	Balayage périodique permanent pour mise prune, cache de compilation Go, caches Rust incremental/cargo, caches Zig/Moon et fichiers temporaires d'agent (>24 h)
+hygiene.profile_dev_cache_sweep_desc	Balayage périodique permanent pour mise prune, cache de compilation Go, caches Zig/Moon/Nx/Turbo et fichiers temporaires d'agent (>24 h). Seuls les éléments marqués Sûrs sont nettoyés.
+hygiene.tui_cat_hint	[c] Catégorie · [h/l] Déplacer
+hygiene.category_min_one	Gardez au moins une catégorie sélectionnée pour ce planning.
+hygiene.categories_label	Catégories de déchets sûrs
+hygiene.safe_only_note	Seuls les éléments marqués Sûrs sont nettoyés automatiquement ; les éléments Modérés/Prudence/élevés/actifs ne sont jamais planifiés.
 hygiene.enabled	Activé
 hygiene.interval_hours	Intervalle (heures)
 hygiene.dry_run	Simulation
@@ -203,7 +207,6 @@ hygiene.not_scheduled	Non planifié
 hygiene.included_steps	Étapes incluses
 hygiene.step_mise	Exécuter `mise prune -y` et nettoyer les téléchargements/cache HTTP de mise
 hygiene.step_go	Exécuter `go clean -cache` et nettoyer le cache golangci-lint
-hygiene.step_cargo	Balayer les caches Rust target incremental/deps/build obsolètes
 hygiene.step_zig_moon	Nettoyer les caches .zig-cache, .moon/cache, .nx/cache obsolètes et le cache Zig global
 hygiene.step_agent_global	Nettoyer les fichiers temporaires d'agent IA (>24 h) et les caches dev globaux sûrs
 hygiene.tool_ready	Installé
@@ -5834,7 +5837,7 @@ tui.tools.enter_apply_p_pin_e	[Enter] Appliquer · [p] Épingler · [e] Bundle �
 tui.tools.filtered	Filtré
 tui.tools.auto_hygiene_profiles_scheduled_time	Profils d'auto-hygiène et minuteurs planifiés
 tui.tools.timer_off	Minuteur OFF
-tui.tools.g_cycle_profile_g_cadence	[g] Profil · [G] Fréquence · [p] Exécuter · [P] Simulation · [n] Minuteur
+tui.tools.g_cycle_profile_g_cadence	[g] Profil · [G] Fréquence · [n] Minuteur · [h/l] Catégorie · [c] Basculer · [p] Exécuter · [P] Simulation
 tui.tools.macos_touch_id_sudo_pam	Touch ID sudo macOS (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  Activé dans /etc/pam.d/sudo_local
 tui.tools.disabled_press_u_to_enable	  Désactivé (appuyez sur [u] pour activer / [U] simulation)

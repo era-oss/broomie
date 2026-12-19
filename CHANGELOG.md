@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0](https://github.com/era-oss/broomie/releases/tag/v2.1.0) - 2026-12-19
+
+### Added
+
+- **Scheduled Auto-Hygiene category configuration (`broomie-gui`, `broomie-tui`, `broomie-core`)**: Each Auto-Hygiene profile (`daily-safe`, `weekly-dev`, `privacy-safe`, `dev-cache-sweep`) now exposes per-profile category toggles over the new `CoreCommand::SetHygieneProfileCategories` command in both GUI (`Optimize -> Hygiene`) and TUI (`Optimize`, `h`/`l` to move, `c` to toggle). Categories are validated and normalized, persisted to `config.toml`, and always restricted to `System`, `Browser`, `App`, `DevGlobal`, `DevProject`, `Privacy`, and `AiAgent`.
+- **Strict Safe-only guarantee for scheduled cleanup**: `select_hygiene_items` and the `dev-cache-sweep` planner now select only `RiskLevel::Safe`, non-elevated, non-active items matching the profile's categories; `Moderate`/`Caution` items (including stale Rust `target/` cargo artifacts, which previously could be swept automatically) are never auto-cleaned, and `mise prune`/`go clean -cache` steps are gated on the `DevGlobal` category.
+
+### Fixed
+
+- **Volume-level Optimize refused at pre-mutation snapshot (`opt.storage.btrfs_metadata_balance`)**: Under `SmartDefault`, volume-level optimizations (Btrfs metadata balance/resize, `fstrim`, remounts) that have no bounded user file set to clone now attempt the native volume snapshot and skip Auto-CoW-Vault when the OS snapshot backend is unavailable (for example non-root `snapper`/`/.broomie-snapshots` denied) instead of failing the operation with a misleading Auto-CoW-Vault permission error. Explicit `ForceSnapshot` still fails closed, and bounded `Optimize` actions that clone files (such as SQLite vacuum) keep requiring a verified snapshot.
+
+### Changed
+
+- **Dev Cache Sweep steps**: `broomie hygiene status` and the GUI/TUI step lists now report 4 steps (`mise_prune`, `go_clean_cache`, `zig_moon_caches`, `agent_scratch_and_global`); the stale Rust cargo sweep step and its `Moderate` risk artifacts were removed from scheduled cleanup (manual `DevCaches` cargo sweep remains available).
+
 ## [2.0.1](https://github.com/era-oss/broomie/releases/tag/v2.0.1) - 2026-12-19
 
 ### Fixed

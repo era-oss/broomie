@@ -9548,6 +9548,10 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
     assert!(rt.find("hygiene-dev-sweep-stale-3").is_some());
     assert!(rt.find("hygiene-dev-sweep-stale-7").is_some());
     assert!(rt.find("hygiene-dev-sweep-stale-14").is_some());
+    assert!(rt.find("hygiene-cat-dev-cache-sweep-system").is_some());
+    assert!(rt.find("hygiene-cat-dev-cache-sweep-dev_global").is_some());
+    assert!(rt.find("hygiene-cat-dev-cache-sweep-dev_project").is_some());
+    assert!(rt.find("hygiene-cat-dev-cache-sweep-ai_agent").is_some());
 
     let dark_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
     assert!(

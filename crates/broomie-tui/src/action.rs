@@ -216,6 +216,8 @@ pub enum Action {
     CycleHygieneProfile,
     CycleHygieneCadence,
     ToggleHygieneTimer,
+    CycleHygieneCategory { dir: isize },
+    ToggleHygieneCategory,
     ToggleDevCacheSweepSchedule,
     RunDevCacheSweep { dry_run: bool },
     ToggleTouchId { dry_run: bool },
@@ -871,6 +873,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::MediaNextPage
         }
+        KeyCode::Char('h') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
+            Action::CycleHygieneCategory { dir: -1 }
+        }
+        KeyCode::Char('l') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
+            Action::CycleHygieneCategory { dir: 1 }
+        }
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => Action::MoveLeft,
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => Action::MoveRight,
         KeyCode::Enter => Action::EnterItem,
@@ -897,6 +905,9 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
         KeyCode::Char('c') if in_about => Action::CopySystemInfo,
+        KeyCode::Char('c') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
+            Action::ToggleHygieneCategory
+        }
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode

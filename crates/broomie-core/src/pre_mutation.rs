@@ -458,8 +458,8 @@ impl PreMutationGuard {
     /// Preserves fail-closed guarantees for required snapshots (`Caution` user data, non-dev
     /// `Permanent`/`Shred`, `Uninstall`, `Deduplicate`, and explicit `ForceSnapshot`), while
     /// exempting regenerable dev/AI caches (`DevProject`/`DevGlobal` and `Safe` `AiAgent`
-    /// items), `Safe` `Trash` cleanups, and cross-FS/ephemeral temp mounts from `Auto-CoW-Vault`
-    /// copying under `SmartDefault`.
+    /// items), `Safe` `Trash` cleanups, volume-level optimizations with no bounded user files,
+    /// and cross-FS/ephemeral temp mounts from `Auto-CoW-Vault` copying under `SmartDefault`.
     pub fn protect_with_cancel(
         &self,
         plan: &PreMutationPlan,
@@ -506,11 +506,24 @@ impl PreMutationGuard {
         let is_smart_clean_vault_exempt = self.policy.mode == PreMutationMode::SmartDefault
             && plan.operation == PreMutationOperationKind::Clean
             && !plan.allow_cow_vault_for_plan;
+        // Volume-level optimizations (Btrfs balance/resize, fstrim, remounts) have no bounded
+        // user file set to clone into Auto-CoW-Vault. Under SmartDefault, attempt the native
+        // volume snapshot and proceed without a vault clone when the OS backend is unavailable
+        // (e.g. non-root `snapper`/`/.broomie-snapshots` denied); ForceSnapshot still fails closed.
+        let is_smart_volume_optimize_exempt = self.policy.mode == PreMutationMode::SmartDefault
+            && plan.operation == PreMutationOperationKind::Optimize
+            && !plan.allow_cow_vault_for_plan;
+        let is_smart_vault_exempt = is_smart_clean_vault_exempt || is_smart_volume_optimize_exempt;
         let cow_vault_allowed = self.policy.allow_cow_vault_fallback
             && (plan.allow_cow_vault_for_plan
                 || (self.policy.mode == PreMutationMode::ForceSnapshot
                     && plan.operation == PreMutationOperationKind::Clean
                     && !request_targets.is_empty()));
+        let vault_hint = if plan.allow_cow_vault_for_plan {
+            format_vault_hint(Some(&self.vault_root))
+        } else {
+            " (native volume snapshot)".to_string()
+        };
 
         let snap_ref = match self.policy.preferred_provider {
             Some(PreMutationSnapshotProvider::CowVault) => {
@@ -518,6 +531,16 @@ impl PreMutationGuard {
                     return Ok(PreMutationOutcome::skipped(
                         PreMutationDecision::SkippedByPolicy,
                         "regenerable dev/AI build/cache artifacts and Safe Trash cleanups skip Auto-CoW-Vault under SmartDefault",
+                    ));
+                }
+                if is_smart_volume_optimize_exempt {
+                    tracing::debug!(
+                        plan = %plan.label,
+                        "volume-level optimize plan has no bounded user files to clone into Auto-CoW-Vault under SmartDefault; skipping vault snapshot"
+                    );
+                    return Ok(PreMutationOutcome::skipped(
+                        PreMutationDecision::SkippedByPolicy,
+                        "volume-level optimize plan has no bounded user files for Auto-CoW-Vault under SmartDefault",
                     ));
                 }
                 match self.create_cow_vault_with_cancel(
@@ -541,21 +564,25 @@ impl PreMutationGuard {
                     plan,
                     target_root.clone(),
                     request_targets.clone(),
-                    !is_smart_clean_vault_exempt,
+                    !is_smart_vault_exempt,
                 )?;
                 req.preferred_provider = Some(native_provider);
-                let vault_hint = format_vault_hint(req.vault_root.as_deref());
+                let vault_hint = if plan.allow_cow_vault_for_plan {
+                    format_vault_hint(req.vault_root.as_deref())
+                } else {
+                    vault_hint
+                };
                 match create_pre_mutation_snapshot_with_runner(&req, self.runner.as_ref()) {
                     Ok(snap) => snap,
-                    Err(err) if is_smart_clean_vault_exempt => {
+                    Err(err) if is_smart_vault_exempt => {
                         tracing::debug!(
                             provider = %native_provider.as_str(),
                             %err,
-                            "native volume snapshot unavailable for regenerable dev/AI or safe-trash clean under SmartDefault; skipping Auto-CoW-Vault"
+                            "native volume snapshot unavailable for regenerable dev/AI, safe-trash clean, or volume-level optimize under SmartDefault; skipping Auto-CoW-Vault"
                         );
                         return Ok(PreMutationOutcome::skipped(
                             PreMutationDecision::SkippedByPolicy,
-                            "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev/AI caches / Safe Trash under SmartDefault",
+                            "native volume snapshot unavailable and Auto-CoW-Vault is exempted under SmartDefault",
                         ));
                     }
                     Err(err) => {
@@ -568,23 +595,27 @@ impl PreMutationGuard {
                     plan,
                     target_root.clone(),
                     request_targets.clone(),
-                    !is_smart_clean_vault_exempt,
+                    !is_smart_vault_exempt,
                 )?;
-                let vault_hint = format_vault_hint(native_req.vault_root.as_deref());
+                let native_vault_hint = if plan.allow_cow_vault_for_plan {
+                    format_vault_hint(native_req.vault_root.as_deref())
+                } else {
+                    vault_hint
+                };
                 match create_pre_mutation_snapshot_with_runner(&native_req, self.runner.as_ref()) {
                     Ok(snap) => snap,
                     Err(native_err) => {
                         if cancel.is_cancelled() {
                             return Err(BroomieError::Cancelled);
                         }
-                        if is_smart_clean_vault_exempt {
+                        if is_smart_vault_exempt {
                             tracing::debug!(
                                 error = %native_err,
-                                "native volume snapshot unavailable for regenerable dev/AI or safe-trash clean under SmartDefault; proceeding without Auto-CoW-Vault"
+                                "native volume snapshot unavailable for regenerable dev/AI, safe-trash clean, or volume-level optimize under SmartDefault; proceeding without Auto-CoW-Vault"
                             );
                             return Ok(PreMutationOutcome::skipped(
                                 PreMutationDecision::SkippedByPolicy,
-                                "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev/AI caches / Safe Trash under SmartDefault",
+                                "native volume snapshot unavailable and Auto-CoW-Vault is exempted under SmartDefault",
                             ));
                         }
                         if cow_vault_allowed {
@@ -611,7 +642,7 @@ impl PreMutationGuard {
                             return Err(snapshot_refusal(
                                 plan,
                                 &native_err,
-                                &vault_hint,
+                                &native_vault_hint,
                                 cfg!(windows),
                             ));
                         }
@@ -1075,10 +1106,15 @@ fn snapshot_refusal(
             plan.label,
         ));
     }
+    let writable_hint = if plan.allow_cow_vault_for_plan {
+        "Check that the snapshot backend and vault directory are writable"
+    } else {
+        "Check that the native snapshot backend is available and writable"
+    };
     BroomieError::Other(format!(
         "pre-mutation snapshot for {} ({}) could not be created: {err}{vault_hint}. \
          Nothing was deleted: the operation is refused until a verified snapshot exists. \
-         Check that the snapshot backend and vault directory are writable, or set the \
+         {writable_hint}, or set the \
          Pre-Mutation Snapshot Policy to NoSnapshot if you intentionally accept an \
          unprotected cleanup.",
         plan.operation.as_str(),
@@ -1351,6 +1387,101 @@ mod tests {
             guard_app_label: None,
             notes: None,
         }
+    }
+
+    #[test]
+    fn smart_default_volume_optimize_exemption_and_bounded_optimize_fail_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let paths = StandardPaths::for_home(home);
+        let volume_dir = tmp.path().join("btrfs-volume");
+        std::fs::create_dir_all(&volume_dir).expect("mkdir volume");
+        let rec = OptimizationRecommendation {
+            id: "opt.storage.btrfs_metadata_balance".to_string(),
+            title: "Light Btrfs Metadata Balance".to_string(),
+            category: crate::optimizer::OptimizationCategory::Filesystem,
+            severity: crate::optimizer::OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Caution,
+            summary: crate::optimizer::OptimizationSummary {
+                root_cause: "sparse metadata".to_string(),
+                evidence: Vec::new(),
+                why_it_matters: "reclaim metadata".to_string(),
+                expected_outcome: "balance".to_string(),
+                rollback_note: None,
+            },
+            action: crate::optimizer::OptimizationAction::Advisory {
+                manual_steps: Vec::new(),
+                docs_hint: None,
+            },
+            reversible: false,
+        };
+        let volume_plan =
+            PreMutationPlan::for_optimization(&rec, vec![volume_dir.clone()], false, false);
+        // Bounded file-level Caution optimizations still create Auto-CoW-Vault snapshots.
+        let pre_volume = tmp.path().join("pre_volume");
+        std::fs::create_dir_all(&pre_volume).expect("mkdir pre volume");
+        let pre_volume_db = pre_volume.join("History.db");
+        std::fs::write(&pre_volume_db, b"sqlite-data").expect("write db");
+        let pre_volume_plan =
+            PreMutationPlan::for_optimization(&rec, vec![pre_volume_db], true, false);
+        let pre_volume_guard = PreMutationGuard::new(
+            &paths,
+            PreMutationSnapshotPolicy {
+                mode: PreMutationMode::ForceSnapshot,
+                preferred_provider: Some(PreMutationSnapshotProvider::CowVault),
+                ..Default::default()
+            },
+        );
+        let pre_volume_outcome = pre_volume_guard
+            .protect(&pre_volume_plan)
+            .expect("CowVault bounded optimize with ForceSnapshot");
+        assert_eq!(pre_volume_outcome.decision, PreMutationDecision::Created);
+        assert!(pre_volume_outcome.snapshot_ref.is_some());
+        let volume_paths = StandardPaths::for_home(tmp.path().join("volume_home"));
+        let smart_guard = PreMutationGuard::with_runner(
+            &volume_paths,
+            PreMutationSnapshotPolicy::default(),
+            Arc::new(FailingFsRunner),
+        );
+        let outcome = smart_guard
+            .protect(&volume_plan)
+            .expect("SmartDefault volume optimize skips unavailable native snapshot");
+        assert_eq!(outcome.decision, PreMutationDecision::SkippedByPolicy);
+        assert!(!volume_paths.data_dir.join("pre_mutation_vault").exists());
+
+        let force_guard = PreMutationGuard::with_runner(
+            &volume_paths,
+            PreMutationSnapshotPolicy {
+                mode: PreMutationMode::ForceSnapshot,
+                ..Default::default()
+            },
+            Arc::new(FailingFsRunner),
+        );
+        let msg = force_guard
+            .protect(&volume_plan)
+            .expect_err("ForceSnapshot volume optimize fails closed")
+            .to_string();
+        assert!(msg.contains("Nothing was deleted"), "{msg}");
+        assert!(msg.contains("native volume snapshot"), "{msg}");
+        assert!(!msg.contains("Auto-CoW-Vault directory"), "{msg}");
+
+        // Bounded file-level Caution optimizations keep fail-closed Auto-CoW-Vault behavior.
+        let db_file = tmp.path().join("History.db");
+        std::fs::write(&db_file, b"sqlite-data").expect("write db");
+        let bounded_plan = PreMutationPlan::for_optimization(&rec, vec![db_file], true, false);
+        let bounded_guard = PreMutationGuard::with_runner(
+            &paths,
+            PreMutationSnapshotPolicy {
+                allow_cow_vault_fallback: false,
+                ..Default::default()
+            },
+            Arc::new(FailingFsRunner),
+        );
+        let bounded_msg = bounded_guard
+            .protect(&bounded_plan)
+            .expect_err("bounded Caution optimize must fail closed")
+            .to_string();
+        assert!(bounded_msg.contains("Nothing was deleted"), "{bounded_msg}");
     }
 
     #[test]

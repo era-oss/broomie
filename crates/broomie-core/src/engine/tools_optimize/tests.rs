@@ -1408,6 +1408,136 @@ SERVICE_NAME: BroomieHelper\n\
     assert_eq!(parse_windows_sc_query_state(false, ""), (false, false));
 }
 
+struct FailingNativeSnapshotRunner;
+
+impl crate::recovery::PreMutationCommandRunner for FailingNativeSnapshotRunner {
+    fn detect_target_fs(
+        &self,
+        target_root: &Path,
+    ) -> Result<crate::recovery::DetectedTargetFs, crate::recovery::RecoveryError> {
+        Ok(crate::recovery::DetectedTargetFs {
+            fs_type: "btrfs".to_string(),
+            mount_point: target_root.to_path_buf(),
+            source: "/dev/loop0".to_string(),
+        })
+    }
+
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<crate::recovery::SnapshotCommandOutput, crate::recovery::RecoveryError> {
+        Err(crate::recovery::RecoveryError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("simulated failure running `{program} {}`", args.join(" ")),
+        )))
+    }
+
+    fn create_windows_restore_point(
+        &self,
+        _description: &str,
+    ) -> Result<i64, crate::recovery::RecoveryError> {
+        Err(crate::recovery::RecoveryError::UnsupportedFilesystem(
+            "mock".to_string(),
+        ))
+    }
+
+    fn target_os(&self) -> &'static str {
+        "linux"
+    }
+}
+
+#[test]
+fn volume_level_optimize_skips_vault_snapshot_under_smart_default() {
+    use broomie_platform::{ElevationPassword, MockElevationRunner, SysProcessBackend};
+
+    let linux_user = PlatformProfile {
+        os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "btrfs-opt".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let sys = SysProcessBackend::new();
+    let rec = OptimizationRecommendation {
+        id: "opt.storage.btrfs_metadata_balance".to_string(),
+        title: "Light Btrfs Metadata Balance".to_string(),
+        category: crate::optimizer::OptimizationCategory::Filesystem,
+        severity: crate::optimizer::OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Caution,
+        reversible: false,
+        summary: crate::optimizer::OptimizationSummary {
+            root_cause: "sparse metadata".to_string(),
+            evidence: vec!["metadata sparse".to_string()],
+            why_it_matters: "Reclaim sparse metadata chunks".to_string(),
+            expected_outcome: "Balance metadata".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "btrfs".to_string(),
+            args: vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-musage=50".to_string(),
+                "/".to_string(),
+            ],
+            requires_elevation: ElevationPlan::for_command(
+                &linux_user,
+                "btrfs",
+                &["balance", "start", "-musage=50", "/"],
+                "Light Btrfs metadata balance",
+            ),
+        },
+    };
+    let pm_guard = crate::pre_mutation::PreMutationGuard::with_runner(
+        &paths,
+        crate::pre_mutation::PreMutationSnapshotPolicy::default(),
+        Arc::new(FailingNativeSnapshotRunner),
+    );
+    let runner = MockElevationRunner::new().with_expected_password("pw");
+    let mounts = vec![PathBuf::from("/")];
+    let cancel = CancellationToken::new();
+    let result = execute_optimization_command_impl_with_pre_mutation(
+        &rec,
+        false,
+        &ElevationCredential::Password(ElevationPassword::new("pw".to_string())),
+        Some(&linux_user),
+        PrivilegeLevel::User,
+        &runner,
+        &sys,
+        &guard,
+        Some(&pm_guard),
+        None,
+        &cancel,
+        Some(&mounts),
+        None,
+    )
+    .expect("SmartDefault volume-level Btrfs optimize must not be refused by Auto-CoW-Vault");
+    assert_ne!(
+        result.outcome,
+        OptimizationOutcome::Skipped,
+        "unexpected skip: {}",
+        result.detail
+    );
+    assert!(
+        !result.detail.contains("pre-mutation snapshot"),
+        "volume-level optimize must not surface a snapshot refusal: {}",
+        result.detail
+    );
+    assert!(
+        !paths.data_dir.join("pre_mutation_vault").exists(),
+        "volume-level optimize must not provision Auto-CoW-Vault"
+    );
+}
+
 #[test]
 fn system_command_uninstall_app_wire_serde_defaults_allow_permanent_fail_closed() {
     use crate::config::DeletionMode;

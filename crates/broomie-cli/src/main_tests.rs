@@ -2334,7 +2334,7 @@ async fn hygiene_list_and_run_json_and_human() {
     assert_eq!(val_status["profile"]["stale_days"], 3);
     assert_eq!(val_status["deletion_mode"], "Permanent");
     assert_eq!(val_status["timer"]["installed"], true);
-    assert_eq!(val_status["steps"].as_array().map(Vec::len), Some(5));
+    assert_eq!(val_status["steps"].as_array().map(Vec::len), Some(4));
 
     let cli_live_sweep =
         Cli::try_parse_from(["broomie", "hygiene", "run", "dev-cache-sweep", "--json"])

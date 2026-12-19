@@ -539,6 +539,7 @@ impl CoreCommand {
             | Self::InstallHygieneTimer { .. }
             | Self::UninstallHygieneTimer { .. }
             | Self::SetHygieneSchedule { .. }
+            | Self::SetHygieneProfileCategories { .. }
             | Self::ImportWinapp2Ini { .. } => CommandPolicy::mutating(CommandDomain::Clean),
             Self::RunHiddenSpaceInsightCleanup { .. }
             | Self::SaveDiskSnapshot { .. }
@@ -755,6 +756,10 @@ impl CoreCommand {
             Self::SetHygieneSchedule { .. } => (
                 "broomie_core::hygiene",
                 "Auto-Hygiene -> SetHygieneSchedule",
+            ),
+            Self::SetHygieneProfileCategories { .. } => (
+                "broomie_core::hygiene",
+                "Auto-Hygiene -> SetHygieneProfileCategories",
             ),
             Self::ScanExternalVolume { .. } => (
                 "broomie_cleaners::system::external",

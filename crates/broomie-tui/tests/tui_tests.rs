@@ -9953,7 +9953,8 @@ async fn scheduled_dev_cache_sweep_renders_and_dispatches_across_en_vi() {
     assert!(txt120.contains("Dev Cache Sweep"));
     assert!(txt120.contains("mise prune -y"));
     assert!(txt120.contains("go clean -cache"));
-    assert!(txt120.contains("Sweep stale Rust target"));
+    assert!(txt120.contains("Only items marked Safe are auto-cleaned"));
+    assert!(txt120.contains("Safe Junk Categories"));
     assert!(txt120.contains("2026-12-05 10:00 UTC"));
     assert!(txt120.contains("2026-12-08 10:00 UTC"));
 

@@ -495,6 +495,10 @@ pub enum GuiAction {
         profile_name: String,
         stale_days: u64,
     },
+    ToggleHygieneProfileCategory {
+        profile_name: String,
+        category: broomie_core::cleaners::CleanerCategory,
+    },
     OpenDevCacheSweepSchedule,
     RunHygieneProfile {
         profile_name: String,

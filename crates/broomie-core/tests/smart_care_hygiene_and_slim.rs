@@ -714,6 +714,124 @@ async fn hygiene_profile_command_runs_on_mock_backend() {
         .expect("dev-cache-sweep summary");
     assert_eq!(sweep_summary.mode, DeletionMode::Permanent);
     assert!(sweep_summary.succeeded_count >= 2);
+
+    // Mock dev-cache-sweep only ever selects Safe items; Moderate Rust target artifacts and
+    // non-Safe items must never appear in the outcomes even though they are in the fixture.
+    let unsafe_outcome = sweep_summary
+        .outcomes
+        .iter()
+        .find(|o| o.item_id == "dev.project:stale_rust" || o.item_id == "dev.project:recent_node");
+    assert!(
+        unsafe_outcome.is_none(),
+        "scheduled sweep must never delete Moderate project artifacts: {unsafe_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_hygiene_profile_categories_validates_and_persists() {
+    use broomie_core::HYGIENE_SCHEDULE_CATEGORIES;
+    use broomie_core::normalize_hygiene_categories;
+
+    assert!(normalize_hygiene_categories(&[]).is_err());
+    assert!(
+        normalize_hygiene_categories(&[
+            CleanerCategory::Remnant,
+            CleanerCategory::Duplicate,
+            CleanerCategory::Disk,
+        ])
+        .is_err()
+    );
+    assert_eq!(
+        normalize_hygiene_categories(&[
+            CleanerCategory::AiAgent,
+            CleanerCategory::System,
+            CleanerCategory::System,
+        ])
+        .expect("normalize"),
+        vec![CleanerCategory::System, CleanerCategory::AiAgent]
+    );
+    assert_eq!(HYGIENE_SCHEDULE_CATEGORIES.len(), 7);
+
+    // Mock backend rejects invalid selections and persists valid ones.
+    let mock = MockCoreBackend::new();
+    let (tx_bad, _rx_bad) = mpsc::channel(4);
+    let bad = mock
+        .execute(
+            CoreCommand::SetHygieneProfileCategories {
+                profile_name: "daily-safe".to_string(),
+                categories: vec![CleanerCategory::Remnant],
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(bad.is_err());
+
+    let evs = dispatch(
+        &mock,
+        CoreCommand::SetHygieneProfileCategories {
+            profile_name: "daily-safe".to_string(),
+            categories: vec![CleanerCategory::DevProject, CleanerCategory::System],
+        },
+    )
+    .await;
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::ConfigUpdated(cfg)
+            if cfg
+                .hygiene_profiles
+                .iter()
+                .find(|p| p.name == "daily-safe")
+                .is_some_and(|p| p.categories == vec![CleanerCategory::System, CleanerCategory::DevProject])
+    )));
+    let mock_prof = mock
+        .config()
+        .hygiene_profiles
+        .into_iter()
+        .find(|p| p.name == "daily-safe")
+        .expect("daily-safe");
+    assert_eq!(
+        mock_prof.categories,
+        vec![CleanerCategory::System, CleanerCategory::DevProject]
+    );
+
+    // Real backend persists normalized categories to config.toml.
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let backend = RealCoreBackend::with_context(
+        linux_user_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("real backend");
+    let real_evs = dispatch(
+        &backend,
+        CoreCommand::SetHygieneProfileCategories {
+            profile_name: "dev-cache-sweep".to_string(),
+            categories: vec![CleanerCategory::AiAgent, CleanerCategory::DevGlobal],
+        },
+    )
+    .await;
+    assert!(real_evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::ConfigUpdated(cfg)
+            if cfg
+                .hygiene_profiles
+                .iter()
+                .find(|p| p.name == "dev-cache-sweep")
+                .is_some_and(|p| p.categories == vec![CleanerCategory::DevGlobal, CleanerCategory::AiAgent])
+    )));
+    let saved = BroomieConfig::load_or_default(&paths).expect("reload");
+    let saved_prof = saved
+        .hygiene_profiles
+        .into_iter()
+        .find(|p| p.name == "dev-cache-sweep")
+        .expect("saved dev-cache-sweep");
+    assert_eq!(
+        saved_prof.categories,
+        vec![CleanerCategory::DevGlobal, CleanerCategory::AiAgent]
+    );
 }
 
 struct RecordingHygieneCliRunner {
@@ -947,7 +1065,7 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
         })
         .expect("dry summary");
     assert_eq!(dry_summary.mode, DeletionMode::DryRun);
-    assert!(dry_summary.succeeded_count >= 5);
+    assert!(dry_summary.succeeded_count >= 4);
     assert!(
         cli_runner.take_calls().is_empty(),
         "dry-run must never invoke CLI tools"
@@ -1023,7 +1141,10 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
         stale_turbo_proj.join("turbo.json").exists(),
         "turbo.json manifest preserved"
     );
-    assert!(!rust_old_inc.exists());
+    assert!(
+        rust_old_inc.exists(),
+        "Moderate Rust cargo artifacts must never be auto-deleted by scheduled cleanup"
+    );
     assert!(!mise_cache.exists());
     assert!(!home.join(".cache/zig").exists());
     assert!(!brain_old_scratch.exists());

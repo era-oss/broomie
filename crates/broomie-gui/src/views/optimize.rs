@@ -80,6 +80,65 @@ fn hygiene_display_desc(
     }
 }
 
+fn hygiene_category_toggles<S: GuiHost>(
+    profile: &broomie_core::config::HygieneProfile,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut row = self::row()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(format!("{}:", tr(lang, "hygiene.categories_label")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for &cat in &broomie_core::HYGIENE_SCHEDULE_CATEGORIES {
+        let pname = profile.name.clone();
+        row = row.child(
+            Checkbox::new(profile.categories.contains(&cat))
+                .label(crate::views::cleaner::localized_cleaner_category(lang, cat))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ToggleHygieneProfileCategory {
+                            profile_name: pname.clone(),
+                            category: cat,
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!(
+                    "hygiene-cat-{}-{}",
+                    profile.name,
+                    category_slug(cat)
+                )),
+        );
+    }
+    row
+}
+
+fn category_slug(cat: broomie_core::cleaners::CleanerCategory) -> &'static str {
+    match cat {
+        broomie_core::cleaners::CleanerCategory::System => "system",
+        broomie_core::cleaners::CleanerCategory::Browser => "browser",
+        broomie_core::cleaners::CleanerCategory::App => "app",
+        broomie_core::cleaners::CleanerCategory::DevGlobal => "dev_global",
+        broomie_core::cleaners::CleanerCategory::DevProject => "dev_project",
+        broomie_core::cleaners::CleanerCategory::Privacy => "privacy",
+        broomie_core::cleaners::CleanerCategory::AiAgent => "ai_agent",
+        broomie_core::cleaners::CleanerCategory::Remnant => "remnant",
+        broomie_core::cleaners::CleanerCategory::Duplicate => "duplicate",
+        broomie_core::cleaners::CleanerCategory::Disk => "disk",
+    }
+}
+
 fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
     match interval_hours {
         24 => tr(lang, "hygiene.cadence_daily").to_string(),
@@ -106,7 +165,6 @@ fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
     match step_id {
         "mise_prune" => tr(lang, "hygiene.step_mise"),
         "go_clean_cache" => tr(lang, "hygiene.step_go"),
-        "cargo_sweep" => tr(lang, "hygiene.step_cargo"),
         "zig_moon_caches" => tr(lang, "hygiene.step_zig_moon"),
         "agent_scratch_and_global" => tr(lang, "hygiene.step_agent_global"),
         _ => tr(lang, "hygiene.included_steps"),
@@ -941,12 +999,16 @@ fn render_hygiene<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .child(
-            text(tr(lang, "hygiene.subtitle"))
-                .font(k.ty.body)
-                .color(k.c.text_muted)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
+            text(format!(
+                "{} {}",
+                tr(lang, "hygiene.subtitle"),
+                tr(lang, "hygiene.safe_only_note")
+            ))
+            .font(k.ty.body)
+            .color(k.c.text_muted)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(
             Button::new(tr(lang, "settings.save"))
@@ -1028,13 +1090,7 @@ fn render_hygiene<S: GuiHost>(
             k.c.info.border,
         );
 
-        let mut cat_badges = row().w_full().min_w(0.0).gap(4.0).flex_wrap().center_y();
-        for &cat in &profile.categories {
-            cat_badges = cat_badges.child(neutral_badge(
-                theme,
-                crate::views::cleaner::localized_cleaner_category(lang, cat),
-            ));
-        }
+        let mut cat_badges = self::hygiene_category_toggles(profile, theme, lang, dispatch);
         if profile.dry_run_only {
             cat_badges = cat_badges.child(status_pill(
                 theme,
@@ -1413,7 +1469,6 @@ fn render_featured_dev_cache_sweep_card<S: GuiHost>(
         [
             "mise_prune",
             "go_clean_cache",
-            "cargo_sweep",
             "zig_moon_caches",
             "agent_scratch_and_global",
         ]
@@ -1566,6 +1621,7 @@ fn render_featured_dev_cache_sweep_card<S: GuiHost>(
                 .key("hygiene-dev-sweep-run-btn"),
         );
 
+    let category_row = hygiene_category_toggles(profile, theme, lang, dispatch);
     let split = row()
         .w_full()
         .min_w(0.0)
@@ -1577,6 +1633,7 @@ fn render_featured_dev_cache_sweep_card<S: GuiHost>(
                 .shrink()
                 .min_w(260.0)
                 .gap(8.0)
+                .child(category_row)
                 .child(cadence_row)
                 .child(stale_row)
                 .child(meta_col)

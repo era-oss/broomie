@@ -76,6 +76,7 @@ Quản lý các hồ sơ tự động vệ sinh định kỳ (`daily-safe`, `wee
 - `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
 - `broomie hygiene uninstall-timer [--profile <NAME>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
 - `broomie hygiene status [--profile <NAME>]` *(mặc định `dev-cache-sweep`)*
+- Mọi lần chạy định kỳ chỉ chọn các mục `Safe`, không cần nâng quyền, không đang hoạt động. Nhóm riêng cho từng hồ sơ (`System`, `Browser`, `App`, `DevGlobal`, `DevProject`, `Privacy`, `AiAgent`) được cấu hình trong GUI (`Optimize -> Hygiene`) hoặc TUI (`Optimize`, `h`/`l` di chuyển, `c` bật/tắt) và lưu qua `CoreCommand::SetHygieneProfileCategories`; `dev-cache-sweep` dọn `mise prune`, cache Go, cache dự án an toàn cũ (`.zig-cache`, `.moon/cache`, `.nx`, `.turbo/cache`) và scratch AI Agent cũ (>24g), không bao giờ xóa artifact `target/` Rust mức `Moderate`.
 
 ### `broomie rules`
 Nhập định nghĩa CleanerML XML, gói TOML cộng đồng hoặc gói `Winapp2.ini`.

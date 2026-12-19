@@ -735,25 +735,11 @@ impl RealCoreBackend {
         let mode = hygiene_profile.effective_deletion_mode(dry_run);
         let is_dev_sweep = hygiene_profile.is_dev_cache_sweep();
 
-        let (scan_categories, scan_home_projects, include_recent_projects) = if is_dev_sweep {
-            (
-                vec![
-                    CleanerCategory::DevGlobal,
-                    CleanerCategory::DevProject,
-                    CleanerCategory::AiAgent,
-                ],
-                true,
-                true,
-            )
-        } else {
-            (
-                hygiene_profile.categories.clone(),
-                hygiene_profile
-                    .categories
-                    .contains(&CleanerCategory::DevProject),
-                false,
-            )
-        };
+        let scan_categories = hygiene_profile.categories.clone();
+        let scan_home_projects = hygiene_profile
+            .categories
+            .contains(&CleanerCategory::DevProject);
+        let include_recent_projects = is_dev_sweep;
 
         let filter = ScanFilter {
             categories: Some(scan_categories),
@@ -1292,6 +1278,39 @@ impl RealCoreBackend {
             },
         )
         .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_set_hygiene_profile_categories(
+        &self,
+        profile_name: String,
+        categories: Vec<CleanerCategory>,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        validate_hygiene_profile_name(&profile_name)?;
+        let normalized = crate::config::normalize_hygiene_categories(&categories)?;
+
+        let saved_cfg = {
+            let _save_guard = self.config_save_lock.lock().await;
+            let mut updated_cfg = self.read_config();
+            let prof = updated_cfg
+                .hygiene_profiles
+                .iter_mut()
+                .find(|p| p.name == profile_name)
+                .ok_or_else(|| {
+                    BroomieError::NotFound(format!("hygiene profile `{profile_name}` not found"))
+                })?;
+            prof.categories = normalized;
+            let cfg_to_save = updated_cfg.clone();
+            let paths = self.paths.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                .await
+                .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+            self.write_config(updated_cfg.clone());
+            updated_cfg
+        };
+
+        Self::emit(&events, CoreEvent::ConfigUpdated(saved_cfg)).await;
         Ok(())
     }
 

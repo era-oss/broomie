@@ -493,7 +493,11 @@ hygiene.profile_weekly_dev_desc	每周安全清理全局开发工具链、过期
 hygiene.profile_privacy_safe	隐私安全清理
 hygiene.profile_privacy_safe_desc	每周安全清理隐私与浏览器缓存产物
 hygiene.profile_dev_cache_sweep	开发缓存清扫
-hygiene.profile_dev_cache_sweep_desc	定期永久清扫 mise prune、Go 构建缓存、Rust incremental/cargo sweep、Zig/Moon 缓存及过期 Agent 临时文件 (>24h)
+hygiene.profile_dev_cache_sweep_desc	定期永久清扫 mise prune、Go 构建缓存、Zig/Moon/Nx/Turbo 缓存及过期 Agent 临时文件 (>24h)。仅清理标记为安全的项目。
+hygiene.tui_cat_hint	[c] 类别 · [h/l] 移动
+hygiene.category_min_one	请为该计划至少保留一个类别。
+hygiene.categories_label	安全垃圾类别
+hygiene.safe_only_note	仅自动清理标记为安全的项目；中等/注意/需要提升权限/活动中的项目永不排程。
 hygiene.enabled	已启用
 hygiene.interval_hours	间隔（小时）
 hygiene.dry_run	试运行
@@ -518,7 +522,6 @@ hygiene.not_scheduled	未计划
 hygiene.included_steps	包含步骤
 hygiene.step_mise	运行 `mise prune -y` 并清理 mise 下载/HTTP 缓存
 hygiene.step_go	运行 `go clean -cache` 并清理 golangci-lint 缓存
-hygiene.step_cargo	清扫过期的 Rust target incremental/deps/build 缓存
 hygiene.step_zig_moon	清理过期的 .zig-cache、.moon/cache、.nx/cache 与全局 Zig 缓存
 hygiene.step_agent_global	清理过期 AI Agent 临时文件 (>24h) 与安全的全局开发缓存
 hygiene.tool_ready	已安装
@@ -2310,7 +2313,7 @@ tui.tools.enter_apply_p_pin_e	[Enter] 应用 · [p] 固定 · [e] 导出包 · [
 tui.tools.filtered	已筛选
 tui.tools.auto_hygiene_profiles_scheduled_time	自动卫生配置文件与定时任务
 tui.tools.timer_off	定时器已关闭
-tui.tools.g_cycle_profile_g_cadence	[g] 轮换配置 · [G] 周期 · [p] 实时运行 · [P] 试运行 · [n] 开关定时器
+tui.tools.g_cycle_profile_g_cadence	[g] 配置 · [G] 周期 · [n] 定时器 · [h/l] 类别 · [c] 切换 · [p] 实时运行 · [P] 试运行
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  已在 /etc/pam.d/sudo_local 中启用
 tui.tools.disabled_press_u_to_enable	  已禁用（按 [u] 启用 / [U] 试运行）
