@@ -3503,19 +3503,16 @@ mod rune_headless_tests {
         rt.frame(0.0);
         assert!(rt.find("startup-switch-0").is_some());
 
-        // 2. Optimize: Auto-Hygiene profiles + System Doctor + macOS TouchID & Slimmer
+        // 2. Schedules (Auto-Hygiene profiles) + Optimize (System Doctor & TouchID/Slimmer)
         rt.update(|s, tx| {
-            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
-            GuiHost::dispatch_action(
-                s,
-                tx,
-                GuiAction::SetOptimizeSubView(broomie_gui::state::OptimizeSubView::Hygiene),
-            );
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Schedules));
         });
         rt.frame(0.0);
+        assert!(rt.find("view-schedules").is_some());
         assert!(rt.find("hygiene-card-daily-safe").is_some());
 
         rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
             GuiHost::dispatch_action(
                 s,
                 tx,
@@ -4144,7 +4141,7 @@ fn update_section_registration_and_banner_dismiss_state() {
     use broomie_core::{Language, UpdateCheckResult};
     use broomie_gui::GuiSidebarGroup;
 
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_eq!(
         GuiSidebarGroup::from_section(GuiSection::Settings),
@@ -5070,7 +5067,7 @@ async fn adapter_recovery_auto_fetches_snapshot_entries_and_drive_inspection() {
 #[test]
 fn headless_command_palette_renders_all_entries_without_clipping_and_settings_reset_reverts() {
     use broomie_core::{Language, ThemeKind};
-    use broomie_gui::state::{GuiAction, OptimizeSubView};
+    use broomie_gui::state::GuiAction;
     use broomie_gui::{GuiHost, new_headless_runtime};
 
     let backend = MockCoreBackend::new();
@@ -5124,16 +5121,12 @@ fn headless_command_palette_renders_all_entries_without_clipping_and_settings_re
         orig_hygiene_enabled
     );
 
-    // Hygiene subview must expose Save & Reset controls
+    // Dedicated Schedules section must expose Save & Reset controls
     rt.update(|s, tx| {
-        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
-        GuiHost::dispatch_action(
-            s,
-            tx,
-            GuiAction::SetOptimizeSubView(OptimizeSubView::Hygiene),
-        );
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Schedules));
     });
     rt.frame(0.0);
+    assert!(rt.find("view-schedules").is_some());
     assert!(rt.find("hygiene-save-btn").is_some());
     assert!(rt.find("hygiene-reset-btn").is_some());
 
@@ -9456,7 +9449,7 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
     use broomie_core::monitor::TimerStatus;
     use broomie_core::{DeletionMode, Language, ScanProfile, ScanSummary, ThemeKind};
     use broomie_gui::preview::{audit_runtime_layout, render_runtime_png_cpu};
-    use broomie_gui::state::{CommandPaletteAction, OptimizeSubView};
+    use broomie_gui::state::CommandPaletteAction;
     use broomie_gui::{GuiAction, GuiConfirmAction, GuiHost, new_headless_runtime};
     use std::path::Path;
 
@@ -9536,8 +9529,8 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
     rt.settle_all();
     rt.frame(0.0);
 
-    assert_eq!(rt.state.section, GuiSection::Optimize);
-    assert_eq!(rt.state.optimize_subview, OptimizeSubView::Hygiene);
+    assert_eq!(rt.state.section, GuiSection::Schedules);
+    assert!(rt.find("view-schedules").is_some());
     assert!(rt.find("hygiene-card-dev-cache-sweep").is_some());
     assert!(rt.find("hygiene-card-daily-safe").is_some());
     assert!(rt.find("hygiene-dev-sweep-steps").is_some());
@@ -9639,8 +9632,7 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
     vi_state.config.lang = Language::Vi;
     vi_state.settings_draft.theme = ThemeKind::StudioLight;
     vi_state.settings_draft.lang = Language::Vi;
-    vi_state.section = GuiSection::Optimize;
-    vi_state.optimize_subview = OptimizeSubView::Hygiene;
+    vi_state.section = GuiSection::Schedules;
     vi_state.refresh_dev_sweep_steps();
     let mut vi_rt = new_headless_runtime(vi_state, (960.0, 620.0));
     vi_rt.frame(0.0);

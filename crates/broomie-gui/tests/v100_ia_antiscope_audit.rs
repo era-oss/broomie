@@ -75,8 +75,8 @@ fn v100_five_group_sidebar_ia_invariants_and_clean_recovery_separation() {
     );
     assert_eq!(
         GuiSection::ALL.len(),
-        14,
-        "GUI must preserve the 14 sections (Overview + 12 across 5 groups + Logs)"
+        15,
+        "GUI must preserve the 15 sections (Overview + 13 across 5 groups + Logs)"
     );
     assert_eq!(
         RecoverySubTab::ALL.len(),

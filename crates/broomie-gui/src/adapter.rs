@@ -328,19 +328,25 @@ impl GuiAdapter {
                 self.dispatch_section_commands(state, "Apps & Startup", cmds, cancel)
                     .await?;
             }
+            GuiSection::Schedules => {
+                let cmds: Vec<CoreCommand> = state
+                    .ensured_hygiene_profiles()
+                    .into_iter()
+                    .map(|profile| CoreCommand::HygieneTimerStatus {
+                        profile_name: profile.name,
+                    })
+                    .collect();
+                self.dispatch_section_commands(state, "Schedules", cmds, cancel)
+                    .await?;
+            }
             GuiSection::Optimize => {
-                let mut cmds = vec![
+                let cmds = vec![
                     CoreCommand::ScanOptimizations,
                     CoreCommand::GetTouchIdStatus,
                     CoreCommand::ScanOsTraces,
                     CoreCommand::AuditSecretHygiene { max_files: 64 },
                     CoreCommand::AuditPrivacyPermissions,
                 ];
-                for profile in state.ensured_hygiene_profiles() {
-                    cmds.push(CoreCommand::HygieneTimerStatus {
-                        profile_name: profile.name,
-                    });
-                }
                 self.dispatch_section_commands(state, "Optimize", cmds, cancel)
                     .await?;
             }

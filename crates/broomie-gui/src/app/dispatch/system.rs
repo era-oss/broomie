@@ -1171,7 +1171,7 @@ pub(super) fn try_dispatch_headless(
 ) -> DispatchOutcome {
     match action {
         GuiAction::RefreshActiveSection => {
-            if matches!(gui.section, GuiSection::Optimize | GuiSection::DevCaches) {
+            if matches!(gui.section, GuiSection::Schedules | GuiSection::DevCaches) {
                 gui.refresh_dev_sweep_steps();
             }
             let lang = gui.active_lang();

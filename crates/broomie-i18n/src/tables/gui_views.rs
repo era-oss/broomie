@@ -238,7 +238,6 @@ crate::i18n_table! {
     "gui.apps.uninstall_system_scoped_tag" => { en: "System Scope", vi: "Phạm vi hệ thống" },
     "gui.apps.uninstall_confirm_btn" => { en: "Confirm Uninstall", vi: "Xác nhận gỡ cài đặt" },
     "gui.opt.tab_optimizations" => { en: "System Optimizations", vi: "Tối ưu hệ thống" },
-    "gui.opt.tab_hygiene" => { en: "Auto-Hygiene Profiles", vi: "Hồ sơ Tự động vệ sinh" },
     "gui.opt.tab_doctor" => { en: "System Doctor & Utilities", vi: "Kiểm tra hệ thống & Tiện ích" },
     "gui.opt.filter_actionable" => { en: "Actionable Only", vi: "Chỉ mục áp dụng được" },
     "gui.opt.filter_category" => { en: "Category", vi: "Danh mục" },

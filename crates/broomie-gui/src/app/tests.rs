@@ -9323,10 +9323,11 @@ fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene
     let mut opt_gui = GuiState::from_backend(&MockCoreBackend::new());
     opt_gui.config.lang = Language::Vi;
     opt_gui.settings_draft.lang = Language::Vi;
-    opt_gui.section = GuiSection::Optimize;
-    opt_gui.optimize_subview = OptimizeSubView::Hygiene;
+    opt_gui.section = GuiSection::Schedules;
     let mut hygiene_rt = new_headless_runtime(opt_gui.clone(), (1280.0, 820.0));
     hygiene_rt.frame(0.0);
+    assert!(hygiene_rt.find("view-schedules").is_some());
+    assert!(hygiene_rt.find("schedules-smart-care-card").is_some());
     let hygiene_labels = collect_labels(&hygiene_rt);
     assert!(
         hygiene_labels
@@ -9359,6 +9360,7 @@ fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene
             requires_elevation: None,
         },
     };
+    opt_gui.section = GuiSection::Optimize;
     opt_gui.optimize_subview = OptimizeSubView::Rules;
     opt_gui.optimizations = Some(OptimizationReport {
         recommendations: vec![rec.clone()],
@@ -10978,6 +10980,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
             GuiSection::Cleaner,
             GuiSection::DevCaches,
             GuiSection::Disk,
+            GuiSection::Schedules,
             GuiSection::Recovery,
             GuiSection::Monitor,
             GuiSection::AppsStartup,
@@ -14638,8 +14641,8 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
         ProcessSort, ProcessViewMode, SortDirection,
     };
 
-    // 1. Unified 5-tab IA + 14 sidebar sections invariant + Standard/Power visibility
-    assert_eq!(GuiSection::ALL.len(), 14);
+    // 1. Unified 5-tab IA + 15 sidebar sections invariant + Standard/Power visibility
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(MonitorSubView::ALL.len(), 5);
     assert_eq!(
         MonitorSubView::visible_list(crate::state::GuiUiMode::Standard),
@@ -15353,6 +15356,7 @@ async fn live_navigate_and_subview_switches_never_auto_scan_while_explicit_scans
             GuiSection::Cleaner,
             GuiSection::DevCaches,
             GuiSection::Disk,
+            GuiSection::Schedules,
             GuiSection::Recovery,
             GuiSection::AppsStartup,
             GuiSection::Optimize,

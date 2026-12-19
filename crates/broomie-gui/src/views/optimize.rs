@@ -187,11 +187,6 @@ pub fn render<S: GuiHost>(
         .optimizations
         .as_ref()
         .map_or(0, |r| r.recommendations.len());
-    let hygiene_enabled_count = state
-        .ensured_draft_hygiene_profiles()
-        .iter()
-        .filter(|p| p.enabled)
-        .count();
 
     let tab_items: Vec<HubTabItem<'_>> = OptimizeSubView::ALL
         .iter()
@@ -201,16 +196,8 @@ pub fn render<S: GuiHost>(
                 state.optimize_subview == s,
                 GuiAction::SetOptimizeSubView(s),
             );
-            match s {
-                OptimizeSubView::Rules if rec_count > 0 => {
-                    item = item.badge(rec_count.to_string()).badge_color(k.c.info.fg);
-                }
-                OptimizeSubView::Hygiene if hygiene_enabled_count > 0 => {
-                    item = item
-                        .badge(hygiene_enabled_count.to_string())
-                        .badge_color(k.c.success.fg);
-                }
-                _ => {}
+            if s == OptimizeSubView::Rules && rec_count > 0 {
+                item = item.badge(rec_count.to_string()).badge_color(k.c.info.fg);
             }
             item
         })
@@ -277,7 +264,6 @@ pub fn render<S: GuiHost>(
             ));
             rules_col.child(render_rules(state, theme, layer, dispatch))
         }
-        OptimizeSubView::Hygiene => render_hygiene(state, theme, dispatch),
         OptimizeSubView::Utilities => render_utilities(state, theme, dispatch),
     };
 
@@ -984,7 +970,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
     )
 }
 
-fn render_hygiene<S: GuiHost>(
+pub(crate) fn render_hygiene<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
@@ -2225,9 +2211,9 @@ mod tests {
         rt.pointer_up(ftx, fty);
         rt.frame(0.0);
 
-        // Auto-Hygiene Profiles 3-column bento grid
+        // Dedicated top-level Cleanup Schedules view (Auto-Hygiene Profiles 3-column bento grid)
         let mut hyg_state = base.clone();
-        hyg_state.optimize_subview = OptimizeSubView::Hygiene;
+        hyg_state.section = GuiSection::Schedules;
         let mut hyg_rt = Runtime::new(
             hyg_state.clone(),
             view_gui,
@@ -2235,9 +2221,11 @@ mod tests {
             Env::new(true, 1.0),
         );
         hyg_rt.frame(0.0);
+        assert!(hyg_rt.find("view-schedules").is_some());
         assert!(hyg_rt.find("hygiene-bento-grid").is_some());
         assert!(hyg_rt.find("hygiene-save-bar").is_some());
         assert!(hyg_rt.find("hygiene-save-btn").is_some());
+        assert!(hyg_rt.find("schedules-smart-care-card").is_some());
 
         for (label, theme_kind, lang, vp, env, rm) in [
             (

@@ -68,17 +68,15 @@ impl AppsSubView {
 pub enum OptimizeSubView {
     #[default]
     Rules,
-    Hygiene,
     Utilities,
 }
 
 impl OptimizeSubView {
-    pub const ALL: [Self; 3] = [Self::Rules, Self::Hygiene, Self::Utilities];
+    pub const ALL: [Self; 2] = [Self::Rules, Self::Utilities];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::Rules => "gui.opt.tab_optimizations",
-            Self::Hygiene => "gui.opt.tab_hygiene",
             Self::Utilities => "gui.opt.tab_doctor",
         }
     }

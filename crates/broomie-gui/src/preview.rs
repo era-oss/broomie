@@ -186,6 +186,9 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
                 state.widgets.inspector_pane.set_open(true);
             }
         }
+        "schedules" => {
+            state.section = GuiSection::Schedules;
+        }
         "optimize" => {
             state.section = GuiSection::Optimize;
             state.optimize_subview = OptimizeSubView::Rules;

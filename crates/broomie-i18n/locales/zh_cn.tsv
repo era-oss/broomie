@@ -3326,7 +3326,6 @@ gui.apps.uninstall_personal_data_tag	个人数据
 gui.apps.uninstall_system_scoped_tag	系统级范围
 gui.apps.uninstall_confirm_btn	确认卸载
 gui.opt.tab_optimizations	系统优化
-gui.opt.tab_hygiene	自动卫生配置文件
 gui.opt.tab_doctor	系统诊断与实用工具
 gui.opt.filter_actionable	仅可操作项
 gui.opt.filter_category	类别
@@ -6673,6 +6672,7 @@ nav.section.junk_radar	垃圾雷达
 nav.section.space_lens_disk	空间透镜与磁盘
 nav.section.system_monitor	系统监控
 nav.section.optimize_short	优化
+nav.section.schedules	定时清理
 about.copy_sysinfo_btn	复制系统信息
 about.sysinfo_copied	已将系统信息复制到剪贴板
 about.check_updates_btn	检查更新

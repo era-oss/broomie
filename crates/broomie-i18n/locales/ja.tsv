@@ -3325,7 +3325,6 @@ gui.apps.uninstall_personal_data_tag	個人データ
 gui.apps.uninstall_system_scoped_tag	システムスコープ
 gui.apps.uninstall_confirm_btn	アンインストールの確認
 gui.opt.tab_optimizations	システム最適化
-gui.opt.tab_hygiene	自動ハイジーンプロファイル
 gui.opt.tab_doctor	システムドクターとユーティリティ
 gui.opt.filter_actionable	対応可能な項目のみ
 gui.opt.filter_category	カテゴリ
@@ -6672,6 +6671,7 @@ nav.section.junk_radar	ジャンクレーダー
 nav.section.space_lens_disk	スペースレンズ＆ディスク
 nav.section.system_monitor	システムモニター
 nav.section.optimize_short	最適化
+nav.section.schedules	スケジュール
 about.copy_sysinfo_btn	システム情報をコピー
 about.sysinfo_copied	システム情報をクリップボードにコピーしました
 about.check_updates_btn	更新を確認

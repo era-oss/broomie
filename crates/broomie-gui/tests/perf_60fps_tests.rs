@@ -301,7 +301,7 @@ fn tab_switch_without_dirty_data_is_sub_16ms_and_marks_cache_fresh() {
 #[test]
 fn ui_mode_standard_vs_power_and_five_group_ia_invariants() {
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(
         GuiSidebarGroup::from_section(GuiSection::Cleaner),
         Some(GuiSidebarGroup::CleanStorage)

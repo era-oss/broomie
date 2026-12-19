@@ -58,7 +58,7 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 
 #[tokio::test]
 async fn challenger_gui_en_vi_render_sanity_and_all_v12_confirm_modal_gates() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_ne!(
         GuiSidebarGroup::from_section(GuiSection::Cleaner),

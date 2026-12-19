@@ -518,7 +518,7 @@ fn challenger_gui_confirm_modal_gating_on_all_v13_destructive_flows() {
 
 #[test]
 fn challenger_gui_ia_invariants_and_auto_locksmith_empty_holders_guard() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(SettingsTab::ALL.len(), 7);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
 

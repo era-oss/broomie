@@ -7,9 +7,9 @@ use crate::state::{
     AutomationSubTab, CleanerCategoryFilter, CleanerSubView, DiskSubView, GuiAction,
     GuiConfirmAction, GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiOptimizeAction, GuiSection,
     GuiState, GuiSubViewTarget, GuiToastLevel, HardwareSubTab, MonitorChartKind,
-    MonitorInspectorSection, MonitorPreset, MonitorSubView, NetworkSubTab, OptimizeSubView,
-    ProcessQuickFilter, ProcessSort, ProcessViewMode, RecoveryInspectorTarget, RecoverySubTab,
-    SortDirection, build_run_hygiene_confirm_modal,
+    MonitorInspectorSection, MonitorPreset, MonitorSubView, NetworkSubTab, ProcessQuickFilter,
+    ProcessSort, ProcessViewMode, RecoveryInspectorTarget, RecoverySubTab, SortDirection,
+    build_run_hygiene_confirm_modal,
 };
 
 use super::*;
@@ -116,7 +116,7 @@ pub(in crate::app) fn apply_navigation_with_context(
         gui.update_available_modal = None;
         gui.update_modal_pending = false;
     }
-    if matches!(section, GuiSection::Optimize | GuiSection::DevCaches) {
+    if matches!(section, GuiSection::Schedules | GuiSection::DevCaches) {
         gui.refresh_dev_sweep_steps();
     }
     if !section.supports_inspector() {
@@ -1438,13 +1438,9 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::SetOptimizeSubView(sv) => {
             gui.active_filter_menu = None;
             gui.optimize_subview = *sv;
-            if *sv == OptimizeSubView::Hygiene {
-                gui.refresh_dev_sweep_steps();
-            }
         }
         GuiAction::OpenDevCacheSweepSchedule => {
-            gui.section = GuiSection::Optimize;
-            gui.optimize_subview = OptimizeSubView::Hygiene;
+            gui.section = GuiSection::Schedules;
             gui.keyboard_list_cursor = None;
             gui.active_filter_menu = None;
             gui.dev_settings_popover_open = false;

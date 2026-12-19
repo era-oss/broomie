@@ -1152,6 +1152,7 @@ pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str
         | GuiSection::Agents
         | GuiSection::Logs => Some("header-search-input"),
         GuiSection::Dashboard
+        | GuiSection::Schedules
         | GuiSection::JunkRadar
         | GuiSection::Settings
         | GuiSection::Update

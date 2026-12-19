@@ -16,7 +16,7 @@ use broomie_gui::state::{
 
 #[test]
 fn challenger_v14_gui_section_tab_counts_confirm_modals_and_smart_alert_auto_surface() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(RecoverySubTab::ALL.len(), 6);
     assert_eq!(SettingsTab::ALL.len(), 7);
 

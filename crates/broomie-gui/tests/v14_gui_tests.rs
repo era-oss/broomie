@@ -38,7 +38,7 @@ fn sample_evacuation_plan(dest_dir: PathBuf) -> EmergencyEvacuationPlan {
 
 #[test]
 fn v14_ia_invariants_preserved() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert!(GuiSidebarGroup::ALL.contains(&GuiSidebarGroup::CleanStorage));
     assert!(GuiSidebarGroup::ALL.contains(&GuiSidebarGroup::SafetyRecovery));
