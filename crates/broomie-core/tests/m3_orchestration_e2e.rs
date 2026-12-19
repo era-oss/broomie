@@ -531,6 +531,100 @@ async fn smart_default_dev_project_clean_skips_auto_cow_vault_and_deletes_multi_
 }
 
 #[tokio::test]
+async fn smart_default_ai_agent_cache_over_vault_file_cap_succeeds_but_caution_fails_closed() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let scratch_dir = home.join(".gemini/antigravity-cli/brain/demo/scratch");
+    fs::create_dir_all(&scratch_dir).expect("mkdir scratch");
+
+    let file_count = 10_001usize;
+    let mut total_bytes = 0u64;
+    for idx in 0..file_count {
+        let p = scratch_dir.join(format!("blob_{idx:05}.bin"));
+        fs::write(&p, b"x").expect("write scratch blob");
+        total_bytes += 1;
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let cfg = BroomieConfig {
+        pre_mutation_policy: PreMutationSnapshotPolicy {
+            mode: PreMutationMode::SmartDefault,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backend =
+        RealCoreBackend::with_context(PlatformProfile::detect(), paths.clone(), cfg, None)
+            .expect("real backend")
+            .with_pre_mutation_runner(Arc::new(FailingBtrfsRunner));
+
+    let mut caution_item = make_clean_item(
+        "ai-caution",
+        scratch_dir.clone(),
+        total_bytes,
+        RiskLevel::Caution,
+    );
+    caution_item.category = CleanerCategory::AiAgent;
+    caution_item.file_count = file_count as u64;
+
+    // Caution AI data still requires a snapshot; over the hard file cap it must fail closed with
+    // an actionable file-count refusal (not an I/O error) and delete nothing.
+    let err = exec_all(
+        &backend,
+        CoreCommand::CleanItems {
+            items: vec![caution_item],
+            mode: DeletionMode::Permanent,
+            allow_active: true,
+        },
+    )
+    .await
+    .expect_err("Caution AI clean over 10k files must refuse to delete without a snapshot");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("maximum file count limit of 10000 files")
+            && msg.contains("Nothing was deleted")
+            && msg.contains("smaller subset"),
+        "unexpected refusal: {msg}"
+    );
+    assert!(
+        scratch_dir.join("blob_00000.bin").exists(),
+        "refused clean must leave target untouched"
+    );
+
+    // Regenerable AiAgent caches are exempt from Auto-CoW-Vault under SmartDefault, so the same
+    // 10k-file target cleans without hitting the vault file-count cap.
+    let mut safe_item =
+        make_clean_item("ai-safe", scratch_dir.clone(), total_bytes, RiskLevel::Safe);
+    safe_item.category = CleanerCategory::AiAgent;
+    safe_item.file_count = file_count as u64;
+
+    let events = exec_all(
+        &backend,
+        CoreCommand::CleanItems {
+            items: vec![safe_item],
+            mode: DeletionMode::Permanent,
+            allow_active: true,
+        },
+    )
+    .await
+    .expect("SmartDefault AiAgent cache clean over 10k files must not fail on vault cap");
+    assert!(
+        matches!(events.last(), Some(CoreEvent::CleanCompleted(summary)) if summary.succeeded_count == 1),
+        "expected CleanCompleted with succeeded_count == 1, got {events:?}"
+    );
+    assert!(!scratch_dir.exists(), "scratch cache must be removed");
+    let vault_dir = paths.data_dir.join("pre_mutation_vault");
+    assert!(
+        !vault_dir.exists()
+            || fs::read_dir(&vault_dir)
+                .expect("read vault")
+                .next()
+                .is_none(),
+        "Auto-CoW-Vault must remain empty for SmartDefault AiAgent cache cleans"
+    );
+}
+
+#[tokio::test]
 async fn smart_default_mixed_multi_root_and_cross_fs_regular_cleaner_deletes_all_items() {
     let tmp = tempdir().expect("tempdir");
     let home = tmp.path().join("home");

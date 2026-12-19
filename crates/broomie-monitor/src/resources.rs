@@ -1289,9 +1289,16 @@ impl ResourceMonitor {
             }
             // SAFETY: `rusage_info_v2` is a C POD struct valid when zero-initialized.
             let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-            let mut ptr: libc::rusage_info_t = (&mut info as *mut libc::rusage_info_v2).cast();
-            // SAFETY: `proc_pid_rusage` writes `rusage_info_v2` into `info` for `RUSAGE_INFO_V2`.
-            let rc = unsafe { libc::proc_pid_rusage(raw_pid, libc::RUSAGE_INFO_V2, &mut ptr) };
+            // SAFETY: `proc_pid_rusage` writes the `rusage_info_v2` struct at the given buffer
+            // address for `RUSAGE_INFO_V2`; pass the address of `info` itself (not a pointer to
+            // a local pointer, which would smash the stack with the full struct).
+            let rc = unsafe {
+                libc::proc_pid_rusage(
+                    raw_pid,
+                    libc::RUSAGE_INFO_V2,
+                    (&raw mut info).cast::<libc::rusage_info_t>(),
+                )
+            };
             if rc == 0 {
                 let total =
                     combine_macos_rusage_wakeups(info.ri_pkg_idle_wkups, info.ri_interrupt_wkups);

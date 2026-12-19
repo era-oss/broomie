@@ -95,6 +95,12 @@ pub enum RecoveryError {
         quota: u64,
     },
 
+    /// Auto-CoW-Vault snapshot exceeds the maximum protected file count for one batch.
+    VaultFileLimitExceeded {
+        /// Configured per-batch Auto-CoW-Vault file-count limit.
+        max_files: usize,
+    },
+
     /// Source drive is reporting critical S.M.A.R.T. failure indicators; direct scanning is blocked.
     FailingDriveBlocked {
         /// Source path that triggered the S.M.A.R.T. safety gate.
@@ -162,6 +168,10 @@ impl fmt::Display for RecoveryError {
             Self::VaultQuotaExceeded { required, quota } => write!(
                 f,
                 "Auto-CoW-Vault snapshot requires {required} bytes, which exceeds the configured vault quota of {quota} bytes"
+            ),
+            Self::VaultFileLimitExceeded { max_files } => write!(
+                f,
+                "Auto-CoW-Vault snapshot exceeds the maximum file count limit of {max_files} files"
             ),
             Self::FailingDriveBlocked { source, reasons } => write!(
                 f,

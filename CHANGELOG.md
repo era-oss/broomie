@@ -2,8 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.1](https://github.com/era-oss/broomie/releases/tag/v2.0.1) - 2026-12-19
+
+### Fixed
+
+- **macOS System Monitor crash (`broomie-gui`)**: `ResourceMonitor::collect_os_wakeup_counters` passed `&mut ptr` (the address of an 8-byte local pointer) to `proc_pid_rusage`, which writes the full `rusage_info_v2` struct at the given address and smashed the stack on the first `SampleResources` tick triggered by opening System Monitor. Pass the `rusage_info_v2` struct's own address instead.
+- **SmartDefault Auto-CoW-Vault file-count cap**: Under the default `SmartDefault` policy, regenerable cache file deletions (`DevProject`/`DevGlobal` at `Safe`/`Moderate` risk and `Safe` `AiAgent` items) and `Safe` Trash cleanups skip per-file `Auto-CoW-Vault` cloning so large cache cleans no longer fail with "exceeds the maximum file count limit of 10000 files"; `Caution` dev data (`.venv`, Xcode Archives), `Moderate`/`Caution` AI data, SQLite operations, `Uninstall`, and `Deduplicate` remain vault-protected.
+- **Actionable vault cap refusal**: Exhausting the 10,000-file `Auto-CoW-Vault` batch limit now reports `RecoveryError::VaultFileLimitExceeded` with an explicit "Nothing was deleted" and "Re-select a smaller subset (or split the cleanup into batches)" message instead of a generic I/O error.
+- **Daemon build-mismatch fallback log**: Downgrade the active-jobs build-id mismatch fallback from `WARN` to `DEBUG` to cut noise after upgrades.
 
 ## [2.0.0](https://github.com/era-oss/broomie/releases/tag/v2.0.0) - 2026-12-18
 

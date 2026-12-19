@@ -1,7 +1,7 @@
 # Maintainer: Broomie Contributors <maintainers@era-oss.dev>
 pkgbase=broomie
 pkgname=('broomie' 'broomie-gui')
-pkgver=2.0.0
+pkgver=2.0.1
 pkgrel=1
 pkgdesc="Cross-platform system/dev cleaner, resource monitor, agent reaper, and read-only recovery suite"
 arch=('x86_64' 'aarch64')

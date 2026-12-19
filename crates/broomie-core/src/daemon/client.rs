@@ -4023,7 +4023,7 @@ async fn try_connect_checked_raw(
         drop(raw);
     }
 
-    tracing::warn!(
+    tracing::debug!(
         running_build_id = %welcome.build_id,
         running_version = %welcome.binary_version,
         client_build_id = %expected_build_id,

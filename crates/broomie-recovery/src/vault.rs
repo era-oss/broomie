@@ -438,9 +438,7 @@ fn is_cow_vault_ref_alive(snapshot_id: &str) -> bool {
 }
 
 fn vault_file_limit_error(max_files: usize) -> RecoveryError {
-    RecoveryError::Io(std::io::Error::other(format!(
-        "Auto-CoW-Vault snapshot exceeds the maximum file count limit of {max_files} files"
-    )))
+    RecoveryError::VaultFileLimitExceeded { max_files }
 }
 
 #[cfg(test)]
