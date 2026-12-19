@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn signed_dataset_verification_accepts_valid_and_rejects_tampered_fail_closed() {
-        let keypair = Ed25519Keypair::generate().unwrap();
+        let keypair = Ed25519Keypair::from_seed_bytes([0x42; 32]);
         let key_id: [u8; MINISIGN_KEY_ID_LEN] = [0x42; MINISIGN_KEY_ID_LEN];
         let pubkey =
             MinisignPublicKey::from_parts(key_id, keypair.public_key()).to_minisign_string();
@@ -265,8 +265,13 @@ mod tests {
             .is_err()
         );
 
-        // Tampered signature fails closed.
-        let bad_sig = sig.replace('A', "B");
+        // Tampered signature fails closed (deterministically mutate the base64 signature line).
+        let mut lines: Vec<String> = sig.lines().map(str::to_string).collect();
+        let sig_line = &mut lines[1];
+        let replacement = if sig_line.starts_with('A') { 'B' } else { 'A' };
+        sig_line.replace_range(..1, &replacement.to_string());
+        let bad_sig = lines.join("\n");
+        assert_ne!(bad_sig, sig);
         assert!(
             verify_signed_dataset_payload(payload, Some(&sha), Some(&bad_sig), Some(&pubkey), true)
                 .is_err()

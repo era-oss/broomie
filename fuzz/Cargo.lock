@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-analyzer"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cleaners"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "async-trait",
  "broomie-platform",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-helper"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "broomie-platform",
  "libc",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-mcp"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "broomie-core",
  "serde",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-monitor"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "broomie-platform",
  "broomie-storage",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-platform"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "directories",
  "ed25519-dalek",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-recovery"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-storage"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "blake3",
  "broomie-platform",

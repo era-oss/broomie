@@ -326,7 +326,9 @@ fn render_writers_growth<S: GuiHost>(
                             text(&w.process_name)
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
-                                .truncate(),
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(neutral_badge(theme, &w.app_group))
                         .child(
@@ -336,7 +338,10 @@ fn render_writers_growth<S: GuiHost>(
                                 tr(lang, "gui.radar.samples_label")
                             ))
                             .font(k.ty.small)
-                            .color(k.c.text_faint),
+                            .color(k.c.text_faint)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                         ),
                 )
                 .child(
@@ -359,11 +364,16 @@ fn render_writers_growth<S: GuiHost>(
                 );
 
             let trailing = col()
+                .min_w(0.0)
+                .shrink()
                 .gap(2.0)
                 .child(
                     text(format_bytes_localized(lang, w.total_written_bytes))
                         .font(theme.ty_mono_num)
-                        .color(k.c.text_accent),
+                        .color(k.c.text_accent)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     text(format!(
@@ -372,7 +382,10 @@ fn render_writers_growth<S: GuiHost>(
                         format_rate_localized(lang, w.peak_rate_bytes_per_sec)
                     ))
                     .font(k.ty.small)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 );
 
             writers_col = writers_col.child(
@@ -482,7 +495,9 @@ fn render_writers_growth<S: GuiHost>(
                     text(&g.dir_path)
                         .font(theme.ty_mono_path)
                         .color(k.c.text_base)
-                        .truncate(),
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     row()
@@ -570,7 +585,10 @@ fn render_writers_growth<S: GuiHost>(
                 .trailing(
                     text(format_signed_bytes_localized(lang, g.delta_bytes))
                         .font(theme.ty_mono_num)
-                        .color(delta_color),
+                        .color(delta_color)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .build(theme),
             );

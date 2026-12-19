@@ -616,6 +616,7 @@ impl GuiState {
             GuiSection::Cleaner
             | GuiSection::DevCaches
             | GuiSection::Disk
+            | GuiSection::Schedules
             | GuiSection::Recovery
             | GuiSection::JunkRadar
             | GuiSection::AppsStartup

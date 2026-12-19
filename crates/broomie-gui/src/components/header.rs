@@ -39,7 +39,11 @@ fn active_subview_label(state: &GuiState, lang: Language) -> Option<&'static str
         GuiSection::AppsStartup => Some(tr(lang, state.apps_subview.i18n_key())),
         GuiSection::Optimize => Some(tr(lang, state.optimize_subview.i18n_key())),
         GuiSection::Settings => Some(state.settings_tab.label(lang)),
-        GuiSection::Dashboard | GuiSection::Update | GuiSection::About | GuiSection::Logs => None,
+        GuiSection::Dashboard
+        | GuiSection::Schedules
+        | GuiSection::Update
+        | GuiSection::About
+        | GuiSection::Logs => None,
     }
 }
 

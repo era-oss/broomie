@@ -1156,6 +1156,7 @@ mod tests {
             "file:broomie-linux-x86_64.tar.xz",
             "file:evil-binary.tar.xz",
         );
+        assert_ne!(tampered_comment, prehashed_text);
         assert_eq!(
             parsed_pubkey.verify_minisig(payload, &tampered_comment),
             Err(CryptoSignError::SignatureVerificationFailed)

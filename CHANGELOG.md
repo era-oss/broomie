@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0](https://github.com/era-oss/broomie/releases/tag/v2.2.0) - 2026-12-19
+
+### Added
+
+- **Dedicated `Schedules` sidebar section (`broomie-gui`)**: Promoted cleanup scheduling (Auto-Hygiene profiles, OS timer controls, Dev Cache Sweep schedule, and a quick Smart Care policy toggle + link to Settings) out of `Optimize -> Hygiene` into its own top-level `GuiSection::Schedules` entry under `Clean & Storage` (`GuiSection::ALL.len()` `14 -> 15`, keeping `⌘1..⌘9` unchanged), synced across all 7 locales and EN/VI docs.
+
+### Fixed
+
+- **Graceful package-registry release guards (`.github/workflows/release.yml`, `scripts/release/check_registry_targets.sh`)**: By default on tagged releases (`BROOMIE_REGISTRY_POLICY` unset or `optional`), downstream registry jobs (`Homebrew`, `WinGet`, `Scoop`, `AUR`, `Flathub`) whose secrets are unconfigured now skip cleanly with a `::warning::` annotation and summary note instead of failing red. Setting `BROOMIE_REGISTRY_POLICY=required` or manually dispatching `publish_registries: true` still fails closed, and all publisher scripts remain fail-closed when invoked directly.
+- **Deterministic signature tamper tests (`broomie-core`, `broomie-platform`)**: Replaced random `sig.replace('A', "B")` tampering and CSPRNG keypair generation in `dataset_catalog` with `Ed25519Keypair::from_seed_bytes([0x42; 32])` and a deterministic first-char mutation + `assert_ne!`, eliminating the ~6–20% Windows CI flake; added `assert_ne!` to `crypto_sign` tamper test.
+- **Recovery symlink prefix re-validation & narrow GUI text guards (`broomie-recovery`, `broomie-gui`)**: Re-validate `canonicalize_safe_restore_prefix` output against `validate_safe_restore_target` in `git_salvage` and `snapshots` (with a Unix symlink-prefix regression test simulating macOS `/var -> /private/var`), and add `.truncate().shrink().min_w(0.0)` to dynamic multi-metric labels in `junk_radar`, `agents_quota`, `agents`, and `dev_caches`.
+
+### Changed
+
+- **Hermetic local CI gates & advisory-db TTL cache**: Prefer isolated `xvfb-run -a` in `scripts/audit/gui_smoke.sh` (unless `BROOMIE_GUI_SMOKE_HOST_DISPLAY=1`), pin `.with_no_color(false)` in `broomie-tui` mock test builders, add `[HYGIENE-TAMPER-REPLACE]` to `scripts/audit/ci_hygiene_check.sh`, and add a 24h TTL cache (`scripts/audit/update_advisory_db.sh` / `mise run audit:update-db:cached`) for `lefthook` `pre-push` while keeping CI fresh.
+
 ## [2.1.0](https://github.com/era-oss/broomie/releases/tag/v2.1.0) - 2026-12-19
 
 ### Added

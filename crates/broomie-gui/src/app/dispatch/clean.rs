@@ -1421,7 +1421,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 })
                 .collect();
             if !cmds.is_empty() {
-                let _ = s.try_spawn_scan(TaskSlot::Optimize, cmds, false);
+                let _ = s.try_spawn_scan(TaskSlot::Hygiene, cmds, false);
             }
         }
         GuiAction::SetHygieneSchedule {

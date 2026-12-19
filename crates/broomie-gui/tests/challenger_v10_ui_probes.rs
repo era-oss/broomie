@@ -53,7 +53,7 @@ fn collect_texts(rt: &Runtime<GuiState>) -> Vec<String> {
 fn five_group_ia_separation_update_routing_and_standard_power_toggle() {
     // 1. Exactly 5 Sidebar groups + 14 Sections (incl. Update & About); CleanStorage and SafetyRecovery strictly separate.
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_ne!(
         GuiSidebarGroup::CleanStorage,
         GuiSidebarGroup::SafetyRecovery

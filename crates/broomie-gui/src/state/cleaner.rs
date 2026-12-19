@@ -2516,6 +2516,7 @@ impl GuiState {
             }
             GuiSection::Disk => self.selected_large_file_clean_items(),
             GuiSection::Dashboard
+            | GuiSection::Schedules
             | GuiSection::Monitor
             | GuiSection::Agents
             | GuiSection::JunkRadar

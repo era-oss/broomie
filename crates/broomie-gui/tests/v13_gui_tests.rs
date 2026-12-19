@@ -50,7 +50,7 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 
 #[test]
 fn ia_invariants_preserved_14_sections_5_groups_7_settings_tabs_6_recovery_tabs() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_eq!(SettingsTab::ALL.len(), 7);
     assert_eq!(RecoverySubTab::ALL.len(), 6);

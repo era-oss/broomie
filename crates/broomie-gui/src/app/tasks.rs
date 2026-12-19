@@ -1600,6 +1600,7 @@ pub(super) fn build_section_navigation_hydration_commands(
         | GuiSection::Cleaner
         | GuiSection::DevCaches
         | GuiSection::Disk
+        | GuiSection::Schedules
         | GuiSection::Recovery
         | GuiSection::Agents
         | GuiSection::AppsStartup
@@ -1807,21 +1808,25 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListAppSleepStates,
             ],
         ),
-        GuiSection::Optimize => {
-            let mut cmds = vec![
+        GuiSection::Schedules => (
+            TaskSlot::Hygiene,
+            gui.ensured_hygiene_profiles()
+                .into_iter()
+                .map(|profile| CoreCommand::HygieneTimerStatus {
+                    profile_name: profile.name,
+                })
+                .collect(),
+        ),
+        GuiSection::Optimize => (
+            TaskSlot::Optimize,
+            vec![
                 CoreCommand::ScanOptimizations,
                 CoreCommand::GetTouchIdStatus,
                 CoreCommand::ScanOsTraces,
                 CoreCommand::AuditSecretHygiene { max_files: 64 },
                 CoreCommand::AuditPrivacyPermissions,
-            ];
-            for profile in gui.ensured_hygiene_profiles() {
-                cmds.push(CoreCommand::HygieneTimerStatus {
-                    profile_name: profile.name,
-                });
-            }
-            (TaskSlot::Optimize, cmds)
-        }
+            ],
+        ),
         GuiSection::Settings => (
             TaskSlot::Startup,
             vec![

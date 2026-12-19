@@ -21,10 +21,17 @@ fi
 cargo build --locked -p broomie-gui
 GUI_BIN="$PWD/target/debug/broomie-gui"
 
-if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+if [ "${BROOMIE_GUI_SMOKE_HOST_DISPLAY:-}" = "1" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   run_gui() { "$@"; }
 elif command -v xvfb-run >/dev/null 2>&1; then
-  run_gui() { xvfb-run -a "$@"; }
+  # Prefer isolated Xvfb (matching CI) so host Wayland/Hyprland sessions without a
+  # working Vulkan adapter do not trigger spurious SKIPs.
+  run_gui() {
+    env -u WAYLAND_DISPLAY -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u DISPLAY \
+      xvfb-run -a "$@"
+  }
+elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  run_gui() { "$@"; }
 else
   run_gui() { "$@"; }
   no_display=1

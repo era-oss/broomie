@@ -120,6 +120,10 @@ cargo machete
 description = "Refresh the RustSec advisory database before a full audit"
 run = "cargo audit update-db"
 
+[tasks."audit:update-db:cached"]
+description = "Refresh the RustSec advisory database if older than 24h (used by pre-push)"
+run = "bash scripts/audit/update_advisory_db.sh"
+
 [tasks."audit:hygiene"]
 description = "Run CI anti-recurrence hygiene checks (including self-test)"
 run = """

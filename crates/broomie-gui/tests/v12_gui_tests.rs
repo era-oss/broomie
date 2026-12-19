@@ -54,7 +54,7 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 
 #[test]
 fn gui_section_invariant_fourteen_sections_five_groups_clean_separate_from_recovery() {
-    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSection::ALL.len(), 15);
     assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_ne!(
         GuiSidebarGroup::from_section(GuiSection::Cleaner),

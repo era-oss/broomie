@@ -1785,7 +1785,10 @@ fn render_mcp_security_subview<S: GuiHost>(
                         .child(
                             text(format!("{} ({})", srv.server_name, srv.harness_source))
                                 .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(status_pill(
                             theme,
@@ -2168,7 +2171,10 @@ fn render_flight_recorder_subview<S: GuiHost>(
                             .child(
                                 text(format!("{} (PID {})", sess.harness_id, sess.pid))
                                     .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
                             )
                             .child(status_pill(
                                 theme,

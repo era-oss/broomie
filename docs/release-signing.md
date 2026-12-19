@@ -81,7 +81,7 @@ Because installed Broomie binaries verify `sha256.sum.minisig` using their **com
 
 ### 2.4 Upstream Package Registry Automation Secrets & Variables
 
-After `publish` creates the GitHub Release and runs `scripts/release/update_packaging_manifests.py --backfill-checksums` + `--check --require-real-checksums` (rejecting any `000000...` placeholder hash or missing MSI `ProductCode`), five parallel jobs (`publish-homebrew`, `publish-winget`, `publish-scoop`, `publish-aur`, `publish-flathub`) open update PRs or push manifests when `publish_registries == 'true'`.
+After `publish` creates the GitHub Release and runs `scripts/release/update_packaging_manifests.py --backfill-checksums` + `--check --require-real-checksums` (rejecting any `000000...` placeholder hash or missing MSI `ProductCode`), `scripts/release/check_registry_targets.sh` evaluates secret availability for the five parallel jobs (`publish-homebrew`, `publish-winget`, `publish-scoop`, `publish-aur`, `publish-flathub`) when `publish_registries == 'true'`.
 
 | Registry | Job | Secret(s) | Optional Variables (Defaults) | Target |
 | :--- | :--- | :--- | :--- | :--- |
@@ -92,7 +92,7 @@ After `publish` creates the GitHub Release and runs `scripts/release/update_pack
 | **Flathub** | `publish-flathub` | `FLATHUB_TOKEN` (PAT with `public_repo` / PR access) | `FLATHUB_REPO` (`flathub/dev.broomie.app`), `FLATHUB_FORK_REPO` (optional fork) | `dev.broomie.app.yml` + `dev.broomie.app.metainfo.xml` PR |
 | **In-Repo Backfill** | `publish` | `GITHUB_TOKEN` | `BROOMIE_OPEN_BACKFILL_PR` (`false`) | Optional `chore/release-backfill-<tag>` PR on `main` |
 
-If `publish_registries` is enabled and any registry token is unset, that registry job fails immediately with `::error::Missing required secret ...` without blocking the other registries or deleting the already-published GitHub Release.
+By default on tagged releases (`BROOMIE_REGISTRY_POLICY` unset or `optional`), any registry whose secret is not configured is cleanly skipped with a `::warning::` annotation and summary note so the release workflow finishes green instead of failing on unconfigured external repos. Set repository variable `BROOMIE_REGISTRY_POLICY=required` to fail closed if any registry secret is missing. Manual `workflow_dispatch` runs with `publish_registries: true` default to `required` unless `BROOMIE_REGISTRY_POLICY=optional` is explicitly set. The underlying publisher scripts (`publish_github_pr_registry.sh`, `publish_aur.sh`, `publish_winget.ps1`) always fail closed if invoked directly without their required secret.
 
 ---
 

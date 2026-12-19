@@ -65,7 +65,8 @@ async fn populated_mock_state() -> (Arc<dyn CoreBackend>, AppState) {
         backend.config(),
         backend.paths(),
         Some(TabId::Dashboard),
-    );
+    )
+    .with_no_color(false);
     let cmds = vec![
         CoreCommand::DetectPlatform,
         CoreCommand::SampleResources,
@@ -10685,7 +10686,8 @@ async fn tui_update_available_popup_queue_actions_and_external_pkg() {
         backend.config(),
         backend.paths(),
         Some(TabId::Dashboard),
-    );
+    )
+    .with_no_color(false);
     state.update_install_target = UpdateInstallTarget::StandaloneBinary {
         exe: PathBuf::from("/usr/local/bin/broomie"),
     };

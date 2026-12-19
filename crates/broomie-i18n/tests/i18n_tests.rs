@@ -469,6 +469,7 @@ fn v0_10_0_five_group_sidebar_and_tui_consolidation_keys_present_in_both_languag
         "nav.section.system_privacy",
         "nav.section.dev_ai_caches",
         "nav.section.space_lens_disk",
+        "nav.section.schedules",
         "nav.section.apps_uninstaller",
         "nav.section.optimize_short",
         "nav.section.recovery",

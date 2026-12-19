@@ -208,6 +208,7 @@ crate::i18n_table! {
     "nav.section.apps_uninstaller" => { en: "Apps & Uninstaller", vi: "Ứng dụng & Gỡ bỏ" },
     "nav.section.junk_radar" => { en: "Junk Radar", vi: "Radar Rác" },
     "nav.section.space_lens_disk" => { en: "Space Lens & Disk", vi: "Ổ đĩa & Space Lens" },
+    "nav.section.schedules" => { en: "Schedules", vi: "Lịch dọn dẹp" },
     "nav.section.system_monitor" => { en: "System Monitor", vi: "Giám sát hệ thống" },
     "nav.section.optimize_short" => { en: "Optimize", vi: "Tối ưu hóa" },
     "nav.group.clean_storage" => { en: "Clean & Storage", vi: "Dọn dẹp & Lưu trữ" },

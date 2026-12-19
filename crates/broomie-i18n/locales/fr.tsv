@@ -4353,7 +4353,6 @@ gui.apps.uninstall_personal_data_tag	Données personnelles
 gui.apps.uninstall_system_scoped_tag	Portée système
 gui.apps.uninstall_confirm_btn	Confirmer la désinstallation
 gui.opt.tab_optimizations	Optimisations système
-gui.opt.tab_hygiene	Profils d'auto-hygiène
 gui.opt.tab_doctor	Diagnostic système et utilitaires
 gui.opt.filter_actionable	Exploitables uniquement
 gui.opt.filter_category	Catégorie
@@ -6673,6 +6672,7 @@ nav.section.junk_radar	Radar Junk
 nav.section.space_lens_disk	Space Lens et disque
 nav.section.system_monitor	Moniteur système
 nav.section.optimize_short	Optimiser
+nav.section.schedules	Planifications
 about.copy_sysinfo_btn	Copier les infos système
 about.sysinfo_copied	Informations système copiées dans le presse-papiers
 about.check_updates_btn	Vérifier les mises à jour

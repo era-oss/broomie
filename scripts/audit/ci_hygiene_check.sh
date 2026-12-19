@@ -544,6 +544,52 @@ def check_live_vss(root: pathlib.Path) -> list[str]:
     return errors
 
 
+_TAMPER_VAR_REPLACE_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?(?P<var>(?:bad|tamper\w*|corrupt\w*|invalid)\w*)\s*=\s*[^\n;]*\.replace\("
+)
+_TAMPER_CHAR_A_RE = re.compile(r"""\.replace\(\s*(?:'A'|"A")\s*,""")
+
+
+def check_tamper_replace(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    for rs_path in sorted((root / "crates").rglob("*.rs")):
+        rel = rs_path.relative_to(root).as_posix()
+        is_test_file = "/tests/" in rel or rel.endswith("_tests.rs")
+        raw = rs_path.read_text(encoding="utf-8")
+        cleaned = strip_rust_comments(raw)
+        lines = cleaned.splitlines()
+        raw_lines = raw.splitlines()
+        if not is_test_file and "#[cfg(test)]" not in cleaned and "#[test]" not in cleaned:
+            continue
+
+        def _check_block(start_idx: int, end_idx: int) -> None:
+            for idx in range(start_idx, end_idx + 1):
+                line = lines[idx]
+                m_var = _TAMPER_VAR_REPLACE_RE.search(line)
+                m_a = _TAMPER_CHAR_A_RE.search(line)
+                if not m_var and not m_a:
+                    continue
+                if "ci-hygiene:allow-tamper-replace" in raw_lines[idx]:
+                    continue
+                window = "\n".join(lines[idx : min(idx + 7, end_idx + 1)])
+                if "assert_ne!" in window:
+                    continue
+                errors.append(
+                    f"{rel}:{idx + 1}: [HYGIENE-TAMPER-REPLACE] mutating test input via `.replace(...)` "
+                    "without verifying `assert_ne!` (random payloads may be unchanged and flake); "
+                    "flip a fixed byte/char deterministically and assert `assert_ne!`"
+                )
+
+        if is_test_file:
+            _check_block(0, len(lines) - 1)
+        else:
+            for m in re.finditer(r"#\[cfg\(test\)\]", cleaned):
+                start = cleaned[: m.start()].count("\n")
+                brace_end = find_matching_brace(lines, start)
+                _check_block(start, brace_end)
+    return errors
+
+
 def run_audit(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_nextest(root))
@@ -551,6 +597,7 @@ def run_audit(root: pathlib.Path) -> list[str]:
     errors.extend(check_for_mode(root))
     errors.extend(check_path_prefix(root))
     errors.extend(check_live_vss(root))
+    errors.extend(check_tamper_replace(root))
     return errors
 
 
@@ -707,6 +754,20 @@ async fn pinned_test() {
                     encoding="utf-8",
                 ),
             ),
+            (
+                "HYGIENE-TAMPER-REPLACE",
+                lambda r: (r / "crates/demo/tests/bad_tamper.rs").write_text(
+                    "fn bad() { let sig = \"xyz\"; let bad_sig = sig.replace('A', \"B\"); assert!(bad_sig.len() > 0); }\n",
+                    encoding="utf-8",
+                ),
+            ),
+            (
+                "HYGIENE-TAMPER-REPLACE",
+                lambda r: (r / "crates/demo/src/bad_tamper_mod.rs").write_text(
+                    "#[cfg(test)]\nmod tests {\n    #[test]\n    fn bad() { let s = \"xyz\"; let tampered = s.replace('Z', \"Y\"); assert!(verify(tampered).is_err()); }\n}\n",
+                    encoding="utf-8",
+                ),
+            ),
         ]
 
         for idx_case, (rule_id, mutate) in enumerate(cases):
@@ -723,7 +784,7 @@ async fn pinned_test() {
                 )
                 return 1
 
-    print("ci_hygiene_check.sh --self-test passed: all 5 rules catch synthetic violations and pass clean fixtures.")
+    print("ci_hygiene_check.sh --self-test passed: all 6 rules catch synthetic violations and pass clean fixtures.")
     return 0
 
 
@@ -736,5 +797,5 @@ if violations:
         print(v, file=sys.stderr)
     sys.exit(1)
 
-print("ci_hygiene_check.sh passed: all 5 CI anti-recurrence hygiene rules clean.")
+print("ci_hygiene_check.sh passed: all 6 CI anti-recurrence hygiene rules clean.")
 PY

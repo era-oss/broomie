@@ -292,9 +292,10 @@ impl GuiSidebarGroup {
     /// Maps a [`GuiSection`] to its owning sidebar group (`None` for top anchor `Dashboard` and footer `Logs`).
     pub const fn from_section(section: GuiSection) -> Option<Self> {
         match section {
-            GuiSection::Cleaner | GuiSection::DevCaches | GuiSection::Disk => {
-                Some(Self::CleanStorage)
-            }
+            GuiSection::Cleaner
+            | GuiSection::DevCaches
+            | GuiSection::Disk
+            | GuiSection::Schedules => Some(Self::CleanStorage),
             GuiSection::AppsStartup | GuiSection::Optimize => Some(Self::AppsTune),
             GuiSection::Recovery => Some(Self::SafetyRecovery),
             GuiSection::Monitor | GuiSection::Agents | GuiSection::JunkRadar => {
@@ -308,7 +309,12 @@ impl GuiSidebarGroup {
     /// Ordered [`GuiSection`]s rendered under this sidebar group header.
     pub const fn sections(self) -> &'static [GuiSection] {
         match self {
-            Self::CleanStorage => &[GuiSection::Cleaner, GuiSection::DevCaches, GuiSection::Disk],
+            Self::CleanStorage => &[
+                GuiSection::Cleaner,
+                GuiSection::DevCaches,
+                GuiSection::Disk,
+                GuiSection::Schedules,
+            ],
             Self::AppsTune => &[GuiSection::AppsStartup, GuiSection::Optimize],
             Self::SafetyRecovery => &[GuiSection::Recovery],
             Self::MonitorAi => &[
@@ -820,13 +826,14 @@ pub enum MonitorChartKind {
     CpuCore,
 }
 
-/// Top-level navigation sections rendered in the `broomie` desktop GUI (14 sections: Overview + 12 across 5 Sidebar groups + pinned Logs).
+/// Top-level navigation sections rendered in the `broomie` desktop GUI (15 sections: Overview + 13 across 5 Sidebar groups + pinned Logs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GuiSection {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
+    Schedules,
     AppsStartup,
     Optimize,
     Recovery,
@@ -840,12 +847,13 @@ pub enum GuiSection {
 }
 
 impl GuiSection {
-    /// Ordered list of all 14 GUI navigation sections matching the 5-group Sidebar order.
-    pub const ALL: [GuiSection; 14] = [
+    /// Ordered list of all 15 GUI navigation sections matching the 5-group Sidebar order.
+    pub const ALL: [GuiSection; 15] = [
         GuiSection::Dashboard,
         GuiSection::Cleaner,
         GuiSection::DevCaches,
         GuiSection::Disk,
+        GuiSection::Schedules,
         GuiSection::AppsStartup,
         GuiSection::Optimize,
         GuiSection::Recovery,
@@ -883,7 +891,12 @@ impl GuiSection {
             Self::Recovery => Some(7),
             Self::Monitor => Some(8),
             Self::Agents => Some(9),
-            Self::JunkRadar | Self::Settings | Self::Update | Self::About | Self::Logs => None,
+            Self::Schedules
+            | Self::JunkRadar
+            | Self::Settings
+            | Self::Update
+            | Self::About
+            | Self::Logs => None,
         }
     }
 
@@ -894,6 +907,7 @@ impl GuiSection {
             Self::Cleaner => "nav.section.system_privacy",
             Self::DevCaches => "nav.section.dev_ai_caches",
             Self::Disk => "nav.section.space_lens_disk",
+            Self::Schedules => "nav.section.schedules",
             Self::AppsStartup => "nav.section.apps_uninstaller",
             Self::Optimize => "nav.section.optimize_short",
             Self::Recovery => "nav.section.recovery",
@@ -919,6 +933,7 @@ impl GuiSection {
             Self::Cleaner => "System & Privacy",
             Self::DevCaches => "Dev & AI Caches",
             Self::Disk => "Space Lens & Disk",
+            Self::Schedules => "Schedules",
             Self::AppsStartup => "Apps & Uninstaller",
             Self::Optimize => "Optimize",
             Self::Recovery => "Recovery",
@@ -954,6 +969,7 @@ impl GuiSection {
             Self::Cleaner => "nav-cleaner",
             Self::DevCaches => "nav-dev-caches",
             Self::Disk => "nav-disk",
+            Self::Schedules => "nav-schedules",
             Self::AppsStartup => "nav-apps",
             Self::Optimize => "nav-optimize",
             Self::Recovery => "nav-recovery",
