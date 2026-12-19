@@ -50,8 +50,7 @@ mise run verify        # or: bash scripts/audit/verify.sh
 mise run verify:fast   # same gate without the headless GUI smoke and Windows cross-check
 ```
 
-CI calls the same gate scripts and Cargo commands and additionally checks native runner behavior
-on Linux, macOS and Windows. The local gate cannot substitute for that matrix.
+CI calls the same gate scripts and Cargo commands and additionally checks native runner behavior on Linux, macOS and Windows. The local gate cannot substitute for that matrix.
 
 What it runs, in order:
 
@@ -70,12 +69,7 @@ What it runs, in order:
 | Workflows | `actionlint` with ShellCheck validates workflow syntax, expressions, runner labels, and embedded shell |
 | Windows typecheck | `scripts/audit/windows_check.sh` runs Clippy for `x86_64-pc-windows-gnu` with MinGW or Docker; the CI job always uses MinGW |
 
-Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every
-commit and push. When a required tool is missing, the gate prints `SKIP:` and `mise run verify`
-reports an incomplete check with exit 77. The same exit code fails the CI step. Run `mise install` to get the
-full set (`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`,
-`cargo-nextest`, `rpm`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a
-headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
+Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every commit and push. When a required tool is missing, the gate prints `SKIP:` and `mise run verify` reports an incomplete check with exit 77. The same exit code fails the CI step. Run `mise install` to get the full set (`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`, `cargo-nextest`, `rpm`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
 
 ### Commit & PR Conventions
 
@@ -83,50 +77,23 @@ headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-x
 - Keep pull requests focused, include regression tests for bug fixes, and update both English (`docs/`) and Vietnamese (`docs/vi/`) documentation when user-facing behavior changes.
 - Every contribution is licensed under the project license ([GNU GPL v3.0](LICENSE)).
 
-Commit through the hooks; do not pass `--no-verify`. When a hook skips a gate for a missing tool, install
-the tool and re-run `mise run verify` before pushing.
+Commit through the hooks; do not pass `--no-verify`. When a hook skips a gate for a missing tool, install the tool and re-run `mise run verify` before pushing.
 
 ## CI and Release Gates
 
-Protect `main` with a ruleset that requires a pull request and the **CI Required** check from
-GitHub Actions, and requires the branch to be up to date or use the merge queue. Apply it without
-admin/bot bypasses. The check fails if any platform, packaging or other prerequisite job does not
-succeed. CI also lints workflow expressions and checks both Cargo lockfiles before native builds.
+Protect `main` with a ruleset that requires a pull request and the **CI Required** check from GitHub Actions, and requires the branch to be up to date or use the merge queue. Apply it without admin/bot bypasses. The check fails if any platform, packaging or other prerequisite job does not succeed. CI also lints workflow expressions and checks both Cargo lockfiles before native builds.
 
-Prepare the version in a PR: update `workspace.package.version`, refresh `Cargo.lock` with
-`cargo update --workspace` and `fuzz/Cargo.lock` with `cargo metadata --manifest-path fuzz/Cargo.toml`,
-then run `python3 scripts/release/update_packaging_manifests.py --bump <version>`. Regenerate
-`packaging/man/broomie.1` with `cargo run --locked -p broomie-cli -- manpage` and `CHANGELOG.md`
-with `git-cliff --tag v<version> -o CHANGELOG.md`. Run the full gate before merging.
-Apply `release-approved` to that same-repository PR for Auto Release to tag the checked-in version
-after CI succeeds on the exact `main` commit. If `main` advances while CI runs, wait for green CI
-on its new tip and use the manual Auto Release dispatch (`dry_run=false`, `confirm_release=true`).
-The default dispatch previews release notes without changing refs. Auto Release never writes `main`.
-If publishing fails after tagging, re-run the failed jobs. A confirmed dispatch on the same tested
-commit can also reuse an unpublished tag; Auto Release never moves tags.
+Prepare the version in a PR: update `workspace.package.version`, refresh `Cargo.lock` with `cargo update --workspace` and `fuzz/Cargo.lock` with `cargo metadata --manifest-path fuzz/Cargo.toml`, then run `python3 scripts/release/update_packaging_manifests.py --bump <version>`. Regenerate `packaging/man/broomie.1` with `cargo run --locked -p broomie-cli -- manpage` and `CHANGELOG.md` with `git-cliff --tag v<version> -o CHANGELOG.md`. Run the full gate before merging. Apply `release-approved` to that same-repository PR for Auto Release to tag the checked-in version after CI succeeds on the exact `main` commit. If `main` advances while CI runs, wait for green CI on its new tip and use the manual Auto Release dispatch (`dry_run=false`, `confirm_release=true`). The default dispatch previews release notes without changing refs. Auto Release never writes `main`. If publishing fails after tagging, re-run the failed jobs. A confirmed dispatch on the same tested commit can also reuse an unpublished tag; Auto Release never moves tags.
 
-Release manifests and checksums are attached to the release. To also open a backfill PR, set
-`BROOMIE_OPEN_BACKFILL_PR=true` only where GitHub Actions is permitted to create pull requests.
-If the bot-opened PR asks for workflow approval, select **Approve workflows to run** on the PR.
-If that setting is disabled, use the release's manifest archive for a manual backfill PR.
+Release manifests and checksums are attached to the release. To also open a backfill PR, set `BROOMIE_OPEN_BACKFILL_PR=true` only where GitHub Actions is permitted to create pull requests. If the bot-opened PR asks for workflow approval, select **Approve workflows to run** on the PR. If that setting is disabled, use the release's manifest archive for a manual backfill PR.
 
 ## Release Signing Policy
 
-`.github/workflows/release.yml` signs Windows (Authenticode), macOS (Developer ID + notarization),
-and the checksum set (Minisign `sha256.sum.minisig`, GPG `*.asc`, and Cosign `*.cosign.bundle`).
-Set `BROOMIE_RELEASE_MINISIGN_PUBKEY` alongside `MINISIGN_SECRET_KEY` so release binaries compile
-with the matching Minisign public key for fail-closed self-update verification. A repository
-variable controls what happens without credentials:
+`.github/workflows/release.yml` signs Windows (Authenticode), macOS (Developer ID + notarization), and the checksum set (Minisign `sha256.sum.minisig`, GPG `*.asc`, and Cosign `*.cosign.bundle`). Set `BROOMIE_RELEASE_MINISIGN_PUBKEY` alongside `MINISIGN_SECRET_KEY` so release binaries compile with the matching Minisign public key for fail-closed self-update verification. A repository variable controls what happens without credentials:
 
 | `BROOMIE_SIGNING_POLICY` | Missing certificate secret |
 | :--- | :--- |
 | `required` | The release fails. Use this where the secrets exist. |
 | unset / anything else | macOS gets an **ad-hoc** signed `.dmg` (it is never skipped), Windows and the checksum set publish unsigned (`sha256.sum.minisig` is omitted and in-app self-update refuses unsigned releases), and the log carries a `warning:` line naming the missing secret. |
 
-Verification never degrades: once a signing step runs, a failed `signtool`/`codesign` call or a failed
-post-signature check still aborts the job regardless of the policy. The policy only decides whether an
-**absent** certificate is fatal, so a fork or an unconfigured mirror can still cut releases it cannot
-sign. Ad-hoc is the floor for macOS: an unsigned Mach-O will not execute on Apple silicon, and a DMG
-that was never packaged fails the `target/distrib/broomie-gui-<tag>-<target>.dmg` existence check in
-the `Package & fail-closed sign macOS DMG bundle` step. Set the variable to `required` on any
-repository that publishes signed binaries.
+Verification never degrades: once a signing step runs, a failed `signtool`/`codesign` call or a failed post-signature check still aborts the job regardless of the policy. The policy only decides whether an **absent** certificate is fatal, so a fork or an unconfigured mirror can still cut releases it cannot sign. Ad-hoc is the floor for macOS: an unsigned Mach-O will not execute on Apple silicon, and a DMG that was never packaged fails the `target/distrib/broomie-gui-<tag>-<target>.dmg` existence check in the `Package & fail-closed sign macOS DMG bundle` step. Set the variable to `required` on any repository that publishes signed binaries.

@@ -155,9 +155,9 @@ pub struct PreMutationPlan {
     /// whole-filesystem/kernel commands that have no bounded user files).
     pub allow_cow_vault_for_plan: bool,
     /// Optional subset of `target_paths` eligible for `Auto-CoW-Vault` copying under
-    /// `PreMutationMode::SmartDefault` (excluding regenerable `DevProject`/`DevGlobal` caches
-    /// and `Safe` `Trash` items). `None` means all `target_paths` are eligible; `ForceSnapshot`
-    /// always uses the full `target_paths`.
+    /// `PreMutationMode::SmartDefault` (excluding non-`Caution` regenerable `DevProject`/
+    /// `DevGlobal` caches, `Safe` `AiAgent` caches, and `Safe` `Trash` items). `None` means all
+    /// `target_paths` are eligible; `ForceSnapshot` always uses the full `target_paths`.
     pub smart_default_vault_paths: Option<Vec<PathBuf>>,
 }
 
@@ -165,11 +165,14 @@ impl PreMutationPlan {
     /// Builds a guard plan for `CleanItems` / `CleanItemsElevated`.
     ///
     /// Under `SmartDefault`, regenerable developer build/cache artifacts (`DevProject` /
-    /// `DevGlobal`, e.g. `target/`, `node_modules/`, `go-build/`, `.zig-cache/`) and `Safe`
-    /// `Trash` cleanups (already reversible via OS Trash) are exempted from `Auto-CoW-Vault`
-    /// per-file cloning so CoW reflinks never stall deletion or pin 100% of freed extents.
-    /// Non-dev `Caution` user data, non-dev `Permanent`/`Shred` deletions, and explicit
-    /// `ForceSnapshot` requests remain protected.
+    /// `DevGlobal` at `Safe`/`Moderate` risk, e.g. `target/`, `node_modules/`, `go-build/`,
+    /// `.zig-cache/`) and `Safe` `AiAgent` cache items (agent scratch/caches, CLI caches) plus
+    /// `Safe` `Trash` cleanups (already reversible via OS Trash) are exempted from
+    /// `Auto-CoW-Vault` per-file cloning so CoW reflinks never stall deletion, hit the vault
+    /// file-count cap, or pin 100% of freed extents. `Caution` developer items (e.g. `.venv`,
+    /// Xcode Archives), `Moderate` AI agent data (stale transcripts, file-history checkpoints,
+    /// snapshots), `Caution` AI data, `Caution` user data, SQLite vacuums/domain prunes, and
+    /// explicit `ForceSnapshot` requests remain protected.
     #[must_use]
     pub fn for_clean_items(items: &[CleanItem], mode: DeletionMode) -> Self {
         Self::for_clean_items_with_policy_mode(items, mode, PreMutationMode::SmartDefault)
@@ -201,9 +204,11 @@ impl PreMutationPlan {
             ) {
                 has_file_target = true;
                 all_file_paths.push(item.path.clone());
-                let is_dev_cache = is_regenerable_dev_category(item.category);
+                let is_regenerable_cache =
+                    matches!(item.method, broomie_cleaners::CleanMethod::FileDelete)
+                        && is_regenerable_dev_or_ai_cache(item.category, item.risk);
                 let is_safe_trash = mode == DeletionMode::Trash && item.risk == RiskLevel::Safe;
-                if !is_dev_cache && !is_safe_trash {
+                if !is_regenerable_cache && !is_safe_trash {
                     vault_eligible_paths.push(item.path.clone());
                 }
             }
@@ -452,8 +457,9 @@ impl PreMutationGuard {
     ///
     /// Preserves fail-closed guarantees for required snapshots (`Caution` user data, non-dev
     /// `Permanent`/`Shred`, `Uninstall`, `Deduplicate`, and explicit `ForceSnapshot`), while
-    /// exempting regenerable dev caches (`DevProject`/`DevGlobal`), `Safe` `Trash` cleanups, and
-    /// cross-FS/ephemeral temp mounts from `Auto-CoW-Vault` copying under `SmartDefault`.
+    /// exempting regenerable dev/AI caches (`DevProject`/`DevGlobal` and `Safe` `AiAgent`
+    /// items), `Safe` `Trash` cleanups, and cross-FS/ephemeral temp mounts from `Auto-CoW-Vault`
+    /// copying under `SmartDefault`.
     pub fn protect_with_cancel(
         &self,
         plan: &PreMutationPlan,
@@ -511,7 +517,7 @@ impl PreMutationGuard {
                 if is_smart_clean_vault_exempt {
                     return Ok(PreMutationOutcome::skipped(
                         PreMutationDecision::SkippedByPolicy,
-                        "regenerable dev build/cache artifacts and Safe Trash cleanups skip Auto-CoW-Vault under SmartDefault",
+                        "regenerable dev/AI build/cache artifacts and Safe Trash cleanups skip Auto-CoW-Vault under SmartDefault",
                     ));
                 }
                 match self.create_cow_vault_with_cancel(
@@ -545,11 +551,11 @@ impl PreMutationGuard {
                         tracing::debug!(
                             provider = %native_provider.as_str(),
                             %err,
-                            "native snapshot unavailable for regenerable/safe-trash clean under SmartDefault; skipping Auto-CoW-Vault"
+                            "native volume snapshot unavailable for regenerable dev/AI or safe-trash clean under SmartDefault; skipping Auto-CoW-Vault"
                         );
                         return Ok(PreMutationOutcome::skipped(
                             PreMutationDecision::SkippedByPolicy,
-                            "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev caches / Safe Trash under SmartDefault",
+                            "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev/AI caches / Safe Trash under SmartDefault",
                         ));
                     }
                     Err(err) => {
@@ -574,11 +580,11 @@ impl PreMutationGuard {
                         if is_smart_clean_vault_exempt {
                             tracing::debug!(
                                 error = %native_err,
-                                "native volume snapshot unavailable for regenerable/safe-trash clean under SmartDefault; proceeding without Auto-CoW-Vault"
+                                "native volume snapshot unavailable for regenerable dev/AI or safe-trash clean under SmartDefault; proceeding without Auto-CoW-Vault"
                             );
                             return Ok(PreMutationOutcome::skipped(
                                 PreMutationDecision::SkippedByPolicy,
-                                "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev caches / Safe Trash under SmartDefault",
+                                "native volume snapshot unavailable and Auto-CoW-Vault is exempted for regenerable dev/AI caches / Safe Trash under SmartDefault",
                             ));
                         }
                         if cow_vault_allowed {
@@ -938,11 +944,18 @@ pub fn build_pre_mutation_request(
     )?))
 }
 
-const fn is_regenerable_dev_category(category: CleanerCategory) -> bool {
-    matches!(
-        category,
-        CleanerCategory::DevProject | CleanerCategory::DevGlobal
-    )
+const fn is_regenerable_dev_or_ai_cache(category: CleanerCategory, risk: RiskLevel) -> bool {
+    match category {
+        CleanerCategory::DevProject | CleanerCategory::DevGlobal => {
+            !matches!(risk, RiskLevel::Caution)
+        }
+        // Only `Safe` AI agent items are regenerable caches (scratch dirs, CLI caches).
+        // `Moderate` items include stale transcripts, file-history checkpoints, and agent
+        // snapshots; `Caution` items include model weights and vector-DB stores. Keep
+        // snapshot protection for both.
+        CleanerCategory::AiAgent => matches!(risk, RiskLevel::Safe),
+        _ => false,
+    }
 }
 
 fn format_vault_hint(vault_root: Option<&Path>) -> String {
@@ -1049,6 +1062,18 @@ fn snapshot_refusal(
         && let Some(refusal) = security_io_refusal(plan, io, None, windows)
     {
         return refusal;
+    }
+    if let RecoveryError::VaultFileLimitExceeded { max_files } = err {
+        return BroomieError::Other(format!(
+            "pre-mutation snapshot for {} ({}) could not be created: Auto-CoW-Vault snapshot \
+             exceeds the maximum file count limit of {max_files} files{vault_hint}. \
+             Nothing was deleted: the operation is refused until a verified snapshot exists. \
+             Re-select a smaller subset (or split the cleanup into batches), or set the \
+             Pre-Mutation Snapshot Policy to NoSnapshot if you intentionally accept an \
+             unprotected cleanup.",
+            plan.operation.as_str(),
+            plan.label,
+        ));
     }
     BroomieError::Other(format!(
         "pre-mutation snapshot for {} ({}) could not be created: {err}{vault_hint}. \
@@ -1797,6 +1822,99 @@ mod tests {
             .protect(&dev_plan)
             .expect("ForceSnapshot must honor explicit snapshot request");
         assert_eq!(force_outcome.decision, PreMutationDecision::Created);
+    }
+
+    #[test]
+    fn smart_default_exempts_regenerable_ai_agent_caches_but_protects_moderate_and_caution_ai_data()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let ai_safe_dir = home.join(".gemini/antigravity-cli/brain/demo/scratch");
+        let ai_moderate_dir = home.join(".local/share/opencode/snapshot/abc");
+        let ai_caution_dir = home.join(".cache/huggingface/hub");
+        std::fs::create_dir_all(&ai_safe_dir).expect("mkdir ai safe");
+        std::fs::create_dir_all(&ai_moderate_dir).expect("mkdir ai moderate");
+        std::fs::create_dir_all(&ai_caution_dir).expect("mkdir ai caution");
+        std::fs::write(ai_safe_dir.join("blob.bin"), b"scratch").expect("write ai safe");
+        std::fs::write(ai_moderate_dir.join("blob.bin"), b"snapshot").expect("write ai moderate");
+        std::fs::write(ai_caution_dir.join("model.safetensors"), b"weights")
+            .expect("write ai caution");
+
+        let mut ai_safe = make_item(ai_safe_dir.clone(), 64, RiskLevel::Safe);
+        ai_safe.category = CleanerCategory::AiAgent;
+        let mut ai_moderate = make_item(ai_moderate_dir.clone(), 64, RiskLevel::Moderate);
+        ai_moderate.category = CleanerCategory::AiAgent;
+        let mut ai_caution = make_item(ai_caution_dir.clone(), 64, RiskLevel::Caution);
+        ai_caution.category = CleanerCategory::AiAgent;
+
+        // Safe AI agent caches (e.g. Antigravity CLI scratch, CLI caches) are regenerable and
+        // skip Auto-CoW-Vault under SmartDefault so large cache cleans never hit the file cap.
+        let exempt_plan =
+            PreMutationPlan::for_clean_items(&[ai_safe.clone()], DeletionMode::Permanent);
+        assert!(!exempt_plan.allow_cow_vault_for_plan);
+        assert_eq!(exempt_plan.smart_default_vault_paths, Some(Vec::new()));
+
+        // Moderate AI agent data (stale transcripts, file-history checkpoints, snapshots) and
+        // Caution AI data (model weights, vector-DB stores) stay vault-protected.
+        let moderate_plan =
+            PreMutationPlan::for_clean_items(&[ai_moderate.clone()], DeletionMode::Permanent);
+        assert!(moderate_plan.allow_cow_vault_for_plan);
+        assert_eq!(moderate_plan.smart_default_vault_paths, None);
+
+        let caution_plan =
+            PreMutationPlan::for_clean_items(&[ai_caution.clone()], DeletionMode::Permanent);
+        assert!(caution_plan.allow_cow_vault_for_plan);
+        assert_eq!(caution_plan.smart_default_vault_paths, None);
+
+        // Mixed selection narrows Auto-CoW-Vault to only the non-exempt paths.
+        let mixed_plan = PreMutationPlan::for_clean_items(
+            &[ai_safe.clone(), ai_moderate, ai_caution],
+            DeletionMode::Permanent,
+        );
+        assert!(mixed_plan.allow_cow_vault_for_plan);
+        assert_eq!(
+            mixed_plan.smart_default_vault_paths,
+            Some(vec![ai_moderate_dir, home.join(".cache/huggingface/hub"),])
+        );
+
+        // Caution developer items (e.g. project `.venv`, Xcode Archives) stay vault-protected.
+        let caution_dev_dir = home.join("work/demo/.venv");
+        std::fs::create_dir_all(&caution_dev_dir).expect("mkdir caution dev");
+        std::fs::write(caution_dev_dir.join("python"), b"venv").expect("write caution dev");
+        let mut dev_caution = make_item(caution_dev_dir.clone(), 64, RiskLevel::Caution);
+        dev_caution.category = CleanerCategory::DevProject;
+        let dev_caution_plan =
+            PreMutationPlan::for_clean_items(&[dev_caution], DeletionMode::Permanent);
+        assert!(dev_caution_plan.allow_cow_vault_for_plan);
+        assert_eq!(dev_caution_plan.smart_default_vault_paths, None);
+
+        // Safe SQLite vacuum still gets a snapshot: in-place DB rewrite is not a cache
+        // FileDelete and should stay rollback-capable.
+        let mut ai_vacuum = make_item(ai_safe_dir, 64, RiskLevel::Safe);
+        ai_vacuum.category = CleanerCategory::AiAgent;
+        ai_vacuum.method = CleanMethod::SqliteVacuum;
+        let vacuum_plan = PreMutationPlan::for_clean_items(&[ai_vacuum], DeletionMode::Permanent);
+        assert!(vacuum_plan.allow_cow_vault_for_plan);
+        assert_eq!(vacuum_plan.smart_default_vault_paths, None);
+    }
+
+    #[test]
+    fn file_count_limit_refusal_is_actionable_and_not_reported_as_io() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let plan = PreMutationPlan::for_clean_items(&[], DeletionMode::Permanent);
+        let vault_hint = format_vault_hint(Some(&paths.data_dir.join("pre_mutation_vault")));
+        let err = RecoveryError::VaultFileLimitExceeded { max_files: 10_000 };
+        let msg = snapshot_refusal(&plan, &err, &vault_hint, false).to_string();
+        assert!(
+            msg.contains("maximum file count limit of 10000 files"),
+            "{msg}"
+        );
+        assert!(msg.contains("Nothing was deleted"), "{msg}");
+        assert!(msg.contains("smaller subset"), "{msg}");
+        assert!(msg.contains("Pre-Mutation Snapshot Policy"), "{msg}");
+        assert!(!msg.contains("I/O error"), "{msg}");
+        assert!(!msg.contains("vault directory are writable"), "{msg}");
     }
 
     #[test]
