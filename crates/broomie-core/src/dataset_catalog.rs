@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn signed_dataset_verification_accepts_valid_and_rejects_tampered_fail_closed() {
-        let keypair = Ed25519Keypair::generate().unwrap();
+        let keypair = Ed25519Keypair::from_seed_bytes([0x42; 32]);
         let key_id: [u8; MINISIGN_KEY_ID_LEN] = [0x42; MINISIGN_KEY_ID_LEN];
         let pubkey =
             MinisignPublicKey::from_parts(key_id, keypair.public_key()).to_minisign_string();

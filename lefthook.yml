@@ -17,7 +17,7 @@ pre-commit:
 pre-push:
   jobs:
     - name: advisory-db
-      run: mise run audit:update-db
+      run: mise run audit:update-db:cached
     - name: verify
       env:
         NEXTEST_SHOW_PROGRESS: counter
