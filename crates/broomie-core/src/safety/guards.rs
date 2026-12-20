@@ -826,14 +826,14 @@ impl SafetyGuard {
         if is_link_like(&dir_meta) || !dir_meta.file_type().is_dir() {
             return Err(SafetyError::InvalidPath {
                 path: dir.to_path_buf(),
-                reason: "trash target descendant changed to non-directory during validation"
+                reason: "cleanup target descendant changed to non-directory during validation"
                     .to_string(),
             });
         }
         if self.is_protected_path_with_policy(dir, policy) {
             return Err(SafetyError::ProtectedPath {
                 path: dir.to_path_buf(),
-                reason: "protected entry encountered inside trash target".to_string(),
+                reason: "protected entry encountered inside cleanup target".to_string(),
             });
         }
         #[cfg(windows)]
@@ -898,7 +898,7 @@ impl SafetyGuard {
             if is_protected {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
-                    reason: "protected entry encountered inside trash target".to_string(),
+                    reason: "protected entry encountered inside cleanup target".to_string(),
                 });
             }
             if ctx.has_whitelist && self.is_whitelisted_descendant(&child) {
@@ -1380,7 +1380,7 @@ impl SafetyGuard {
         if self.is_protected_path_lexical_with_policy(dir_path, policy) {
             return Err(SafetyError::ProtectedPath {
                 path: dir_path.to_path_buf(),
-                reason: "protected entry encountered inside trash target".to_string(),
+                reason: "protected entry encountered inside cleanup target".to_string(),
             });
         }
         let mut child_buf = dir_path.to_path_buf();
@@ -1489,7 +1489,7 @@ impl SafetyGuard {
                     if is_protected {
                         return Err(SafetyError::ProtectedPath {
                             path: dir_buf.clone(),
-                            reason: "protected entry encountered inside trash target".to_string(),
+                            reason: "protected entry encountered inside cleanup target".to_string(),
                         });
                     }
                     dir_buf.pop();
@@ -1588,7 +1588,7 @@ impl SafetyGuard {
                 if is_protected {
                     return Err(SafetyError::ProtectedPath {
                         path: dir_buf.clone(),
-                        reason: "protected entry encountered inside trash target".to_string(),
+                        reason: "protected entry encountered inside cleanup target".to_string(),
                     });
                 }
                 dir_buf.pop();

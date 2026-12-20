@@ -1031,12 +1031,12 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     ));
     state.confirm_modal = None;
 
-    // 3. 80-col terminal renders all 13 clickable tabs within bounds
+    // 3. 80-col terminal renders all 14 clickable tabs within bounds
     let (_buf, _txt) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 13);
+    assert_eq!(state.tab_bar_areas.len(), 14);
     assert!(
         state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80),
-        "all 13 tabs must fit within 80 columns"
+        "all 14 tabs must fit within 80 columns"
     );
 
     // 4. Scrolled list hit-testing & modal click isolation
@@ -2171,7 +2171,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
     assert_eq!(state.last_layout_tier, LayoutTier::Wide);
-    assert_eq!(state.tab_bar_areas.len(), 13);
+    assert_eq!(state.tab_bar_areas.len(), 14);
     assert!(txt130.contains("▌"));
     assert!(txt130.contains("!2"));
     assert!(txt130.contains("●1"));
@@ -2188,12 +2188,12 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
     state.apply_action(Action::MouseClick(tools_rail_rect.x + 1, tools_rail_rect.y));
     assert_eq!(state.active_tab, TabId::Apps);
 
-    // Compact 80x24 in EN and VI: all 13 tabs fit, Agents !2 + L●1 + Recov + Set + [?] Help visible
+    // Compact 80x24 in EN and VI: all 14 tabs fit, Agents !2 + L●1 + Recov + Set + [?] Help visible
     state.language = Language::En;
     state.active_tab = TabId::Cleaner;
     let (_buf80_en, txt80_en) = draw_to_string(&mut state, 80, 24);
     assert_eq!(state.last_layout_tier, LayoutTier::Compact);
-    assert_eq!(state.tab_bar_areas.len(), 13);
+    assert_eq!(state.tab_bar_areas.len(), 14);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
     assert!(txt80_en.contains("9:Ag!2") || txt80_en.contains("9:Agent!2"));
     assert!(txt80_en.contains("L:Logs●1") || txt80_en.contains("L●1"));
@@ -2203,7 +2203,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
 
     state.language = Language::Vi;
     let (_buf80_vi, txt80_vi) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 13);
+    assert_eq!(state.tab_bar_areas.len(), 14);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
     assert!(txt80_vi.contains("1:Tổ"));
     assert!(txt80_vi.contains("9:Ag!2") || txt80_vi.contains("9:Agent!2"));
@@ -9920,8 +9920,7 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
 async fn scheduled_dev_cache_sweep_renders_and_dispatches_across_en_vi() {
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::Optimize));
-    state.tools_subview = ToolsSubView::Optimize;
+    state.apply_action(Action::SelectTab(TabId::Schedules));
 
     // Advance selection to dev-cache-sweep and seed active timer metadata
     for _ in 0..3 {
@@ -11412,7 +11411,7 @@ async fn large_old_single_model_no_basket_staging_and_explicit_cloud_clean() {
 async fn ui_mode_toggle_persists_expands_subviews_and_bounces_on_standard() {
     let (_backend, mut state) = populated_mock_state().await;
     assert_eq!(state.config.ui_mode, broomie_core::UiMode::Standard);
-    assert_eq!(broomie_tui::TabId::ALL.len(), 13);
+    assert_eq!(broomie_tui::TabId::ALL.len(), 14);
 
     // 1. Standard mode hides Power subviews (`Recovery 3`, `Monitor 4`, `Agents 2`, `DevCaches 3`).
     assert_eq!(
@@ -13517,7 +13516,7 @@ async fn wave5b_tui_five_tab_monitor_tree_pause_cadence_inspector_fans_presets_a
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    assert_eq!(TabId::ALL.len(), 13);
+    assert_eq!(TabId::ALL.len(), 14);
     assert_eq!(MonitorSubView::ALL.len(), 5);
     assert_eq!(MonitorSubView::visible_list(UiMode::Standard).len(), 4);
     assert_eq!(MonitorSubView::visible_list(UiMode::Power).len(), 5);

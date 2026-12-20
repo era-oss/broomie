@@ -937,18 +937,14 @@ impl AppState {
                 }
             }
             Action::ToggleDevCacheSweepSchedule => {
-                self.active_tab = TabId::Optimize;
-                self.switch_tools_subview(ToolsSubView::Optimize);
-                self.last_optimize_subview = ToolsSubView::Optimize;
+                self.active_tab = TabId::Schedules;
                 self.mark_active_tab_dirty_and_clamp();
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.toggle_hygiene_profile_timer(&prof));
                 }
             }
             Action::RunDevCacheSweep { dry_run } => {
-                self.active_tab = TabId::Optimize;
-                self.switch_tools_subview(ToolsSubView::Optimize);
-                self.last_optimize_subview = ToolsSubView::Optimize;
+                self.active_tab = TabId::Schedules;
                 self.mark_active_tab_dirty_and_clamp();
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));

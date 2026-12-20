@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0](https://github.com/era-oss/broomie/releases/tag/v2.3.0) - 2026-12-20
+
+### Added
+
+- **Dedicated `Schedules` sidebar section in TUI (`broomie-tui`)**: Promoted cleanup scheduling (Auto-Hygiene profiles, OS timer controls, Dev Cache Sweep steps, per-profile Safe-only category toggles with `h`/`l` move & `c` toggle, and a Smart Care schedule status summary) out of `Optimize` into its own top-level `TabId::Schedules` section under `Clean & Storage` (`TabId::ALL.len()` `13 -> 14`, keeping `1..0` shortcuts unchanged) for 1:1 parity with the GUI. Added `tab.short.schedules` across all 7 locales and updated EN/VI docs, Command Palette, icons/badges, and `visual_matrix`.
+
+### Fixed
+
+- **Post-self-update daemon detach without spurious reconnect warning (`broomie-tui`)**: After `CoreEvent::UpdateApplied`, the TUI now detaches directly to an in-process local backend instead of calling `daemon_status()` on the old `DaemonCoreBackend` (which triggered a reconnect, spawned the newly swapped binary's daemon, and logged a spurious `running daemon is newer than client` warning). Background daemon job polling is also gated on `state.last_update_apply.is_none()` until the user restarts.
+- **Accurate `cleanup target` wording in `SafetyGuard` errors (`broomie-core`)**: Replaced misleading `"inside trash target"` / `"trash target descendant"` messages in `safety/guards.rs` with `"inside cleanup target"` / `"cleanup target descendant"` so `Permanent` and `Shred` refusals report accurate wording without changing any safety rule.
+
 ## [2.2.0](https://github.com/era-oss/broomie/releases/tag/v2.2.0) - 2026-12-19
 
 ### Added

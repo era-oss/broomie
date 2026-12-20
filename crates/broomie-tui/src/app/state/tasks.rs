@@ -434,6 +434,7 @@ impl BusyOp {
                     | Self::VirusTotalLookup
                     | Self::ExplainEntity
             ),
+            TabId::Schedules => matches!(self, Self::HygieneProfile | Self::HygieneTimer),
             TabId::Update => matches!(self, Self::UpdateCheck),
             TabId::About => false,
         }
@@ -1107,6 +1108,7 @@ impl AppState {
             TabId::Cleaner => format!("Cleaner -> {:?}", self.cleaner_subview),
             TabId::DevCaches => format!("DevCaches -> {:?}", self.dev_subview),
             TabId::Disk => format!("Storage -> {:?}", self.disk_subview),
+            TabId::Schedules => "Schedules".to_string(),
             TabId::Apps => format!("Apps -> {:?}", self.tools_subview),
             TabId::Optimize => format!("Optimize -> {:?}", self.tools_subview),
             TabId::Recovery => format!("Recovery -> {:?}", self.recovery_subview),

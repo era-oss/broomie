@@ -201,13 +201,14 @@ impl SidebarGroup {
     }
 }
 
-/// Identifies the 13 top-level sections of `broomie-tui` aligned with `broomie-gui` 5-group IA.
+/// Identifies the 14 top-level sections of `broomie-tui` aligned with `broomie-gui` 5-group IA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
+    Schedules,
     Apps,
     Optimize,
     Recovery,
@@ -220,11 +221,12 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 13] = [
+    pub const ALL: [TabId; 14] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
+        TabId::Schedules,
         TabId::Apps,
         TabId::Optimize,
         TabId::Recovery,
@@ -242,15 +244,16 @@ impl TabId {
             TabId::Cleaner => 1,
             TabId::DevCaches => 2,
             TabId::Disk => 3,
-            TabId::Apps => 4,
-            TabId::Optimize => 5,
-            TabId::Recovery => 6,
-            TabId::Monitor => 7,
-            TabId::Agents => 8,
-            TabId::JunkRadar => 9,
-            TabId::Settings => 10,
-            TabId::Update => 11,
-            TabId::About => 12,
+            TabId::Schedules => 4,
+            TabId::Apps => 5,
+            TabId::Optimize => 6,
+            TabId::Recovery => 7,
+            TabId::Monitor => 8,
+            TabId::Agents => 9,
+            TabId::JunkRadar => 10,
+            TabId::Settings => 11,
+            TabId::Update => 12,
+            TabId::About => 13,
         }
     }
 
@@ -270,14 +273,16 @@ impl TabId {
             TabId::Monitor => Some('8'),
             TabId::Agents => Some('9'),
             TabId::Settings => Some('0'),
-            TabId::JunkRadar | TabId::Update | TabId::About => None,
+            TabId::Schedules | TabId::JunkRadar | TabId::Update | TabId::About => None,
         }
     }
 
     pub const fn group(self) -> Option<SidebarGroup> {
         match self {
             TabId::Dashboard => None,
-            TabId::Cleaner | TabId::DevCaches | TabId::Disk => Some(SidebarGroup::CleanStorage),
+            TabId::Cleaner | TabId::DevCaches | TabId::Disk | TabId::Schedules => {
+                Some(SidebarGroup::CleanStorage)
+            }
             TabId::Apps | TabId::Optimize => Some(SidebarGroup::AppsTune),
             TabId::Recovery => Some(SidebarGroup::SafetyRecovery),
             TabId::Monitor | TabId::Agents | TabId::JunkRadar => Some(SidebarGroup::MonitorAi),
@@ -299,6 +304,7 @@ impl TabId {
             TabId::Cleaner => "tab.cleaner",
             TabId::DevCaches => "tab.dev_caches",
             TabId::Disk => "nav.section.space_lens_disk",
+            TabId::Schedules => "nav.section.schedules",
             TabId::Apps => "nav.section.apps_uninstaller",
             TabId::Optimize => "nav.section.optimize_short",
             TabId::Recovery => "tab.recovery",
@@ -997,7 +1003,7 @@ pub struct AppState {
     pub pending_cached_elevation_fallback: Option<ElevationModal>,
     pub(in crate::app) next_toast_id: u64,
     pub selection_dirty: bool,
-    pub selection_dirty_tabs: [bool; 13],
+    pub selection_dirty_tabs: [bool; 14],
     pub(crate) logs_selection_dirty: bool,
     pub selection_clamp_runs: u64,
     pub(crate) cached_rail_totals: std::cell::Cell<Option<RailTotalsCache>>,
@@ -1738,7 +1744,7 @@ impl AppState {
             pending_cached_elevation_fallback: None,
             next_toast_id: 1,
             selection_dirty: false,
-            selection_dirty_tabs: [false; 13],
+            selection_dirty_tabs: [false; 14],
             logs_selection_dirty: false,
             selection_clamp_runs: 0,
             cached_rail_totals: std::cell::Cell::new(None),
@@ -1794,7 +1800,11 @@ impl AppState {
             return true;
         }
         match self.active_tab {
-            TabId::Dashboard | TabId::Settings | TabId::Update | TabId::About => false,
+            TabId::Dashboard
+            | TabId::Schedules
+            | TabId::Settings
+            | TabId::Update
+            | TabId::About => false,
             TabId::Cleaner
             | TabId::DevCaches
             | TabId::Disk
@@ -1908,7 +1918,7 @@ impl AppState {
     /// Marks selection state dirty across all tabs so [`Self::clamp_selections`] refreshes
     /// each tab lazily when visited or rendered.
     pub fn mark_selection_dirty(&mut self) {
-        self.selection_dirty_tabs = [true; 13];
+        self.selection_dirty_tabs = [true; 14];
         self.logs_selection_dirty = true;
         self.selection_dirty = true;
     }
@@ -1916,7 +1926,7 @@ impl AppState {
     /// Marks selection state dirty only for `tab`.
     pub fn mark_tab_selection_dirty(&mut self, tab: TabId) {
         if !self.selection_dirty {
-            self.selection_dirty_tabs = [false; 13];
+            self.selection_dirty_tabs = [false; 14];
             self.logs_selection_dirty = false;
         }
         self.selection_dirty_tabs[tab.index()] = true;
@@ -1926,7 +1936,7 @@ impl AppState {
     /// Marks selection state dirty only for the Logs & Jobs overlay.
     pub fn mark_logs_selection_dirty(&mut self) {
         if !self.selection_dirty {
-            self.selection_dirty_tabs = [false; 13];
+            self.selection_dirty_tabs = [false; 14];
         }
         self.logs_selection_dirty = true;
         self.selection_dirty = true;
@@ -1972,7 +1982,7 @@ impl AppState {
 
     fn clamp_selections_for_active_tab(&mut self) {
         match self.active_tab {
-            TabId::Dashboard | TabId::Update | TabId::About => {}
+            TabId::Dashboard | TabId::Schedules | TabId::Update | TabId::About => {}
             TabId::Cleaner => match self.cleaner_subview {
                 CleanerSubView::Items => {
                     let len = self.cleaner_items().len();

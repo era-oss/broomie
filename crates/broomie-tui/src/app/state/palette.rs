@@ -92,6 +92,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::SelectTab(TabId::Disk),
         },
         PaletteCommand {
+            id: "tab.schedules",
+            label: tr(lang, "nav.section.schedules"),
+            hint: "",
+            action: Action::SelectTab(TabId::Schedules),
+        },
+        PaletteCommand {
             id: "tab.apps",
             label: tr(lang, "palette.tab_apps"),
             hint: "5",

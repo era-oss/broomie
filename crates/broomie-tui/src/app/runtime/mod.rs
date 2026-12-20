@@ -202,6 +202,7 @@ fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         TabId::Cleaner => views::cleaner::render(frame, area, state),
         TabId::DevCaches => views::dev_caches::render(frame, area, state),
         TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Schedules => views::schedules::render(frame, area, state),
         TabId::Apps | TabId::Optimize => views::tools::render(frame, area, state),
         TabId::Recovery => views::recovery::render(frame, area, state),
         TabId::Monitor => views::monitor::render(frame, area, state),
@@ -1118,11 +1119,13 @@ pub async fn run_tui_with_language(
                     }
                 }
                 TuiEffect::SilentRefreshDaemonJobs => {
-                    if spawn_daemon_jobs_poll_unconditional(
-                        &backend,
-                        &mut daemon_jobs_in_flight,
-                        &daemon_poll_tx,
-                    ) {
+                    if state.last_update_apply.is_none()
+                        && spawn_daemon_jobs_poll_unconditional(
+                            &backend,
+                            &mut daemon_jobs_in_flight,
+                            &daemon_poll_tx,
+                        )
+                    {
                         next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                     }
                 }
@@ -1469,6 +1472,7 @@ pub async fn run_tui_with_language(
         }
         let resource_tick_due = should_poll_resource_tick(&state);
         let daemon_poll_due = !daemon_jobs_in_flight
+            && state.last_update_apply.is_none()
             && should_poll_daemon_jobs(&state)
             && backend.daemon_control().is_some();
 
@@ -1867,6 +1871,7 @@ pub async fn run_tui_with_language(
                 daemon_jobs_in_flight = false;
                 next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                 if backend.daemon_control().is_some()
+                    && state.last_update_apply.is_none()
                     && apply_daemon_jobs_poll_result(&mut state, poll_res)
                 {
                     needs_redraw = true;

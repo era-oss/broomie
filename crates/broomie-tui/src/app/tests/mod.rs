@@ -1943,7 +1943,7 @@ fn ui2_per_tab_selection_dirty_clamps_only_active_tab_and_flushes_lazily_on_swit
     );
     state.active_tab = TabId::Dashboard;
     state.selection_dirty = false;
-    state.selection_dirty_tabs = [false; 13];
+    state.selection_dirty_tabs = [false; 14];
     state.monitor_selected = 999;
     state.agent_selected = 999;
     let runs_before = state.selection_clamp_runs;

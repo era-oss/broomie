@@ -2,7 +2,7 @@
 
 <img src="../../assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie (`v2.2.0`)
+# Broomie
 
 **Bộ công cụ Rust đa nền tảng để dọn dẹp hệ thống & cache lập trình viên, khôi phục dữ liệu 4 tầng (Giai đoạn A/B/C), giám sát tài nguyên trực tiếp, xử lý tiến trình coding agent treo, phân tích ổ đĩa, tiện ích Homelab và máy chủ MCP chỉ đọc an toàn — đi kèm GUI GPU bản địa, TUI và CLI.**
 
@@ -25,7 +25,7 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 | Giao diện | Tệp nhị phân | Công nghệ | Điểm nổi bật |
 | :--- | :--- | :--- | :--- |
 | **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Ứng dụng GPU bản địa · **Kiến trúc Sidebar 5 Nhóm** (15 mục: `Tổng quan` + 5 nhóm `Dọn dẹp & Lưu trữ`, `Ứng dụng & Tối ưu`, `An toàn & Khôi phục`, `Giám sát & AI`, `Hệ thống & Ứng dụng` gồm mục riêng `Lịch dọn dẹp`, `Ứng dụng & Gỡ bỏ`, `Cập nhật`, `Thông tin` + chân trang ghim `Nhật ký & Lỗi`, tách biệt hoàn toàn `Dọn dẹp` & `Khôi phục`) · Space Lens 3.0 (4 chế độ xem: `Treemap`, `Sunburst`, `Miller Columns`, `Flat Files`) · Tray Live Popover & Lau màn hình 15s · 8 giao diện · 7 ngôn ngữ (EN/VI/JA/zh-CN/DE/FR/ES) |
-| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **TUI 5 Nhóm / 13 mục + lớp phủ `Nhật ký & Tác vụ`** đồng bộ 1:1 với Desktop GUI · Điều hướng Vim & chuột · Đồ thị Unicode Braille · Command Palette (`Ctrl+P`) · Thích ứng `80×24` · 8 giao diện · 7 ngôn ngữ (EN/VI/JA/zh-CN/DE/FR/ES) |
+| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **TUI 5 Nhóm / 14 mục + lớp phủ `Nhật ký & Tác vụ`** đồng bộ 1:1 với Desktop GUI · Điều hướng Vim & chuột · Đồ thị Unicode Braille · Command Palette (`Ctrl+P`) · Thích ứng `80×24` · 8 giao diện · 7 ngôn ngữ (EN/VI/JA/zh-CN/DE/FR/ES) |
 | **CLI** | `broomie <lệnh>` | `clap` | Đầy đủ lệnh kịch bản hóa (`care`, `clean --emit-script`, `dev`, `analyze ssh://`, `dupes`, `agents`, `recover`, `vault`, `quarantine`, `secret-run`, `plan`, `smart`, `network`, `upgrade --remote`, `status --prometheus`, `completions`, `manpage`) · `--json` · `--dry-run` |
 | **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **66 công cụ chỉ đọc tuyệt đối** (`--profile core\|dev\|security\|recovery\|full`, `broomie mcp install`, `readOnlyHint: true`, `destructiveHint: false`) · Cô lập hoàn toàn khỏi daemon và `broomie-helper` · Không ghi 1 byte nào lên đĩa |
 
@@ -33,7 +33,7 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 
 ## Kiến trúc 13 Crate & Giao diện Sidebar 5 Nhóm
 
-Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.2.0`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
+Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.3.0`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
 
 - **Tầng 0**: `broomie-platform` (đường dẫn `StandardPaths`, nâng quyền cục bộ, tiến trình, CoW `try_cow_clone_file`, Keychain OS, SHA-256) · `broomie-storage` (SQLite nhúng `SCHEMA_V15`, WAL + `ReaderPool`, `query_only = ON` khi chỉ đọc).
 - **Tầng 0.5**: `broomie-helper` (daemon tối giản quyền **tùy chọn 100%**, xác thực ngang hàng `SO_PEERCRED`/`LOCAL_PEERCRED` và SDDL Windows, đúng 4 RPC hẹp + `Ping`, kiểm tra tải thử eBPF trên Linux + dự phòng `/proc` `UserSpaceFallback`).
@@ -42,7 +42,7 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.2.0
 - **Tầng 2.5**: `broomie-i18n` (7 ngôn ngữ `EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`, đồng bộ 100% khóa cho GUI, TUI và CLI).
 - **Tầng 3**: `broomie-mcp` · `broomie-tui` · `broomie-gui` · `broomie-cli`.
 
-### Cấu trúc Sidebar 5 Nhóm đồng bộ giữa `broomie-gui` (15 mục) & `broomie-tui` (13 mục + lớp phủ)
+### Cấu trúc Sidebar 5 Nhóm đồng bộ giữa `broomie-gui` (15 mục) & `broomie-tui` (14 mục + lớp phủ)
 
 - **Sidebar 5 Nhóm GUI (15 `GuiSection`: mỏ neo đầu `Tổng quan` + 5 nhóm + chân trang ghim `Nhật ký & Lỗi`, không có hàng tab phụ `hub-section-tabs`, giữ nguyên cả 14 mục điều hướng giữa `Tiêu chuẩn` / `Nâng cao`)**:
   - **Tổng quan (`Overview`)**: `Tổng quan` (`Dashboard`) — điểm sức khỏe 0–100 (tích hợp nút xuất SVG/PNG), Smart Care 1-Click, xu hướng dung lượng đã giải phóng, cảnh báo ổ đĩa & S.M.A.R.T.
@@ -52,11 +52,11 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `2.2.0
   4. **Giám sát & AI (`Monitor & AI`)**: `Giám sát hệ thống` (`Monitor` với 5 mục con đồng bộ 1:1 GUI/TUI: `Overview`, `Processes`, `Hardware & Sensors`, `Network`, và `Automation & Boot` ở chế độ Nâng cao — dải thông số CPU/OS/uptime, nhịp phân trang VM/swap-in, huy hiệu dự báo ngày còn lại của ổ đĩa, biểu đồ 900 mẫu `1m|5m|15m`, cụm nhân P/E, cấu phần RAM, ghim tiến trình `★` nổi lên đầu, tiến trình chặn ngủ máy & công suất/ETA pin, giao diện mạng trực tiếp + Dev Listening Ports (`Copy URL`, lọc `:port`, dừng an toàn) + Active Socket Inspector (`[L]`/`[s]`), Top tiến trình tiêu thụ năng lượng, đo tốc độ đọc SSD an toàn, Wi-Fi trực tiếp & láng giềng LAN, gắn nhãn dịch vụ/GeoIP/ASN trên kết nối xa, dòng thời gian Tự động & Cảnh báo liên kết sang `Causal Forensics`, so sánh `+ms/-ms` & xuất CSV hồ sơ khởi động (`[X]`), gửi thử Alert Sinks & đẩy thử OTLP, cây tiến trình, thanh tra PID & rào chắn thoát an toàn, cảm biến quạt/nhiệt/GPU và xuất JSON/Markdown), `Coding Agent` (`Agents`), `Radar Rác` (`JunkRadar`).
   5. **Hệ thống & Ứng dụng (`App & System`)**: `Cài đặt` (`Settings` với 7 tab con: 5 ở Tiêu chuẩn + `Bộ dữ liệu` & `Dịch vụ Hỗ trợ` ở Nâng cao), `Cập nhật` (`Update` — trang cập nhật phần mềm riêng có Ghi chú phát hành lên cao và lưu tức thì tùy chọn tự kiểm tra), và `Thông tin` (`About` — Brand Hero, sao chép thông tin hệ thống, cam kết an toàn, giấy phép & kho mã nguồn).
   - **Ghim cuối thanh bên**: `Nhật ký & Lỗi` (`Logs`), nút chuyển `Tiêu chuẩn | Nâng cao` & nút `Độc lập / Daemon` mở ngăn kéo `Tác vụ nền`.
-- **TUI 5 Nhóm / 13 Mục + Lớp phủ `[L]`/`F9`**: `[1] Tổng quan`, nhóm `Dọn dẹp & Lưu trữ` (`[2] Dọn rác`, `[3] Dọn dẹp Developer`, `[4] Ổ đĩa` tích hợp Trùng lặp), nhóm `Ứng dụng & Tối ưu` (`[5] Ứng dụng & Gỡ bỏ`, `[6] Tối ưu`), nhóm `An toàn & Khôi phục` (`[7]`/`[R] Khôi phục` tách biệt hoàn toàn), nhóm `Giám sát & AI` (`[8] Giám sát`, `[9] Agent AI`, `Radar Rác` độc lập), nhóm `Hệ thống & Ứng dụng` (`[0]`/`,`/`Alt+,` `Cài đặt`, `Cập nhật`, `Thông tin`), cùng lớp phủ `[L]`/`F9` (`Nhật ký & Tác vụ`).
+- **TUI 5 Nhóm / 14 Mục + Lớp phủ `[L]`/`F9`**: `[1] Tổng quan`, nhóm `Dọn dẹp & Lưu trữ` (`[2] Dọn rác`, `[3] Dọn dẹp Developer`, `[4] Ổ đĩa` tích hợp Trùng lặp, `Lịch dọn dẹp`), nhóm `Ứng dụng & Tối ưu` (`[5] Ứng dụng & Gỡ bỏ`, `[6] Tối ưu`), nhóm `An toàn & Khôi phục` (`[7]`/`[R] Khôi phục` tách biệt hoàn toàn), nhóm `Giám sát & AI` (`[8] Giám sát`, `[9] Agent AI`, `Radar Rác` độc lập), nhóm `Hệ thống & Ứng dụng` (`[0]`/`,`/`Alt+,` `Cài đặt`, `Cập nhật`, `Thông tin`), cùng lớp phủ `[L]`/`F9` (`Nhật ký & Tác vụ`).
 
 ---
 
-## Tính năng nổi bật (`v0.10.0` – `v2.2.0`)
+## Tính năng nổi bật (`v0.10.0` – `v2.3.0`)
 
 ### Dọn dẹp Thông minh, Dữ liệu Lai & Bảo mật Quy tắc
 - **Smart Care & Dọn dẹp Lai**: Kết hợp mô-đun Rust với quy tắc TOML (`rules/`) và bộ kiểm lỗi **`Winapp2.ini` nghiêm ngặt** (kiểm tra SHA-256 tùy chọn, **không bao giờ** chuyển `RegKey#` thành công cụ dọn registry, chặn mẫu đường dẫn người dùng quá rộng như `C:\Users\*`, `$HOME/*`).
@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
 
 # Ghim phiên bản cụ thể
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v2.2.0
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v2.3.0
 ```
 
 ```powershell
@@ -133,7 +133,7 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
   libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
   libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev pkg-config
 
-# CLI + TUI (5 nhóm / 13 mục + lớp phủ)
+# CLI + TUI (5 nhóm / 14 mục + lớp phủ)
 cargo build --release -p broomie-cli
 
 # Desktop GUI bản địa

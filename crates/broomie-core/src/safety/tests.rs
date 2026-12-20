@@ -3388,8 +3388,9 @@ fn mise_shim_resolution_and_actionable_fallback_error_end_to_end() {
         BroomieError::SafetyViolation(SafetyError::ProtectedPath { path, reason }) => {
             assert!(
                 path.to_string_lossy().contains(".aws")
-                    && reason.contains("protected entry encountered"),
-                "expected `.aws` fallback block reason, got path={} reason={reason}",
+                    && reason.contains("protected entry encountered inside cleanup target")
+                    && !reason.contains("trash target"),
+                "expected `.aws` fallback block reason using 'cleanup target', got path={} reason={reason}",
                 path.display()
             );
             assert!(

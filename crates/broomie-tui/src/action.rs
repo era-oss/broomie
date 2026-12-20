@@ -695,6 +695,8 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
 
     let is_disk = state.active_tab == TabId::Disk;
     let is_tools = matches!(state.active_tab, TabId::Apps | TabId::Optimize);
+    let in_schedules = state.active_tab == TabId::Schedules;
+    let in_hygiene = in_schedules || (is_tools && state.tools_subview == ToolsSubView::Optimize);
     let in_settings = state.active_tab == TabId::Settings;
     let in_radar = state.active_tab == TabId::JunkRadar;
     let in_update = state.active_tab == TabId::Update;
@@ -873,17 +875,14 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::MediaNextPage
         }
-        KeyCode::Char('h') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::CycleHygieneCategory { dir: -1 }
-        }
-        KeyCode::Char('l') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::CycleHygieneCategory { dir: 1 }
-        }
+        KeyCode::Char('h') if in_hygiene => Action::CycleHygieneCategory { dir: -1 },
+        KeyCode::Char('l') if in_hygiene => Action::CycleHygieneCategory { dir: 1 },
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => Action::MoveLeft,
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => Action::MoveRight,
         KeyCode::Enter => Action::EnterItem,
         KeyCode::Backspace => Action::GoBack,
         KeyCode::Esc => Action::Cancel,
+        KeyCode::Char(' ') if in_schedules => Action::ToggleHygieneTimer,
         KeyCode::Char(' ') => Action::ToggleSelect,
 
         KeyCode::Char('a') => {
@@ -905,9 +904,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
         KeyCode::Char('c') if in_about => Action::CopySystemInfo,
-        KeyCode::Char('c') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::ToggleHygieneCategory
-        }
+        KeyCode::Char('c') if in_hygiene => Action::ToggleHygieneCategory,
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode
@@ -1103,21 +1100,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('b') if is_tools && state.tools_subview == ToolsSubView::Upgrades => {
             Action::PromptDiffMachineBundles
         }
-        KeyCode::Char('p') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::RunHygieneProfile { dry_run: false }
-        }
-        KeyCode::Char('P') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::RunHygieneProfile { dry_run: true }
-        }
-        KeyCode::Char('g') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::CycleHygieneProfile
-        }
-        KeyCode::Char('G') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::CycleHygieneCadence
-        }
-        KeyCode::Char('n') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
-            Action::ToggleHygieneTimer
-        }
+        KeyCode::Char('p') if in_hygiene => Action::RunHygieneProfile { dry_run: false },
+        KeyCode::Char('P') if in_hygiene => Action::RunHygieneProfile { dry_run: true },
+        KeyCode::Char('g') if in_hygiene => Action::CycleHygieneProfile,
+        KeyCode::Char('G') if in_hygiene => Action::CycleHygieneCadence,
+        KeyCode::Char('n') if in_hygiene => Action::ToggleHygieneTimer,
         KeyCode::Char('u') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
             Action::ToggleTouchId { dry_run: false }
         }

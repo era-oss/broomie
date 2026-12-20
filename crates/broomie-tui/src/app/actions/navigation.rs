@@ -923,6 +923,12 @@ impl AppState {
                 let len = self.visible_settings_rows().len();
                 self.settings_selected = shift_index(self.settings_selected, delta, len);
             }
+            TabId::Schedules => {
+                let len = self.hygiene_profiles_list().len();
+                self.hygiene_profile_selected =
+                    shift_index(self.hygiene_profile_selected, delta, len);
+                self.inspector_scroll = 0;
+            }
             TabId::Update | TabId::About => {
                 self.scroll_inspector(delta);
             }
@@ -1194,6 +1200,7 @@ impl AppState {
                 ToolsSubView::Permissions => self.tools_permissions_list_state.offset(),
             },
             TabId::Settings => self.tools_settings_list_state.offset(),
+            TabId::Schedules => 0,
             TabId::Update | TabId::About => 0,
             TabId::Dashboard => 0,
             TabId::Recovery => match self.recovery_subview {

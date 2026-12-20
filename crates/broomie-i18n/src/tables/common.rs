@@ -17,6 +17,7 @@ crate::i18n_table! {
     "tab.short.disk" => { en: "Disk", vi: "Đĩa" },
     "tab.short.apps" => { en: "Apps", vi: "App" },
     "tab.short.optimize" => { en: "Opt", vi: "Tối" },
+    "tab.short.schedules" => { en: "Sch", vi: "Lịch" },
     "tab.short.monitor" => { en: "Mon", vi: "Giám" },
     "tab.short.agents" => { en: "Agent", vi: "Agent" },
     "tab.short.junk_radar" => { en: "Radar", vi: "Radar" },

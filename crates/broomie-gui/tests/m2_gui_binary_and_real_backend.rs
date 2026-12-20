@@ -114,7 +114,15 @@ async fn gui_only_binary_serves_daemon_without_a_window_or_cli()
         lock_path: home.join("daemon.lock"),
     };
     let gui = std::path::Path::new(gui_bin());
-    let isolated_exe = home.join(gui.file_name().ok_or("missing GUI executable name")?);
+    // Hard-link on the binary's own filesystem so we never copy a multi-hundred-MB
+    // debug binary onto a tight `/tmp` tmpfs while keeping `home`/socket paths short.
+    let exe_dir = match gui.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => tempfile::tempdir_in(parent)?,
+        _ => tempdir()?,
+    };
+    let isolated_exe = exe_dir
+        .path()
+        .join(gui.file_name().ok_or("missing GUI executable name")?);
     std::fs::hard_link(gui, &isolated_exe)
         .or_else(|_| std::fs::copy(gui, &isolated_exe).map(|_| ()))?;
 
