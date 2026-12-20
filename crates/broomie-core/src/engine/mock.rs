@@ -2853,6 +2853,7 @@ impl MockCoreBackend {
             CoreCommand::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled: _,
             } => {
                 validate_hygiene_profile_name(&profile_name)?;
                 let cfg = self.config();
@@ -3068,6 +3069,7 @@ impl MockCoreBackend {
                     next_run_at: Some(
                         (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
                     ),
+                    ..TimerStatus::default()
                 };
                 if let Ok(mut guard) = self.hygiene_timers.write() {
                     guard.insert(profile_name.clone(), status.clone());
@@ -3108,6 +3110,7 @@ impl MockCoreBackend {
                     active: Some(false),
                     last_run_at: prev_last_run,
                     next_run_at: None,
+                    ..TimerStatus::default()
                 };
                 if let Ok(mut guard) = self.hygiene_timers.write() {
                     guard.insert(profile_name.clone(), status.clone());
@@ -3127,9 +3130,13 @@ impl MockCoreBackend {
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             } => {
                 validate_hygiene_profile_name(&profile_name)?;
                 let hours = interval_hours.max(1);
+                let normalized_hour = run_hour.map(|h| h % 24);
+                let normalized_weekday = run_weekday.map(|d| d.clamp(1, 7));
                 let updated_cfg = {
                     let mut guard = self.config.write().map_err(|_| {
                         BroomieError::Other("mock config write lock poisoned".to_string())
@@ -3145,6 +3152,8 @@ impl MockCoreBackend {
                         })?;
                     prof.enabled = enabled;
                     prof.interval_hours = hours;
+                    prof.run_hour = normalized_hour;
+                    prof.run_weekday = normalized_weekday;
                     if let Some(days) = stale_days {
                         prof.stale_days = Some(days.max(1));
                     }
@@ -3172,6 +3181,7 @@ impl MockCoreBackend {
                             (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64))
                                 .to_rfc3339(),
                         ),
+                        ..TimerStatus::default()
                     }
                 } else {
                     TimerStatus {
@@ -3185,6 +3195,7 @@ impl MockCoreBackend {
                         active: Some(false),
                         last_run_at: prev_last_run,
                         next_run_at: None,
+                        ..TimerStatus::default()
                     }
                 };
                 if let Ok(mut guard) = self.hygiene_timers.write() {

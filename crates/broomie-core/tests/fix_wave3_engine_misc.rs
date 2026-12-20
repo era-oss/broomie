@@ -895,6 +895,7 @@ async fn core34_mock_read_only_rejects_all_previously_unguarded_mutators() {
             CoreCommand::RunHygieneProfile {
                 profile_name: "daily-safe".to_string(),
                 dry_run: true,
+                scheduled: false,
             },
         ),
         (

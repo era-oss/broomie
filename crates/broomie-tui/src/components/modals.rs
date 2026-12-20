@@ -1744,10 +1744,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 _ if state.active_tab == TabId::Apps => tr(state.language, "help.tab_apps"),
                 _ => tr(state.language, "help.tab_optimize"),
             },
-            TabId::Schedules => tr(
-                state.language,
-                "tui.tools.auto_hygiene_profiles_scheduled_time",
-            ),
+            TabId::Schedules => tr(state.language, "hygiene.tui_keybar_hint"),
             TabId::Settings => tr(state.language, "help.tab_settings"),
             TabId::Update => tr(state.language, "help.tab_update"),
             TabId::About => tr(state.language, "help.tab_about"),

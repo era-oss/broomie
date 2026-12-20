@@ -898,6 +898,8 @@ impl AppState {
                         enabled,
                         interval_hours: next_hours,
                         stale_days: prof.stale_days,
+                        run_hour: prof.run_hour,
+                        run_weekday: prof.run_weekday,
                     }));
                 }
             }
@@ -935,6 +937,24 @@ impl AppState {
                 {
                     effects.extend(self.toggle_hygiene_profile_category(&prof));
                 }
+            }
+            Action::SchedulesTogglePane => {
+                self.schedules_focus_right = !self.schedules_focus_right;
+                if self.schedules_focus_right {
+                    let profiles = self.hygiene_profiles_list();
+                    if let Some(prof) =
+                        profiles.get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    {
+                        let rlen = crate::views::schedules::schedules_right_rows(prof).len();
+                        self.schedules_right_row = clamp_index(self.schedules_right_row, rlen);
+                    }
+                }
+            }
+            Action::SchedulesActivateRow => {
+                effects.extend(self.activate_schedules_row());
+            }
+            Action::SchedulesStepValue { dir } => {
+                effects.extend(self.step_schedules_row(dir));
             }
             Action::ToggleDevCacheSweepSchedule => {
                 self.active_tab = TabId::Schedules;

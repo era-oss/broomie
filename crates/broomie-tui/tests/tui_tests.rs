@@ -9937,6 +9937,7 @@ async fn scheduled_dev_cache_sweep_renders_and_dispatches_across_en_vi() {
             active: Some(true),
             last_run_at: Some("2026-12-05T10:00:00Z".to_string()),
             next_run_at: Some("2026-12-08T10:00:00Z".to_string()),
+            ..Default::default()
         },
     });
 

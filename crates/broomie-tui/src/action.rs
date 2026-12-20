@@ -218,6 +218,9 @@ pub enum Action {
     ToggleHygieneTimer,
     CycleHygieneCategory { dir: isize },
     ToggleHygieneCategory,
+    SchedulesTogglePane,
+    SchedulesActivateRow,
+    SchedulesStepValue { dir: isize },
     ToggleDevCacheSweepSchedule,
     RunDevCacheSweep { dry_run: bool },
     ToggleTouchId { dry_run: bool },
@@ -696,7 +699,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
     let is_disk = state.active_tab == TabId::Disk;
     let is_tools = matches!(state.active_tab, TabId::Apps | TabId::Optimize);
     let in_schedules = state.active_tab == TabId::Schedules;
-    let in_hygiene = in_schedules || (is_tools && state.tools_subview == ToolsSubView::Optimize);
+    let in_hygiene = is_tools && state.tools_subview == ToolsSubView::Optimize;
     let in_settings = state.active_tab == TabId::Settings;
     let in_radar = state.active_tab == TabId::JunkRadar;
     let in_update = state.active_tab == TabId::Update;
@@ -827,6 +830,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Char('?') => Action::ToggleHelp,
         KeyCode::Char('/') => Action::OpenSearch,
+        KeyCode::Tab | KeyCode::BackTab if in_schedules => Action::SchedulesTogglePane,
         KeyCode::Tab => Action::NextTab,
         KeyCode::BackTab => Action::PrevTab,
         KeyCode::Char('1') => Action::SelectTab(TabId::Dashboard),
@@ -875,14 +879,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::MediaNextPage
         }
+        KeyCode::Left | KeyCode::Char('h') if in_schedules => {
+            Action::SchedulesStepValue { dir: -1 }
+        }
+        KeyCode::Right | KeyCode::Char('l') if in_schedules => {
+            Action::SchedulesStepValue { dir: 1 }
+        }
         KeyCode::Char('h') if in_hygiene => Action::CycleHygieneCategory { dir: -1 },
         KeyCode::Char('l') if in_hygiene => Action::CycleHygieneCategory { dir: 1 },
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => Action::MoveLeft,
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => Action::MoveRight,
+        KeyCode::Enter if in_schedules => Action::SchedulesActivateRow,
         KeyCode::Enter => Action::EnterItem,
         KeyCode::Backspace => Action::GoBack,
         KeyCode::Esc => Action::Cancel,
-        KeyCode::Char(' ') if in_schedules => Action::ToggleHygieneTimer,
+        KeyCode::Char(' ') if in_schedules => Action::SchedulesActivateRow,
         KeyCode::Char(' ') => Action::ToggleSelect,
 
         KeyCode::Char('a') => {
@@ -1100,8 +1111,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('b') if is_tools && state.tools_subview == ToolsSubView::Upgrades => {
             Action::PromptDiffMachineBundles
         }
-        KeyCode::Char('p') if in_hygiene => Action::RunHygieneProfile { dry_run: false },
-        KeyCode::Char('P') if in_hygiene => Action::RunHygieneProfile { dry_run: true },
+        KeyCode::Char('p') if in_schedules || in_hygiene => {
+            Action::RunHygieneProfile { dry_run: false }
+        }
+        KeyCode::Char('P') if in_schedules || in_hygiene => {
+            Action::RunHygieneProfile { dry_run: true }
+        }
         KeyCode::Char('g') if in_hygiene => Action::CycleHygieneProfile,
         KeyCode::Char('G') if in_hygiene => Action::CycleHygieneCadence,
         KeyCode::Char('n') if in_hygiene => Action::ToggleHygieneTimer,

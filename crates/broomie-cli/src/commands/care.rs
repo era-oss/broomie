@@ -134,12 +134,14 @@ pub async fn run_hygiene(
             profile,
             dry_run,
             yes,
+            scheduled,
         } => {
             let profile_name = profile
                 .or(profile_arg)
                 .unwrap_or_else(|| "daily-safe".to_string());
             if !dry_run
                 && !yes
+                && !scheduled
                 && !confirm.confirm_optional_non_tty(
                     &cli_tr_fmt("cli.care.hygiene_prompt", &[("profile", &profile_name)]),
                     cli_tr("cli.care.hygiene_action"),
@@ -152,6 +154,7 @@ pub async fn run_hygiene(
                 CoreCommand::RunHygieneProfile {
                     profile_name,
                     dry_run,
+                    scheduled,
                 },
             )
             .await?;
@@ -169,6 +172,8 @@ pub async fn run_hygiene(
             profile,
             interval_hours,
             stale_days,
+            at_hour,
+            weekday,
             dry_run,
             yes,
         } => {
@@ -189,6 +194,8 @@ pub async fn run_hygiene(
                 )
             })?;
             let hours = interval_hours.unwrap_or(matched.interval_hours).max(1);
+            let run_hour = at_hour.or(matched.run_hour);
+            let run_weekday = weekday.or(matched.run_weekday);
             if dry_run {
                 let events = run_command(
                     backend,
@@ -233,6 +240,8 @@ pub async fn run_hygiene(
                     enabled: true,
                     interval_hours: hours,
                     stale_days,
+                    run_hour,
+                    run_weekday,
                 },
             )
             .await?;

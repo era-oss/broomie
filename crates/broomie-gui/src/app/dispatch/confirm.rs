@@ -236,6 +236,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                 CoreCommand::RunHygieneProfile {
                     profile_name,
                     dry_run,
+                    scheduled: false,
                 },
             );
         }

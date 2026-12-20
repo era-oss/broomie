@@ -1,5 +1,5 @@
 .\" Generated deterministically by `broomie manpage`
-.TH BROOMIE 1 "" "broomie 2.3.0" "User Commands"
+.TH BROOMIE 1 "" "broomie 2.4.0" "User Commands"
 .SH NAME
 broomie \- Cross\-platform system/dev cleaner, resource monitor, agent reaper, and junk radar
 .SH SYNOPSIS
@@ -83,6 +83,9 @@ Simulate hygiene cleanup without deleting any files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.TP
+\fB\-\-scheduled\fR
+Mark this invocation as an unattended OS timer run (enforces Smart Care deferral rules)
 .RE
 .TP
 \fBbroomie hygiene install\-timer\fR
@@ -97,6 +100,12 @@ Timer interval in hours (defaults to the profile's configured interval_hours)
 .TP
 \fB\-\-stale\-days\fR \fISTALE_DAYS\fR
 Optional staleness threshold (days) for dev\-cache\-sweep project caches
+.TP
+\fB\-\-at\-hour\fR \fIAT_HOUR\fR
+Optional fixed local hour (0..=23) to run on a calendar schedule instead of relative interval
+.TP
+\fB\-\-weekday\fR \fIWEEKDAY\fR
+Optional ISO weekday (1=Mon..=7=Sun) for fixed\-time weekly schedules
 .TP
 \fB\-\-dry\-run\fR
 Preview timer installation without writing OS units or saving config

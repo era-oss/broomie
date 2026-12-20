@@ -485,11 +485,22 @@ pub enum GuiAction {
         profile_name: String,
         interval_hours: u64,
     },
+    SelectScheduleProfile(String),
+    ToggleSchedulesTechDetails,
+    SaveSmartCareRulesNow,
+    SetHygieneScheduleTiming {
+        profile_name: String,
+        interval_hours: u64,
+        run_hour: Option<u8>,
+        run_weekday: Option<u8>,
+    },
     SetHygieneSchedule {
         profile_name: String,
         enabled: bool,
         interval_hours: u64,
         stale_days: Option<u64>,
+        run_hour: Option<u8>,
+        run_weekday: Option<u8>,
     },
     SetHygieneStaleDays {
         profile_name: String,

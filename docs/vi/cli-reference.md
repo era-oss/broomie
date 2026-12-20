@@ -72,8 +72,8 @@ Chạy quét Smart Care 1-Click (chỉ các mục `Safe`, không cần nâng quy
 ### `broomie hygiene`
 Quản lý các hồ sơ tự động vệ sinh định kỳ (`daily-safe`, `weekly-dev`, `dev-cache-sweep`, `privacy-safe`).
 - `broomie hygiene list`
-- `broomie hygiene run [PROFILE] [--profile <NAME>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
-- `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
+- `broomie hygiene run [PROFILE] [--profile <NAME>] [--dry-run] [-y] [--scheduled]` *(mặc định `daily-safe`; `--scheduled` áp dụng điều kiện tạm hoãn Smart Care cho lần chạy tự động từ OS timer)*
+- `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--at-hour <0..=23>] [--weekday <1..=7>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
 - `broomie hygiene uninstall-timer [--profile <NAME>] [--dry-run] [-y]` *(mặc định `daily-safe`)*
 - `broomie hygiene status [--profile <NAME>]` *(mặc định `dev-cache-sweep`)*
 - Mọi lần chạy định kỳ chỉ chọn các mục `Safe`, không cần nâng quyền, không đang hoạt động. Nhóm riêng cho từng hồ sơ (`System`, `Browser`, `App`, `DevGlobal`, `DevProject`, `Privacy`, `AiAgent`) được cấu hình trong GUI (`Optimize -> Hygiene`) hoặc TUI (`Optimize`, `h`/`l` di chuyển, `c` bật/tắt) và lưu qua `CoreCommand::SetHygieneProfileCategories`; `dev-cache-sweep` dọn `mise prune`, cache Go, cache dự án an toàn cũ (`.zig-cache`, `.moon/cache`, `.nx`, `.turbo/cache`) và scratch AI Agent cũ (>24g), không bao giờ xóa artifact `target/` Rust mức `Moderate`.

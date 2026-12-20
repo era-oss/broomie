@@ -924,10 +924,26 @@ impl AppState {
                 self.settings_selected = shift_index(self.settings_selected, delta, len);
             }
             TabId::Schedules => {
-                let len = self.hygiene_profiles_list().len();
-                self.hygiene_profile_selected =
-                    shift_index(self.hygiene_profile_selected, delta, len);
-                self.inspector_scroll = 0;
+                let profiles = self.hygiene_profiles_list();
+                let prof_count = profiles.len();
+                if self.schedules_focus_right {
+                    if let Some(prof) = profiles.get(crate::app::clamp_index(
+                        self.hygiene_profile_selected,
+                        prof_count,
+                    )) {
+                        let rlen = crate::views::schedules::schedules_right_rows(prof).len();
+                        self.schedules_right_row =
+                            shift_index(self.schedules_right_row, delta, rlen);
+                    }
+                } else {
+                    let left_len = prof_count + crate::views::schedules::SCHEDULES_SMART_CARE_ROWS;
+                    self.schedules_left_row = shift_index(self.schedules_left_row, delta, left_len);
+                    if self.schedules_left_row < prof_count {
+                        self.hygiene_profile_selected = self.schedules_left_row;
+                        self.schedules_right_row = 0;
+                        self.inspector_scroll = 0;
+                    }
+                }
             }
             TabId::Update | TabId::About => {
                 self.scroll_inspector(delta);

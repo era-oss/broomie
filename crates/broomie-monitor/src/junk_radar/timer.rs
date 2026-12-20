@@ -33,6 +33,12 @@ pub struct TimerStatus {
     /// RFC-3339 or scheduler-reported timestamp of the next scheduled run, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    /// RFC-3339 timestamp when the most recent `--scheduled` run was deferred by Smart Care rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_deferred_at: Option<String>,
+    /// Human-readable reason the most recent `--scheduled` run was deferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_deferred_reason: Option<String>,
 }
 
 /// Command execution abstraction for installing/uninstalling OS timers cleanly in tests.
@@ -318,6 +324,7 @@ pub fn radar_timer_status_with_runner(
                     active,
                     last_run_at,
                     next_run_at,
+                    ..TimerStatus::default()
                 }
             } else {
                 TimerStatus {
@@ -388,6 +395,7 @@ pub fn radar_timer_status_with_runner(
                         active,
                         last_run_at,
                         next_run_at,
+                        ..TimerStatus::default()
                     }
                 }
                 Err(_) => TimerStatus {

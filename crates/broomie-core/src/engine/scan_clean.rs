@@ -28,8 +28,10 @@ use crate::config::{DeletionMode, ScanProfile};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, DevInfraInventory, ScanSummary};
 use crate::hygiene::{
-    HygieneRunRecord, build_dev_cache_sweep_plan, hygiene_timer_status_with_runner,
-    install_hygiene_timer_with_runner, record_hygiene_run, select_hygiene_items,
+    HygieneRunRecord, HygieneScheduleSpec, build_dev_cache_sweep_plan,
+    format_smart_care_defer_reasons, hygiene_timer_status_with_runner,
+    install_hygiene_timer_with_runner, install_hygiene_timer_with_spec_and_runner,
+    record_hygiene_deferred, record_hygiene_run, select_hygiene_items,
     uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
 };
 use crate::optimizer::{OptimizationRegistry, OptimizeContext};
@@ -712,6 +714,7 @@ impl RealCoreBackend {
         &self,
         profile_name: String,
         dry_run: bool,
+        scheduled: bool,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
@@ -733,6 +736,53 @@ impl RealCoreBackend {
         }
 
         let mode = hygiene_profile.effective_deletion_mode(dry_run);
+        if scheduled && !dry_run {
+            let policy = cfg.smart_care_schedule.clone();
+            let inspector = self.inspector.clone();
+            let eval = tokio::task::spawn_blocking(move || {
+                broomie_monitor::evaluate_smart_care_context(&policy, inspector.as_ref())
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("smart care deferral check join error: {e}"))
+            })?;
+            if !eval.should_run {
+                let reason = format_smart_care_defer_reasons(&eval.defer_reasons);
+                tracing::info!(
+                    profile = %profile_name,
+                    %reason,
+                    "scheduled hygiene run deferred by Smart Care rules"
+                );
+                if let Err(err) = record_hygiene_deferred(&self.paths, &profile_name, mode, &reason)
+                {
+                    tracing::warn!(%err, "failed to persist hygiene deferral record");
+                }
+                let deferred_summary = CleanSummary {
+                    mode,
+                    succeeded_count: 0,
+                    skipped_count: 0,
+                    failed_count: 0,
+                    freed_bytes: 0,
+                    session_id: format!("deferred-{profile_name}"),
+                    outcomes: vec![CleanItemOutcome {
+                        item_id: "smart_care_deferred".to_string(),
+                        path: PathBuf::new(),
+                        size_bytes: 0,
+                        outcome: "Deferred".to_string(),
+                        error: Some(reason),
+                    }],
+                };
+                Self::emit(
+                    &events,
+                    CoreEvent::HygieneProfileCompleted {
+                        profile_name,
+                        summary: deferred_summary,
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        }
         let is_dev_sweep = hygiene_profile.is_dev_cache_sweep();
 
         let scan_categories = hygiene_profile.categories.clone();
@@ -1039,6 +1089,8 @@ impl RealCoreBackend {
                 skipped_count: summary.skipped_count,
                 failed_count: summary.failed_count,
                 freed_bytes: summary.freed_bytes,
+                last_deferred_at: None,
+                last_deferred_reason: None,
             };
             if let Err(err) = record_hygiene_run(&self.paths, &rec) {
                 tracing::warn!(%err, "failed to persist hygiene run timestamp record");
@@ -1198,17 +1250,22 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn cmd_set_hygiene_schedule(
         &self,
         profile_name: String,
         enabled: bool,
         interval_hours: u64,
         stale_days: Option<u64>,
+        run_hour: Option<u8>,
+        run_weekday: Option<u8>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         validate_hygiene_profile_name(&profile_name)?;
         let hours = interval_hours.max(1);
         let resolved_stale = stale_days.map(|d| d.max(1));
+        let normalized_hour = run_hour.map(|h| h % 24);
+        let normalized_weekday = run_weekday.map(|d| d.clamp(1, 7));
 
         {
             let cfg = self.read_config();
@@ -1224,13 +1281,18 @@ impl RealCoreBackend {
         let runner = self.timer_runner.clone();
         let name_for_task = profile_name.clone();
         let exe = resolve_cli_exe_or_current();
+        let spec = HygieneScheduleSpec {
+            interval_hours: hours,
+            run_hour: normalized_hour,
+            run_weekday: normalized_weekday,
+        };
         let status = tokio::task::spawn_blocking(move || {
             if enabled {
-                install_hygiene_timer_with_runner(
+                install_hygiene_timer_with_spec_and_runner(
                     &profile,
                     &paths,
                     &name_for_task,
-                    hours,
+                    spec,
                     &exe,
                     runner.as_ref(),
                 )
@@ -1256,6 +1318,8 @@ impl RealCoreBackend {
             {
                 prof.enabled = enabled;
                 prof.interval_hours = hours;
+                prof.run_hour = normalized_hour;
+                prof.run_weekday = normalized_weekday;
                 if let Some(d) = resolved_stale {
                     prof.stale_days = Some(d);
                 }
@@ -2109,6 +2173,8 @@ mod tests {
             dry_run_only: false,
             permanent_delete: false,
             stale_days: None,
+            run_hour: None,
+            run_weekday: None,
         });
         let backend = RealCoreBackend::with_context(profile, paths, cfg, None).expect("backend");
         *backend.last_disk_scan_metrics.lock().expect("metrics lock") =
@@ -2168,7 +2234,7 @@ mod tests {
 
         let (tx, _rx) = mpsc::channel(16);
         backend
-            .cmd_run_hygiene_profile("unit-safe".to_string(), true, tx, cancel.clone())
+            .cmd_run_hygiene_profile("unit-safe".to_string(), true, false, tx, cancel.clone())
             .await
             .expect("hygiene dry-run");
         assert!(
@@ -2181,7 +2247,7 @@ mod tests {
 
         let (tx, _rx) = mpsc::channel(16);
         backend
-            .cmd_run_hygiene_profile("unit-safe".to_string(), false, tx, cancel)
+            .cmd_run_hygiene_profile("unit-safe".to_string(), false, false, tx, cancel)
             .await
             .expect("hygiene live");
         assert!(

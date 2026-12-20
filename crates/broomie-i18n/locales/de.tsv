@@ -493,20 +493,14 @@ hygiene.profile_privacy_safe	Datenschutz Sicher
 hygiene.profile_privacy_safe_desc	Wöchentliche sichere Bereinigung für Datenschutz- und Browser-Cache-Artefakte
 hygiene.profile_dev_cache_sweep	Dev-Cache-Bereinigung
 hygiene.profile_dev_cache_sweep_desc	Periodische dauerhafte Bereinigung für mise prune, Go-Build-Cache, Zig/Moon/Nx/Turbo-Caches & veraltete Agenten-Temporärdaten (>24h). Nur als Sicher markierte Elemente werden bereinigt.
-hygiene.tui_cat_hint	[c] Kategorie · [h/l] Bewegen
 hygiene.category_min_one	Mindestens eine Kategorie für diesen Zeitplan ausgewählt lassen.
 hygiene.categories_label	Sichere Müllkategorien
 hygiene.safe_only_note	Nur als Sicher markierte Elemente werden automatisch bereinigt; Moderate/Caution/erhöhte/aktive Elemente werden nie geplant.
-hygiene.enabled	Aktiviert
-hygiene.interval_hours	Intervall (Stunden)
 hygiene.dry_run	Testlauf
 hygiene.run_now	Jetzt ausführen
-hygiene.install_timer	OS-Timer installieren
-hygiene.uninstall_timer	OS-Timer deinstallieren
 hygiene.permanent_delete_badge	Dauerhaft löschen
 hygiene.permanent_delete_note	Regenerierbare Entwickler-Caches werden dauerhaft gelöscht (ohne den OS-Papierkorb zu belasten).
 hygiene.schedule_enable	Zeitplan aktivieren
-hygiene.schedule_disable	Zeitplan deaktivieren
 hygiene.schedule_active	Aktiv
 hygiene.schedule_inactive	Inaktiv
 hygiene.cadence_label	Zeitplan-Intervall
@@ -2312,7 +2306,6 @@ tui.tools.enter_apply_p_pin_e	[Enter] Anwenden · [p] Fixieren · [e] Paket · [
 tui.tools.filtered	Gefiltert
 tui.tools.auto_hygiene_profiles_scheduled_time	Auto-Hygiene-Profile & geplante Timer
 tui.tools.timer_off	Timer AUS
-tui.tools.g_cycle_profile_g_cadence	[g] Profil · [G] Intervall · [n] Timer · [h/l] Kategorie · [c] Umschalten · [p] Live ausführen · [P] Testlauf
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  Aktiviert in /etc/pam.d/sudo_local
 tui.tools.disabled_press_u_to_enable	  Deaktiviert ([u] aktivieren / [U] Testlauf)
@@ -3501,8 +3494,6 @@ gui.monitor.auto_poll	Auto-Abruf
 gui.monitor.memory_usage	Speicherauslastung (%)
 gui.opt.filter_rules_or_causes	Regeln oder Ursachen filtern...
 gui.opt.no_optimization_recommendations_match	Keine Optimierungsempfehlungen entsprechen dem aktuellen Filter.
-gui.opt.dry_run_only	Nur Testlauf
-gui.opt.not_checked	Nicht geprüft
 gui.opt.none	Keine
 gui.settings.review_changes_or_save_to	Änderungen prüfen oder speichern, um sie in Broomie anzuwenden.
 gui.settings.8_themes	8 Designs
@@ -3607,8 +3598,6 @@ gui.disk.broken_symlink	[Defekter Symlink] {0}
 gui.disk.broken_mismatched_scanned	{0} defekt • {1} fehlerhaft ({2} gescannt)
 gui.disk.broken_file_inspector	Inspektor für defekte {0}-Datei
 gui.opt.critical_warning_ready	{crit_count} Kritisch · {warn_count} Warnung · {ready_count} Bereit
-gui.opt.every_h	Alle {interval}h
-gui.opt.off	{0} • Aus
 gui.settings.grant_all_missing	Alle fehlenden gewähren ({missing_any})
 gui.settings.ready_granted	Bereit ({granted}/{applicable} gewährt)
 gui.settings.required_missing_granted	{missing_req} erforderlich fehlend ({granted}/{applicable} gewährt)
@@ -7330,3 +7319,24 @@ gui.disk.rclone_scanning	Ermittle Remote-Objektgrößen über {target}...
 gui.disk.rclone_scan_ready	Schreibgeschützter Remote-Baum bereit: {target}
 gui.disk.rclone_title	Remote-Speicheranalyse (rclone)
 gui.disk.rclone_readonly_badge	Schreibgeschütztes Remote (rclone)
+hygiene.timing_mode	Zeitmodus
+hygiene.timing_fixed	Feste Uhrzeit
+hygiene.timing_interval	Relatives Intervall
+hygiene.run_hour_label	Ausführungszeit
+hygiene.run_weekday_label	Wochentag
+hygiene.drift_not_installed	Timer nicht installiert (neu aktivieren)
+hygiene.last_deferred	Zuletzt verschoben
+hygiene.smart_care_rules	Smart-Care-Regeln
+hygiene.tech_details	Technische Details & Schritte
+hygiene.profiles_label	Profile
+hygiene.schedule_label	Zeitplan
+hygiene.delete_mode_label	Löschmodus
+hygiene.delete_mode_trash	In Papierkorb verschieben
+hygiene.tui_keybar_hint	Tab Bereich · j/k Auswahl · Space Umschalten · h/l Wert · P Test · p Start
+hygiene.weekday_mon	Mo
+hygiene.weekday_tue	Di
+hygiene.weekday_wed	Mi
+hygiene.weekday_thu	Do
+hygiene.weekday_fri	Fr
+hygiene.weekday_sat	Sa
+hygiene.weekday_sun	So

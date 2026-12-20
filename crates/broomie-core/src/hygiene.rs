@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use broomie_cleaners::fs_util::{is_excluded, matching_process_pids, measure_path};
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel};
-use broomie_monitor::{OsTimerCommandRunner, TimerCommandRunner, TimerStatus};
+use broomie_monitor::{
+    OsTimerCommandRunner, SmartCareDeferReason, TimerCommandRunner, TimerStatus,
+};
 use broomie_platform::{OsKind, PlatformProfile, ProcessInfo, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,8 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::config::{
     DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS, DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS,
-    DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode, HYGIENE_CADENCE_HOURS, HygieneProfile,
-    default_dev_cache_sweep_profile, default_hygiene_profiles,
+    DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode, HYGIENE_CADENCE_HOURS, HYGIENE_DEFAULT_RUN_HOUR,
+    HYGIENE_DEFAULT_RUN_WEEKDAY, HygieneProfile, default_dev_cache_sweep_profile,
+    default_hygiene_profiles,
 };
 use crate::error::BroomieError;
 use crate::safety::SafetyGuard;
@@ -119,7 +122,127 @@ fn windows_task_name(profile_name: &str) -> String {
     format!("BroomieHygiene-{profile_name}")
 }
 
-/// Renders the `systemd --user` oneshot service unit for an auto-hygiene profile.
+/// Schedule timing configuration for OS background hygiene timers.
+///
+/// When `run_hour` is `None`, the scheduler uses relative interval mode (`OnUnitActiveSec`,
+/// `StartInterval`, or `schtasks /SC DAILY|HOURLY`). When `run_hour` is `Some(0..=23)`,
+/// calendar scheduling runs at that local hour (and on `run_weekday` `1=Mon..=7=Sun` for
+/// weekly schedules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HygieneScheduleSpec {
+    pub interval_hours: u64,
+    pub run_hour: Option<u8>,
+    pub run_weekday: Option<u8>,
+}
+
+impl HygieneScheduleSpec {
+    #[must_use]
+    pub fn from_interval(interval_hours: u64) -> Self {
+        Self {
+            interval_hours: interval_hours.max(1),
+            run_hour: None,
+            run_weekday: None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_profile(profile: &HygieneProfile) -> Self {
+        Self {
+            interval_hours: profile.interval_hours.max(1),
+            run_hour: profile.normalized_run_hour(),
+            run_weekday: profile.normalized_run_weekday(),
+        }
+    }
+
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            interval_hours: self.interval_hours.max(1),
+            run_hour: self.run_hour.map(|h| h % 24),
+            run_weekday: self.run_weekday.map(|d| d.clamp(1, 7)),
+        }
+    }
+
+    fn describe(self) -> String {
+        let s = self.normalized();
+        match s.run_hour {
+            Some(hour) if s.interval_hours >= 168 => {
+                let day =
+                    weekday_abbrev_systemd(s.run_weekday.unwrap_or(HYGIENE_DEFAULT_RUN_WEEKDAY));
+                format!("weekly on {day} at {hour:02}:00")
+            }
+            Some(hour) if s.interval_hours == 72 => format!("every 3d at {hour:02}:00"),
+            Some(hour) => format!("daily at {hour:02}:00"),
+            None => format!("every {}h", s.interval_hours),
+        }
+    }
+}
+
+fn weekday_abbrev_systemd(iso_weekday: u8) -> &'static str {
+    match iso_weekday.clamp(1, 7) {
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        _ => "Sun",
+    }
+}
+
+fn weekday_abbrev_windows(iso_weekday: u8) -> &'static str {
+    match iso_weekday.clamp(1, 7) {
+        1 => "MON",
+        2 => "TUE",
+        3 => "WED",
+        4 => "THU",
+        5 => "FRI",
+        6 => "SAT",
+        _ => "SUN",
+    }
+}
+
+/// Converts ISO weekday (`1 = Mon .. 7 = Sun`) to launchd weekday (`0 = Sun, 1 = Mon .. 6 = Sat`).
+fn iso_weekday_to_launchd(iso_weekday: u8) -> u8 {
+    match iso_weekday.clamp(1, 7) {
+        7 => 0,
+        d => d,
+    }
+}
+
+/// Formats active Smart Care deferral reasons into a concise human-readable summary string.
+#[must_use]
+pub fn format_smart_care_defer_reasons(reasons: &[SmartCareDeferReason]) -> String {
+    let mut parts = Vec::with_capacity(reasons.len());
+    for reason in reasons {
+        match reason {
+            SmartCareDeferReason::OnBattery { percent } => match percent {
+                Some(pct) => parts.push(format!("on battery ({pct:.0}%)")),
+                None => parts.push("on battery".to_string()),
+            },
+            SmartCareDeferReason::QuietHours {
+                current_hour,
+                start_hour,
+                end_hour,
+            } => parts.push(format!(
+                "quiet hours ({current_hour:02}:00 in {start_hour:02}:00–{end_hour:02}:00)"
+            )),
+            SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
+                if harnesses.is_empty() {
+                    parts.push(format!("{count} active coding agent(s)"));
+                } else {
+                    parts.push(format!(
+                        "{count} active coding agent(s): {}",
+                        harnesses.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    parts.join("; ")
+}
+
+/// Renders the `systemd --user` service unit for an auto-hygiene profile.
 pub fn render_systemd_hygiene_service(broomie_bin: &Path, profile_name: &str) -> String {
     let safe_profile = sanitize_profile_name_for_render(profile_name);
     let exe_escaped = escape_systemd_exec_arg(&broomie_bin.to_string_lossy());
@@ -129,21 +252,41 @@ pub fn render_systemd_hygiene_service(broomie_bin: &Path, profile_name: &str) ->
          \n\
          [Service]\n\
          Type=oneshot\n\
-         ExecStart=\"{exe_escaped}\" hygiene run {safe_profile}\n"
+         ExecStart=\"{exe_escaped}\" hygiene run {safe_profile} --scheduled --yes\n"
     )
 }
 
-/// Renders the `systemd --user` timer unit for an auto-hygiene profile.
+/// Renders the `systemd --user` timer unit for an auto-hygiene profile (relative interval mode).
 pub fn render_systemd_hygiene_timer(profile_name: &str, interval_hours: u64) -> String {
+    render_systemd_hygiene_timer_with_spec(
+        profile_name,
+        HygieneScheduleSpec::from_interval(interval_hours),
+    )
+}
+
+/// Renders the `systemd --user` timer unit for an auto-hygiene profile using an explicit
+/// [`HygieneScheduleSpec`] (supporting both `OnUnitActiveSec` and fixed-time `OnCalendar`).
+pub fn render_systemd_hygiene_timer_with_spec(
+    profile_name: &str,
+    spec: HygieneScheduleSpec,
+) -> String {
     let safe_profile = sanitize_profile_name_for_render(profile_name);
-    let hours = interval_hours.max(1);
+    let s = spec.normalized();
+    let trigger_lines = match s.run_hour {
+        Some(hour) if s.interval_hours >= 168 => {
+            let day = weekday_abbrev_systemd(s.run_weekday.unwrap_or(HYGIENE_DEFAULT_RUN_WEEKDAY));
+            format!("OnCalendar={day} *-*-* {hour:02}:00:00\n")
+        }
+        Some(hour) if s.interval_hours == 72 => format!("OnCalendar=*-*-1/3 {hour:02}:00:00\n"),
+        Some(hour) => format!("OnCalendar=*-*-* {hour:02}:00:00\n"),
+        None => format!("OnBootSec=10min\nOnUnitActiveSec={}h\n", s.interval_hours),
+    };
     format!(
         "[Unit]\n\
          Description=Periodic Broomie Auto-Hygiene ({safe_profile})\n\
          \n\
          [Timer]\n\
-         OnBootSec=10min\n\
-         OnUnitActiveSec={hours}h\n\
+         {trigger_lines}\
          Persistent=true\n\
          \n\
          [Install]\n\
@@ -151,16 +294,71 @@ pub fn render_systemd_hygiene_timer(profile_name: &str, interval_hours: u64) -> 
     )
 }
 
-/// Renders the macOS `launchd` LaunchAgent plist for an auto-hygiene profile.
+/// Renders the macOS `launchd` LaunchAgent plist for an auto-hygiene profile (relative interval).
 pub fn render_launchd_hygiene_plist(
     broomie_bin: &Path,
     profile_name: &str,
     interval_hours: u64,
 ) -> String {
+    render_launchd_hygiene_plist_with_spec(
+        broomie_bin,
+        profile_name,
+        HygieneScheduleSpec::from_interval(interval_hours),
+    )
+}
+
+/// Renders the macOS `launchd` LaunchAgent plist using an explicit [`HygieneScheduleSpec`].
+pub fn render_launchd_hygiene_plist_with_spec(
+    broomie_bin: &Path,
+    profile_name: &str,
+    spec: HygieneScheduleSpec,
+) -> String {
     let safe_profile = sanitize_profile_name_for_render(profile_name);
     let label = launchd_label(&safe_profile);
     let exe_escaped = escape_xml(&broomie_bin.to_string_lossy());
-    let seconds = interval_hours.max(1).saturating_mul(3600);
+    let s = spec.normalized();
+    let schedule_xml = match s.run_hour {
+        Some(hour) if s.interval_hours >= 168 => {
+            let wd = iso_weekday_to_launchd(s.run_weekday.unwrap_or(HYGIENE_DEFAULT_RUN_WEEKDAY));
+            format!(
+                "  <key>StartCalendarInterval</key>\n\
+                   <dict>\n\
+                     <key>Weekday</key>\n\
+                     <integer>{wd}</integer>\n\
+                     <key>Hour</key>\n\
+                     <integer>{hour}</integer>\n\
+                     <key>Minute</key>\n\
+                     <integer>0</integer>\n\
+                   </dict>\n"
+            )
+        }
+        Some(hour) if s.interval_hours == 72 => {
+            // launchd has no native "every 3 days at HH:00" calendar trigger; keep exact 72h interval.
+            let seconds = s.interval_hours.saturating_mul(3600);
+            format!(
+                "  <key>StartInterval</key>\n\
+                   <integer>{seconds}</integer>\n\
+                   <key>BroomiePreferredHour</key>\n\
+                   <integer>{hour}</integer>\n"
+            )
+        }
+        Some(hour) => format!(
+            "  <key>StartCalendarInterval</key>\n\
+               <dict>\n\
+                 <key>Hour</key>\n\
+                 <integer>{hour}</integer>\n\
+                 <key>Minute</key>\n\
+                 <integer>0</integer>\n\
+               </dict>\n"
+        ),
+        None => {
+            let seconds = s.interval_hours.saturating_mul(3600);
+            format!(
+                "  <key>StartInterval</key>\n\
+                   <integer>{seconds}</integer>\n"
+            )
+        }
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -174,9 +372,10 @@ pub fn render_launchd_hygiene_plist(
              <string>hygiene</string>\n\
              <string>run</string>\n\
              <string>{safe_profile}</string>\n\
+             <string>--scheduled</string>\n\
+             <string>--yes</string>\n\
            </array>\n\
-           <key>StartInterval</key>\n\
-           <integer>{seconds}</integer>\n\
+         {schedule_xml}\
            <key>RunAtLoad</key>\n\
            <false/>\n\
          </dict>\n\
@@ -190,12 +389,62 @@ pub fn render_schtasks_hygiene_args(
     profile_name: &str,
     interval_hours: u64,
 ) -> Vec<String> {
+    render_schtasks_hygiene_args_with_spec(
+        broomie_bin,
+        profile_name,
+        HygieneScheduleSpec::from_interval(interval_hours),
+    )
+}
+
+/// Renders `schtasks.exe` CLI arguments using an explicit [`HygieneScheduleSpec`].
+pub fn render_schtasks_hygiene_args_with_spec(
+    broomie_bin: &Path,
+    profile_name: &str,
+    spec: HygieneScheduleSpec,
+) -> Vec<String> {
     let safe_profile = sanitize_profile_name_for_render(profile_name);
     let task_name = windows_task_name(&safe_profile);
     let exe_clean = strip_control_chars(&broomie_bin.to_string_lossy()).replace('"', "");
-    let task_cmd = format!("\"{exe_clean}\" hygiene run {safe_profile}");
-    let hours = interval_hours.max(1);
+    let task_cmd = format!("\"{exe_clean}\" hygiene run {safe_profile} --scheduled --yes");
+    let s = spec.normalized();
 
+    if let Some(hour) = s.run_hour {
+        let start_time = format!("{hour:02}:00");
+        if s.interval_hours >= 168 {
+            let day = weekday_abbrev_windows(s.run_weekday.unwrap_or(HYGIENE_DEFAULT_RUN_WEEKDAY));
+            return vec![
+                "/Create".to_string(),
+                "/F".to_string(),
+                "/TN".to_string(),
+                task_name,
+                "/SC".to_string(),
+                "WEEKLY".to_string(),
+                "/D".to_string(),
+                day.to_string(),
+                "/ST".to_string(),
+                start_time,
+                "/TR".to_string(),
+                task_cmd,
+            ];
+        }
+        let days = s.interval_hours.div_ceil(24).clamp(1, 365);
+        return vec![
+            "/Create".to_string(),
+            "/F".to_string(),
+            "/TN".to_string(),
+            task_name,
+            "/SC".to_string(),
+            "DAILY".to_string(),
+            "/MO".to_string(),
+            days.to_string(),
+            "/ST".to_string(),
+            start_time,
+            "/TR".to_string(),
+            task_cmd,
+        ];
+    }
+
+    let hours = s.interval_hours;
     if hours < 24 {
         vec![
             "/Create".to_string(),
@@ -299,10 +548,41 @@ pub fn install_hygiene_timer_with_runner(
     exe_path: &Path,
     runner: &dyn TimerCommandRunner,
 ) -> Result<TimerStatus, BroomieError> {
+    install_hygiene_timer_with_spec_and_runner(
+        profile,
+        paths,
+        profile_name,
+        HygieneScheduleSpec::from_interval(interval_hours),
+        exe_path,
+        runner,
+    )
+}
+
+/// Dependency-injected installer accepting an explicit [`HygieneScheduleSpec`] (including
+/// optional fixed local hour and weekday).
+pub fn install_hygiene_timer_with_spec_and_runner(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    profile_name: &str,
+    spec: HygieneScheduleSpec,
+    exe_path: &Path,
+    runner: &dyn TimerCommandRunner,
+) -> Result<TimerStatus, BroomieError> {
     validate_hygiene_profile_name(profile_name)?;
     validate_exe_path(exe_path)?;
-    let hours = interval_hours.max(1);
+    let s = spec.normalized();
+    let hours = s.interval_hours;
+    let desc = s.describe();
     let interval_minutes = Some(hours.saturating_mul(60));
+    let recorded = load_hygiene_run(paths, profile_name);
+    let recorded_last_run = recorded
+        .as_ref()
+        .map(|r| r.last_run_at.clone())
+        .filter(|v| !v.is_empty());
+    let last_deferred_at = recorded.as_ref().and_then(|r| r.last_deferred_at.clone());
+    let last_deferred_reason = recorded
+        .as_ref()
+        .and_then(|r| r.last_deferred_reason.clone());
 
     match &profile.os {
         OsKind::Linux(_) => {
@@ -319,7 +599,7 @@ pub fn install_hygiene_timer_with_runner(
             )?;
             std::fs::write(
                 &timer_path,
-                render_systemd_hygiene_timer(profile_name, hours),
+                render_systemd_hygiene_timer_with_spec(profile_name, s),
             )?;
 
             runner.run("systemctl", &["--user", "daemon-reload"])?;
@@ -330,12 +610,14 @@ pub fn install_hygiene_timer_with_runner(
                 backend: "systemd-user".to_string(),
                 unit_path: Some(timer_path),
                 interval_minutes,
-                detail: format!("Installed and enabled {timer_name} every {hours}h"),
+                detail: format!("Installed and enabled {timer_name} ({desc})"),
                 active: Some(true),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: recorded_last_run,
                 next_run_at: Some(
                     (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
                 ),
+                last_deferred_at,
+                last_deferred_reason,
             })
         }
         OsKind::MacOs { .. } => {
@@ -345,7 +627,7 @@ pub fn install_hygiene_timer_with_runner(
             }
             std::fs::write(
                 &plist_path,
-                render_launchd_hygiene_plist(exe_path, profile_name, hours),
+                render_launchd_hygiene_plist_with_spec(exe_path, profile_name, s),
             )?;
             let plist_str = plist_path.to_string_lossy().into_owned();
             let domain = macos_launchctl_gui_domain();
@@ -360,14 +642,16 @@ pub fn install_hygiene_timer_with_runner(
                 unit_path: Some(plist_path),
                 interval_minutes,
                 detail: format!(
-                    "Installed LaunchAgent {} every {hours}h",
+                    "Installed LaunchAgent {} ({desc})",
                     launchd_label(profile_name)
                 ),
                 active: Some(true),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: recorded_last_run,
                 next_run_at: Some(
                     (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
                 ),
+                last_deferred_at,
+                last_deferred_reason,
             })
         }
         OsKind::Windows { .. } => {
@@ -376,7 +660,7 @@ pub fn install_hygiene_timer_with_runner(
                     "executable path cannot contain double quotes".to_string(),
                 ));
             }
-            let args_owned = render_schtasks_hygiene_args(exe_path, profile_name, hours);
+            let args_owned = render_schtasks_hygiene_args_with_spec(exe_path, profile_name, s);
             let args_ref: Vec<&str> = args_owned.iter().map(String::as_str).collect();
             runner.run("schtasks", &args_ref)?;
 
@@ -386,14 +670,16 @@ pub fn install_hygiene_timer_with_runner(
                 unit_path: None,
                 interval_minutes,
                 detail: format!(
-                    "Scheduled task {} every {hours}h",
+                    "Scheduled task {} ({desc})",
                     windows_task_name(profile_name)
                 ),
                 active: Some(true),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: recorded_last_run,
                 next_run_at: Some(
                     (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
                 ),
+                last_deferred_at,
+                last_deferred_reason,
             })
         }
     }
@@ -448,8 +734,11 @@ pub fn uninstall_hygiene_timer_with_runner(
                 interval_minutes: None,
                 detail: format!("Removed {timer_name} and {service_name}"),
                 active: Some(false),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: load_hygiene_run(paths, profile_name)
+                    .map(|r| r.last_run_at)
+                    .filter(|v| !v.is_empty()),
                 next_run_at: None,
+                ..TimerStatus::default()
             })
         }
         OsKind::MacOs { .. } => {
@@ -473,8 +762,11 @@ pub fn uninstall_hygiene_timer_with_runner(
                     launchd_label(profile_name)
                 ),
                 active: Some(false),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: load_hygiene_run(paths, profile_name)
+                    .map(|r| r.last_run_at)
+                    .filter(|v| !v.is_empty()),
                 next_run_at: None,
+                ..TimerStatus::default()
             })
         }
         OsKind::Windows { .. } => {
@@ -494,8 +786,11 @@ pub fn uninstall_hygiene_timer_with_runner(
                 interval_minutes: None,
                 detail,
                 active: Some(false),
-                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                last_run_at: load_hygiene_run(paths, profile_name)
+                    .map(|r| r.last_run_at)
+                    .filter(|v| !v.is_empty()),
                 next_run_at: None,
+                ..TimerStatus::default()
             })
         }
     }
@@ -549,7 +844,7 @@ fn parse_launchd_hygiene_interval_minutes_bytes(bytes: &[u8]) -> Option<u64> {
     Some((secs_u64 / 60).max(1))
 }
 
-/// Persisted execution summary for a completed live auto-hygiene run.
+/// Persisted execution summary for a completed live auto-hygiene run (or last deferral).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HygieneRunRecord {
     pub profile_name: String,
@@ -559,6 +854,34 @@ pub struct HygieneRunRecord {
     pub skipped_count: usize,
     pub failed_count: usize,
     pub freed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_deferred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_deferred_reason: Option<String>,
+}
+
+/// Atomically persists a deferral marker on the profile's run record without clobbering
+/// previous live run stats (`last_run_at`, `freed_bytes`).
+pub fn record_hygiene_deferred(
+    paths: &StandardPaths,
+    profile_name: &str,
+    mode: DeletionMode,
+    reason: &str,
+) -> Result<(), BroomieError> {
+    let mut rec = load_hygiene_run(paths, profile_name).unwrap_or(HygieneRunRecord {
+        profile_name: profile_name.to_string(),
+        last_run_at: String::new(),
+        mode,
+        succeeded_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        freed_bytes: 0,
+        last_deferred_at: None,
+        last_deferred_reason: None,
+    });
+    rec.last_deferred_at = Some(Utc::now().to_rfc3339());
+    rec.last_deferred_reason = Some(reason.to_string());
+    record_hygiene_run(paths, &rec)
 }
 
 fn hygiene_run_record_path(
@@ -778,7 +1101,14 @@ fn hygiene_timer_status_inner(
 ) -> Result<TimerStatus, BroomieError> {
     validate_hygiene_profile_name(profile_name)?;
     let recorded = load_hygiene_run(paths, profile_name);
-    let recorded_last_run = recorded.as_ref().map(|r| r.last_run_at.clone());
+    let recorded_last_run = recorded
+        .as_ref()
+        .map(|r| r.last_run_at.clone())
+        .filter(|v| !v.is_empty());
+    let last_deferred_at = recorded.as_ref().and_then(|r| r.last_deferred_at.clone());
+    let last_deferred_reason = recorded
+        .as_ref()
+        .and_then(|r| r.last_deferred_reason.clone());
 
     match &profile.os {
         OsKind::Linux(_) => {
@@ -821,6 +1151,8 @@ fn hygiene_timer_status_inner(
                     active,
                     last_run_at,
                     next_run_at,
+                    last_deferred_at,
+                    last_deferred_reason,
                 })
             } else {
                 Ok(TimerStatus {
@@ -832,6 +1164,8 @@ fn hygiene_timer_status_inner(
                     active: Some(false),
                     last_run_at: recorded_last_run,
                     next_run_at: None,
+                    last_deferred_at,
+                    last_deferred_reason,
                 })
             }
         }
@@ -857,6 +1191,8 @@ fn hygiene_timer_status_inner(
                     active,
                     last_run_at: recorded_last_run,
                     next_run_at,
+                    last_deferred_at,
+                    last_deferred_reason,
                 })
             } else {
                 Ok(TimerStatus {
@@ -868,6 +1204,8 @@ fn hygiene_timer_status_inner(
                     active: Some(false),
                     last_run_at: recorded_last_run,
                     next_run_at: None,
+                    last_deferred_at,
+                    last_deferred_reason,
                 })
             }
         }
@@ -905,6 +1243,8 @@ fn hygiene_timer_status_inner(
                         active: xml_active.or(list_active).or(Some(true)),
                         last_run_at: recorded_last_run.or(scheduler_last_run),
                         next_run_at,
+                        last_deferred_at,
+                        last_deferred_reason,
                     });
                 }
             }
@@ -919,6 +1259,8 @@ fn hygiene_timer_status_inner(
                 active: Some(false),
                 last_run_at: recorded_last_run,
                 next_run_at: None,
+                last_deferred_at,
+                last_deferred_reason,
             })
         }
     }
@@ -1575,6 +1917,8 @@ Status:                               Ready\n";
                 skipped_count: 1,
                 failed_count: 0,
                 freed_bytes: 1_048_576,
+                last_deferred_at: None,
+                last_deferred_reason: None,
             },
         )
         .expect("record run");
@@ -1689,5 +2033,75 @@ dry_run_only = false
             "FEHLER: Das System kann die angegebene Datei nicht finden."
         ));
         assert!(!is_schtasks_missing_error("FEHLER: Zugriff verweigert."));
+    }
+
+    #[test]
+    fn fixed_time_schedule_renders_calendar_units_and_persists_deferral() {
+        let daily_spec = HygieneScheduleSpec {
+            interval_hours: 24,
+            run_hour: Some(3),
+            run_weekday: None,
+        };
+        let weekly_spec = HygieneScheduleSpec {
+            interval_hours: 168,
+            run_hour: Some(4),
+            run_weekday: Some(3), // Wed
+        };
+        let three_day_spec = HygieneScheduleSpec {
+            interval_hours: 72,
+            run_hour: Some(2),
+            run_weekday: None,
+        };
+
+        let systemd_daily = render_systemd_hygiene_timer_with_spec("daily-safe", daily_spec);
+        assert!(systemd_daily.contains("OnCalendar=*-*-* 03:00:00"));
+        let systemd_weekly = render_systemd_hygiene_timer_with_spec("weekly-dev", weekly_spec);
+        assert!(systemd_weekly.contains("OnCalendar=Wed *-*-* 04:00:00"));
+        let systemd_3d = render_systemd_hygiene_timer_with_spec("dev-cache-sweep", three_day_spec);
+        assert!(systemd_3d.contains("OnCalendar=*-*-1/3 02:00:00"));
+        let svc = render_systemd_hygiene_service(Path::new("/usr/bin/broomie"), "daily-safe");
+        assert!(svc.contains("--scheduled --yes"));
+
+        let plist = render_launchd_hygiene_plist_with_spec(
+            Path::new("/usr/local/bin/broomie"),
+            "weekly-dev",
+            weekly_spec,
+        );
+        assert!(plist.contains("<key>StartCalendarInterval</key>"));
+        assert!(
+            plist.contains("<key>Weekday</key>\n      <integer>3</integer>")
+                || plist.contains("<key>Weekday</key>")
+        );
+        assert!(plist.contains("<string>--scheduled</string>"));
+
+        let schtasks_weekly = render_schtasks_hygiene_args_with_spec(
+            Path::new(r"C:\Broomie\broomie.exe"),
+            "weekly-dev",
+            weekly_spec,
+        );
+        assert!(schtasks_weekly.contains(&"WEEKLY".to_string()));
+        assert!(schtasks_weekly.contains(&"WED".to_string()));
+        assert!(schtasks_weekly.contains(&"04:00".to_string()));
+        assert!(
+            schtasks_weekly
+                .iter()
+                .any(|a| a.contains("--scheduled --yes"))
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        record_hygiene_deferred(
+            &paths,
+            "daily-safe",
+            DeletionMode::Trash,
+            "on battery (62%)",
+        )
+        .expect("record deferred");
+        let rec = load_hygiene_run(&paths, "daily-safe").expect("load record");
+        assert_eq!(
+            rec.last_deferred_reason.as_deref(),
+            Some("on battery (62%)")
+        );
+        assert!(rec.last_deferred_at.is_some());
     }
 }
