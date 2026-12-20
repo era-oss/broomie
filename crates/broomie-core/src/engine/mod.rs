@@ -1153,8 +1153,9 @@ impl RealCoreBackend {
             CoreCommand::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled,
             } => {
-                self.cmd_run_hygiene_profile(profile_name, dry_run, events, cancel)
+                self.cmd_run_hygiene_profile(profile_name, dry_run, scheduled, events, cancel)
                     .await
             }
             CoreCommand::RadarTimerStatus => self.cmd_radar_timer_status(events).await,
@@ -1179,12 +1180,16 @@ impl RealCoreBackend {
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             } => {
                 self.cmd_set_hygiene_schedule(
                     profile_name,
                     enabled,
                     interval_hours,
                     stale_days,
+                    run_hour,
+                    run_weekday,
                     events,
                 )
                 .await

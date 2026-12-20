@@ -738,6 +738,7 @@ impl AppState {
                             effects.push(TuiEffect::DispatchCore(CoreCommand::RunHygieneProfile {
                                 profile_name,
                                 dry_run,
+                                scheduled: false,
                             }));
                         }
                         ConfirmAction::SetTouchId { enabled, dry_run } => {

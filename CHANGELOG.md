@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0](https://github.com/era-oss/broomie/releases/tag/v2.4.0) - 2026-12-20
+
+### Changed
+
+- **Master–Detail `Schedules` redesign (`broomie-gui`, `broomie-tui`)**: Unified both desktop and terminal `Schedules` views into a matching 2-pane Master–Detail layout with one auto-saving switch per profile (eliminating the conflicting `Enabled` + `Install OS Timer` split and `Save`/`Reset` bar), honest OS timer drift warnings (`Timer not installed (re-enable)`), inline editable `Smart Care Rules` (defer on battery, defer when agents active, quiet hours, low disk threshold) kept 2-way synced with `Settings`, `Stale Age` (`3d`/`7d`/`14d`) on both `dev-cache-sweep` and `weekly-dev`, collapsible technical details/steps on GUI, and standard form keyboard navigation on TUI (`Tab` switch pane, `j/k` or `↑/↓` move, `Space`/`Enter` toggle, `h/l` or `←/→` step value, `P` dry-run, `p` run now; legacy `g`/`G`/`n`/`c` bindings removed).
+
+### Added
+
+- **Fixed time-of-day & weekday scheduling (`broomie-core`, `broomie-cli`, `broomie-gui`, `broomie-tui`)**: Added optional `run_hour` (`0..=23`, default `03:00`) and `run_weekday` (`1=Mon..=7=Sun`) fields on `HygieneProfile` and `--at-hour`/`--weekday` flags on `broomie hygiene install-timer`, rendering `systemd` `OnCalendar`, `launchd` `StartCalendarInterval`, and Windows Task Scheduler `/ST` / `/SC WEEKLY` alongside relative interval mode.
+- **Smart Care deferral enforcement on scheduled runs (`broomie-core`, `broomie-cli`)**: OS timers now invoke `broomie hygiene run <profile> --scheduled --yes`, skipping unattended runs cleanly when Smart Care rules trigger (battery, quiet hours, or active coding agents) and persisting `last_deferred_at`/`last_deferred_reason` on `HygieneRunRecord` / `TimerStatus` while manual `Run Now` always executes normally.
+
 ## [2.3.0](https://github.com/era-oss/broomie/releases/tag/v2.3.0) - 2026-12-20
 
 ### Added

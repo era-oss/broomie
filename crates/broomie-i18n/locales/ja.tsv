@@ -493,20 +493,14 @@ hygiene.profile_privacy_safe	プライバシー保護
 hygiene.profile_privacy_safe_desc	プライバシーおよびブラウザーキャッシュ成果物の毎週安全なクリーンアップ
 hygiene.profile_dev_cache_sweep	開発キャッシュスイープ
 hygiene.profile_dev_cache_sweep_desc	mise prune、Go ビルドキャッシュ、Zig/Moon/Nx/Turbo キャッシュ、古いエージェント一時ファイル (>24h) の定期完全削除。安全とマークされた項目のみ削除します。
-hygiene.tui_cat_hint	[c] カテゴリ · [h/l] 移動
 hygiene.category_min_one	このスケジュールには少なくとも 1 つのカテゴリを選択してください。
 hygiene.categories_label	安全なジャンクカテゴリ
 hygiene.safe_only_note	安全とマークされた項目のみ自動削除され、中程度/注意/昇格/使用中の項目はスケジュールされません。
-hygiene.enabled	有効
-hygiene.interval_hours	間隔（時間）
 hygiene.dry_run	ドライラン
 hygiene.run_now	今すぐ実行
-hygiene.install_timer	OS タイマーをインストール
-hygiene.uninstall_timer	OS タイマーをアンインストール
 hygiene.permanent_delete_badge	完全削除
 hygiene.permanent_delete_note	再生成可能な開発キャッシュは完全に削除されます（OS のゴミ箱を肥大化させません）。
 hygiene.schedule_enable	スケジュールを有効化
-hygiene.schedule_disable	スケジュールを無効化
 hygiene.schedule_active	有効
 hygiene.schedule_inactive	無効
 hygiene.cadence_label	スケジュール間隔
@@ -2312,7 +2306,6 @@ tui.tools.enter_apply_p_pin_e	[Enter] 適用 · [p] 固定 · [e] バンドル �
 tui.tools.filtered	絞り込み済み
 tui.tools.auto_hygiene_profiles_scheduled_time	自動ハイジーンプロファイルと定期タイマー
 tui.tools.timer_off	タイマー オフ
-tui.tools.g_cycle_profile_g_cadence	[g] プロファイル · [G] 間隔 · [n] タイマー · [h/l] カテゴリ · [c] 切替 · [p] 実行 · [P] ドライラン
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  /etc/pam.d/sudo_local で有効
 tui.tools.disabled_press_u_to_enable	  無効（[u] で有効化 / [U] でドライラン）
@@ -3501,8 +3494,6 @@ gui.monitor.auto_poll	自動ポーリング
 gui.monitor.memory_usage	メモリ使用率 (%)
 gui.opt.filter_rules_or_causes	ルールや原因で絞り込み...
 gui.opt.no_optimization_recommendations_match	現在のフィルターに一致する最適化の推奨事項はありません。
-gui.opt.dry_run_only	ドライランのみ
-gui.opt.not_checked	未確認
 gui.opt.none	なし
 gui.settings.review_changes_or_save_to	変更内容を確認するか保存して Broomie 全体に適用してください。
 gui.settings.8_themes	8 テーマ
@@ -3607,8 +3598,6 @@ gui.disk.broken_symlink	[リンク切れ] {0}
 gui.disk.broken_mismatched_scanned	破損 {0} • 不一致 {1} (スキャン {2})
 gui.disk.broken_file_inspector	破損 {0} ファイル インスペクター
 gui.opt.critical_warning_ready	重大 {crit_count} · 警告 {warn_count} · 準備完了 {ready_count}
-gui.opt.every_h	{interval}時間ごと
-gui.opt.off	{0} • オフ
 gui.settings.grant_all_missing	不足をすべて許可 ({missing_any})
 gui.settings.ready_granted	準備完了 ({granted}/{applicable} 許可済み)
 gui.settings.required_missing_granted	必須権限が {missing_req} 件不足 ({granted}/{applicable} 許可済み)
@@ -7330,3 +7319,24 @@ gui.disk.rclone_scanning	{target} 経由でリモートオブジェクトを計�
 gui.disk.rclone_scan_ready	読み取り専用リモートツリー準備完了: {target}
 gui.disk.rclone_title	リモートストレージ計測 (rclone)
 gui.disk.rclone_readonly_badge	読み取り専用リモート (rclone)
+hygiene.timing_mode	タイミングモード
+hygiene.timing_fixed	固定時刻
+hygiene.timing_interval	相対間隔
+hygiene.run_hour_label	実行時刻
+hygiene.run_weekday_label	曜日
+hygiene.drift_not_installed	タイマー未登録 (再有効化)
+hygiene.last_deferred	前回の延期
+hygiene.smart_care_rules	Smart Care ルール
+hygiene.tech_details	技術詳細と手順
+hygiene.profiles_label	プロファイル
+hygiene.schedule_label	スケジュール
+hygiene.delete_mode_label	削除モード
+hygiene.delete_mode_trash	ゴミ箱へ移動
+hygiene.tui_keybar_hint	Tab ペイン · j/k 移動 · Space 切替 · h/l 値 · P 試運転 · p 実行
+hygiene.weekday_mon	月
+hygiene.weekday_tue	火
+hygiene.weekday_wed	水
+hygiene.weekday_thu	木
+hygiene.weekday_fri	金
+hygiene.weekday_sat	土
+hygiene.weekday_sun	日

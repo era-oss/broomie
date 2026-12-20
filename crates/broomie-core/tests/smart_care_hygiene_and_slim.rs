@@ -560,6 +560,8 @@ fn hygiene_config_defaults_and_item_selection_contracts() {
         dry_run_only: false,
         permanent_delete: false,
         stale_days: None,
+        run_hour: None,
+        run_weekday: None,
     };
 
     let selected = select_hygiene_items(
@@ -652,6 +654,7 @@ async fn hygiene_profile_command_runs_on_mock_backend() {
         CoreCommand::RunHygieneProfile {
             profile_name: "daily-safe".to_string(),
             dry_run: true,
+            scheduled: false,
         },
     )
     .await;
@@ -680,6 +683,8 @@ async fn hygiene_profile_command_runs_on_mock_backend() {
             enabled: true,
             interval_hours: 72,
             stale_days: Some(3),
+            run_hour: None,
+            run_weekday: None,
         },
     )
     .await;
@@ -699,6 +704,7 @@ async fn hygiene_profile_command_runs_on_mock_backend() {
         CoreCommand::RunHygieneProfile {
             profile_name: "dev-cache-sweep".to_string(),
             dry_run: false,
+            scheduled: false,
         },
     )
     .await;
@@ -1051,6 +1057,7 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
         CoreCommand::RunHygieneProfile {
             profile_name: "dev-cache-sweep".to_string(),
             dry_run: true,
+            scheduled: false,
         },
     )
     .await;
@@ -1082,6 +1089,8 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
             enabled: true,
             interval_hours: 24,
             stale_days: Some(7),
+            run_hour: None,
+            run_weekday: None,
         },
     )
     .await;
@@ -1105,6 +1114,7 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
         CoreCommand::RunHygieneProfile {
             profile_name: "dev-cache-sweep".to_string(),
             dry_run: false,
+            scheduled: false,
         },
     )
     .await;
@@ -1201,6 +1211,7 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
         CoreCommand::RunHygieneProfile {
             profile_name: "dev-cache-sweep".to_string(),
             dry_run: false,
+            scheduled: false,
         },
     )
     .await;

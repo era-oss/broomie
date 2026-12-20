@@ -9324,6 +9324,7 @@ fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene
     opt_gui.config.lang = Language::Vi;
     opt_gui.settings_draft.lang = Language::Vi;
     opt_gui.section = GuiSection::Schedules;
+    opt_gui.schedules_selected_profile = "daily-safe".to_string();
     let mut hygiene_rt = new_headless_runtime(opt_gui.clone(), (1280.0, 820.0));
     hygiene_rt.frame(0.0);
     assert!(hygiene_rt.find("view-schedules").is_some());

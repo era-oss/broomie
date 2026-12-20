@@ -2226,12 +2226,12 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 hints
             }
             TabId::Schedules => vec![
-                ("j/k/g", "hygiene.cadence_label"),
-                ("c", "hygiene.categories_label"),
-                ("n/Space", "hygiene.enabled"),
-                ("p", "hygiene.run_now"),
+                ("Tab", "hygiene.profiles_label"),
+                ("j/k", "key.scroll"),
+                ("Space", "hygiene.schedule_label"),
+                ("h/l", "hygiene.cadence_label"),
                 ("P", "hygiene.dry_run"),
-                ("0", "nav.section.settings"),
+                ("p", "hygiene.run_now"),
             ],
             TabId::About => vec![
                 ("y/c", "about.copy_sysinfo_btn"),

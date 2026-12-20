@@ -3509,7 +3509,7 @@ mod rune_headless_tests {
         });
         rt.frame(0.0);
         assert!(rt.find("view-schedules").is_some());
-        assert!(rt.find("hygiene-card-daily-safe").is_some());
+        assert!(rt.find("schedules-profile-item-daily-safe").is_some());
 
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
@@ -4066,6 +4066,8 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         dry_run_only: false,
         permanent_delete: false,
         stale_days: None,
+        run_hour: None,
+        run_weekday: None,
     };
 }
 
@@ -5121,14 +5123,16 @@ fn headless_command_palette_renders_all_entries_without_clipping_and_settings_re
         orig_hygiene_enabled
     );
 
-    // Dedicated Schedules section must expose Save & Reset controls
+    // Dedicated Schedules section exposes auto-saving Master-Detail controls
     rt.update(|s, tx| {
         GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Schedules));
     });
     rt.frame(0.0);
     assert!(rt.find("view-schedules").is_some());
-    assert!(rt.find("hygiene-save-btn").is_some());
-    assert!(rt.find("hygiene-reset-btn").is_some());
+    assert!(rt.find("schedules-profiles-card").is_some());
+    assert!(rt.find("schedules-detail-card").is_some());
+    assert!(rt.find("schedules-detail-switch").is_some());
+    assert!(rt.find("schedules-smart-care-card").is_some());
 
     // Deleting active recovery session must clear tree & pixel caches
     rt.update(|s, _tx| {
@@ -9431,6 +9435,7 @@ fn state_dev_cache_sweep_schedule_and_ensured_profiles() {
             active: Some(true),
             last_run_at: Some("2026-12-05T10:00:00Z".to_string()),
             next_run_at: Some("2026-12-08T10:00:00Z".to_string()),
+            ..Default::default()
         },
     });
     assert_eq!(
@@ -9501,6 +9506,7 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
             active: Some(true),
             last_run_at: Some("2026-12-05T10:00:00Z".to_string()),
             next_run_at: Some("2026-12-08T10:00:00Z".to_string()),
+            ..Default::default()
         },
     });
     // Trigger Dev Caches -> Manage Schedule banner CTA
@@ -9531,16 +9537,18 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
 
     assert_eq!(rt.state.section, GuiSection::Schedules);
     assert!(rt.find("view-schedules").is_some());
-    assert!(rt.find("hygiene-card-dev-cache-sweep").is_some());
-    assert!(rt.find("hygiene-card-daily-safe").is_some());
-    assert!(rt.find("hygiene-dev-sweep-steps").is_some());
-    assert!(rt.find("hygiene-dev-sweep-toggle-btn").is_some());
-    assert!(rt.find("hygiene-dev-sweep-cadence-24").is_some());
-    assert!(rt.find("hygiene-dev-sweep-cadence-72").is_some());
-    assert!(rt.find("hygiene-dev-sweep-cadence-168").is_some());
-    assert!(rt.find("hygiene-dev-sweep-stale-3").is_some());
-    assert!(rt.find("hygiene-dev-sweep-stale-7").is_some());
-    assert!(rt.find("hygiene-dev-sweep-stale-14").is_some());
+    assert!(rt.find("schedules-detail-card").is_some());
+    assert!(rt.find("schedules-profile-item-daily-safe").is_some());
+    assert!(rt.find("schedules-tech-toggle").is_some());
+    assert!(rt.find("schedules-detail-switch").is_some());
+    assert!(rt.find("schedules-cadence-24").is_some());
+    assert!(rt.find("schedules-cadence-72").is_some());
+    assert!(rt.find("schedules-cadence-168").is_some());
+    assert!(rt.find("schedules-stale-3").is_some());
+    assert!(rt.find("schedules-stale-7").is_some());
+    assert!(rt.find("schedules-stale-14").is_some());
+    assert!(rt.find("schedules-mode-fixed").is_some());
+    assert!(rt.find("schedules-mode-interval").is_some());
     assert!(rt.find("hygiene-cat-dev-cache-sweep-system").is_some());
     assert!(rt.find("hygiene-cat-dev-cache-sweep-dev_global").is_some());
     assert!(rt.find("hygiene-cat-dev-cache-sweep-dev_project").is_some());
@@ -9558,9 +9566,7 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
     }
 
     // Switch cadence -> Weekly (168h) & Stale Age -> 14d & Disable Schedule
-    let (cx, cy) = rt
-        .find("hygiene-dev-sweep-cadence-168")
-        .expect("cadence-168 btn");
+    let (cx, cy) = rt.find("schedules-cadence-168").expect("cadence-168 btn");
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(0.0);
@@ -9575,7 +9581,7 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
         168
     );
 
-    let (sx, sy) = rt.find("hygiene-dev-sweep-stale-14").expect("stale-14 btn");
+    let (sx, sy) = rt.find("schedules-stale-14").expect("stale-14 btn");
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
@@ -9592,8 +9598,8 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
 
     // Run Now opens calm Permanent Delete confirm modal without checkbox friction
     let (rx, ry) = rt
-        .find("hygiene-dev-sweep-run-btn")
-        .expect("hygiene-dev-sweep-run-btn");
+        .find("schedules-run-now-btn")
+        .expect("schedules-run-now-btn");
     rt.pointer_down(rx, ry);
     rt.pointer_up(rx, ry);
     rt.frame(0.0);

@@ -1015,6 +1015,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
             CoreCommand::RunHygieneProfile {
                 profile_name: "daily-safe".to_string(),
                 dry_run: false,
+                scheduled: false,
             },
         ),
         (
@@ -1069,6 +1070,7 @@ async fn hygiene_profile_refuses_non_dry_run_when_disabled() {
             CoreCommand::RunHygieneProfile {
                 profile_name: "daily-safe".to_string(),
                 dry_run: false,
+                scheduled: false,
             },
             tx,
             CancellationToken::new(),
@@ -1090,6 +1092,7 @@ async fn hygiene_profile_refuses_non_dry_run_when_disabled() {
         CoreCommand::RunHygieneProfile {
             profile_name: "daily-safe".to_string(),
             dry_run: false,
+            scheduled: false,
         },
     )
     .await;

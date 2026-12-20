@@ -494,20 +494,14 @@ hygiene.profile_privacy_safe	Privacidad segura
 hygiene.profile_privacy_safe_desc	Limpieza segura semanal para artefactos de privacidad y caché del navegador
 hygiene.profile_dev_cache_sweep	Barrido de caché de desarrollo
 hygiene.profile_dev_cache_sweep_desc	Barrido periódico permanente para mise prune, caché de Go, cachés Zig/Moon/Nx/Turbo y temporales de agentes (>24h). Solo se limpian elementos marcados como Seguros.
-hygiene.tui_cat_hint	[c] Categoría · [h/l] Mover
 hygiene.category_min_one	Mantén al menos una categoría seleccionada para esta programación.
 hygiene.categories_label	Categorías de basura segura
 hygiene.safe_only_note	Solo los elementos marcados como Seguros se limpian automáticamente; los elementos Moderate/Caution/elevados/activos nunca se programan.
-hygiene.enabled	Activado
-hygiene.interval_hours	Intervalo (horas)
 hygiene.dry_run	Simulación (Dry-Run)
 hygiene.run_now	Ejecutar ahora
-hygiene.install_timer	Instalar temporizador del sistema
-hygiene.uninstall_timer	Desinstalar temporizador del sistema
 hygiene.permanent_delete_badge	Eliminación permanente
 hygiene.permanent_delete_note	Las cachés regenerables de desarrollo se eliminan permanentemente (sin llenar la Papelera del sistema).
 hygiene.schedule_enable	Activar programación
-hygiene.schedule_disable	Desactivar programación
 hygiene.schedule_active	Activo
 hygiene.schedule_inactive	Inactivo
 hygiene.cadence_label	Frecuencia programada
@@ -2313,7 +2307,6 @@ tui.tools.enter_apply_p_pin_e	[Enter] Aplicar · [p] Fijar · [e] Paquete · [b]
 tui.tools.filtered	Filtrado
 tui.tools.auto_hygiene_profiles_scheduled_time	Perfiles de autohigiene y temporizadores programados
 tui.tools.timer_off	Temporizador DESACTIVADO
-tui.tools.g_cycle_profile_g_cadence	[g] Perfil · [G] Frecuencia · [n] Temporizador · [h/l] Categoría · [c] Alternar · [p] Ejecutar · [P] Simular
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  Activado en /etc/pam.d/sudo_local
 tui.tools.disabled_press_u_to_enable	  Desactivado (pulsa [u] para activar / [U] simular)
@@ -3502,8 +3495,6 @@ gui.monitor.auto_poll	Sondeo auto.
 gui.monitor.memory_usage	Uso de memoria (%)
 gui.opt.filter_rules_or_causes	Filtrar reglas o causas...
 gui.opt.no_optimization_recommendations_match	Ninguna recomendación de optimización coincide con el filtro actual.
-gui.opt.dry_run_only	Solo simulación
-gui.opt.not_checked	Sin comprobar
 gui.opt.none	Ninguno
 gui.settings.review_changes_or_save_to	Revisa los cambios o guarda para aplicar en todo Broomie.
 gui.settings.8_themes	8 temas
@@ -3608,8 +3599,6 @@ gui.disk.broken_symlink	[Enlace roto] {0}
 gui.disk.broken_mismatched_scanned	{0} dañados • {1} con ext. errónea ({2} escaneados)
 gui.disk.broken_file_inspector	Inspector de archivo {0} dañado
 gui.opt.critical_warning_ready	{crit_count} Crítico · {warn_count} Advertencia · {ready_count} Listo
-gui.opt.every_h	Cada {interval}h
-gui.opt.off	{0} • Desactivado
 gui.settings.grant_all_missing	Conceder todos los faltantes ({missing_any})
 gui.settings.ready_granted	Listo ({granted}/{applicable} concedidos)
 gui.settings.required_missing_granted	{missing_req} requeridos faltantes ({granted}/{applicable} concedidos)
@@ -7331,3 +7320,24 @@ gui.disk.rclone_scanning	Calculando tamaños remotos mediante {target}...
 gui.disk.rclone_scan_ready	Árbol remoto de solo lectura listo: {target}
 gui.disk.rclone_title	Tamaño remoto (rclone)
 gui.disk.rclone_readonly_badge	Remoto solo lectura (rclone)
+hygiene.timing_mode	Modo de horario
+hygiene.timing_fixed	Hora fija
+hygiene.timing_interval	Intervalo relativo
+hygiene.run_hour_label	Hora de ejecución
+hygiene.run_weekday_label	Día de la semana
+hygiene.drift_not_installed	Temporizador no instalado (reactivar)
+hygiene.last_deferred	Último aplazamiento
+hygiene.smart_care_rules	Reglas de Smart Care
+hygiene.tech_details	Detalles técnicos y pasos
+hygiene.profiles_label	Perfiles
+hygiene.schedule_label	Programación
+hygiene.delete_mode_label	Modo de eliminación
+hygiene.delete_mode_trash	Mover a la papelera
+hygiene.tui_keybar_hint	Tab Panel · j/k Mover · Space Alternar · h/l Valor · P Simular · p Ejecutar
+hygiene.weekday_mon	Lun
+hygiene.weekday_tue	Mar
+hygiene.weekday_wed	Mié
+hygiene.weekday_thu	Jue
+hygiene.weekday_fri	Vie
+hygiene.weekday_sat	Sáb
+hygiene.weekday_sun	Dom

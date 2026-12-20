@@ -267,6 +267,8 @@ pub enum CoreCommand {
     RunHygieneProfile {
         profile_name: String,
         dry_run: bool,
+        #[serde(default)]
+        scheduled: bool,
     },
     RadarTimerStatus,
     AcknowledgeSentinelEvent {
@@ -288,6 +290,10 @@ pub enum CoreCommand {
         interval_hours: u64,
         #[serde(default)]
         stale_days: Option<u64>,
+        #[serde(default)]
+        run_hour: Option<u8>,
+        #[serde(default)]
+        run_weekday: Option<u8>,
     },
     SetHygieneProfileCategories {
         profile_name: String,

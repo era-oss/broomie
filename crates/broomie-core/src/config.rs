@@ -41,6 +41,12 @@ pub const DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS: u64 = 7;
 /// Standard schedule cadence presets (hours): Daily (`24h`), Every 3 days (`72h`), Weekly (`168h`).
 pub const HYGIENE_CADENCE_HOURS: [u64; 3] = [24, 72, 168];
 
+/// Default local hour (`0..=23`) when switching a hygiene profile to fixed-time scheduling (`03:00`).
+pub const HYGIENE_DEFAULT_RUN_HOUR: u8 = 3;
+
+/// Default ISO weekday (`1 = Mon .. 7 = Sun`) for fixed-time weekly schedules (`1 = Monday`).
+pub const HYGIENE_DEFAULT_RUN_WEEKDAY: u8 = 1;
+
 /// Categories that scheduled auto-hygiene profiles may include. Every profile remains
 /// strictly limited to `RiskLevel::Safe`, non-elevated, non-active items at run time.
 pub const HYGIENE_SCHEDULE_CATEGORIES: [CleanerCategory; 7] = [
@@ -103,12 +109,35 @@ pub struct HygieneProfile {
     /// `.zig-cache`, `.moon/cache`). Defaults to `7` days for `dev-cache-sweep`.
     #[serde(default)]
     pub stale_days: Option<u64>,
+    /// Optional fixed local hour (`0..=23`) when the scheduled profile runs.
+    /// `None` uses relative interval scheduling (`interval_hours` from boot/last run).
+    #[serde(default)]
+    pub run_hour: Option<u8>,
+    /// Optional ISO weekday (`1 = Mon .. 7 = Sun`) used when `run_hour.is_some()` and
+    /// `interval_hours >= 168` (Weekly). Defaults to `1` (Monday).
+    #[serde(default)]
+    pub run_weekday: Option<u8>,
 }
 
 impl HygieneProfile {
     /// Returns `true` when this profile is the built-in Dev Cache Sweep preset.
     pub fn is_dev_cache_sweep(&self) -> bool {
         self.name == DEV_CACHE_SWEEP_PROFILE_NAME
+    }
+
+    /// Returns `true` when this profile exposes the stale build age (`stale_days`) control.
+    pub fn supports_stale_days(&self) -> bool {
+        self.is_dev_cache_sweep() || self.name == "weekly-dev"
+    }
+
+    /// Returns the normalized fixed local hour (`0..=23`) if configured.
+    pub fn normalized_run_hour(&self) -> Option<u8> {
+        self.run_hour.map(|h| h % 24)
+    }
+
+    /// Returns the normalized ISO weekday (`1 = Mon .. 7 = Sun`) if configured.
+    pub fn normalized_run_weekday(&self) -> Option<u8> {
+        self.run_weekday.map(|d| d.clamp(1, 7))
     }
 
     /// Returns `true` when live runs permanently unlink caches rather than moving them to Trash.
@@ -157,6 +186,8 @@ pub fn default_dev_cache_sweep_profile() -> HygieneProfile {
         dry_run_only: false,
         permanent_delete: true,
         stale_days: Some(DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS),
+        run_hour: None,
+        run_weekday: None,
     }
 }
 
@@ -177,6 +208,8 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             dry_run_only: false,
             permanent_delete: false,
             stale_days: None,
+            run_hour: None,
+            run_weekday: None,
         },
         HygieneProfile {
             name: "weekly-dev".to_string(),
@@ -194,6 +227,8 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             dry_run_only: false,
             permanent_delete: true,
             stale_days: None,
+            run_hour: None,
+            run_weekday: None,
         },
         HygieneProfile {
             name: "privacy-safe".to_string(),
@@ -205,6 +240,8 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             dry_run_only: false,
             permanent_delete: false,
             stale_days: None,
+            run_hour: None,
+            run_weekday: None,
         },
         default_dev_cache_sweep_profile(),
     ]

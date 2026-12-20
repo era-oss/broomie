@@ -7,7 +7,7 @@ use broomie_core::{
     ExplainerKind, OptimizationAction, OptimizationCategory, OptimizationOutcome,
     OptimizationSeverity,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, glyphs};
 
@@ -17,8 +17,8 @@ use crate::components::filter_bar::{
     filter_popover_trigger, filter_search_input, filter_segment_track, is_filter_menu_open,
 };
 use crate::components::inspector::{
-    HubTabItem, bento_card, explainer_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
-    section_card, status_pill, unified_empty_state,
+    HubTabItem, explainer_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge, section_card,
+    status_pill, unified_empty_state,
 };
 use crate::state::{
     FolderPickTarget, GuiAction, GuiListKind, GuiState, OptimizeSubView, format_bytes_localized,
@@ -54,7 +54,7 @@ fn format_opt_severity(lang: Language, severity: OptimizationSeverity) -> &'stat
     }
 }
 
-fn hygiene_display_title(lang: broomie_core::Language, profile_name: &str) -> String {
+pub(crate) fn hygiene_display_title(lang: broomie_core::Language, profile_name: &str) -> String {
     match profile_name {
         "daily-safe" => tr(lang, "hygiene.profile_daily_safe").to_string(),
         "weekly-dev" => tr(lang, "hygiene.profile_weekly_dev").to_string(),
@@ -64,7 +64,7 @@ fn hygiene_display_title(lang: broomie_core::Language, profile_name: &str) -> St
     }
 }
 
-fn hygiene_display_desc(
+pub(crate) fn hygiene_display_desc(
     lang: broomie_core::Language,
     profile: &broomie_core::config::HygieneProfile,
 ) -> String {
@@ -80,7 +80,7 @@ fn hygiene_display_desc(
     }
 }
 
-fn hygiene_category_toggles<S: GuiHost>(
+pub(crate) fn hygiene_category_toggles<S: GuiHost>(
     profile: &broomie_core::config::HygieneProfile,
     theme: &BroomieTheme,
     lang: Language,
@@ -139,7 +139,7 @@ fn category_slug(cat: broomie_core::cleaners::CleanerCategory) -> &'static str {
     }
 }
 
-fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
+pub(crate) fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
     match interval_hours {
         24 => tr(lang, "hygiene.cadence_daily").to_string(),
         72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
@@ -148,7 +148,7 @@ fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
     }
 }
 
-fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
+pub(crate) fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ts) => {
             if ts.len() >= 16 && ts.contains('T') {
@@ -161,7 +161,7 @@ fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
     }
 }
 
-fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
+pub(crate) fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
     match step_id {
         "mise_prune" => tr(lang, "hygiene.step_mise"),
         "go_clean_cache" => tr(lang, "hygiene.step_go"),
@@ -970,693 +970,6 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
     )
 }
 
-pub(crate) fn render_hygiene<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.active_lang();
-    let mut hygiene_bar = row()
-        .key("hygiene-save-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(format!(
-                "{} {}",
-                tr(lang, "hygiene.subtitle"),
-                tr(lang, "hygiene.safe_only_note")
-            ))
-            .font(k.ty.body)
-            .color(k.c.text_muted)
-            .wrap()
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(
-            Button::new(tr(lang, "settings.save"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SaveSettings);
-                })
-                .build(k)
-                .key("hygiene-save-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "settings.reset"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetSettingsDraft);
-                })
-                .build(k)
-                .key("hygiene-reset-btn"),
-        );
-    if state.settings_dirty {
-        hygiene_bar = hygiene_bar.child(
-            status_pill(
-                theme,
-                tr(lang, "settings.unsaved"),
-                k.c.warning.fg,
-                k.c.warning.bg,
-                k.c.warning.border,
-            )
-            .key("hygiene-unsaved-badge"),
-        );
-    }
-
-    let profiles = state.ensured_draft_hygiene_profiles();
-    let featured_dev = profiles.iter().find(|p| p.is_dev_cache_sweep());
-    let mut out = col()
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .gap(12.0)
-        .child(hygiene_bar);
-    if let Some(dev_profile) = featured_dev {
-        out = out.child(render_featured_dev_cache_sweep_card(
-            state,
-            theme,
-            dev_profile,
-            dispatch,
-        ));
-    }
-
-    let mut bento_grid = row()
-        .key("hygiene-bento-grid")
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .flex_wrap();
-
-    for profile in profiles.iter().filter(|p| !p.is_dev_cache_sweep()) {
-        let pname_toggle = profile.name.clone();
-        let pname_dry = profile.name.clone();
-        let pname_run = profile.name.clone();
-        let pname_timer = profile.name.clone();
-        let interval = profile.interval_hours;
-        let timer = state.hygiene_timers.get(&profile.name);
-        let timer_installed = timer.is_some_and(|t| t.installed);
-
-        let schedule_badge = status_pill(
-            theme,
-            broomie_i18n::tr_fmt(
-                lang,
-                "gui.opt.every_h",
-                &[("interval", &interval.to_string())],
-            ),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-        );
-
-        let mut cat_badges = self::hygiene_category_toggles(profile, theme, lang, dispatch);
-        if profile.dry_run_only {
-            cat_badges = cat_badges.child(status_pill(
-                theme,
-                tr(lang, "gui.opt.dry_run_only"),
-                k.c.info.fg,
-                k.c.info.bg,
-                k.c.info.border,
-            ));
-        }
-
-        let mut interval_row = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                text(format!("{}:", tr(lang, "hygiene.interval_hours")))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            );
-        for &hours in &[12u64, 24, 72, 168] {
-            let pname_iv = profile.name.clone();
-            interval_row = interval_row.child(
-                Button::new(format!("{hours}h"))
-                    .variant(if profile.interval_hours == hours {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::SetHygieneProfileInterval {
-                                profile_name: pname_iv.clone(),
-                                interval_hours: hours,
-                            },
-                        );
-                    })
-                    .build(k),
-            );
-        }
-
-        let timer_badge = if let Some(t) = timer {
-            let role = if t.installed { k.c.success } else { k.c.info };
-            status_pill(
-                theme,
-                if t.installed {
-                    format!("{} • {}", t.backend, tr(lang, "hygiene.tool_ready"))
-                } else {
-                    tr_args(lang, "gui.opt.off", &[&t.backend])
-                },
-                role.fg,
-                role.bg,
-                role.border,
-            )
-        } else {
-            neutral_badge(theme, tr(lang, "gui.opt.not_checked"))
-        };
-
-        let footer_actions = row()
-            .w_full()
-            .min_w(0.0)
-            .pt(4.0)
-            .gap(6.0)
-            .flex_wrap()
-            .center_y()
-            .child(
-                Button::new(tr(lang, "hygiene.dry_run"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RunHygieneProfile {
-                                profile_name: pname_dry.clone(),
-                                dry_run: true,
-                            },
-                        );
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new(tr(lang, "hygiene.run_now"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RunHygieneProfile {
-                                profile_name: pname_run.clone(),
-                                dry_run: false,
-                            },
-                        );
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new(if timer_installed {
-                    tr(lang, "hygiene.uninstall_timer")
-                } else {
-                    tr(lang, "hygiene.install_timer")
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    if timer_installed {
-                        dispatch(s, tx, GuiAction::UninstallHygieneTimer(pname_timer.clone()));
-                    } else {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::InstallHygieneTimer {
-                                profile_name: pname_timer.clone(),
-                                interval_hours: Some(interval),
-                            },
-                        );
-                    }
-                })
-                .build(k),
-            );
-
-        let mut body = col()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(schedule_badge)
-                    .child(timer_badge),
-            )
-            .child(cat_badges)
-            .child(interval_row);
-
-        if let Some(t) = timer {
-            body = body.child(
-                text(&t.detail)
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap(),
-            );
-        }
-        if let Some(unit_path) = timer.and_then(|t| t.unit_path.as_ref()) {
-            body = body.child(kv_row(
-                theme,
-                "Unit / Plist",
-                unit_path.display().to_string(),
-                true,
-            ));
-        }
-        body = body.child(spacer()).child(footer_actions);
-
-        let card = bento_card(
-            theme,
-            &format!("hygiene-card-{}", profile.name),
-            hygiene_display_title(lang, &profile.name),
-            Some(hygiene_display_desc(lang, profile)),
-            Some(if profile.enabled {
-                k.c.success.fg
-            } else {
-                k.c.border_base
-            }),
-            None,
-            vec![
-                Switch::new(profile.enabled)
-                    .label(tr(lang, "hygiene.enabled"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::ToggleHygieneProfileEnabled(pname_toggle.clone()),
-                        );
-                    })
-                    .build(k),
-            ],
-            body,
-        );
-        bento_grid = bento_grid.child(el().grow(1.0).shrink().min_w(295.0).child(card));
-    }
-
-    out.child(bento_grid)
-}
-
-fn render_featured_dev_cache_sweep_card<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    profile: &broomie_core::config::HygieneProfile,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.active_lang();
-    let timer = state.hygiene_timers.get(&profile.name);
-    let timer_installed = timer.is_some_and(|t| t.installed);
-    let schedule_on = timer_installed || profile.enabled;
-    let interval = profile.interval_hours.max(1);
-    let stale_days = profile.effective_stale_days(state.config.idle_days);
-    let cadence_text = hygiene_cadence_label(lang, interval);
-
-    let permanent_pill = status_pill(
-        theme,
-        tr(lang, "hygiene.permanent_delete_badge"),
-        k.c.warning.fg,
-        k.c.warning.bg,
-        k.c.warning.border,
-    )
-    .key("hygiene-dev-sweep-perm-badge");
-
-    let timer_pill = match timer {
-        Some(t) if t.installed && t.active == Some(true) => status_pill(
-            theme,
-            format!("{} • {}", t.backend, tr(lang, "hygiene.schedule_active")),
-            k.c.success.fg,
-            k.c.success.bg,
-            k.c.success.border,
-        ),
-        Some(t) if t.installed => status_pill(
-            theme,
-            format!("{} • {}", t.backend, tr(lang, "hygiene.enabled")),
-            k.c.success.fg,
-            k.c.success.bg,
-            k.c.success.border,
-        ),
-        Some(t) => neutral_badge(
-            theme,
-            format!("{} • {}", t.backend, tr(lang, "hygiene.schedule_inactive")),
-        ),
-        None if profile.enabled => status_pill(
-            theme,
-            format!("{cadence_text} • {}", tr(lang, "hygiene.enabled")),
-            k.c.success.fg,
-            k.c.success.bg,
-            k.c.success.border,
-        ),
-        None => neutral_badge(theme, tr(lang, "hygiene.not_scheduled")),
-    }
-    .key("hygiene-dev-sweep-timer-badge");
-
-    let pname_sw = profile.name.clone();
-    let stale_sw = profile.stale_days;
-    let switch_ctrl = Switch::new(schedule_on)
-        .label(tr(
-            lang,
-            if schedule_on {
-                "hygiene.schedule_active"
-            } else {
-                "hygiene.schedule_inactive"
-            },
-        ))
-        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::SetHygieneSchedule {
-                    profile_name: pname_sw.clone(),
-                    enabled: !schedule_on,
-                    interval_hours: interval,
-                    stale_days: stale_sw,
-                },
-            );
-        })
-        .build(k)
-        .key("hygiene-dev-sweep-switch");
-
-    let mut cadence_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(format!("{}:", tr(lang, "hygiene.cadence_label")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for &hours in &broomie_core::HYGIENE_CADENCE_HOURS {
-        let pname_cad = profile.name.clone();
-        let stale_cad = profile.stale_days;
-        cadence_row = cadence_row.child(
-            Button::new(hygiene_cadence_label(lang, hours))
-                .variant(if interval == hours {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetHygieneSchedule {
-                            profile_name: pname_cad.clone(),
-                            enabled: schedule_on,
-                            interval_hours: hours,
-                            stale_days: stale_cad,
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("hygiene-dev-sweep-cadence-{hours}")),
-        );
-    }
-
-    let mut stale_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(format!("{}:", tr(lang, "hygiene.stale_days_label")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for &days in &[3u64, 7, 14] {
-        let pname_st = profile.name.clone();
-        stale_row = stale_row.child(
-            Button::new(format!("{days}d"))
-                .variant(if stale_days == days {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetHygieneStaleDays {
-                            profile_name: pname_st.clone(),
-                            stale_days: days,
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("hygiene-dev-sweep-stale-{days}")),
-        );
-    }
-
-    let last_ts = timer.and_then(|t| t.last_run_at.as_deref()).or_else(|| {
-        state
-            .hygiene_last_runs
-            .get(&profile.name)
-            .map(String::as_str)
-    });
-    let next_ts = timer
-        .filter(|t| t.installed)
-        .and_then(|t| t.next_run_at.as_deref());
-    let last_lbl = format_hygiene_timestamp(last_ts, tr(lang, "hygiene.never_run"));
-    let next_lbl = format_hygiene_timestamp(next_ts, tr(lang, "hygiene.not_scheduled"));
-
-    let mut meta_col = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(kv_row(theme, tr(lang, "hygiene.last_run"), last_lbl, false))
-        .child(kv_row(theme, tr(lang, "hygiene.next_run"), next_lbl, false));
-    if let Some(unit_path) = timer.and_then(|t| t.unit_path.as_ref()) {
-        meta_col = meta_col.child(kv_row(
-            theme,
-            "Unit / Plist",
-            unit_path.display().to_string(),
-            true,
-        ));
-    }
-
-    let step_rows: Vec<(String, Option<bool>)> = if state.dev_sweep_steps.is_empty() {
-        [
-            "mise_prune",
-            "go_clean_cache",
-            "zig_moon_caches",
-            "agent_scratch_and_global",
-        ]
-        .into_iter()
-        .map(|id| (id.to_string(), None))
-        .collect()
-    } else {
-        state
-            .dev_sweep_steps
-            .iter()
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    s.tool_program.as_ref().map(|_| s.tool_available),
-                )
-            })
-            .collect()
-    };
-
-    let mut steps_col = col()
-        .key("hygiene-dev-sweep-steps")
-        .w_full()
-        .min_w(0.0)
-        .gap(5.0)
-        .child(
-            text(format!("{}:", tr(lang, "hygiene.included_steps")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for (step_id, tool_ready) in step_rows {
-        let mut srow = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                text(format!("• {}", hygiene_step_label(lang, &step_id)))
-                    .font(k.ty.small)
-                    .color(k.c.text_base)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        if let Some(ready) = tool_ready {
-            srow = srow.child(if ready {
-                status_pill(
-                    theme,
-                    tr(lang, "hygiene.tool_ready"),
-                    k.c.success.fg,
-                    k.c.success.bg,
-                    k.c.success.border,
-                )
-            } else {
-                neutral_badge(theme, tr(lang, "hygiene.tool_skipped"))
-            });
-        }
-        steps_col = steps_col.child(srow);
-    }
-
-    let perm_note = row()
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(k.radius.sm)
-        .fill(k.c.info.bg)
-        .border(1.0, k.c.info.border)
-        .child(
-            text(tr(lang, "hygiene.permanent_delete_note"))
-                .font(k.ty.small_medium)
-                .color(k.c.info.fg)
-                .wrap()
-                .w_full(),
-        );
-
-    let pname_btn = profile.name.clone();
-    let stale_btn = profile.stale_days;
-    let pname_dry = profile.name.clone();
-    let pname_run = profile.name.clone();
-    let footer_actions = row()
-        .w_full()
-        .min_w(0.0)
-        .pt(4.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            Button::new(tr(
-                lang,
-                if schedule_on {
-                    "hygiene.schedule_disable"
-                } else {
-                    "hygiene.schedule_enable"
-                },
-            ))
-            .variant(if schedule_on {
-                ButtonVariant::Outline
-            } else {
-                ButtonVariant::Submit
-            })
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::SetHygieneSchedule {
-                        profile_name: pname_btn.clone(),
-                        enabled: !schedule_on,
-                        interval_hours: interval,
-                        stale_days: stale_btn,
-                    },
-                );
-            })
-            .build(k)
-            .key("hygiene-dev-sweep-toggle-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "hygiene.dry_run"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::RunHygieneProfile {
-                            profile_name: pname_dry.clone(),
-                            dry_run: true,
-                        },
-                    );
-                })
-                .build(k)
-                .key("hygiene-dev-sweep-dry-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "hygiene.run_now"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::RunHygieneProfile {
-                            profile_name: pname_run.clone(),
-                            dry_run: false,
-                        },
-                    );
-                })
-                .build(k)
-                .key("hygiene-dev-sweep-run-btn"),
-        );
-
-    let category_row = hygiene_category_toggles(profile, theme, lang, dispatch);
-    let split = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(16.0)
-        .flex_wrap()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(260.0)
-                .gap(8.0)
-                .child(category_row)
-                .child(cadence_row)
-                .child(stale_row)
-                .child(meta_col)
-                .child(perm_note),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(260.0)
-                .gap(8.0)
-                .child(steps_col),
-        );
-
-    let body = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(split)
-        .child(footer_actions);
-
-    bento_card(
-        theme,
-        "hygiene-card-dev-cache-sweep",
-        hygiene_display_title(lang, &profile.name),
-        Some(hygiene_display_desc(lang, profile)),
-        Some(if schedule_on {
-            k.c.success.fg
-        } else {
-            k.c.info.fg
-        }),
-        None,
-        vec![permanent_pill, timer_pill, switch_ctrl],
-        body,
-    )
-}
-
 fn render_utilities<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -2211,7 +1524,7 @@ mod tests {
         rt.pointer_up(ftx, fty);
         rt.frame(0.0);
 
-        // Dedicated top-level Cleanup Schedules view (Auto-Hygiene Profiles 3-column bento grid)
+        // Dedicated top-level Cleanup Schedules Master-Detail view
         let mut hyg_state = base.clone();
         hyg_state.section = GuiSection::Schedules;
         let mut hyg_rt = Runtime::new(
@@ -2222,9 +1535,9 @@ mod tests {
         );
         hyg_rt.frame(0.0);
         assert!(hyg_rt.find("view-schedules").is_some());
-        assert!(hyg_rt.find("hygiene-bento-grid").is_some());
-        assert!(hyg_rt.find("hygiene-save-bar").is_some());
-        assert!(hyg_rt.find("hygiene-save-btn").is_some());
+        assert!(hyg_rt.find("schedules-profiles-card").is_some());
+        assert!(hyg_rt.find("schedules-detail-card").is_some());
+        assert!(hyg_rt.find("schedules-detail-switch").is_some());
         assert!(hyg_rt.find("schedules-smart-care-card").is_some());
 
         for (label, theme_kind, lang, vp, env, rm) in [

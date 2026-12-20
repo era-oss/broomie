@@ -1510,11 +1510,50 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 }
             }
         }
+        GuiAction::SelectScheduleProfile(name) => {
+            gui.schedules_selected_profile = name.clone();
+            gui.schedules_tech_expanded = false;
+        }
+        GuiAction::ToggleSchedulesTechDetails => {
+            gui.schedules_tech_expanded = !gui.schedules_tech_expanded;
+        }
+        GuiAction::SaveSmartCareRulesNow => {
+            gui.config.smart_care_schedule = gui.settings_draft.smart_care_schedule.clone();
+            gui.settings_dirty = false;
+        }
+        GuiAction::SetHygieneScheduleTiming {
+            profile_name,
+            interval_hours,
+            run_hour,
+            run_weekday,
+        } => {
+            let hours = (*interval_hours).max(1);
+            let h = run_hour.map(|x| x % 24);
+            let wd = run_weekday.map(|d| d.clamp(1, 7));
+            ensure_builtin_hygiene_profiles(&mut gui.config.hygiene_profiles);
+            for p in &mut gui.config.hygiene_profiles {
+                if &p.name == profile_name {
+                    p.interval_hours = hours;
+                    p.run_hour = h;
+                    p.run_weekday = wd;
+                }
+            }
+            ensure_builtin_hygiene_profiles(&mut gui.settings_draft.hygiene_profiles);
+            for p in &mut gui.settings_draft.hygiene_profiles {
+                if &p.name == profile_name {
+                    p.interval_hours = hours;
+                    p.run_hour = h;
+                    p.run_weekday = wd;
+                }
+            }
+        }
         GuiAction::SetHygieneSchedule {
             profile_name,
             enabled,
             interval_hours,
             stale_days,
+            run_hour,
+            run_weekday,
         } => {
             apply_hygiene_schedule_fields(
                 &mut gui.config.hygiene_profiles,
@@ -1522,6 +1561,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 *enabled,
                 *interval_hours,
                 *stale_days,
+                *run_hour,
+                *run_weekday,
             );
             apply_hygiene_schedule_fields(
                 &mut gui.settings_draft.hygiene_profiles,
@@ -1529,6 +1570,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 *enabled,
                 *interval_hours,
                 *stale_days,
+                *run_hour,
+                *run_weekday,
             );
             gui.refresh_dev_sweep_steps();
             let lang = gui.active_lang();

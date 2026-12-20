@@ -179,20 +179,14 @@ hygiene.profile_privacy_safe	Confidentialité sûre
 hygiene.profile_privacy_safe_desc	Nettoyage sûr hebdomadaire des artefacts de confidentialité et de cache navigateur
 hygiene.profile_dev_cache_sweep	Balayage des caches Dev
 hygiene.profile_dev_cache_sweep_desc	Balayage périodique permanent pour mise prune, cache de compilation Go, caches Zig/Moon/Nx/Turbo et fichiers temporaires d'agent (>24 h). Seuls les éléments marqués Sûrs sont nettoyés.
-hygiene.tui_cat_hint	[c] Catégorie · [h/l] Déplacer
 hygiene.category_min_one	Gardez au moins une catégorie sélectionnée pour ce planning.
 hygiene.categories_label	Catégories de déchets sûrs
 hygiene.safe_only_note	Seuls les éléments marqués Sûrs sont nettoyés automatiquement ; les éléments Modérés/Prudence/élevés/actifs ne sont jamais planifiés.
-hygiene.enabled	Activé
-hygiene.interval_hours	Intervalle (heures)
 hygiene.dry_run	Simulation
 hygiene.run_now	Exécuter maintenant
-hygiene.install_timer	Installer le minuteur OS
-hygiene.uninstall_timer	Désinstaller le minuteur OS
 hygiene.permanent_delete_badge	Suppression permanente
 hygiene.permanent_delete_note	Les caches de développement régénérables sont supprimés définitivement (sans encombrer la Corbeille OS).
 hygiene.schedule_enable	Activer la planification
-hygiene.schedule_disable	Désactiver la planification
 hygiene.schedule_active	Actif
 hygiene.schedule_inactive	Inactif
 hygiene.cadence_label	Fréquence de planification
@@ -4529,8 +4523,6 @@ gui.monitor.auto_poll	Sondage auto
 gui.monitor.memory_usage	Utilisation mémoire (%)
 gui.opt.filter_rules_or_causes	Filtrer les règles ou causes...
 gui.opt.no_optimization_recommendations_match	Aucune recommandation d'optimisation ne correspond au filtre actuel.
-gui.opt.dry_run_only	Simulation uniquement
-gui.opt.not_checked	Non vérifié
 gui.opt.none	Aucun
 gui.settings.review_changes_or_save_to	Examinez les changements ou enregistrez pour appliquer dans tout Broomie.
 gui.settings.8_themes	8 thèmes
@@ -4635,8 +4627,6 @@ gui.disk.broken_symlink	[Lien cassé] {0}
 gui.disk.broken_mismatched_scanned	{0} corrompus • {1} incohérents ({2} analysés)
 gui.disk.broken_file_inspector	Inspecteur de fichier corrompu {0}
 gui.opt.critical_warning_ready	{crit_count} Critique · {warn_count} Avertissement · {ready_count} Prêt
-gui.opt.every_h	Toutes les {interval} h
-gui.opt.off	{0} • Désactivé
 gui.settings.grant_all_missing	Tout accorder manquant ({missing_any})
 gui.settings.ready_granted	Prêt ({granted}/{applicable} accordées)
 gui.settings.required_missing_granted	{missing_req} requises manquantes ({granted}/{applicable} accordées)
@@ -5836,7 +5826,6 @@ tui.tools.enter_apply_p_pin_e	[Enter] Appliquer · [p] Épingler · [e] Bundle �
 tui.tools.filtered	Filtré
 tui.tools.auto_hygiene_profiles_scheduled_time	Profils d'auto-hygiène et minuteurs planifiés
 tui.tools.timer_off	Minuteur OFF
-tui.tools.g_cycle_profile_g_cadence	[g] Profil · [G] Fréquence · [n] Minuteur · [h/l] Catégorie · [c] Basculer · [p] Exécuter · [P] Simulation
 tui.tools.macos_touch_id_sudo_pam	Touch ID sudo macOS (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  Activé dans /etc/pam.d/sudo_local
 tui.tools.disabled_press_u_to_enable	  Désactivé (appuyez sur [u] pour activer / [U] simulation)
@@ -7331,3 +7320,24 @@ gui.disk.rclone_scanning	Calcul de taille des objets distants via {target}...
 gui.disk.rclone_scan_ready	Arborescence distante en lecture seule prête : {target}
 gui.disk.rclone_title	Dimensionnement distant (rclone)
 gui.disk.rclone_readonly_badge	Distant lecture seule (rclone)
+hygiene.timing_mode	Mode horaire
+hygiene.timing_fixed	Heure fixe
+hygiene.timing_interval	Intervalle relatif
+hygiene.run_hour_label	Heure d'exécution
+hygiene.run_weekday_label	Jour de la semaine
+hygiene.drift_not_installed	Minuteur non installé (réactiver)
+hygiene.last_deferred	Dernier report
+hygiene.smart_care_rules	Règles Smart Care
+hygiene.tech_details	Détails techniques et étapes
+hygiene.profiles_label	Profils
+hygiene.schedule_label	Planification
+hygiene.delete_mode_label	Mode de suppression
+hygiene.delete_mode_trash	Déplacer vers la corbeille
+hygiene.tui_keybar_hint	Tab Volet · j/k Déplacer · Space Basculer · h/l Valeur · P Simuler · p Lancer
+hygiene.weekday_mon	Lun
+hygiene.weekday_tue	Mar
+hygiene.weekday_wed	Mer
+hygiene.weekday_thu	Jeu
+hygiene.weekday_fri	Ven
+hygiene.weekday_sat	Sam
+hygiene.weekday_sun	Dim

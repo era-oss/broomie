@@ -327,12 +327,16 @@ pub(in crate::app) fn apply_hygiene_schedule_fields(
     enabled: bool,
     interval_hours: u64,
     stale_days: Option<u64>,
+    run_hour: Option<u8>,
+    run_weekday: Option<u8>,
 ) {
     ensure_builtin_hygiene_profiles(profiles);
     if let Some(p) = profiles.iter_mut().find(|p| p.name == profile_name) {
         p.enabled = enabled;
         p.interval_hours = interval_hours.max(1);
         p.stale_days = stale_days.map(|d| d.max(1));
+        p.run_hour = run_hour.map(|h| h % 24);
+        p.run_weekday = run_weekday.map(|d| d.clamp(1, 7));
     }
 }
 
@@ -384,6 +388,8 @@ pub(in crate::app) fn next_dev_cache_sweep_toggle_action(gui: &GuiState) -> GuiA
         enabled: next_enabled,
         interval_hours: prof.interval_hours.max(1),
         stale_days: prof.stale_days,
+        run_hour: prof.run_hour,
+        run_weekday: prof.run_weekday,
     }
 }
 
@@ -1424,11 +1430,55 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 let _ = s.try_spawn_scan(TaskSlot::Hygiene, cmds, false);
             }
         }
+        GuiAction::SaveSmartCareRulesNow => {
+            s.spawn_command(
+                TaskSlot::Hygiene,
+                CoreCommand::SaveConfig(s.gui.config.clone()),
+            );
+        }
+        GuiAction::SetHygieneScheduleTiming {
+            profile_name,
+            interval_hours,
+            run_hour,
+            run_weekday,
+        } => {
+            let installed = s
+                .gui
+                .hygiene_timers
+                .get(&profile_name)
+                .is_some_and(|t| t.installed);
+            if installed {
+                let stale_days = s
+                    .gui
+                    .ensured_hygiene_profiles()
+                    .into_iter()
+                    .find(|p| p.name == profile_name)
+                    .and_then(|p| p.stale_days);
+                s.spawn_command(
+                    TaskSlot::Hygiene,
+                    CoreCommand::SetHygieneSchedule {
+                        profile_name,
+                        enabled: true,
+                        interval_hours: interval_hours.max(1),
+                        stale_days,
+                        run_hour: run_hour.map(|h| h % 24),
+                        run_weekday: run_weekday.map(|d| d.clamp(1, 7)),
+                    },
+                );
+            } else {
+                s.spawn_command(
+                    TaskSlot::Hygiene,
+                    CoreCommand::SaveConfig(s.gui.config.clone()),
+                );
+            }
+        }
         GuiAction::SetHygieneSchedule {
             profile_name,
             enabled,
             interval_hours,
             stale_days,
+            run_hour,
+            run_weekday,
         } => {
             s.spawn_command(
                 TaskSlot::Hygiene,
@@ -1437,6 +1487,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     enabled,
                     interval_hours,
                     stale_days,
+                    run_hour,
+                    run_weekday,
                 },
             );
         }
@@ -1455,15 +1507,24 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     .hygiene_timers
                     .get(&prof.name)
                     .is_some_and(|t| t.installed);
-                s.spawn_command(
-                    TaskSlot::Hygiene,
-                    CoreCommand::SetHygieneSchedule {
-                        profile_name,
-                        enabled: installed || prof.enabled,
-                        interval_hours: prof.interval_hours.max(1),
-                        stale_days: Some(stale_days.max(1)),
-                    },
-                );
+                if installed {
+                    s.spawn_command(
+                        TaskSlot::Hygiene,
+                        CoreCommand::SetHygieneSchedule {
+                            profile_name,
+                            enabled: true,
+                            interval_hours: prof.interval_hours.max(1),
+                            stale_days: Some(stale_days.max(1)),
+                            run_hour: prof.run_hour,
+                            run_weekday: prof.run_weekday,
+                        },
+                    );
+                } else {
+                    s.spawn_command(
+                        TaskSlot::Hygiene,
+                        CoreCommand::SaveConfig(s.gui.config.clone()),
+                    );
+                }
             }
         }
         GuiAction::ToggleHygieneProfileCategory { profile_name, .. } => {
@@ -1493,6 +1554,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     CoreCommand::RunHygieneProfile {
                         profile_name,
                         dry_run: true,
+                        scheduled: false,
                     },
                 );
             }

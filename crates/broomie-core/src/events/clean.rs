@@ -159,6 +159,8 @@ pub enum CleanCommand {
     RunHygieneProfile {
         profile_name: String,
         dry_run: bool,
+        #[serde(default)]
+        scheduled: bool,
     },
     HygieneTimerStatus {
         profile_name: String,
@@ -176,6 +178,10 @@ pub enum CleanCommand {
         interval_hours: u64,
         #[serde(default)]
         stale_days: Option<u64>,
+        #[serde(default)]
+        run_hour: Option<u8>,
+        #[serde(default)]
+        run_weekday: Option<u8>,
     },
     SetHygieneProfileCategories {
         profile_name: String,
@@ -288,9 +294,11 @@ impl From<CleanCommand> for CoreCommand {
             CleanCommand::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled,
             } => Self::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled,
             },
             CleanCommand::HygieneTimerStatus { profile_name } => {
                 Self::HygieneTimerStatus { profile_name }
@@ -310,11 +318,15 @@ impl From<CleanCommand> for CoreCommand {
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             } => Self::SetHygieneSchedule {
                 profile_name,
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             },
             CleanCommand::SetHygieneProfileCategories {
                 profile_name,
@@ -455,9 +467,11 @@ impl TryFrom<CoreCommand> for CleanCommand {
             CoreCommand::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled,
             } => Ok(Self::RunHygieneProfile {
                 profile_name,
                 dry_run,
+                scheduled,
             }),
             CoreCommand::HygieneTimerStatus { profile_name } => {
                 Ok(Self::HygieneTimerStatus { profile_name })
@@ -477,11 +491,15 @@ impl TryFrom<CoreCommand> for CleanCommand {
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             } => Ok(Self::SetHygieneSchedule {
                 profile_name,
                 enabled,
                 interval_hours,
                 stale_days,
+                run_hour,
+                run_weekday,
             }),
             CoreCommand::SetHygieneProfileCategories {
                 profile_name,

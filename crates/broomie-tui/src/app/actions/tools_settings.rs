@@ -478,6 +478,7 @@ impl AppState {
         let profiles = self.hygiene_profiles_list();
         let idx = profiles.iter().position(|p| p.is_dev_cache_sweep())?;
         self.hygiene_profile_selected = idx;
+        self.schedules_left_row = idx;
         profiles.into_iter().nth(idx)
     }
 
@@ -492,6 +493,7 @@ impl AppState {
             return vec![TuiEffect::DispatchCore(CoreCommand::RunHygieneProfile {
                 profile_name: name,
                 dry_run: true,
+                scheduled: false,
             })];
         }
         let template = if prof.uses_permanent_delete() {
@@ -569,6 +571,232 @@ impl AppState {
             enabled: next_enabled,
             interval_hours: prof.interval_hours.max(1),
             stale_days: prof.stale_days,
+            run_hour: prof.run_hour,
+            run_weekday: prof.run_weekday,
         })]
+    }
+
+    pub(super) fn activate_schedules_row(&mut self) -> Vec<TuiEffect> {
+        let profiles = self.hygiene_profiles_list();
+        let prof_count = profiles.len();
+        if !self.schedules_focus_right {
+            let left_len = prof_count + crate::views::schedules::SCHEDULES_SMART_CARE_ROWS;
+            let row = clamp_index(self.schedules_left_row, left_len);
+            if row < prof_count {
+                self.hygiene_profile_selected = row;
+                if let Some(prof) = profiles.get(row).cloned() {
+                    return self.toggle_hygiene_profile_timer(&prof);
+                }
+                return Vec::new();
+            }
+            return self.toggle_schedules_smart_care_row(row - prof_count, 1);
+        }
+
+        let Some(prof) = profiles
+            .get(clamp_index(self.hygiene_profile_selected, prof_count))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let rows = crate::views::schedules::schedules_right_rows(&prof);
+        let Some(&kind) = rows.get(clamp_index(self.schedules_right_row, rows.len())) else {
+            return Vec::new();
+        };
+        use crate::views::schedules::SchedulesRightRow;
+        match kind {
+            SchedulesRightRow::ScheduleToggle => self.toggle_hygiene_profile_timer(&prof),
+            SchedulesRightRow::Cadence
+            | SchedulesRightRow::TimingMode
+            | SchedulesRightRow::RunHour
+            | SchedulesRightRow::RunWeekday
+            | SchedulesRightRow::StaleDays => self.step_schedules_profile_row(&prof, kind, 1),
+            SchedulesRightRow::Category(cat) => {
+                if let Some(pos) = broomie_core::HYGIENE_SCHEDULE_CATEGORIES
+                    .iter()
+                    .position(|c| *c == cat)
+                {
+                    self.hygiene_category_selected = pos;
+                }
+                self.toggle_hygiene_profile_category(&prof)
+            }
+            SchedulesRightRow::DryRun => self.prompt_run_hygiene_profile(&prof, true),
+            SchedulesRightRow::RunNow => self.prompt_run_hygiene_profile(&prof, false),
+        }
+    }
+
+    pub(super) fn step_schedules_row(&mut self, dir: isize) -> Vec<TuiEffect> {
+        let profiles = self.hygiene_profiles_list();
+        let prof_count = profiles.len();
+        if !self.schedules_focus_right {
+            let left_len = prof_count + crate::views::schedules::SCHEDULES_SMART_CARE_ROWS;
+            let row = clamp_index(self.schedules_left_row, left_len);
+            if row >= prof_count {
+                return self.toggle_schedules_smart_care_row(row - prof_count, dir);
+            }
+            return Vec::new();
+        }
+        let Some(prof) = profiles
+            .get(clamp_index(self.hygiene_profile_selected, prof_count))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let rows = crate::views::schedules::schedules_right_rows(&prof);
+        let Some(&kind) = rows.get(clamp_index(self.schedules_right_row, rows.len())) else {
+            return Vec::new();
+        };
+        self.step_schedules_profile_row(&prof, kind, dir)
+    }
+
+    fn toggle_schedules_smart_care_row(&mut self, sc_idx: usize, dir: isize) -> Vec<TuiEffect> {
+        let sc = &mut self.config.smart_care_schedule;
+        match sc_idx {
+            0 => sc.defer_on_battery = !sc.defer_on_battery,
+            1 => sc.defer_when_agents_active = !sc.defer_when_agents_active,
+            2 => {
+                let presets: [(Option<u8>, Option<u8>); 4] = [
+                    (None, None),
+                    (Some(22), Some(7)),
+                    (Some(23), Some(8)),
+                    (Some(0), Some(6)),
+                ];
+                let cur = presets
+                    .iter()
+                    .position(|&(s, e)| s == sc.quiet_hours_start && e == sc.quiet_hours_end)
+                    .unwrap_or(0);
+                let next = if dir < 0 {
+                    (cur + presets.len() - 1) % presets.len()
+                } else {
+                    (cur + 1) % presets.len()
+                };
+                sc.quiet_hours_start = presets[next].0;
+                sc.quiet_hours_end = presets[next].1;
+            }
+            3 => {
+                let thresholds: [u8; 5] = [0, 5, 10, 15, 20];
+                let cur = thresholds
+                    .iter()
+                    .position(|&t| t == sc.low_disk_alert_free_percent)
+                    .unwrap_or(0);
+                let next = if dir < 0 {
+                    (cur + thresholds.len() - 1) % thresholds.len()
+                } else {
+                    (cur + 1) % thresholds.len()
+                };
+                sc.low_disk_alert_free_percent = thresholds[next];
+            }
+            _ => return Vec::new(),
+        }
+        self.config_dirty = false;
+        vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+            self.config.clone(),
+        ))]
+    }
+
+    fn step_schedules_profile_row(
+        &mut self,
+        prof: &broomie_core::config::HygieneProfile,
+        kind: crate::views::schedules::SchedulesRightRow,
+        dir: isize,
+    ) -> Vec<TuiEffect> {
+        use crate::views::schedules::SchedulesRightRow;
+        let installed = self
+            .hygiene_timer_statuses
+            .get(&prof.name)
+            .is_some_and(|t| t.installed);
+        let mut interval_hours = prof.interval_hours.max(1);
+        let mut stale_days = prof.stale_days;
+        let mut run_hour = prof.run_hour;
+        let mut run_weekday = prof.run_weekday;
+
+        match kind {
+            SchedulesRightRow::Cadence => {
+                let cadences = broomie_core::HYGIENE_CADENCE_HOURS;
+                let cur = cadences
+                    .iter()
+                    .position(|&h| h == interval_hours)
+                    .unwrap_or(0);
+                let next = if dir < 0 {
+                    (cur + cadences.len() - 1) % cadences.len()
+                } else {
+                    (cur + 1) % cadences.len()
+                };
+                interval_hours = cadences[next];
+                if interval_hours >= 168 && run_hour.is_some() && run_weekday.is_none() {
+                    run_weekday = Some(broomie_core::HYGIENE_DEFAULT_RUN_WEEKDAY);
+                }
+            }
+            SchedulesRightRow::TimingMode => {
+                if run_hour.is_some() {
+                    run_hour = None;
+                    run_weekday = None;
+                } else {
+                    run_hour = Some(broomie_core::HYGIENE_DEFAULT_RUN_HOUR);
+                    if interval_hours >= 168 {
+                        run_weekday = Some(broomie_core::HYGIENE_DEFAULT_RUN_WEEKDAY);
+                    }
+                }
+            }
+            SchedulesRightRow::RunHour => {
+                let cur =
+                    i32::from(run_hour.unwrap_or(broomie_core::HYGIENE_DEFAULT_RUN_HOUR) % 24);
+                let next = (cur + if dir < 0 { -1 } else { 1 }).rem_euclid(24) as u8;
+                run_hour = Some(next);
+            }
+            SchedulesRightRow::RunWeekday => {
+                let cur = i32::from(
+                    run_weekday
+                        .unwrap_or(broomie_core::HYGIENE_DEFAULT_RUN_WEEKDAY)
+                        .clamp(1, 7)
+                        - 1,
+                );
+                let next = (cur + if dir < 0 { -1 } else { 1 }).rem_euclid(7) as u8 + 1;
+                run_weekday = Some(next);
+            }
+            SchedulesRightRow::StaleDays => {
+                let presets: [u64; 3] = [3, 7, 14];
+                let current = prof.effective_stale_days(self.config.idle_days);
+                let cur = presets.iter().position(|&d| d == current).unwrap_or(1);
+                let next = if dir < 0 {
+                    (cur + presets.len() - 1) % presets.len()
+                } else {
+                    (cur + 1) % presets.len()
+                };
+                stale_days = Some(presets[next]);
+            }
+            _ => return Vec::new(),
+        }
+
+        // Persist immediately; only re-install the OS timer if it is already installed so
+        // drift warnings (`enabled = true`, timer missing) remain visible until user repairs it.
+        if let Some(p) = self
+            .config
+            .hygiene_profiles
+            .iter_mut()
+            .find(|p| p.name == prof.name)
+        {
+            p.interval_hours = interval_hours;
+            p.run_hour = run_hour;
+            p.run_weekday = run_weekday;
+            if let Some(d) = stale_days {
+                p.stale_days = Some(d);
+            }
+        }
+        if installed {
+            self.start_busy(BusyOp::HygieneTimer, None);
+            vec![TuiEffect::DispatchCore(CoreCommand::SetHygieneSchedule {
+                profile_name: prof.name.clone(),
+                enabled: true,
+                interval_hours,
+                stale_days,
+                run_hour,
+                run_weekday,
+            })]
+        } else {
+            self.config_dirty = false;
+            vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                self.config.clone(),
+            ))]
+        }
     }
 }

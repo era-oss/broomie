@@ -363,6 +363,9 @@ pub enum HygieneSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Mark this invocation as an unattended OS timer run (enforces Smart Care deferral rules)
+        #[arg(long)]
+        scheduled: bool,
     },
     /// Install an OS background timer and enable the schedule for an auto-hygiene profile
     InstallTimer {
@@ -375,6 +378,12 @@ pub enum HygieneSubcommand {
         /// Optional staleness threshold (days) for dev-cache-sweep project caches
         #[arg(long)]
         stale_days: Option<u64>,
+        /// Optional fixed local hour (0..=23) to run on a calendar schedule instead of relative interval
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=23))]
+        at_hour: Option<u8>,
+        /// Optional ISO weekday (1=Mon..=7=Sun) for fixed-time weekly schedules
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=7))]
+        weekday: Option<u8>,
         /// Preview timer installation without writing OS units or saving config
         #[arg(long)]
         dry_run: bool,

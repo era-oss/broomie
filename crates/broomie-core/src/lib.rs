@@ -90,8 +90,9 @@ pub use broomie_recovery::{
 pub use config::{
     BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
-    ElevationPreference, HYGIENE_CADENCE_HOURS, HYGIENE_SCHEDULE_CATEGORIES, HygieneProfile,
-    IconSet, KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
+    ElevationPreference, HYGIENE_CADENCE_HOURS, HYGIENE_DEFAULT_RUN_HOUR,
+    HYGIENE_DEFAULT_RUN_WEEKDAY, HYGIENE_SCHEDULE_CATEGORIES, HygieneProfile, IconSet,
+    KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
     MediaSelectionLearningConfig, OnboardingPersona, OtlpDaemonConfig, PrometheusDaemonConfig,
     ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles,
     detect_system_language, is_hygiene_schedule_category, normalize_hygiene_categories,
