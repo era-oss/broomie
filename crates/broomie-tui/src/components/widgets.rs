@@ -59,11 +59,12 @@ impl LayoutTier {
 /// Fixed-width icon glyph set for tabs, status indicators, and checkboxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glyphs {
-    // 13 sections + overlay/subviews
+    // 14 sections + overlay/subviews
     pub dashboard: &'static str,
     pub cleaner: &'static str,
     pub dev: &'static str,
     pub disk: &'static str,
+    pub schedules: &'static str,
     pub apps: &'static str,
     pub optimize: &'static str,
     pub recovery: &'static str,
@@ -100,6 +101,7 @@ const NERD_FONT_GLYPHS: Glyphs = Glyphs {
     cleaner: "󰃢",
     dev: "󰆧",
     disk: "󰋊",
+    schedules: "󰃭",
     apps: "󰀻",
     optimize: "󰓅",
     recovery: "󰁯",
@@ -134,6 +136,7 @@ const UNICODE_SAFE_GLYPHS: Glyphs = Glyphs {
     cleaner: "✦",
     dev: "⌘",
     disk: "◔",
+    schedules: "◷",
     apps: "⊞",
     optimize: "✧",
     recovery: "↺",
@@ -168,6 +171,7 @@ const ASCII_GLYPHS: Glyphs = Glyphs {
     cleaner: "*",
     dev: ">",
     disk: "%",
+    schedules: "T",
     apps: "A",
     optimize: "+",
     recovery: "&",

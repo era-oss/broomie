@@ -96,8 +96,8 @@ fn code_without_line_comment(line: &str) -> &str {
 fn v100_tui_5_group_13_tab_plus_overlay_and_settings_invariants() {
     assert_eq!(
         TabId::ALL.len(),
-        13,
-        "TUI must preserve 13 sidebar sections"
+        14,
+        "TUI must preserve 14 sidebar sections"
     );
     assert_eq!(
         SidebarGroup::ALL.len(),
@@ -110,6 +110,7 @@ fn v100_tui_5_group_13_tab_plus_overlay_and_settings_invariants() {
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
+        TabId::Schedules,
         TabId::Apps,
         TabId::Optimize,
         TabId::Recovery,
@@ -122,10 +123,10 @@ fn v100_tui_5_group_13_tab_plus_overlay_and_settings_invariants() {
     ];
     assert_eq!(TabId::ALL, expected_tabs);
 
-    // Strictly separate Cleaner vs Recovery tabs (Cleaner at index 1 / key '2', Recovery at index 6 / key '7'/'R').
+    // Strictly separate Cleaner vs Recovery tabs (Cleaner at index 1 / key '2', Recovery at index 7 / key '7'/'R').
     assert_ne!(TabId::Cleaner, TabId::Recovery);
     assert_eq!(TabId::Cleaner.index(), 1);
-    assert_eq!(TabId::Recovery.index(), 6);
+    assert_eq!(TabId::Recovery.index(), 7);
 
     let mut state = new_mock_state(Language::En);
     assert_eq!(

@@ -584,14 +584,15 @@ pub(super) fn spawn_detach_stopped_daemon_backend(
     backend: Arc<dyn CoreBackend>,
     async_ui_tx: &mpsc::Sender<AsyncUiMsg>,
 ) {
-    let Some(dc) = backend.daemon_control() else {
+    if backend.daemon_control().is_none() {
         return;
-    };
+    }
+    // After `CoreEvent::UpdateApplied`, the binary on disk has been swapped to a newer version
+    // and the old daemon was stopped for the swap. Detach directly to an in-process local
+    // backend instead of probing `daemon_status()`, which would reconnect, spawn the new
+    // binary's daemon, and log a spurious "running daemon is newer than client" warning.
     let tx = async_ui_tx.clone();
     tokio::spawn(async move {
-        if dc.daemon_status().await.is_ok() {
-            return;
-        }
         let paths = backend.paths();
         let local = tokio::task::spawn_blocking(move || RealCoreBackend::new_with_paths(paths))
             .await
@@ -605,4 +606,176 @@ pub(super) fn spawn_detach_stopped_daemon_backend(
             .await,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use broomie_core::{
+        BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig, BroomieError, CoreBackend,
+        CoreCommand, CoreEvent, DaemonControl, DaemonStatusInfo, MockCoreBackend,
+        platform::{PlatformProfile, StandardPaths},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{AsyncUiMsg, spawn_detach_stopped_daemon_backend};
+
+    struct PanicDaemonControl {
+        status_calls: Arc<AtomicUsize>,
+    }
+
+    impl DaemonControl for PanicDaemonControl {
+        fn daemon_status<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<DaemonStatusInfo, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = Arc::clone(&self.status_calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(BroomieError::Other("unexpected daemon_status probe".into()))
+            })
+        }
+
+        fn list_background_jobs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<BackgroundJobInfo>, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn submit_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _label: String,
+            _cmd: CoreCommand,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<BackgroundJobInfo, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unused".into())) })
+        }
+
+        fn attach_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<BackgroundJobInfo, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unused".into())) })
+        }
+
+        fn cancel_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, BroomieError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(false) })
+        }
+
+        fn request_shutdown<'life0, 'async_trait>(
+            &'life0 self,
+            _graceful: bool,
+            _force: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(bool, String), BroomieError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok((false, String::new())) })
+        }
+    }
+
+    struct StubDaemonBackend {
+        inner: MockCoreBackend,
+        paths: StandardPaths,
+        dc: Arc<PanicDaemonControl>,
+    }
+
+    impl CoreBackend for StubDaemonBackend {
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.paths.clone()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn runtime_info(&self) -> BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+        fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+            Some(self.dc.clone())
+        }
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.execute(cmd, events, cancel))
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_after_update_switches_to_local_without_probing_daemon_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn CoreBackend> = Arc::new(StubDaemonBackend {
+            inner: MockCoreBackend::new(),
+            paths: StandardPaths::for_home(tmp.path().to_path_buf()),
+            dc: Arc::new(PanicDaemonControl {
+                status_calls: Arc::clone(&status_calls),
+            }),
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        spawn_detach_stopped_daemon_backend(backend, &tx);
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("detach timed out")
+            .expect("channel closed");
+        assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            msg,
+            AsyncUiMsg::DaemonBackendDetached {
+                local_backend: Some(_)
+            }
+        ));
+    }
 }

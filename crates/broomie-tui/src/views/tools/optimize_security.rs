@@ -10,14 +10,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, FocusPane, clamp_index};
+use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
-    compute_viewport_window, display_width, format_bytes_for, format_category_label,
-    format_optimization_category_label, format_optimization_risk_label,
-    format_optimization_severity_tag, render_inline_search_bar, render_windowed_list,
-    render_windowed_table, truncate_display,
+    compute_viewport_window, display_width, format_bytes_for, format_optimization_category_label,
+    format_optimization_risk_label, format_optimization_severity_tag, render_inline_search_bar,
+    render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 pub(super) fn render_optimize(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let show_split = state.last_layout_tier.shows_inspector();
@@ -1471,7 +1470,7 @@ pub(super) fn render_privacy_inspector(
     crate::views::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
-pub(super) fn hygiene_profile_title(lang: Language, profile_name: &str) -> String {
+pub(in crate::views) fn hygiene_profile_title(lang: Language, profile_name: &str) -> String {
     match profile_name {
         "daily-safe" => tr(lang, "hygiene.profile_daily_safe").to_string(),
         "weekly-dev" => tr(lang, "hygiene.profile_weekly_dev").to_string(),
@@ -1481,7 +1480,7 @@ pub(super) fn hygiene_profile_title(lang: Language, profile_name: &str) -> Strin
     }
 }
 
-pub(super) fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
+pub(in crate::views) fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
     match interval_hours {
         24 => tr(lang, "hygiene.cadence_daily").to_string(),
         72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
@@ -1494,7 +1493,7 @@ pub(super) fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> Stri
     }
 }
 
-pub(super) fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
+pub(in crate::views) fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ts) => {
             if ts.len() >= 16 && ts.contains('T') {
@@ -1507,7 +1506,7 @@ pub(super) fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> Str
     }
 }
 
-pub(super) fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
+pub(in crate::views) fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
     match step_id {
         "mise_prune" => tr(lang, "hygiene.step_mise"),
         "go_clean_cache" => tr(lang, "hygiene.step_go"),
@@ -1523,198 +1522,6 @@ pub(super) fn append_optimize_extra_sections(
     palette: &crate::theme::ThemePalette,
 ) {
     let lang = state.language;
-    let profiles = state.hygiene_profiles_list();
-    let total = profiles.len();
-    let sel_idx = clamp_index(state.hygiene_profile_selected, total);
-    let active_prof = profiles.get(sel_idx);
-
-    lines.push(Line::from(vec![
-        Span::styled(
-            tr(lang, "tui.tools.auto_hygiene_profiles_scheduled_time"),
-            palette.title_style(),
-        ),
-        Span::styled(
-            format!("  [{}/{}]", sel_idx + usize::from(total > 0), total),
-            palette.muted_style(),
-        ),
-    ]));
-    if let Some(prof) = active_prof {
-        let timer = state.hygiene_timer_statuses.get(&prof.name);
-        let title = hygiene_profile_title(lang, &prof.name);
-        let perm = prof.uses_permanent_delete();
-        let mode_badge = if perm {
-            Span::styled(
-                format!("[{}]", tr(lang, "hygiene.permanent_delete_badge")),
-                Style::default()
-                    .fg(palette.danger)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(
-                format!("[{}]", tr(lang, "delete_mode.trash")),
-                Style::default().fg(palette.info),
-            )
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {title} "),
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("({})", prof.name), palette.muted_style()),
-        ]));
-        lines.push(Line::from(Span::styled(
-            format!("  {}", tr(lang, "hygiene.safe_only_note")),
-            Style::default().fg(palette.info),
-        )));
-        let cats = &broomie_core::HYGIENE_SCHEDULE_CATEGORIES;
-        let cat_idx = clamp_index(state.hygiene_category_selected, cats.len());
-        let mut cat_spans = vec![Span::styled(
-            format!("  {}: ", tr(lang, "hygiene.categories_label")),
-            palette.muted_style(),
-        )];
-        for (idx, &cat) in cats.iter().enumerate() {
-            let active = prof.categories.contains(&cat);
-            let marker = if active { "☑" } else { "☐" };
-            let label = format!("{marker} {}", format_category_label(cat, lang));
-            let style = if idx == cat_idx {
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else if active {
-                Style::default().fg(palette.success)
-            } else {
-                palette.muted_style()
-            };
-            cat_spans.push(Span::styled(label, style));
-            cat_spans.push(Span::raw("  "));
-        }
-        lines.push(Line::from(cat_spans));
-        lines.push(Line::from(Span::styled(
-            format!("  {}", tr(lang, "hygiene.tui_cat_hint")),
-            Style::default().fg(palette.info),
-        )));
-
-        let (timer_lbl, timer_style) = match timer {
-            Some(t) if t.installed && t.active == Some(true) => (
-                format!("{} ({})", tr(lang, "hygiene.schedule_active"), t.backend),
-                Style::default().fg(palette.success),
-            ),
-            Some(t) if t.installed => (
-                tr_args(lang, "tui.tools.timer_on", &[&t.backend]),
-                Style::default().fg(palette.success),
-            ),
-            _ => (
-                tr(lang, "tui.tools.timer_off").to_string(),
-                palette.muted_style(),
-            ),
-        };
-        let cadence_lbl = hygiene_cadence_label(lang, prof.interval_hours);
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            mode_badge,
-            Span::styled(
-                format!(" · {cadence_lbl} · "),
-                Style::default().fg(palette.info),
-            ),
-            Span::styled(timer_lbl, timer_style),
-        ]));
-
-        let last_ts = timer
-            .and_then(|t| t.last_run_at.as_deref())
-            .or_else(|| state.hygiene_last_runs.get(&prof.name).map(String::as_str));
-        let next_ts = timer
-            .filter(|t| t.installed)
-            .and_then(|t| t.next_run_at.as_deref());
-        let last_lbl = format_hygiene_timestamp(last_ts, tr(lang, "hygiene.never_run"));
-        let next_lbl = format_hygiene_timestamp(next_ts, tr(lang, "hygiene.not_scheduled"));
-        lines.push(Line::from(vec![Span::styled(
-            format!(
-                "  {}: {last_lbl} · {}: {next_lbl}",
-                tr(lang, "hygiene.last_run"),
-                tr(lang, "hygiene.next_run")
-            ),
-            palette.muted_style(),
-        )]));
-
-        if prof.is_dev_cache_sweep() {
-            lines.push(Line::from(Span::styled(
-                format!("  {}", tr(lang, "hygiene.permanent_delete_note")),
-                Style::default().fg(palette.warning),
-            )));
-            let step_rows: Vec<(String, Option<bool>)> = if state.dev_sweep_steps.is_empty() {
-                [
-                    "mise_prune",
-                    "go_clean_cache",
-                    "zig_moon_caches",
-                    "agent_scratch_and_global",
-                ]
-                .into_iter()
-                .map(|id| (id.to_string(), None))
-                .collect()
-            } else {
-                state
-                    .dev_sweep_steps
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.id.clone(),
-                            s.tool_program.as_ref().map(|_| s.tool_available),
-                        )
-                    })
-                    .collect()
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {} ({} · {}d):",
-                    tr(lang, "hygiene.included_steps"),
-                    tr(lang, "hygiene.stale_days_label"),
-                    prof.effective_stale_days(state.config.idle_days)
-                ),
-                Style::default().fg(palette.info),
-            )));
-            for (step_id, tool_ready) in step_rows {
-                let mut row = vec![Span::styled(
-                    format!("    • {}", hygiene_step_label(lang, &step_id)),
-                    Style::default().fg(palette.fg),
-                )];
-                if let Some(ready) = tool_ready {
-                    let (badge, style) = if ready {
-                        (
-                            format!(" [{}]", tr(lang, "hygiene.tool_ready")),
-                            Style::default().fg(palette.success),
-                        )
-                    } else {
-                        (
-                            format!(" [{}]", tr(lang, "hygiene.tool_skipped")),
-                            palette.muted_style(),
-                        )
-                    };
-                    row.push(Span::styled(badge, style));
-                }
-                lines.push(Line::from(row));
-            }
-        }
-    }
-    lines.push(Line::from(Span::styled(
-        tr(lang, "tui.tools.g_cycle_profile_g_cadence"),
-        Style::default().fg(palette.info),
-    )));
-    if let Some((prof_name, summary)) = &state.last_hygiene_summary {
-        lines.push(Line::from(Span::styled(
-            tr_plural_fmt(
-                lang,
-                "tui_p.tools_hygiene_last",
-                summary.succeeded_count,
-                &[
-                    ("prof", prof_name),
-                    ("bytes", &format_bytes_for(lang, summary.freed_bytes)),
-                ],
-            ),
-            Style::default().fg(palette.success),
-        )));
-    }
 
     if matches!(state.profile.os, OsKind::MacOs { .. }) {
         lines.push(Line::from(""));

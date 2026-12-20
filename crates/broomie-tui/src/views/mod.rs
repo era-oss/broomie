@@ -8,6 +8,7 @@ pub mod junk_radar;
 pub mod logs;
 pub mod monitor;
 pub mod recovery;
+pub mod schedules;
 pub mod tools;
 pub mod update;
 

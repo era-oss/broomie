@@ -1,6 +1,6 @@
 # Tham chiếu Dòng lệnh CLI (`broomie`)
 
-Chạy `broomie` không kèm lệnh con sẽ mở giao diện **TUI 5 Nhóm / 13 mục + lớp phủ `Nhật ký` / `Tác vụ`** tương tác đồng bộ với Desktop GUI. Khi cung cấp lệnh con, `broomie` chạy ở chế độ CLI kịch bản hóa thông qua daemon nền dùng chung theo người dùng (hoặc chạy trực tiếp trong tiến trình với `--standalone` / `BROOMIE_NO_DAEMON=1`).
+Chạy `broomie` không kèm lệnh con sẽ mở giao diện **TUI 5 Nhóm / 14 mục + lớp phủ `Nhật ký` / `Tác vụ`** tương tác đồng bộ với Desktop GUI. Khi cung cấp lệnh con, `broomie` chạy ở chế độ CLI kịch bản hóa thông qua daemon nền dùng chung theo người dùng (hoặc chạy trực tiếp trong tiến trình với `--standalone` / `BROOMIE_NO_DAEMON=1`).
 
 ---
 

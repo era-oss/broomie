@@ -487,6 +487,7 @@ fn v0_10_0_five_group_sidebar_and_tui_consolidation_keys_present_in_both_languag
         "ui_mode.power_desc",
         "tab.short.apps",
         "tab.short.optimize",
+        "tab.short.schedules",
         "tab.short.settings",
         "tab.short.update",
         "tab.short.about",

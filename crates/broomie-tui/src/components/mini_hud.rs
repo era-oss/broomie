@@ -23,6 +23,7 @@ fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
         TabId::Cleaner => g.cleaner,
         TabId::DevCaches => g.dev,
         TabId::Disk => g.disk,
+        TabId::Schedules => g.schedules,
         TabId::Apps => g.apps,
         TabId::Optimize => g.optimize,
         TabId::Recovery => g.recovery,
@@ -41,6 +42,7 @@ fn tab_short_label(lang: Language, tab: TabId) -> &'static str {
         TabId::Cleaner => tr(lang, "tab.short.cleaner"),
         TabId::DevCaches => tr(lang, "tab.short.dev_caches"),
         TabId::Disk => tr(lang, "tab.short.disk"),
+        TabId::Schedules => tr(lang, "tab.short.schedules"),
         TabId::Apps => tr(lang, "tab.short.apps"),
         TabId::Optimize => tr(lang, "tab.short.optimize"),
         TabId::Recovery => tr(lang, "tab.short.recovery"),
@@ -65,7 +67,7 @@ fn tab_key_label(tab: TabId) -> &'static str {
         TabId::Monitor => "8",
         TabId::Agents => "9",
         TabId::Settings => "0",
-        TabId::JunkRadar | TabId::Update | TabId::About => "",
+        TabId::Schedules | TabId::JunkRadar | TabId::Update | TabId::About => "",
     }
 }
 
@@ -278,6 +280,31 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         .add_modifier(Modifier::BOLD)
                 },
             )),
+            TabId::Schedules => {
+                let enabled = state
+                    .hygiene_profiles_list()
+                    .iter()
+                    .filter(|p| {
+                        p.enabled
+                            || state
+                                .hygiene_timer_statuses
+                                .get(&p.name)
+                                .is_some_and(|t| t.installed)
+                    })
+                    .count();
+                (enabled > 0).then(|| {
+                    (
+                        format!("{enabled}"),
+                        if is_active {
+                            Style::default().fg(palette.highlight_fg)
+                        } else {
+                            Style::default()
+                                .fg(palette.success)
+                                .add_modifier(Modifier::BOLD)
+                        },
+                    )
+                })
+            }
             TabId::Update
                 if state
                     .update_check
@@ -2198,6 +2225,14 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 }
                 hints
             }
+            TabId::Schedules => vec![
+                ("j/k/g", "hygiene.cadence_label"),
+                ("c", "hygiene.categories_label"),
+                ("n/Space", "hygiene.enabled"),
+                ("p", "hygiene.run_now"),
+                ("P", "hygiene.dry_run"),
+                ("0", "nav.section.settings"),
+            ],
             TabId::About => vec![
                 ("y/c", "about.copy_sysinfo_btn"),
                 ("u", "nav.section.update"),

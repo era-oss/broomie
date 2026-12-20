@@ -972,11 +972,10 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
         }) if profile_name == "dev-cache-sweep"
     )));
 
-    // Palette command selects dev-cache-sweep and enables schedule
+    // Palette command selects dev-cache-sweep, switches to Schedules, and enables schedule
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let toggle_eff = state.apply_action(Action::ToggleDevCacheSweepSchedule);
-    assert_eq!(state.active_tab, TabId::Optimize);
-    assert_eq!(state.tools_subview, ToolsSubView::Optimize);
+    assert_eq!(state.active_tab, TabId::Schedules);
     assert_eq!(state.hygiene_profile_selected, 3);
     assert!(toggle_eff.iter().any(|e| matches!(
         e,

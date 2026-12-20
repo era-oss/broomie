@@ -133,7 +133,7 @@ Verified across the workspace by `v100_ia_antiscope_audit` and `v100_security_au
 4. **No mutating MCP tools** (`broomie-mcp` exposes strictly **66** read-only tools).
 5. **No kernel antivirus** or kernel outbound-blocking packet-filter firewall drivers.
 6. **No forced AI chatbot sidebars**, cloud account login walls, or background telemetry collection.
-7. **No 3rd UI platform (such as Web UI) and strict IA isolation**: both `broomie-gui` (`15` `GuiSection`s) and `broomie-tui` (`13` `TabId` sections + `[L]`/`F9` `Logs`/`Jobs` overlay) enforce the **5-Group Sidebar IA** (`Overview` top anchor + 5 groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System` including dedicated `Schedules`, `Apps & Uninstaller`, `Update`, and `About`, keeping **`Clean & Storage` strictly isolated from `Safety & Recovery`**).
+7. **No 3rd UI platform (such as Web UI) and strict IA isolation**: both `broomie-gui` (`15` `GuiSection`s) and `broomie-tui` (`14` `TabId` sections + `[L]`/`F9` `Logs`/`Jobs` overlay) enforce the **5-Group Sidebar IA** (`Overview` top anchor + 5 groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System` including dedicated `Schedules`, `Apps & Uninstaller`, `Update`, and `About`, keeping **`Clean & Storage` strictly isolated from `Safety & Recovery`**).
 
 ## Related Guides
 

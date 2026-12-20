@@ -6691,6 +6691,7 @@ recovery.unlock_power_btn	解锁高级恢复
 gui.tools_menu	工具
 tab.short.apps	应用
 tab.short.optimize	优化
+tab.short.schedules	定时
 tab.short.settings	设置
 tab.short.update	更新
 tab.short.about	关于

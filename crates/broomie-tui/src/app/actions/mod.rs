@@ -756,6 +756,15 @@ impl AppState {
                 eff.extend(self.effects_for_tools_subview());
                 eff
             }
+            TabId::Schedules => {
+                let mut eff = vec![self.refresh_dev_sweep_steps_effect()];
+                for prof in self.hygiene_profiles_list() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
+                        profile_name: prof.name,
+                    }));
+                }
+                eff
+            }
             TabId::Optimize => {
                 let mut eff = Vec::new();
                 if !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
@@ -1310,6 +1319,15 @@ impl AppState {
                         current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                     }),
                 ]
+            }
+            TabId::Schedules => {
+                let mut eff = vec![self.refresh_dev_sweep_steps_effect()];
+                for prof in self.hygiene_profiles_list() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
+                        profile_name: prof.name,
+                    }));
+                }
+                eff
             }
             TabId::About => Vec::new(),
             TabId::Settings => {

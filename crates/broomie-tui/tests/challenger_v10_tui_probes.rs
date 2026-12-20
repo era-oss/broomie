@@ -26,8 +26,8 @@ fn draw(state: &mut AppState, w: u16, h: u16) {
 
 #[test]
 fn thirteen_tabs_monitor_preserved_dupes_absorbed_and_recovery_shortcuts() {
-    assert_eq!(TabId::ALL.len(), 13);
-    assert_eq!(TabId::Monitor.index(), 7);
+    assert_eq!(TabId::ALL.len(), 14);
+    assert_eq!(TabId::Monitor.index(), 8);
 
     let mock = MockCoreBackend::new();
     let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);

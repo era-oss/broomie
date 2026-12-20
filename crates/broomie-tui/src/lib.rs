@@ -1,4 +1,4 @@
-//! Full 5-group / 13-section Ratatui 0.30 terminal user interface for `broomie`.
+//! Full 5-group / 14-section Ratatui 0.30 terminal user interface for `broomie`.
 
 pub mod action;
 pub mod app;

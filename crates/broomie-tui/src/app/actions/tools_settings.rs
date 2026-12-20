@@ -502,11 +502,11 @@ impl AppState {
         let title = if prof.uses_permanent_delete() {
             format!(
                 "{} · {}",
-                tr(self.language, "tools.sub_optimize"),
+                tr(self.language, "nav.section.schedules"),
                 tr(self.language, "hygiene.permanent_delete_badge")
             )
         } else {
-            tr(self.language, "tools.sub_optimize").to_string()
+            tr(self.language, "nav.section.schedules").to_string()
         };
         self.confirm_modal = Some(ConfirmModal {
             title,
