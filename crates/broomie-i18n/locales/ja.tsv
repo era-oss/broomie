@@ -2305,7 +2305,6 @@ tui.tools.d_live	 [D] 本番
 tui.tools.enter_apply_p_pin_e	[Enter] 適用 · [p] 固定 · [e] バンドル · [b] 比較
 tui.tools.filtered	絞り込み済み
 tui.tools.auto_hygiene_profiles_scheduled_time	自動ハイジーンプロファイルと定期タイマー
-tui.tools.timer_off	タイマー オフ
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  /etc/pam.d/sudo_local で有効
 tui.tools.disabled_press_u_to_enable	  無効（[u] で有効化 / [U] でドライラン）

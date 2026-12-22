@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1](https://github.com/era-oss/broomie/releases/tag/v2.4.1) - 2026-12-22
+
+### Fixed
+
+- **Scheduled Trash cleans failing on `usrquota` tmpfs (`broomie-core`)**: When the FreeDesktop per-volume trash (`/tmp/.Trash-<uid>`) returns `EDQUOT`/`ENOSPC`, `trash_path_platform_safe` now falls back to the Linux home trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`) with a spec-compliant percent-encoded `.trashinfo` receipt (copy + remove across filesystems, symlinks preserved, unique name allocation) so `daily-safe` Trash cleanups succeed and items stay restorable instead of reporting `CLEAN_FAILED` for every stale `/tmp` entry.
+- **TUI `Schedules` timer state never reaching the UI (`broomie-tui`, `broomie-core`)**: Removed the `CoreEvent::HygieneTimerUpdated` discard arm that dropped every timer status reply (leaving profiles stuck at `Timer not installed (re-enable)` and making the toggle non-converging), stopped deduplicating per-profile `HygieneTimerStatus` queries, cleared `BusyOp::HygieneTimer` only when the last hygiene timer task finishes, rendered `Timer ON (<backend>)` with substituted arguments instead of a raw `{0}`, showed `Enable Schedule` when off, allowed a single toggle press to repair drift even before the status query returns, and reported systemd timers whose unit file exists but is inactive/disabled as drift (`installed: false`).
+- **Launcher JSON contract tests racing a live local daemon (`broomie-cli`)**: The contract harness now pins `BROOMIE_DAEMON_SOCKET` to a path inside its throwaway home so a developer's running daemon cannot satisfy `daemon.running == false` assertions.
+
+[2.4.1]: https://github.com/era-oss/broomie/compare/v2.4.0...v2.4.1
+
 ## [2.4.0](https://github.com/era-oss/broomie/releases/tag/v2.4.0) - 2026-12-20
 
 ### Changed

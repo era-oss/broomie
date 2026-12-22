@@ -5,7 +5,7 @@
 ## 1. Deletion Modes
 
 - **`DryRun` & `--emit-script`**: Enumerates targets and computes reclaimable bytes without mutating the filesystem or running destructive commands; `--emit-script <PATH>` writes an auditable `.sh` or `.ps1` script with POSIX/PowerShell escaping without executing deletions.
-- **`Trash` (Default for user data & general caches)**: Sends files and directories to the OS Trash/Recycle Bin via `trash::delete_all` so users can recover items (kept mandatory as default for general `Cleaner`, `Disk`, `Apps`, and `Git Worktrees`).
+- **`Trash` (Default for user data & general caches)**: Sends files and directories to the OS Trash/Recycle Bin via `trash::delete_all` so users can recover items (kept mandatory as default for general `Cleaner`, `Disk`, `Apps`, and `Git Worktrees`). On Linux, when the per-volume trash (`/tmp/.Trash-<uid>` on a `usrquota` tmpfs) rejects the move with `EDQUOT`/`ENOSPC`, `broomie` falls back to the FreeDesktop home trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`) with a spec-compliant percent-encoded `.trashinfo` receipt (copy + remove across filesystems, symlinks recreated as symlinks), so items stay restorable; permission failures are never converted into a silent move.
 - **`Permanent` (`--permanent`, default for regenerable dev/build caches)**: Direct `SafetyGuard`-validated unlinking; enabled by default for regenerable developer build caches (`DevCaches`, `AiModels`, `AgentStorage`, `broomie dev`, `broomie dev agent-storage`, `broomie clean --profile dev`, and the `weekly-dev` hygiene profile, while CLI retains `--trash` opt-in), and opt-in after confirmation for general paths.
 - **`Shred` (`--shred`)**: Opt-in overwrite-before-unlink for sensitive privacy targets.
 

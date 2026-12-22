@@ -9958,12 +9958,19 @@ async fn scheduled_dev_cache_sweep_renders_and_dispatches_across_en_vi() {
     assert!(txt120.contains("Safe Junk Categories"));
     assert!(txt120.contains("2026-12-05 10:00 UTC"));
     assert!(txt120.contains("2026-12-08 10:00 UTC"));
+    assert!(
+        txt120.contains("Timer ON (systemd-user)"),
+        "Schedules must render the substituted timer backend, never a raw {{0}}:\n{txt120}"
+    );
+    assert!(!txt120.contains("{0}"));
 
     state.language = Language::Vi;
     let (_b_vi, txt_vi) = draw_to_string(&mut state, 120, 40);
     assert!(txt_vi.contains("Dọn Cache Dev Định Kỳ"));
     assert!(txt_vi.contains("Xóa vĩnh viễn"));
     assert!(txt_vi.contains("Mỗi 3 ngày (72g)"));
+    assert!(txt_vi.contains("Hẹn giờ BẬT (systemd-user)"));
+    assert!(!txt_vi.contains("{0}"));
 
     // Palette contains dev-cache-sweep commands
     state.language = Language::En;

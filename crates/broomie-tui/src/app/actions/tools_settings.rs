@@ -564,7 +564,9 @@ impl AppState {
             .hygiene_timer_statuses
             .get(&prof.name)
             .is_some_and(|t| t.installed);
-        let next_enabled = !installed;
+        // If the timer status query has not returned yet, an enabled profile with a missing
+        // timer is drift ("re-enable"), so a single Space press repairs it instead of no-oping.
+        let next_enabled = !installed || !prof.enabled;
         self.start_busy(BusyOp::HygieneTimer, None);
         vec![TuiEffect::DispatchCore(CoreCommand::SetHygieneSchedule {
             profile_name: prof.name.clone(),

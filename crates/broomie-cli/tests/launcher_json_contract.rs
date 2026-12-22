@@ -16,6 +16,13 @@ fn repo_root() -> PathBuf {
 
 fn broomie_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
+    // Pin the daemon socket to a path inside the throwaway home: `daemon status` probes the real
+    // endpoint even under `BROOMIE_NO_DAEMON`, and a developer's live daemon would otherwise leak
+    // into the `running: false` contract assertions.
+    #[cfg(unix)]
+    let socket = home.join(".broomie-test-daemon/daemon.sock");
+    #[cfg(windows)]
+    let socket = PathBuf::from(r"\\.\pipe\broomie-test-launcher-json-contract");
     cmd.env("BROOMIE_HOME", home)
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -23,6 +30,7 @@ fn broomie_cmd(home: &Path) -> Command {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("BROOMIE_DAEMON_SOCKET", socket)
         .env("BROOMIE_NO_DAEMON", "1")
         .env("BROOMIE_NO_UPDATE_CHECK", "1");
     cmd

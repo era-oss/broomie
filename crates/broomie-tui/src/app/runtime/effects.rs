@@ -39,13 +39,6 @@ pub(in crate::app) fn apply_tagged_core_msg(
                 return false;
             }
             match *event {
-                CoreEvent::SentinelEventAcknowledged { .. }
-                | CoreEvent::HygieneTimerUpdated { .. }
-                | CoreEvent::ExternalVolumeScanned { .. }
-                | CoreEvent::TouchIdStatusReady(_)
-                | CoreEvent::TouchIdUpdated { .. }
-                | CoreEvent::SlimCandidatesReady(_)
-                | CoreEvent::SlimApplied(_) => {}
                 CoreEvent::Error(msg) => {
                     let finish_op = kind
                         .busy_op()

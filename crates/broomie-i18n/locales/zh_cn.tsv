@@ -2306,7 +2306,6 @@ tui.tools.d_live	 [D] 实时
 tui.tools.enter_apply_p_pin_e	[Enter] 应用 · [p] 固定 · [e] 导出包 · [b] 对比
 tui.tools.filtered	已筛选
 tui.tools.auto_hygiene_profiles_scheduled_time	自动卫生配置文件与定时任务
-tui.tools.timer_off	定时器已关闭
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  已在 /etc/pam.d/sudo_local 中启用
 tui.tools.disabled_press_u_to_enable	  已禁用（按 [u] 启用 / [U] 试运行）
