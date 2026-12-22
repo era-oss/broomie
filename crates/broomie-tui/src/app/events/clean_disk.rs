@@ -780,12 +780,14 @@ impl AppState {
                 profile_name,
                 status,
             } => {
-                self.finish_busy(BusyOp::HygieneTimer);
-                let detail = status.detail.clone();
+                // `BusyOp::HygieneTimer` is cleared by `TaggedCoreMsg::Done` once the last
+                // hygiene timer task finishes; clearing it per-event would unlock the UI
+                // while sibling profile status queries are still in flight.
                 if let Some(last) = &status.last_run_at {
                     self.hygiene_last_runs
                         .insert(profile_name.clone(), last.clone());
                 }
+                let detail = status.detail.clone();
                 self.hygiene_timer_statuses.insert(profile_name, status);
                 self.set_banner(StatusLevel::Info, detail);
             }

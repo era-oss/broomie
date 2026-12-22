@@ -35,6 +35,8 @@ mod guards;
 mod path_policy;
 mod script_ledger;
 mod staging;
+#[cfg(all(target_os = "linux", feature = "mutating-engine"))]
+mod trash_fallback;
 
 #[cfg(test)]
 mod tests;
@@ -802,7 +804,18 @@ pub fn trash_path_platform_safe(target: &Path) -> Result<(), trash::Error> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        trash::delete(target)
+        match trash::delete(target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                if trash_fallback::is_trash_quota_or_space_error(&err)
+                    && trash_fallback::move_to_linux_home_trash(target).is_ok()
+                {
+                    return Ok(());
+                }
+                Err(err)
+            }
+        }
     }
 }
 

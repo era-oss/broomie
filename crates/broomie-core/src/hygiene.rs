@@ -1138,16 +1138,25 @@ fn hygiene_timer_status_inner(
                     next_run_at = parsed_next;
                     scheduler_last_run = parsed_last;
                 }
+                // `systemctl --user enable --now` writes the unit file before the timer is
+                // active/loading; report drift honestly when the unit is known inactive.
+                let installed = active != Some(false);
                 let last_run_at = recorded_last_run.or(scheduler_last_run);
                 if next_run_at.is_none() {
                     next_run_at = estimate_next_run_rfc3339(last_run_at.as_deref(), interval);
                 }
                 Ok(TimerStatus {
-                    installed: true,
+                    installed,
                     backend: "systemd-user".to_string(),
                     unit_path: Some(timer_path),
                     interval_minutes: interval,
-                    detail: format!("systemd --user hygiene timer `{profile_name}` installed"),
+                    detail: if installed {
+                        format!("systemd --user hygiene timer `{profile_name}` installed")
+                    } else {
+                        format!(
+                            "systemd --user hygiene timer `{profile_name}` is written but not active (run `systemctl --user enable --now {timer_name}`)"
+                        )
+                    },
                     active,
                     last_run_at,
                     next_run_at,
@@ -1944,6 +1953,53 @@ Status:                               Ready\n";
             status.next_run_at.as_deref(),
             Some("Mon 2026-12-07 10:00:00 UTC")
         );
+    }
+
+    #[test]
+    fn written_but_inactive_systemd_timer_reports_drift_not_installed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let linux_prof = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "hyg-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        install_hygiene_timer_with_runner(
+            &linux_prof,
+            &paths,
+            "daily-safe",
+            24,
+            Path::new("/usr/bin/broomie"),
+            &StubRunner::ok(),
+        )
+        .expect("install timer");
+
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "systemctl --user show broomie-hygiene-daily-safe.timer --property=ActiveState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec".to_string(),
+            "ActiveState=inactive\nUnitFileState=disabled\n".to_string(),
+        );
+        let status = hygiene_timer_status_with_live_query(
+            &linux_prof,
+            &paths,
+            "daily-safe",
+            &MapTimerRunner { outputs },
+            true,
+        )
+        .expect("timer status");
+        assert!(
+            !status.installed,
+            "unit file written but inactive/disabled must report drift"
+        );
+        assert_eq!(status.active, Some(false));
+        assert!(status.detail.contains("not active"));
     }
 
     #[test]

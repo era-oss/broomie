@@ -2305,7 +2305,6 @@ tui.tools.d_live	 [D] LIVE
 tui.tools.enter_apply_p_pin_e	[Enter] Anwenden · [p] Fixieren · [e] Paket · [b] Diff
 tui.tools.filtered	Gefiltert
 tui.tools.auto_hygiene_profiles_scheduled_time	Auto-Hygiene-Profile & geplante Timer
-tui.tools.timer_off	Timer AUS
 tui.tools.macos_touch_id_sudo_pam	macOS Touch ID sudo (pam_tid.so)
 tui.tools.enabled_in_etc_pam_d	  Aktiviert in /etc/pam.d/sudo_local
 tui.tools.disabled_press_u_to_enable	  Deaktiviert ([u] aktivieren / [U] Testlauf)

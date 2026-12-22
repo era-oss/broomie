@@ -17,7 +17,7 @@ use crate::app::{AppState, clamp_index};
 use crate::components::widgets::{
     format_bytes_for, format_category_label, render_scrollable_paragraph,
 };
-use crate::i18n::{tr, tr_plural_fmt};
+use crate::i18n::{tr, tr_args, tr_plural_fmt};
 
 use super::tools::optimize_security::{
     format_hygiene_timestamp, hygiene_cadence_label, hygiene_profile_title, hygiene_step_label,
@@ -209,18 +209,18 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             sc.defer_on_battery,
             tr(lang, "smart_care.defer_battery").to_string(),
             if sc.defer_on_battery {
-                tr(lang, "tui.tools.timer_on").to_string()
+                tr(lang, "tools.on").to_string()
             } else {
-                tr(lang, "tui.tools.timer_off").to_string()
+                tr(lang, "tools.off").to_string()
             },
         ),
         (
             sc.defer_when_agents_active,
             tr(lang, "smart_care.defer_active_agents").to_string(),
             if sc.defer_when_agents_active {
-                tr(lang, "tui.tools.timer_on").to_string()
+                tr(lang, "tools.on").to_string()
             } else {
-                tr(lang, "tui.tools.timer_off").to_string()
+                tr(lang, "tools.off").to_string()
             },
         ),
         (
@@ -295,7 +295,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             HonestTimerState::Active => {
                 let backend = timer.map(|t| t.backend.as_str()).unwrap_or("os");
                 (
-                    format!("[● {} · {backend}]", tr(lang, "tui.tools.timer_on")),
+                    format!("[● {}]", tr_args(lang, "tui.tools.timer_on", &[backend])),
                     Style::default()
                         .fg(palette.success)
                         .add_modifier(Modifier::BOLD),
@@ -308,7 +308,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
             HonestTimerState::Off => (
-                format!("[ {} ]", tr(lang, "tui.tools.timer_off")),
+                format!("[ {} ]", tr(lang, "hygiene.schedule_enable")),
                 palette.muted_style(),
             ),
         };
@@ -387,13 +387,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 SchedulesRightRow::ScheduleToggle => {
                     let val = match timer_state {
                         HonestTimerState::Active => {
-                            format!("[ ● {} ]", tr(lang, "tui.tools.timer_on"))
+                            let backend = timer.map(|t| t.backend.as_str()).unwrap_or("os");
+                            format!("[ ● {} ]", tr_args(lang, "tui.tools.timer_on", &[backend]))
                         }
                         HonestTimerState::DriftNotInstalled => {
                             format!("[ ! {} ]", tr(lang, "hygiene.drift_not_installed"))
                         }
                         HonestTimerState::Off => {
-                            format!("[   {} ]", tr(lang, "tui.tools.timer_off"))
+                            format!("[ {} ]", tr(lang, "hygiene.schedule_enable"))
                         }
                     };
                     detail_lines.push(form_kv_line(

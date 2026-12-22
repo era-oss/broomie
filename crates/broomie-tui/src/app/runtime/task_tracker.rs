@@ -545,7 +545,6 @@ impl TaskKind {
                 | Self::AgentsScan
                 | Self::JunkReport
                 | Self::RadarTimerStatus
-                | Self::HygieneTimerStatus
                 | Self::AuditLogs
                 | Self::DiagnosticLogs
                 | Self::ToolsApps

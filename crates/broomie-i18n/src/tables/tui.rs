@@ -137,7 +137,6 @@ crate::i18n_table! {
     "tui.tools.enter_apply_p_pin_e" => { en: "[Enter] Apply · [p] Pin · [e] Bundle · [b] Diff", vi: "[Enter] Nâng · [p] Ghim · [e] Gói · [b] So sánh" },
     "tui.tools.filtered" => { en: "Filtered", vi: "Đã lọc" },
     "tui.tools.auto_hygiene_profiles_scheduled_time" => { en: "Auto-Hygiene Profiles & Scheduled Timers", vi: "Hồ sơ Tự động dọn & Hẹn giờ nền" },
-    "tui.tools.timer_off" => { en: "Timer OFF", vi: "Hẹn giờ TẮT" },
     "tui.tools.macos_touch_id_sudo_pam" => { en: "macOS Touch ID sudo (pam_tid.so)", vi: "macOS Touch ID cho sudo (pam_tid.so)" },
     "tui.tools.enabled_in_etc_pam_d" => { en: "  Enabled in /etc/pam.d/sudo_local", vi: "  Đã bật trong /etc/pam.d/sudo_local" },
     "tui.tools.disabled_press_u_to_enable" => { en: "  Disabled (press [u] to enable / [U] dry-run)", vi: "  Đang tắt (nhấn [u] để bật / [U] chạy thử)" },

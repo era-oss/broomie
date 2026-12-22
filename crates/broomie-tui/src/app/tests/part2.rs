@@ -1008,6 +1008,64 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     assert!(modal_vi.message.contains("xóa vĩnh viễn"));
 }
 
+#[tokio::test]
+async fn hygiene_timer_status_events_reach_state_and_done_clears_busy_per_profile() {
+    let backend = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(backend.profile(), backend.config(), backend.paths(), None);
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+
+    // Spawning status queries for two profiles at once must not dedup the second one away.
+    let (tx, mut rx) = mpsc::channel(64);
+    state.start_busy(BusyOp::HygieneTimer, None);
+    let first = tracker.spawn(
+        backend.clone(),
+        CoreCommand::HygieneTimerStatus {
+            profile_name: "daily-safe".to_string(),
+        },
+        tx.clone(),
+    );
+    let second = tracker.spawn(
+        backend.clone(),
+        CoreCommand::SetHygieneSchedule {
+            profile_name: "privacy-safe".to_string(),
+            enabled: true,
+            interval_hours: 168,
+            stale_days: None,
+            run_hour: None,
+            run_weekday: None,
+        },
+        tx,
+    );
+    assert_eq!(first, SpawnOutcome::Spawned);
+    assert_eq!(second, SpawnOutcome::Spawned);
+
+    let mut saw_status = false;
+    while let Some(msg) = rx.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+        if state.hygiene_timer_statuses.contains_key("daily-safe") {
+            saw_status = true;
+        }
+    }
+    assert!(saw_status, "HygieneTimerUpdated must populate AppState");
+    let status = state
+        .hygiene_timer_statuses
+        .get("daily-safe")
+        .expect("daily-safe status stored");
+    assert!(!status.installed, "mock timer starts uninstalled");
+    let privacy = state
+        .hygiene_timer_statuses
+        .get("privacy-safe")
+        .expect("privacy-safe status stored");
+    assert!(privacy.installed, "SetHygieneSchedule(true) installs timer");
+    assert_eq!(privacy.backend, "systemd-user");
+    assert!(
+        !state.busy_ops.contains(&BusyOp::HygieneTimer),
+        "Done for the last hygiene timer task clears BusyOp::HygieneTimer"
+    );
+    root_cancel.cancel();
+}
+
 #[test]
 fn clipboard_wl_copy_uses_plain_text_mime_and_probed_wayland_socket() {
     use super::clipboard::{ClipboardEnv, ClipboardTool, build_clipboard_tool_command};
