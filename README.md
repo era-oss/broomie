@@ -108,7 +108,7 @@ See [MCP & Helper Guide](docs/mcp-and-helper-guide.md) for schemas, bounds, and 
 
 ## Installation
 
-### Quick Install Script (Latest `v2.3.0` Release)
+### Quick Install Script (Latest `v2.4.1` Release)
 
 Installs the latest GitHub Release with automatic OS/architecture detection and mandatory SHA-256 verification:
 
@@ -123,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --helper
 
 # Combine component flags, pin a specific version, or choose a custom directory
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v2.3.0 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v2.4.1 --dir /usr/local/bin
 ```
 
 ```powershell
@@ -190,7 +190,7 @@ broomie-gui                                         # Launch the 5-Group Sidebar
 ```
 
 <details open>
-<summary><strong>Essential v2.3.0 Workflows</strong></summary>
+<summary><strong>Essential v2.4.1 Workflows</strong></summary>
 
 ```bash
 # Smart Care, Script Export & Hygiene
