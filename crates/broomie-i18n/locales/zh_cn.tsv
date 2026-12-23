@@ -3096,7 +3096,6 @@ gui.dash.smart_care_previewing	智能养护正在运行试运行预览...
 gui.dash.smart_care_unscanned_hint	智能养护尚未扫描 — 点击“运行安全修复”或“扫描安全项”以检测安全可释放项。
 gui.dash.smart_care_empty_msg	智能养护未发现可修复的安全可释放项。
 gui.dash.smart_care_readonly	只读模式下已禁用智能养护安全修复。
-gui.dash.score_delta	评分变化
 gui.dash.autostart_mode	自启动模式
 gui.dash.autostart_daemon	后台守护进程
 gui.dash.autostart_gui	桌面 GUI
@@ -3122,10 +3121,16 @@ gui.dash.smart_status_deferred	已延后
 gui.dash.no_scan_yet	点击“刷新”开始扫描
 gui.dash.not_scanned	尚未扫描
 gui.dash.no_sample	无样本
-gui.dash.safe_reclaimable	安全可释放
-gui.dash.summary_label	摘要
 gui.dash.free_short	剩余
 gui.dash.used_short	已用
+gui.dash.reclaimable_now	可回收垃圾
+gui.dash.volume_headline	可用 {free} · {pct}%
+gui.dash.volume_used_of	已用 {used} / {total}
+gui.dash.volume_share	占卷 {pct}
+gui.dash.reclaimable_junk_caption	可回收
+gui.dash.peek_safe_fixes	安全修复
+gui.dash.peek_needs_review	需审阅
+gui.dash.peek_health_delta	健康度
 gui.cleaner.cat_all	全部
 gui.cleaner.cat_system	系统
 gui.cleaner.cat_user_cache	用户缓存

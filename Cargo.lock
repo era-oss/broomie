@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-analyzer"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cleaners"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "async-trait",
  "broomie-platform",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cli"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-core",
  "broomie-i18n",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-core"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-gui"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-core",
  "broomie-i18n",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-helper"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-platform",
  "libc",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-i18n"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-platform",
  "chrono",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-mcp"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-core",
  "proptest",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-monitor"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "broomie-platform",
  "broomie-storage",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-platform"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "directories",
  "ed25519-dalek",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-recovery"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-storage"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "blake3",
  "broomie-platform",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-tui"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "arboard",
  "broomie-core",

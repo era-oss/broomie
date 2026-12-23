@@ -267,6 +267,26 @@ fn parse_docker_cli_reclaimed_bytes_handles_units_and_zero() {
 }
 
 #[test]
+fn parse_antigravity_cli_reclaimed_bytes_from_conversation_clean_summary() {
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout(
+            "Deleted 4701 conversation(s), reclaimed 30.89 GB.\n"
+        ),
+        Some(30_890_000_000)
+    );
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout(
+            "Deleted 2 conversation(s), reclaimed 369.9 MB.\nSkipping 1 active conversation(s)."
+        ),
+        Some(369_900_000)
+    );
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout("Skipping 1 active conversation(s) currently open"),
+        None
+    );
+}
+
+#[test]
 fn cli_command_missing_executable_reports_command_not_found_clearly() {
     let err = execute_cli_command_measured(
         "broomie-definitely-nonexistent-cli-tool",
@@ -2082,6 +2102,88 @@ fn append_operations_log_creates_private_0600_file() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn antigravity_cli_conversation_pruner_allowlist_is_strict() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let item = CleanItem {
+        id: "agent.storage:agy".to_string(),
+        cleaner_id: "ai.agent_storage".to_string(),
+        label: "Antigravity CLI Conversations (Agent Storage)".to_string(),
+        path: paths.home.join(".gemini/antigravity-cli/conversations"),
+        allowed_root: Some(paths.home.join(".gemini/antigravity-cli")),
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::AiAgent,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "agy".to_string(),
+            args: vec!["conversations".to_string(), "clean".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let ok = |args: &[&str]| {
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item,
+            "agy",
+            &args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>(),
+        )
+    };
+
+    assert!(
+        ok(&[
+            "conversations",
+            "clean",
+            "--older-than",
+            "7d",
+            "--keep-recent",
+            "10",
+            "--yes"
+        ])
+        .is_ok()
+    );
+    assert!(ok(&["conversations", "clean", "--min-size", "1.5GB", "-y"]).is_ok());
+
+    // Shell metacharacters, arbitrary ids, missing flag values and unbounded digits are rejected.
+    for bad in [
+        vec!["conversations", "clean", ";rm -rf ~"],
+        vec!["conversations", "clean", "--older-than"],
+        vec!["conversations", "clean", "--older-than", "7days"],
+        vec!["conversations", "clean", "--keep-recent", "-1"],
+        vec!["conversations", "clean", "--min-size", "1GB && echo"],
+        vec!["clean"],
+        vec!["conversations", "list"],
+        vec!["conversations", "compact"],
+        vec!["../../bin/sh", "clean", "--yes"],
+    ] {
+        assert!(
+            ok(&bad).is_err(),
+            "unsafe agy args must be rejected: {bad:?}"
+        );
+    }
+
+    // `agy` is only allowed for the agent storage cleaner.
+    let mut other = item.clone();
+    other.cleaner_id = "dev.docker".to_string();
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &other,
+            "agy",
+            &["conversations".into(), "clean".into(), "--yes".into()],
+        )
+        .is_err()
+    );
 }
 
 #[test]

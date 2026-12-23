@@ -3095,7 +3095,6 @@ gui.dash.smart_care_previewing	Smart Care führt eine Testlauf-Vorschau aus...
 gui.dash.smart_care_unscanned_hint	Smart Care hat noch nicht gescannt — klicke auf „Sichere Korrekturen ausführen“ oder „Sichere Elemente scannen“, um freigebbare Elemente zu finden.
 gui.dash.smart_care_empty_msg	Smart Care hat keine sicheren freigebbaren Elemente gefunden.
 gui.dash.smart_care_readonly	Sichere Smart-Care-Korrekturen sind im schreibgeschützten Modus deaktiviert.
-gui.dash.score_delta	Bewertungsänderung
 gui.dash.autostart_mode	Autostart-Modus
 gui.dash.autostart_daemon	Hintergrund-Daemon
 gui.dash.autostart_gui	Desktop-GUI
@@ -3121,10 +3120,16 @@ gui.dash.smart_status_deferred	Verschoben
 gui.dash.no_scan_yet	Zum Scannen Aktualisieren klicken
 gui.dash.not_scanned	Nicht gescannt
 gui.dash.no_sample	Keine Messung
-gui.dash.safe_reclaimable	Sicher freigebbar
-gui.dash.summary_label	Zusammenfassung
 gui.dash.free_short	frei
 gui.dash.used_short	belegt
+gui.dash.reclaimable_now	Freigebbarer Datenmüll
+gui.dash.volume_headline	{free} frei · {pct}%
+gui.dash.volume_used_of	{used} von {total} belegt
+gui.dash.volume_share	{pct} des Volumens
+gui.dash.reclaimable_junk_caption	freigebbar
+gui.dash.peek_safe_fixes	Sichere Korrekturen
+gui.dash.peek_needs_review	Prüfen
+gui.dash.peek_health_delta	Zustand
 gui.cleaner.cat_all	Alle
 gui.cleaner.cat_system	System
 gui.cleaner.cat_user_cache	Benutzer-Cache

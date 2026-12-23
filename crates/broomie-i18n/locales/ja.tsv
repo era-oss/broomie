@@ -3095,7 +3095,6 @@ gui.dash.smart_care_previewing	スマートケアがドライランプレビュ�
 gui.dash.smart_care_unscanned_hint	スマートケアはまだスキャンされていません — 「安全な修復を実行」または「安全項目をスキャン」をクリックして安全に回収可能な項目を検出してください。
 gui.dash.smart_care_empty_msg	スマートケアで修復可能な安全項目は見つかりませんでした。
 gui.dash.smart_care_readonly	読み取り専用モードではスマートケアの安全な修復は無効です。
-gui.dash.score_delta	スコア変化
 gui.dash.autostart_mode	自動起動モード
 gui.dash.autostart_daemon	バックグラウンドデーモン
 gui.dash.autostart_gui	デスクトップ GUI
@@ -3121,10 +3120,16 @@ gui.dash.smart_status_deferred	延期済み
 gui.dash.no_scan_yet	「更新」をクリックしてスキャン
 gui.dash.not_scanned	未スキャン
 gui.dash.no_sample	サンプルなし
-gui.dash.safe_reclaimable	安全に回収可能
-gui.dash.summary_label	概要
 gui.dash.free_short	空き
 gui.dash.used_short	使用済み
+gui.dash.reclaimable_now	回収可能なジャンク
+gui.dash.volume_headline	空き {free} · {pct}%
+gui.dash.volume_used_of	使用 {used} / {total}
+gui.dash.volume_share	容量の {pct}
+gui.dash.reclaimable_junk_caption	回収可能
+gui.dash.peek_safe_fixes	安全な修正
+gui.dash.peek_needs_review	確認が必要
+gui.dash.peek_health_delta	ヘルス
 gui.cleaner.cat_all	すべて
 gui.cleaner.cat_system	システム
 gui.cleaner.cat_user_cache	ユーザーキャッシュ

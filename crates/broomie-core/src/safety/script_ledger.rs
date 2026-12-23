@@ -136,6 +136,97 @@ fn is_valid_msi_guid_arg(arg: &str) -> bool {
             .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Strictly validates the Antigravity CLI conversation pruner argument vector
+/// (`conversations clean [--older-than <duration>] [--keep-recent <n>] [--min-size <size>] [--yes]`).
+///
+/// Broomie never unlinks Antigravity conversation stores itself; the CLI owns the lifecycle and
+/// skips conversations whose cross-process presence lock is held.
+fn validate_agy_conversations_clean_args(
+    item: &CleanItem,
+    arg_refs: &[&str],
+) -> Result<(), SafetyError> {
+    if item.cleaner_id != "ai.agent_storage" {
+        return Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: "`agy conversations clean` is only allowed for the agent storage cleaner"
+                .to_string(),
+        });
+    }
+    if arg_refs.len() < 3 || arg_refs[0] != "conversations" || arg_refs[1] != "clean" {
+        return Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: format!("unsupported agy args: {}", arg_refs.join(" ")),
+        });
+    }
+    let mut idx = 2;
+    let mut seen_flags = 0usize;
+    let mut ok = true;
+    while idx < arg_refs.len() {
+        match arg_refs[idx] {
+            "--yes" | "-y" => idx += 1,
+            flag @ ("--older-than" | "--keep-recent" | "--min-size") => {
+                let Some(value) = arg_refs.get(idx + 1) else {
+                    ok = false;
+                    break;
+                };
+                let value_ok = match flag {
+                    "--older-than" => is_agy_duration_token(value),
+                    "--keep-recent" => {
+                        !value.is_empty()
+                            && value.chars().all(|c| c.is_ascii_digit())
+                            && value.len() <= 4
+                    }
+                    _ => is_agy_size_token(value),
+                };
+                if !value_ok {
+                    ok = false;
+                    break;
+                }
+                seen_flags += 1;
+                idx += 2;
+            }
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let valid = ok && seen_flags > 0;
+    if valid {
+        Ok(())
+    } else {
+        Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: format!("unsupported agy args: {}", arg_refs.join(" ")),
+        })
+    }
+}
+
+fn is_agy_duration_token(raw: &str) -> bool {
+    let Some(split_at) = raw.len().checked_sub(1) else {
+        return false;
+    };
+    let (num, unit) = raw.split_at(split_at);
+    !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+        && num.len() <= 4
+        && matches!(unit, "d" | "w" | "h")
+}
+
+fn is_agy_size_token(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let core = lower
+        .strip_suffix("gb")
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix("kb"));
+    match core {
+        Some(num) => {
+            !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.') && num.len() <= 8
+        }
+        None => false,
+    }
+}
+
 fn validate_crictl_cli_args(item: &CleanItem, arg_refs: &[&str]) -> Result<(), SafetyError> {
     let valid = matches!(
         arg_refs,
@@ -686,6 +777,7 @@ pub(super) fn validate_allowlisted_cli_command(
                 })
             }
         }
+        "agy" => validate_agy_conversations_clean_args(item, &arg_refs),
         "container" => {
             if matches!(
                 arg_refs.as_slice(),
@@ -1095,6 +1187,8 @@ fn is_virtual_container_path(program: &str, path: &Path) -> bool {
         || bin.eq_ignore_ascii_case("finch.exe")
         || bin.eq_ignore_ascii_case("container");
     is_container_cli
+        || bin.eq_ignore_ascii_case("agy")
+        || bin.eq_ignore_ascii_case("agy.exe")
         || path == Path::new("/var/lib/docker")
         || path == Path::new("/var/lib/containers")
         || path == Path::new("/var/lib/containerd")
@@ -1103,6 +1197,21 @@ fn is_virtual_container_path(program: &str, path: &Path) -> bool {
 pub(super) fn parse_reclaimed_bytes_from_cli_stdout(stdout: &str) -> Option<u64> {
     for line in stdout.lines().rev() {
         let lower = line.to_ascii_lowercase();
+        // `agy conversations clean` reports:
+        // `Deleted 4701 conversation(s), reclaimed 30.89 GB.`
+        if lower.contains("conversation")
+            && let Some(pos) = lower.find("reclaimed")
+        {
+            let tail = line[pos + "reclaimed".len()..].trim_start_matches([':', ' ']);
+            let value: String = tail
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Some(broomie_cleaners::dev::docker::parse_human_size(
+                value.trim_end_matches('.'),
+            ));
+        }
         if let Some(pos) = lower.find("total reclaimed space:") {
             let value_part = &line[pos + "total reclaimed space:".len()..];
             return Some(broomie_cleaners::dev::docker::parse_human_size(

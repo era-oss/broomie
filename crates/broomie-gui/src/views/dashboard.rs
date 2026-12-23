@@ -18,7 +18,9 @@ use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore};
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
-use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Color, Cx, El, Icon, LineCap, Shape, Tx, canvas_with, col, el, icon, row, spacer, text,
+};
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, RollingText, State, glyphs};
 
 use crate::components::celebration::{
@@ -28,7 +30,8 @@ use crate::components::charts::{
     interactive_bar_chart, render_health_ring_localized, sparkline_chart,
 };
 use crate::components::inspector::{
-    bento_card, bento_card_hero, callout_banner, kv_row, metric_tile_v2, neutral_badge, status_pill,
+    apply_card_surface, bento_card, bento_card_hero, callout_banner, metric_tile_v2, neutral_badge,
+    status_pill,
 };
 use crate::state::{
     AgentsSubView, GuiAction, GuiSection, GuiState, SnapshotExportFormat, SnapshotViewKind,
@@ -159,22 +162,6 @@ fn colored_progress(theme: &BroomieTheme, ratio: f32, fill: Color, height: f32) 
         k.c.border_weak.mix(fill, 0.32)
     };
     build_progress_bar(ratio, height, fill, track_color, track_border)
-}
-
-fn status_progress(theme: &BroomieTheme, kind: StatusBarKind, ratio: f32, height: f32) -> El {
-    let clamped = if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let style = status_bar_style(theme, kind, clamped, height);
-    build_progress_bar(
-        clamped,
-        style.height,
-        style.fill,
-        style.track,
-        style.track_border,
-    )
 }
 
 fn collect_hardware_warnings(state: &GuiState, lang: Language) -> Vec<String> {
@@ -557,6 +544,89 @@ fn render_health_card<S: GuiHost>(
     )
 }
 
+fn push_arc_segment(
+    mut shape: Shape,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_frac: f32,
+    span_frac: f32,
+    stroke: f32,
+    color: Color,
+) -> Shape {
+    if span_frac <= 0.002 {
+        return shape;
+    }
+    let start_angle = -std::f32::consts::FRAC_PI_2 + start_frac * std::f32::consts::TAU;
+    let sweep = span_frac.min(1.0) * std::f32::consts::TAU;
+    let steps = ((48.0 * span_frac).ceil() as usize).max(3);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_angle + (i as f32 / steps as f32) * sweep;
+        pts.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+    }
+    shape = shape.stroke_with(pts, false, stroke, LineCap::Butt, color);
+    shape
+}
+
+fn storage_footprint_donut(
+    theme: &BroomieTheme,
+    free_pct: f32,
+    free_label: &str,
+    segments: Vec<(f32, Color)>,
+    a11y_label: String,
+    size: f32,
+) -> El {
+    let k = &theme.kit;
+    let stroke = (size * 0.115).clamp(6.0, 11.0);
+    let track = if theme.is_high_contrast() {
+        k.c.bg_deep
+    } else {
+        k.c.layer_03
+    };
+    let ring = canvas_with(move |canvas_size: [f32; 2], _scale: f32| {
+        let cx = canvas_size[0] * 0.5;
+        let cy = canvas_size[1] * 0.5;
+        let radius = (canvas_size[0].min(canvas_size[1]) * 0.5 - stroke * 0.8).max(16.0);
+        let mut bg_pts = Vec::with_capacity(65);
+        for i in 0..=64 {
+            let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 64.0) * std::f32::consts::TAU;
+            bg_pts.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+        }
+        let mut shape = Shape::new().stroke_with(bg_pts, true, stroke, LineCap::Round, track);
+        let mut cursor = 0.0_f32;
+        for (frac, color) in &segments {
+            if *frac > 0.004 && cursor < 0.998 {
+                let clamped = (*frac).min(1.0 - cursor);
+                shape = push_arc_segment(shape, cx, cy, radius, cursor, clamped, stroke, *color);
+                cursor += clamped;
+            }
+        }
+        shape
+    })
+    .size(size, size);
+
+    el().size(size, size)
+        .shrink_by(0.0)
+        .role("img")
+        .label(a11y_label)
+        .child(ring)
+        .child(
+            col()
+                .absolute(0.0, 0.0)
+                .size(size, size)
+                .center()
+                .gap(1.0)
+                .a11y_hidden()
+                .child(
+                    text(format!("{free_pct:.0}%"))
+                        .font(theme.ty_kpi)
+                        .color(k.c.text_base),
+                )
+                .child(text(free_label).font(k.ty.small).color(k.c.text_muted)),
+        )
+}
+
 fn render_smart_care_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -655,10 +725,95 @@ fn render_smart_care_card<S: GuiHost>(
             .as_ref()
             .map(|h| format!("{}/100", h.score))
             .unwrap_or_else(|| "—".to_string());
-        smart_body = smart_body
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.dash.safe_reclaimable"),
+        let (health_val, health_sub, health_accent) =
+            if let Some(res) = &state.last_smart_care_result {
+                let pre = report
+                    .pre_health
+                    .as_ref()
+                    .map(|h| h.score.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                let post = res
+                    .post_health
+                    .as_ref()
+                    .map(|h| h.score.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                (
+                    format!("{pre} → {post}"),
+                    tr_fmt(
+                        lang,
+                        "gui.dash.pre_100_post_100_freed",
+                        &[
+                            ("pre", &pre),
+                            ("post", &post),
+                            (
+                                "0",
+                                &format_bytes_localized(lang, res.clean_summary.freed_bytes),
+                            ),
+                            ("1", &res.clean_summary.succeeded_count.to_string()),
+                            ("2", &res.clean_summary.skipped_count.to_string()),
+                            ("3", &res.clean_summary.failed_count.to_string()),
+                        ],
+                    ),
+                    k.c.success.fg,
+                )
+            } else {
+                (
+                    pre_score,
+                    tr(lang, "gui.dash.health_score").to_string(),
+                    k.c.text_base,
+                )
+            };
+        let summary_text = tr_fmt(
+            lang,
+            "gui.dash.skipped_non_safe_optimizations_health",
+            &[
+                ("0", &report.skipped_non_safe_count.to_string()),
+                ("1", &report.optimizations.recommendations.len().to_string()),
+                (
+                    "pre_score",
+                    &report
+                        .pre_health
+                        .as_ref()
+                        .map(|h| format!("{}/100", h.score))
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
+            ],
+        );
+        // Review strip: one compact line per signal (safe fixes · health · needs review),
+        // so the hero card keeps the same height as the unscanned state.
+        let peek_chip = |label: String, value: String, color: Color| {
+            row()
+                .role("group")
+                .label(format!("{label}: {value}"))
+                .shrink()
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(value)
+                        .font(theme.ty_mono_num)
+                        .color(color)
+                        .shrink_by(0.0),
+                )
+        };
+        let peek = row()
+            .key("dashboard-smart-care-stats-grid")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(peek_chip(
+                tr(lang, "gui.dash.peek_safe_fixes").to_string(),
                 tr_plural_fmt(
                     lang,
                     "gui_p.dash.items_size",
@@ -668,85 +823,86 @@ fn render_smart_care_card<S: GuiHost>(
                         &format_bytes_localized(lang, report.safe_reclaimable_bytes),
                     )],
                 ),
-                true,
+                k.c.text_accent,
             ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.dash.summary_label"),
-                tr_fmt(
-                    lang,
-                    "gui.dash.skipped_non_safe_optimizations_health",
-                    &[
-                        ("0", &report.skipped_non_safe_count.to_string()),
-                        ("1", &report.optimizations.recommendations.len().to_string()),
-                        ("pre_score", &pre_score),
-                    ],
-                ),
-                false,
+            .child(peek_chip(
+                tr(lang, "gui.dash.peek_health_delta").to_string(),
+                format!("{health_val} · {health_sub}"),
+                health_accent,
+            ))
+            .child(peek_chip(
+                tr(lang, "gui.dash.peek_needs_review").to_string(),
+                summary_text,
+                k.c.info.fg,
             ));
+        smart_body = smart_body.child(peek);
     } else if !state.smart_care_scanning {
-        let steps_line = tr(lang, "gui.dash.1_scan_safe_junk_2");
+        let steps_raw = tr(lang, "gui.dash.1_scan_safe_junk_2");
+        let step_parts: Vec<&str> = steps_raw
+            .split('→')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut step_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for (idx, part) in step_parts.iter().enumerate() {
+            let label = part
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .trim();
+            step_row = step_row.child(
+                row()
+                    .shrink()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(999.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        el().size(16.0, 16.0)
+                            .radius(8.0)
+                            .shrink_by(0.0)
+                            .center()
+                            .fill(k.c.text_accent.alpha(0.16))
+                            .child(
+                                text((idx + 1).to_string())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_accent),
+                            ),
+                    )
+                    .child(
+                        text(label)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+        }
         smart_body = smart_body.child(
             col()
                 .key("dashboard-smart-care-unscanned-hint")
                 .w_full()
                 .min_w(0.0)
                 .px(12.0)
-                .py(9.0)
-                .gap(4.0)
+                .py(10.0)
+                .gap(7.0)
                 .radius(k.radius.md)
                 .continuous_corners()
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_weak)
-                .child(
-                    text(steps_line)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full(),
-                )
+                .child(step_row)
                 .child(
                     text(tr(lang, "gui.dash.smart_care_unscanned_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
-                        .w_full(),
+                        .w_full()
+                        .min_w(0.0),
                 ),
         );
-    }
-
-    if let Some(res) = &state.last_smart_care_result {
-        let pre = state
-            .smart_care_report
-            .as_ref()
-            .and_then(|r| r.pre_health.as_ref())
-            .map(|h| h.score.to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let post = res
-            .post_health
-            .as_ref()
-            .map(|h| h.score.to_string())
-            .unwrap_or_else(|| "—".to_string());
-        smart_body = smart_body.child(kv_row(
-            theme,
-            tr(lang, "gui.dash.score_delta"),
-            tr_fmt(
-                lang,
-                "gui.dash.pre_100_post_100_freed",
-                &[
-                    ("pre", &pre),
-                    ("post", &post),
-                    (
-                        "0",
-                        &format_bytes_localized(lang, res.clean_summary.freed_bytes),
-                    ),
-                    ("1", &res.clean_summary.succeeded_count.to_string()),
-                    ("2", &res.clean_summary.skipped_count.to_string()),
-                    ("3", &res.clean_summary.failed_count.to_string()),
-                ],
-            ),
-            true,
-        ));
     }
 
     if let Some(fc) = &state.disk_forecast
@@ -781,12 +937,39 @@ fn render_smart_care_card<S: GuiHost>(
                 fc_summary = format!("{fc_summary} • {buy_txt}");
             }
         }
-        smart_body = smart_body.child(kv_row(
-            theme,
-            tr(lang, "gui_m.forecast.title"),
-            fc_summary,
-            true,
-        ));
+        smart_body = smart_body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .radius(k.radius.md)
+                .fill(k.c.warning.bg)
+                .border(1.0, k.c.warning.border)
+                .child(el().w(3.0).radius(2.0).fill(k.c.warning.fg).a11y_hidden())
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(1.0)
+                        .child(
+                            text(tr(lang, "gui_m.forecast.title"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.warning.fg)
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(fc_summary)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                ),
+        );
     }
 
     // Reclaimable breakdown + proportional bar + quick Clean Safe Items CTA
@@ -832,11 +1015,13 @@ fn render_smart_care_card<S: GuiHost>(
     if !by_cat.is_empty() {
         let mut entries: Vec<(CleanerCategory, u64)> = by_cat.into_iter().collect();
         entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let total_cat_bytes: u64 = entries.iter().map(|(_, b)| *b).sum::<u64>().max(1);
 
         let mut seg_bar = row()
             .w_full()
-            .h(6.0)
-            .radius(3.0)
+            .h(10.0)
+            .gap(2.0)
+            .radius(5.0)
             .continuous_corners()
             .clip_soft(0.0)
             .fill(k.c.layer_02);
@@ -846,6 +1031,7 @@ fn render_smart_care_card<S: GuiHost>(
             .min_w(0.0)
             .gap(6.0)
             .flex_wrap()
+            .shrink()
             .center_y();
         for (idx, (cat, bytes)) in entries.into_iter().take(4).enumerate() {
             let color = theme.chart_palette[idx % theme.chart_palette.len()];
@@ -854,23 +1040,27 @@ fn render_smart_care_card<S: GuiHost>(
             } else {
                 GuiSection::Cleaner
             };
+            let share_pct = (bytes as f64 / total_cat_bytes as f64) * 100.0;
             let pill_label = format!(
-                "{}: {}",
+                "{}: {} ({share_pct:.0}%)",
                 format_cleaner_category_localized(lang, cat),
                 format_bytes_localized(lang, bytes)
             );
             seg_bar = seg_bar.child(
                 el().grow((bytes as f32).max(1.0))
-                    .min_w(3.0)
-                    .h(6.0)
+                    .min_w(4.0)
+                    .h(10.0)
+                    .radius(3.0)
                     .fill(color),
             );
             cat_pills = cat_pills.child(
                 row()
                     .role("button")
                     .label(pill_label.clone())
-                    .px(7.0)
-                    .py(3.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(3.5)
                     .gap(5.0)
                     .center_y()
                     .radius(k.radius.sm)
@@ -882,11 +1072,20 @@ fn render_smart_care_card<S: GuiHost>(
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::Navigate(target_section));
                     })
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden())
+                    .child(
+                        el().size(7.0, 7.0)
+                            .radius(3.5)
+                            .shrink_by(0.0)
+                            .fill(color)
+                            .a11y_hidden(),
+                    )
                     .child(
                         text(pill_label)
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_base),
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     ),
             );
         }
@@ -1034,66 +1233,213 @@ fn render_metrics_grid<S: GuiHost>(
         .w_full()
         .h_full();
 
-    // Tile 2: Disk Free (replaces duplicate Health Score tile; preserves `metric-health` key) -> Disk
+    // Tile 2: Disk Free (segmented capacity ring: free vs used-with-junk, plus junk callout) -> Disk
     let disk_free_title = tr(lang, "gui.dash.disk_free");
-    let (disk_val, disk_detail, disk_used_frac, disk_accent, disk_delta) = state
-        .resources
+    let junk_here = state
+        .scan_summary
         .as_ref()
-        .and_then(|r| r.disks.first())
-        .map(|d| {
-            let used = d.total_bytes.saturating_sub(d.available_bytes);
-            let used_frac = if d.total_bytes == 0 {
-                0.0
-            } else {
-                (used as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
-            };
-            let free_pct = ((1.0 - used_frac) * 100.0).clamp(0.0, 100.0);
-            let style = status_bar_style(theme, StatusBarKind::DiskSpace, used_frac, 5.0);
-            let mount = d.mount_point.display().to_string();
-            (
-                format_bytes_localized(lang, d.available_bytes),
-                format!(
-                    "{mount} · {} / {}",
-                    format_bytes_localized(lang, used),
-                    format_bytes_localized(lang, d.total_bytes)
-                ),
-                used_frac,
-                style.fill,
-                Some((
-                    tr_fmt(
-                        lang,
-                        "gui.dash.free",
-                        &[("free_pct", &format!("{free_pct:.0}"))],
-                    ),
+        .map_or(0u64, |scan| scan.items.iter().map(|i| i.size_bytes).sum());
+    let tile_disk_free = {
+        let (disk_val, mount_label, cap_line, free_frac, disk_accent, junk_frac, badge_opt) = state
+            .resources
+            .as_ref()
+            .and_then(|r| r.disks.first())
+            .map(|d| {
+                let used = d.total_bytes.saturating_sub(d.available_bytes);
+                let used_frac = if d.total_bytes == 0 {
+                    0.0
+                } else {
+                    (used as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+                };
+                let free_frac = (1.0 - used_frac).clamp(0.0, 1.0);
+                let free_pct = free_frac * 100.0;
+                let style = status_bar_style(theme, StatusBarKind::DiskSpace, used_frac, 5.0);
+                let mount = d.mount_point.display().to_string();
+                let junk_frac = if d.total_bytes == 0 {
+                    0.0
+                } else {
+                    (junk_here.min(used) as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+                };
+                let badge = tr_fmt(
+                    lang,
+                    "gui.dash.free",
+                    &[("free_pct", &format!("{free_pct:.0}"))],
+                );
+                (
+                    format_bytes_localized(lang, d.available_bytes),
+                    mount,
+                    if junk_here > 0 {
+                        format!(
+                            "{} {} / {} · {} {}",
+                            tr(lang, "gui.dash.used_short"),
+                            format_bytes_localized(lang, used),
+                            format_bytes_localized(lang, d.total_bytes),
+                            tr(lang, "gui.dash.reclaimable_junk_caption"),
+                            format_bytes_localized(lang, junk_here.min(used)),
+                        )
+                    } else {
+                        format!(
+                            "{} {} / {}",
+                            tr(lang, "gui.dash.used_short"),
+                            format_bytes_localized(lang, used),
+                            format_bytes_localized(lang, d.total_bytes)
+                        )
+                    },
+                    free_frac,
                     style.fill,
-                )),
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                "—".to_string(),
-                tr(lang, "gui.dash.no_volumes").to_string(),
-                0.0,
-                k.c.success.fg,
-                None,
-            )
-        });
+                    junk_frac,
+                    Some((badge, style.fill)),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "—".to_string(),
+                    tr(lang, "gui.dash.no_volumes").to_string(),
+                    String::new(),
+                    0.0,
+                    k.c.success.fg,
+                    0.0,
+                    None,
+                )
+            });
 
-    let mut tile_disk_free = metric_tile_v2("metric-health", disk_free_title, disk_val)
-        .detail(disk_detail)
-        .accent(disk_accent)
-        .icon(&glyphs::FOLDER)
-        .rolling(true)
-        .reduced_motion(reduced_motion)
-        .progress(disk_used_frac, disk_accent);
-    if let Some((delta_lbl, delta_col)) = disk_delta {
-        tile_disk_free = tile_disk_free.delta(delta_lbl, delta_col);
-    }
-    let tile_disk_free = tile_disk_free
-        .build_clickable(theme, GuiAction::Navigate(GuiSection::Disk), dispatch)
-        .min_w(0.0)
-        .w_full()
-        .h_full();
+        // Ring: free (success) · reclaimable junk (accent) · other used (muted).
+        let junk_other = junk_frac.clamp(0.0, free_frac.max(0.0));
+        let other_used = (1.0 - free_frac - junk_other).clamp(0.0, 1.0);
+        let segments = vec![
+            (free_frac, disk_accent),
+            (junk_other, k.c.text_accent),
+            (other_used, k.c.text_faint.alpha(0.55)),
+        ];
+        let ring = storage_footprint_donut(
+            theme,
+            free_frac * 100.0,
+            tr(lang, "gui.dash.free_short"),
+            segments,
+            format!("{disk_free_title}: {disk_val}"),
+            44.0,
+        );
+
+        let mut header_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                icon(&glyphs::FOLDER, 13.0)
+                    .color(disk_accent)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(disk_free_title)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some((badge_lbl, badge_color)) = badge_opt {
+            header_row = header_row.child(
+                el().h(18.0)
+                    .px(6.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .radius(k.radius.sm)
+                    .continuous_corners()
+                    .fill(badge_color.alpha(if theme.dark { 0.14 } else { 0.12 }))
+                    .border(1.0, badge_color.alpha(0.32))
+                    .child(text(badge_lbl).font(theme.ty_mono_num).color(badge_color)),
+            );
+        }
+
+        let value_body = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        RollingText::new("metric-health-rolling", disk_val.clone())
+                            .font(theme.ty_kpi)
+                            .color(k.c.text_base)
+                            .duration(0.35)
+                            .reduced_motion(reduced_motion)
+                            .build(k),
+                    )
+                    .child(
+                        text(format!("{mount_label} · {cap_line}"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(ring);
+
+        // Capacity split: free · reclaimable junk · other used (matches the ring's colors).
+        let junk_frac_bar = junk_frac.min(1.0 - free_frac).clamp(0.0, 1.0);
+        let other_bar = (1.0 - free_frac - junk_frac_bar).clamp(0.0, 1.0);
+        let mut capacity_bar = row()
+            .key("metric-health-progress")
+            .w_full()
+            .min_w(0.0)
+            .h(6.0)
+            .gap(2.0)
+            .radius(3.0)
+            .continuous_corners()
+            .fill(if theme.is_high_contrast() {
+                k.c.bg_deep
+            } else {
+                k.c.layer_03
+            })
+            .a11y_hidden();
+        for (frac, color) in [
+            (free_frac, disk_accent),
+            (junk_frac_bar, k.c.text_accent),
+            (other_bar, k.c.text_faint.alpha(0.45)),
+        ] {
+            if frac > 0.004 {
+                capacity_bar =
+                    capacity_bar.child(el().grow(frac).min_w(3.0).h_full().radius(3.0).fill(color));
+            }
+        }
+
+        let base = col()
+            .key("metric-health")
+            .role("button")
+            .label(format!("{disk_free_title}: {disk_val}"))
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .w_full()
+            .h_full()
+            .padding(12.0)
+            .gap(7.0)
+            .child(header_row)
+            .child(value_body)
+            .child(capacity_bar);
+        let mut styled = apply_card_surface(base, theme, k.radius.lg)
+            .hover_border(if theme.is_high_contrast() {
+                k.c.border_strong
+            } else {
+                disk_accent.alpha(0.55)
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::Navigate(GuiSection::Disk));
+            });
+        if !reduced_motion {
+            styled = styled.press_scale(0.985);
+        }
+        styled
+    };
 
     // Tile 3: Coding Agents -> Agents
     let (agents_val, agents_detail, agents_ratio, agents_accent, agents_delta) = state
@@ -1259,64 +1605,7 @@ fn render_storage_card<S: GuiHost>(
     let k = &theme.kit;
     let mut body = col().w_full().min_w(0.0).gap(10.0);
 
-    if let Some(res) = &state.resources
-        && !res.disks.is_empty()
-    {
-        for (idx, disk) in res.disks.iter().take(3).enumerate() {
-            let used = disk.total_bytes.saturating_sub(disk.available_bytes);
-            let frac = if disk.total_bytes == 0 {
-                0.0
-            } else {
-                (used as f64 / disk.total_bytes as f64).clamp(0.0, 1.0) as f32
-            };
-            let mount = disk.mount_point.display().to_string();
-            let style = status_bar_style(theme, StatusBarKind::DiskSpace, frac, 7.0);
-            body = body.child(
-                col()
-                    .key(format!("dashboard-disk-row-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(format!("{mount} ({})", disk.name))
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .truncate()
-                                    .grow(1.0),
-                            )
-                            .child(
-                                text(format!(
-                                    "{:.0}% {} · {} {} / {}",
-                                    frac * 100.0,
-                                    tr(lang, "gui.dash.used_short"),
-                                    format_bytes_localized(lang, disk.available_bytes),
-                                    tr(lang, "gui.dash.free_short"),
-                                    format_bytes_localized(lang, disk.total_bytes),
-                                ))
-                                .font(theme.ty_mono_num)
-                                .color(style.value_text),
-                            ),
-                    )
-                    .child(status_progress(theme, StatusBarKind::DiskSpace, frac, 7.0)),
-            );
-        }
-    } else {
-        body = body.child(
-            text(tr(lang, "gui.dash.no_volumes"))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        );
-    }
-
-    // System vs Developer Junk footprint split
+    // Junk caveat totals split by domain (developer artifacts vs system/app junk).
     let (dev_bytes, sys_bytes) = state.scan_summary.as_ref().map_or((0u64, 0u64), |scan| {
         let mut dev = 0u64;
         let mut sys = 0u64;
@@ -1329,60 +1618,393 @@ fn render_storage_card<S: GuiHost>(
         }
         (dev, sys)
     });
+    let total_junk_bytes = dev_bytes.saturating_add(sys_bytes);
+    let scan_item_count = state
+        .scan_summary
+        .as_ref()
+        .map_or(0, |scan| scan.items.len());
+    let sys_color = k.c.text_accent;
+    let dev_color = k.c.info.fg;
+    let primary_total_bytes = state
+        .resources
+        .as_ref()
+        .and_then(|r| r.disks.first())
+        .map(|d| d.total_bytes)
+        .unwrap_or(0);
 
-    body = body.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .child(
+    // 1. Per-volume utilization rows: a large `used / total` readout with a stacked share bar.
+    if let Some(res) = &state.resources
+        && !res.disks.is_empty()
+    {
+        for (idx, disk) in res.disks.iter().enumerate().take(3) {
+            let total = disk.total_bytes.max(1);
+            let used = disk.total_bytes.saturating_sub(disk.available_bytes);
+            let used_frac = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let free_frac = (1.0 - used_frac).clamp(0.0, 1.0);
+            let style = status_bar_style(theme, StatusBarKind::DiskSpace, used_frac, 8.0);
+            let mount = disk.mount_point.display().to_string();
+            let free_pct = free_frac * 100.0;
+
+            // Primary volume also shows how much of its used space is reclaimable junk.
+            let junk_share_of_used = if idx == 0 && used > 0 {
+                total_junk_bytes.min(used) as f32 / used as f32
+            } else {
+                0.0
+            };
+
+            let mut bar = row()
+                .w_full()
+                .min_w(0.0)
+                .h(12.0)
+                .gap(2.0)
+                .radius(6.0)
+                .continuous_corners()
+                .fill(k.c.layer_03)
+                .a11y_hidden();
+            if junk_share_of_used > 0.004 {
+                let junk_part = used_frac * junk_share_of_used.clamp(0.0, 1.0);
+                bar = bar.child(
+                    el().grow(junk_part)
+                        .min_w(4.0)
+                        .h_full()
+                        .radius(5.0)
+                        .fill(sys_color.alpha(0.85)),
+                );
+                bar = bar.child(
+                    el().grow((used_frac - junk_part).max(0.0))
+                        .min_w(0.0)
+                        .h_full()
+                        .radius(5.0)
+                        .fill(style.fill),
+                );
+            } else if used_frac > 0.004 {
+                bar = bar.child(
+                    el().grow(used_frac)
+                        .min_w(4.0)
+                        .h_full()
+                        .radius(5.0)
+                        .fill(style.fill),
+                );
+            }
+            if free_frac > 0.004 {
+                bar = bar.child(
+                    el().grow(free_frac)
+                        .min_w(4.0)
+                        .h_full()
+                        .radius(5.0)
+                        .fill(k.c.success.fg.alpha(0.35)),
+                );
+            }
+
+            let summary = format!(
+                "{} · {} · {}",
+                tr_fmt(
+                    lang,
+                    "gui.dash.volume_headline",
+                    &[
+                        ("free", &format_bytes_localized(lang, disk.available_bytes)),
+                        ("pct", &format!("{free_pct:.0}")),
+                    ],
+                ),
+                tr_fmt(
+                    lang,
+                    "gui.dash.volume_used_of",
+                    &[
+                        ("used", &format_bytes_localized(lang, used)),
+                        ("total", &format_bytes_localized(lang, disk.total_bytes)),
+                    ],
+                ),
+                disk.name.clone()
+            );
+
+            body = body.child(
                 col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(130.0)
+                    .key(format!("dashboard-disk-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
                     .px(10.0)
-                    .py(8.0)
-                    .gap(2.0)
+                    .py(6.0)
+                    .gap(4.0)
                     .radius(k.radius.md)
                     .continuous_corners()
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_weak)
                     .child(
-                        text(tr(lang, "gui.dash.sys_footprint"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                icon(&glyphs::FOLDER, 12.0)
+                                    .color(style.fill)
+                                    .shrink_by(0.0)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(mount)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .shrink()
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(summary)
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(bar),
+            );
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "gui.dash.no_volumes"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    // 2. Junk composition: reclaimable total + share of volume, then the two domains as tiles.
+    let junk_denom = total_junk_bytes.max(1) as f64;
+    let sys_share = if total_junk_bytes == 0 {
+        0.0
+    } else {
+        (sys_bytes as f64 / junk_denom) * 100.0
+    };
+    let dev_share = if total_junk_bytes == 0 {
+        0.0
+    } else {
+        (dev_bytes as f64 / junk_denom) * 100.0
+    };
+    let junk_pct_of_volume = if primary_total_bytes > 0 && total_junk_bytes > 0 {
+        format!(
+            "{:.1}%",
+            (total_junk_bytes as f64 / primary_total_bytes as f64) * 100.0
+        )
+    } else {
+        String::new()
+    };
+
+    let mut junk_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .h(8.0)
+        .gap(2.0)
+        .radius(4.0)
+        .continuous_corners()
+        .fill(k.c.layer_03)
+        .a11y_hidden();
+    if total_junk_bytes > 0 {
+        if sys_bytes > 0 {
+            junk_bar = junk_bar.child(
+                el().grow(sys_bytes as f32)
+                    .min_w(4.0)
+                    .h_full()
+                    .radius(4.0)
+                    .fill(sys_color),
+            );
+        }
+        if dev_bytes > 0 {
+            junk_bar = junk_bar.child(
+                el().grow(dev_bytes as f32)
+                    .min_w(4.0)
+                    .h_full()
+                    .radius(4.0)
+                    .fill(dev_color),
+            );
+        }
+    }
+
+    let domain_tile = |label: &str, bytes: u64, share: f64, color: Color, target: GuiSection| {
+        col()
+            .role("button")
+            .label(format!("{label}: {}", format_bytes_localized(lang, bytes)))
+            .focusable(true)
+            .grow(1.0)
+            .shrink()
+            .min_w(140.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .continuous_corners()
+            .fill(k.c.layer_02)
+            .hover_fill(k.c.layer_03)
+            .border(1.0, k.c.border_weak)
+            .hover_border(color.alpha(0.55))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::Navigate(target));
+            })
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().size(7.0, 7.0)
+                            .radius(3.5)
+                            .shrink_by(0.0)
+                            .fill(color)
+                            .a11y_hidden(),
                     )
                     .child(
-                        text(format_bytes_localized(lang, sys_bytes))
+                        text(label)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(spacer())
+                    .child(
+                        text(format_bytes_localized(lang, bytes))
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_accent),
+                            .color(color)
+                            .shrink_by(0.0),
+                    )
+                    .child(
+                        text(format!("{share:.0}%"))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_faint)
+                            .shrink_by(0.0),
                     ),
             )
+    };
+
+    body = body.child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .pt(2.0)
+            .gap(6.0)
             .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(130.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(2.0)
-                    .radius(k.radius.md)
-                    .continuous_corners()
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.border_weak)
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
                     .child(
-                        text(tr(lang, "gui.dash.dev_footprint"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                        text(tr(lang, "gui.dash.reclaimable_now"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted)
+                            .shrink()
+                            .min_w(0.0),
                     )
+                    .child(spacer())
                     .child(
-                        text(format_bytes_localized(lang, dev_bytes))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.info.fg),
-                    ),
+                        text(tr_plural_fmt(
+                            lang,
+                            "gui_p.dash.items_size",
+                            scan_item_count,
+                            &[("bytes", &format_bytes_localized(lang, total_junk_bytes))],
+                        ))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                    )
+                    .child({
+                        let mut share = row()
+                            .h(18.0)
+                            .px(6.0)
+                            .center_y()
+                            .shrink_by(0.0)
+                            .radius(k.radius.sm)
+                            .continuous_corners()
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_weak);
+                        if !junk_pct_of_volume.is_empty() {
+                            share = share.child(
+                                text(tr_fmt(
+                                    lang,
+                                    "gui.dash.volume_share",
+                                    &[("pct", &junk_pct_of_volume)],
+                                ))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                            );
+                        }
+                        share
+                    }),
+            )
+            .child(junk_bar)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(domain_tile(
+                        tr(lang, "gui.dash.sys_footprint"),
+                        sys_bytes,
+                        sys_share,
+                        sys_color,
+                        GuiSection::Cleaner,
+                    ))
+                    .child(domain_tile(
+                        tr(lang, "gui.dash.dev_footprint"),
+                        dev_bytes,
+                        dev_share,
+                        dev_color,
+                        GuiSection::DevCaches,
+                    )),
             ),
     );
+
+    // 3. Headroom forecast line, when the monitor has one for this volume.
+    if let Some(fc) = &state.disk_forecast
+        && let (Some(mount), Some(days)) = (&fc.soonest_exhaustion_mount, fc.min_days_remaining)
+    {
+        let mut est = tr_fmt(
+            lang,
+            "gui_m.forecast.soonest",
+            &[("mount", mount), ("days", &format_decimal(lang, days, 1))],
+        );
+        if total_junk_bytes > 0
+            && let Some(vol) = fc.volumes.iter().find(|v| v.mount_point == *mount)
+            && let Some(extra) = vol
+                .buy_days_reclaim_estimate
+                .clone()
+                .unwrap_or_else(|| vol.estimate_buy_days(total_junk_bytes))
+                .extra_days_gained
+            && extra > 0.0
+        {
+            est = format!(
+                "{est} · {}",
+                tr_fmt(
+                    lang,
+                    "gui_m.forecast.buy_days",
+                    &[
+                        ("days", &format_decimal(lang, extra, 1)),
+                        ("bytes", &format_bytes_localized(lang, total_junk_bytes)),
+                    ],
+                )
+            );
+        }
+        body = body.child(callout_banner(
+            theme,
+            "dashboard-storage-forecast",
+            tr(lang, "gui_m.forecast.title"),
+            est,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            vec![],
+        ));
+    }
 
     bento_card(
         theme,

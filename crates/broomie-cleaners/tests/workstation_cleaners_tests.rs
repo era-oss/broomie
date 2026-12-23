@@ -1355,3 +1355,88 @@ paths = ["~/.cache/acme-app"]
         "expected built-in cleaner registry modules"
     );
 }
+
+#[tokio::test]
+async fn antigravity_cli_conversations_delegate_to_native_cli_pruner() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+    let store = root.join(".gemini/antigravity-cli");
+    let conversations = store.join("conversations");
+
+    // One stale conversation, one recent, one summaries DB, plus an open (presence-locked) session.
+    let stale = conversations.join("stale-conv.db");
+    write_bytes(&stale, b"SQLite format 3\0stale");
+    set_mtime(&stale, SystemTime::now() - Duration::from_secs(30 * 86_400));
+    write_bytes(
+        &conversations.join("recent-conv.db"),
+        b"SQLite format 3\0recent",
+    );
+    write_bytes(
+        &conversations.join("conversation_summaries.db"),
+        b"SQLite format 3\0summaries",
+    );
+    write_bytes(
+        &store.join("brain/stale-conv/.system_generated/logs/transcript.jsonl"),
+        b"keep-brain-artifacts",
+    );
+
+    let cancel = CancellationToken::new();
+    let idle = MockProcessBackend::default();
+    let report = scan_agent_storage_with_inspector(&paths, &idle, &cancel);
+    let items = agent_storage_to_clean_items_with_inspector(&report, &idle);
+
+    let conv_item = items
+        .iter()
+        .find(|i| i.path == conversations)
+        .expect("Antigravity CLI conversations item");
+    assert_eq!(
+        conv_item.method,
+        CleanMethod::CliCommand {
+            program: "agy".to_string(),
+            args: broomie_cleaners::antigravity_conversations_clean_args(),
+        }
+    );
+    assert_eq!(conv_item.cleaner_id, "ai.agent_storage");
+    assert_eq!(conv_item.risk, RiskLevel::Moderate);
+    // The native CLI prunes the store itself, so Broomie never selects it for direct unlinking.
+    assert!(!conv_item.selected_by_default);
+    assert_eq!(conv_item.allowed_root.as_deref(), Some(store.as_path()));
+    assert!(
+        conv_item
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("agy conversations clean"))
+    );
+    assert_eq!(
+        conv_item.size_bytes,
+        std::fs::metadata(&stale).expect("stale meta").len()
+    );
+
+    // Never emitted as FileDelete, and the per-conversation DBs stay protected from direct deletion.
+    for forbidden in [
+        conversations.join("stale-conv.db"),
+        conversations.join("conversation_summaries.db"),
+        store.join("brain/stale-conv/.system_generated/logs/transcript.jsonl"),
+    ] {
+        assert!(
+            !items.iter().any(|i| i.path == forbidden),
+            "conversation store file {} must never be a direct clean target",
+            forbidden.display()
+        );
+    }
+
+    // A running `agy` still sees the item (the CLI skips its own open sessions), unselected.
+    let busy = MockProcessBackend::new(vec![make_proc(9201, "agy", vec!["agy"], None, None)], 1);
+    let busy_items = agent_storage_to_clean_items_with_inspector(
+        &scan_agent_storage_with_inspector(&paths, &busy, &cancel),
+        &busy,
+    );
+    let busy_conv = busy_items
+        .iter()
+        .find(|i| i.path == conversations)
+        .expect("busy conversations item");
+    assert!(!busy_conv.selected_by_default);
+    assert!(busy_conv.active_pids.is_empty());
+    assert_eq!(busy_conv.method, conv_item.method);
+}

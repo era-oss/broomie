@@ -122,7 +122,7 @@ Scan or clean downloaded OS installer packages (`.dmg`, `.pkg`, `.deb`, `.AppIma
 Scan and clean developer toolchains, `$HOME` project build artifacts, AI models, agent storage, Git bloat, and CoW worktrees.
 - `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [--trash] [-y]` *(deletes regenerable build/toolchain caches permanently by default; pass `--trash` to move to OS Trash)*
 - `broomie dev models [--vram-fit | --dedupe [--action reflink] [--dry-run] [-y]]` — Local AI/LLM models (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), orphan blobs, GGUF VRAM/Unified-Memory fit advisor, and zero-copy CoW reflink weight deduplication.
-- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Coding-agent storage (`Permanent` by default when `--clean` is set; `--trash` opt-in) & safe SQLite `VACUUM`.
+- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Coding-agent storage (`Permanent` by default when `--clean` is set; `--trash` opt-in) & safe SQLite `VACUUM`. Antigravity CLI conversations are cleaned by delegating to `agy conversations clean --older-than 7d --keep-recent 10 --yes` (Broomie never unlinks those stores); open sessions are skipped by Antigravity's own presence locks.
 - `broomie dev git [--root <DIR>...] [--optimize [--preset standard-safe|deep-repack|lfs-prune] [--dry-run] [-y]]` — Inspect `.git/objects` bloat & orphaned worktrees, or opt-in optimize repos safely.
 - `broomie dev infra` — Xcode, Android/Gradle, toolchain stores, containers, VM disks.
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — CoW-reflink deduplicate identical `node_modules`, `.venv`, and `target` files across sibling worktrees (never falls back to hardlinks).
