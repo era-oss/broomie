@@ -33,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    ProtectedTargetException, emit_progress, expand_glob_path_with_cancel,
+    ProtectedTargetException, antigravity_cli_active_conversation_ids, emit_progress,
+    expand_glob_path_with_cancel, is_antigravity_cli_conversations_dir,
     is_antigravity_cli_scratch_path, is_claude_unreferenced_plugin_cache_path,
     is_devin_cli_old_version_path, is_excluded, is_protected_cleaner_target,
     is_protected_cleaner_target_with_exception, is_protected_credential_or_env_component_name,
@@ -57,6 +58,13 @@ pub const ANTIGRAVITY_RECORDING_STALE_DAYS: u64 = 14;
 
 /// Minimum age (in hours) before Antigravity CLI `brain/*/scratch` directories are surfaced.
 pub const ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS: u64 = 24;
+
+/// Minimum age (in days) before the Antigravity CLI conversation store is offered for native
+/// `agy conversations clean` pruning.
+pub const ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS: u64 = 7;
+
+/// Most recently modified conversation the native `agy conversations clean` run always keeps.
+pub const ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT: u64 = 10;
 
 /// Threshold (250 MiB) above which Codex `logs_*.sqlite` emits a TRACE bloat advisory.
 pub const CODEX_LOGS_SQLITE_ADVISORY_BYTES: u64 = 250 * 1024 * 1024;
@@ -264,6 +272,18 @@ fn scan_agent_storage_inner(
     }
 
     scan_antigravity_cli_scratch(paths, processes, cancel, &mut entries, &mut seen_paths);
+    if cancel.is_cancelled() {
+        return AgentStorageReport::default();
+    }
+
+    scan_antigravity_cli_conversations(
+        paths,
+        processes,
+        cancel,
+        &mut entries,
+        &mut advisories,
+        &mut seen_paths,
+    );
     if cancel.is_cancelled() {
         return AgentStorageReport::default();
     }
@@ -1632,6 +1652,136 @@ fn scan_antigravity_cli_scratch(
     }
 }
 
+/// Surfaces the Antigravity CLI conversation store as a native-CLI cleanup target.
+///
+/// Antigravity owns the conversation lifecycle (SQLite DB + `brain/<id>` artifacts + subagent
+/// workspaces + presence records), so Broomie never unlinks these files itself: the emitted item
+/// runs `agy conversations clean` and lets the CLI decide what is safe to drop. Conversations whose
+/// presence lock is currently held by a live `agy` are reported and skipped by the CLI.
+fn scan_antigravity_cli_conversations(
+    paths: &StandardPaths,
+    processes: Option<&[ProcessInfo]>,
+    cancel: &CancellationToken,
+    entries: &mut Vec<AgentStorageEntry>,
+    advisories: &mut Vec<String>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
+    let store_root = paths.home.join(".gemini/antigravity-cli");
+    let conversations_dir = store_root.join("conversations");
+    if !is_real_dir(&conversations_dir) {
+        return;
+    }
+
+    let is_running = processes.is_some_and(|procs| {
+        !matching_process_pids(
+            procs,
+            &[
+                "antigravity".to_string(),
+                "Antigravity".to_string(),
+                "Antigravity.exe".to_string(),
+                "antigravity-cli".to_string(),
+                "agy".to_string(),
+            ],
+        )
+        .is_empty()
+    });
+    let active_ids = if is_running {
+        antigravity_cli_active_conversation_ids(&store_root)
+    } else {
+        HashSet::new()
+    };
+    if is_running {
+        advisories.push(format!(
+            "Antigravity CLI is running ({} conversation(s) open); `agy conversations clean` skips open sessions automatically",
+            active_ids.len()
+        ));
+    }
+
+    let Ok(read_dir) = std::fs::read_dir(&conversations_dir) else {
+        return;
+    };
+    let mut total_bytes = 0u64;
+    let mut item_count = 0u64;
+    let mut oldest_mtime: Option<SystemTime> = None;
+    let mut stale_bytes = 0u64;
+    let mut stale_count = 0u64;
+    let mut open_bytes = 0u64;
+
+    let now = SystemTime::now();
+    for entry in read_dir.flatten() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let path = entry.path();
+        let is_conversation_db = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n != "conversation_summaries.db");
+        if !is_conversation_db {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        item_count += 1;
+        let mtime = meta.modified().ok();
+        if let Some(mtime) = mtime {
+            oldest_mtime = Some(oldest_mtime.map_or(mtime, |cur| cur.min(mtime)));
+        }
+        let is_open = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| active_ids.contains(stem));
+        if is_open {
+            open_bytes = open_bytes.saturating_add(meta.len());
+        }
+        if modified_age_days(now, mtime) >= ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS {
+            stale_bytes = stale_bytes.saturating_add(meta.len());
+            stale_count += 1;
+        }
+    }
+
+    // Only surface the store when the native pruner has something to delete; reporting the whole
+    // store would overstate what `--older-than` + `--keep-recent` actually removes.
+    if stale_bytes == 0 {
+        return;
+    }
+    if !seen_paths.insert(conversations_dir.clone()) {
+        return;
+    }
+    let age_days = oldest_mtime.map_or(0, |m| modified_age_days(now, Some(m)));
+    let reclaimable_bytes = stale_bytes.saturating_sub(open_bytes.min(stale_bytes));
+    let hint = format!(
+        "Runs `agy conversations clean --older-than {}d --keep-recent {} --yes` (Broomie never deletes conversation files directly); {} stale of {} conversation(s), open sessions are skipped by Antigravity",
+        ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS,
+        ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT,
+        stale_count,
+        item_count
+    );
+
+    entries.push(AgentStorageEntry {
+        id: make_item_id("agent.storage", &conversations_dir.to_string_lossy()),
+        agent_name: "Antigravity CLI Conversations".to_string(),
+        kind: AgentStorageKind::Other,
+        path: conversations_dir,
+        size_bytes: reclaimable_bytes,
+        item_count,
+        age_days,
+        safe_action_hint: hint,
+        can_vacuum: false,
+        is_selected_by_default: false,
+        active_pids: Vec::new(),
+        guard_process_names: Vec::new(),
+    });
+}
+
 fn inspect_stale_scratch_dir(
     scratch_dir: &Path,
     now: SystemTime,
@@ -2301,6 +2451,14 @@ pub fn agent_storage_to_clean_items_with_inspector(
     convert_entries_to_clean_items(report, procs.as_deref())
 }
 
+/// Returns `true` when `entry` is the Antigravity CLI conversation store, whose cleanup must be
+/// delegated to `agy conversations clean` instead of Broomie unlinking files.
+fn is_antigravity_cli_conversations_entry(entry: &AgentStorageEntry) -> bool {
+    entry.agent_name == "Antigravity CLI Conversations"
+        && !entry.can_vacuum
+        && is_antigravity_cli_conversations_dir(&entry.path)
+}
+
 fn is_targeted_claude_plugin_cache_entry(entry: &AgentStorageEntry) -> bool {
     entry.agent_name == "Claude Code Plugin Cache"
         && !entry.can_vacuum
@@ -2326,6 +2484,33 @@ fn convert_entries_to_clean_items(
     let mut items = Vec::new();
 
     for entry in &report.entries {
+        if is_antigravity_cli_conversations_entry(entry) {
+            // Deliberately unguarded: the CLI refuses open conversations itself (presence locks),
+            // so requiring a stopped `agy` would make this item unusable while the agent runs.
+            items.push(CleanItem {
+                id: entry.id.clone(),
+                cleaner_id: "ai.agent_storage".to_string(),
+                label: format!("{} ({})", entry.agent_name, kind_label(entry.kind)),
+                path: entry.path.clone(),
+                allowed_root: entry.path.parent().map(Path::to_path_buf),
+                size_bytes: entry.size_bytes,
+                file_count: entry.item_count,
+                category: CleanerCategory::AiAgent,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::CliCommand {
+                    program: "agy".to_string(),
+                    args: antigravity_conversations_clean_args(),
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: Some(entry.agent_name.clone()),
+                notes: Some(entry.safe_action_hint.clone()),
+            });
+            continue;
+        }
         // `SqliteVacuum` never deletes files; FileDelete must obey unified
         // `is_protected_cleaner_target_with_exception` (only the 4 explicitly verified stale
         // exceptions are permitted).
@@ -2519,6 +2704,20 @@ fn process_names_for_entry(entry: &AgentStorageEntry) -> &'static [&'static str]
             _ => &[],
         },
     }
+}
+
+/// Argument vector for the native Antigravity CLI conversation pruner.
+#[must_use]
+pub fn antigravity_conversations_clean_args() -> Vec<String> {
+    vec![
+        "conversations".to_string(),
+        "clean".to_string(),
+        "--older-than".to_string(),
+        format!("{ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS}d"),
+        "--keep-recent".to_string(),
+        ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT.to_string(),
+        "--yes".to_string(),
+    ]
 }
 
 fn kind_label(kind: AgentStorageKind) -> &'static str {

@@ -110,7 +110,7 @@ Quét hoặc dọn các gói cài đặt hệ điều hành đã tải (`.dmg`, 
 Quét và dọn dẹp toolchain lập trình, build artifact dự án trong `$HOME`, mô hình AI cục bộ, bộ nhớ coding agent, phình to `.git` và CoW worktree.
 - `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [--trash] [-y]` *(mặc định xóa vĩnh viễn cache dev có thể tạo lại; truyền `--trash` nếu muốn chuyển vào Thùng rác)*
 - `broomie dev models` — Mô hình AI/LLM cục bộ (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), blob mồ côi & bản trùng lặp giữa các runtime.
-- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Bộ nhớ lưu trữ của coding agent (mặc định `Permanent` khi dùng `--clean`; tùy chọn `--trash`) & nén SQLite `VACUUM` an toàn.
+- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Bộ nhớ lưu trữ của coding agent (mặc định `Permanent` khi dùng `--clean`; tùy chọn `--trash`) & nén SQLite `VACUUM` an toàn. Hội thoại Antigravity CLI được dọn bằng cách gọi `agy conversations clean --older-than 7d --keep-recent 10 --yes` (Broomie không tự xóa các kho này); phiên đang mở do presence lock của Antigravity tự bỏ qua.
 - `broomie dev git [--root <DIR>...] [--optimize [--preset standard-safe|deep-repack|lfs-prune] [--dry-run] [-y]]` — Kiểm tra phình to `.git/objects` & worktree mồ côi, hoặc tối ưu repo an toàn theo lựa chọn.
 - `broomie dev infra` — Xcode, Android/Gradle, kho toolchain, container, đĩa máy ảo VM.
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — Khử trùng lặp bằng CoW-reflink cho `node_modules`, `.venv`, và `target` giống nhau giữa các worktree anh em (không bao giờ hạ cấp sang hardlink).

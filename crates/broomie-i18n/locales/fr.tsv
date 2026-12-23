@@ -4125,7 +4125,6 @@ gui.dash.smart_care_previewing	Smart Care exécute un aperçu de simulation...
 gui.dash.smart_care_unscanned_hint	Smart Care n'a pas encore analysé — cliquez sur Appliquer les correctifs sûrs ou Analyser les éléments sûrs pour détecter les gains sûrs.
 gui.dash.smart_care_empty_msg	Smart Care n'a trouvé aucun élément sûr récupérable à corriger.
 gui.dash.smart_care_readonly	Les correctifs sûrs Smart Care sont désactivés en mode lecture seule.
-gui.dash.score_delta	Variation du score
 gui.dash.autostart_mode	Mode de démarrage auto
 gui.dash.autostart_daemon	Démon d'arrière-plan
 gui.dash.autostart_gui	Interface bureau
@@ -4151,10 +4150,16 @@ gui.dash.smart_status_deferred	Différé
 gui.dash.no_scan_yet	Cliquez sur Actualiser pour analyser
 gui.dash.not_scanned	Non analysé
 gui.dash.no_sample	Aucun échantillon
-gui.dash.safe_reclaimable	Récupérable sûr
-gui.dash.summary_label	Résumé
 gui.dash.free_short	libre
 gui.dash.used_short	utilisé
+gui.dash.reclaimable_now	Déchets récupérables
+gui.dash.volume_headline	{free} libres · {pct}%
+gui.dash.volume_used_of	{used} sur {total} utilisés
+gui.dash.volume_share	{pct} du volume
+gui.dash.reclaimable_junk_caption	récupérable
+gui.dash.peek_safe_fixes	Correctifs sûrs
+gui.dash.peek_needs_review	À vérifier
+gui.dash.peek_health_delta	Santé
 gui.cleaner.cat_all	Tous
 gui.cleaner.cat_system	Système
 gui.cleaner.cat_user_cache	Cache utilisateur

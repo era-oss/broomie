@@ -963,6 +963,93 @@ pub(crate) fn is_antigravity_cli_scratch_path(path: &Path) -> bool {
     })
 }
 
+/// Returns `true` when `path` is the Antigravity CLI conversation store root
+/// (`.gemini/antigravity-cli/conversations`).
+pub(crate) fn is_antigravity_cli_conversations_dir(path: &Path) -> bool {
+    with_path_segments(path, |segs| {
+        let mut w = [""; 3];
+        let mut len = 0usize;
+        for seg in segs {
+            w.copy_within(1.., 0);
+            w[2] = seg;
+            len += 1;
+        }
+        len >= 3
+            && w[0].eq_ignore_ascii_case(".gemini")
+            && w[1].eq_ignore_ascii_case("antigravity-cli")
+            && w[2].eq_ignore_ascii_case("conversations")
+    })
+}
+
+/// Reports whether an Antigravity CLI cross-process conversation presence lock
+/// (`<store>/presence/<conversation-id>.lock`) has at least one live `agy`/Antigravity holder.
+///
+/// Antigravity takes an exclusive `flock` on that stub for the whole life of the conversation, so
+/// probing the lock is the authoritative "is this conversation open right now" signal. Errors open
+/// the file read-only and treat *any* failure (permissions, unsupported locks) as held so callers
+/// fail closed instead of deleting a session another process is writing.
+pub fn antigravity_cli_presence_held(store_root: &Path) -> bool {
+    let presence_dir = store_root.join("presence");
+    let Ok(entries) = std::fs::read_dir(&presence_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            continue;
+        }
+        if presence_lock_is_held(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the conversation IDs whose presence lock is currently held by a live process.
+pub fn antigravity_cli_active_conversation_ids(store_root: &Path) -> HashSet<String> {
+    let presence_dir = store_root.join("presence");
+    let mut out = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(&presence_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            && presence_lock_is_held(&path)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            out.insert(stem.to_string());
+        }
+    }
+    out
+}
+
+fn presence_lock_is_held(lock_path: &Path) -> bool {
+    use std::fs::OpenOptions;
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        // Read-only fallback still probes the advisory lock; any open failure fails closed.
+        return OpenOptions::new()
+            .read(true)
+            .open(lock_path)
+            .map_or(true, |f| try_shared_lock_held(&f));
+    };
+    try_shared_lock_held(&file)
+}
+
+fn try_shared_lock_held(file: &std::fs::File) -> bool {
+    match file.try_lock_shared() {
+        // Releasing the probe lock immediately keeps `agy`'s own exclusive flock authoritative;
+        // an unlock failure means another holder may still be attached, so fail closed.
+        Ok(()) => file.unlock().is_err(),
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn is_devin_cli_old_version_path(path: &Path) -> bool {
     with_path_segments(path, |segs| {
         let mut w = [""; 4];
@@ -4280,6 +4367,63 @@ fn longest_matching_prefix_len(segments: &[String], prefixes: &[Vec<String>]) ->
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn antigravity_presence_probe_reports_held_and_free_locks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = tmp.path().join(".gemini/antigravity-cli");
+        let presence = store.join("presence");
+        std::fs::create_dir_all(&presence).expect("mkdir presence");
+
+        // No presence stubs at all -> nothing is open.
+        assert!(!antigravity_cli_presence_held(&store));
+        assert!(antigravity_cli_active_conversation_ids(&store).is_empty());
+
+        let held_conv = "11111111-1111-1111-1111-111111111111";
+        let free_conv = "22222222-2222-2222-2222-222222222222";
+        let held_path = presence.join(format!("{held_conv}.lock"));
+        let free_path = presence.join(format!("{free_conv}.lock"));
+        std::fs::write(&held_path, b"").expect("write held stub");
+        std::fs::write(&free_path, b"").expect("write free stub");
+
+        // Unlocked stubs must not count as open (a stale stub alone is not an active session).
+        assert!(!antigravity_cli_presence_held(&store));
+        assert!(antigravity_cli_active_conversation_ids(&store).is_empty());
+
+        // An exclusive flock, mirroring `agy`'s live per-conversation hold, must be detected.
+        let holder = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&held_path)
+            .expect("open held stub");
+        holder.lock().expect("acquire exclusive lock");
+        assert!(antigravity_cli_presence_held(&store));
+        let active = antigravity_cli_active_conversation_ids(&store);
+        assert_eq!(active.len(), 1);
+        assert!(active.contains(held_conv));
+
+        holder.unlock().expect("release exclusive lock");
+        drop(holder);
+        assert!(!antigravity_cli_presence_held(&store));
+    }
+
+    #[test]
+    fn antigravity_conversations_dir_matcher_is_strict() {
+        let store = Path::new("/home/u/.gemini/antigravity-cli/conversations");
+        assert!(is_antigravity_cli_conversations_dir(store));
+        assert!(is_antigravity_cli_conversations_dir(Path::new(
+            r"C:\Users\u\.gemini\antigravity-cli\conversations"
+        )));
+        assert!(!is_antigravity_cli_conversations_dir(Path::new(
+            "/home/u/.gemini/antigravity-cli/conversations/x.db"
+        )));
+        assert!(!is_antigravity_cli_conversations_dir(Path::new(
+            "/home/u/.gemini/antigravity-cli/brain/conv/scratch"
+        )));
+        assert!(!is_antigravity_cli_conversations_dir(Path::new(
+            "/home/u/.gemini/antigravity/conversations"
+        )));
+    }
 
     #[test]
     fn expand_glob_supports_wildcards_and_recursive_globs() {

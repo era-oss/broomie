@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0](https://github.com/era-oss/broomie/releases/tag/v2.5.0) - 2026-12-23
+
+### Added
+
+- **Antigravity CLI conversations cleaned through the vendor CLI (`broomie-cleaners`, `broomie-core`)**: `dev agent-storage` now surfaces the Antigravity CLI conversation store as a `CleanMethod::CliCommand` item that delegates to `agy conversations clean --older-than 7d --keep-recent 10 --yes`, so Broomie never unlinks a live SQLite conversation store and Antigravity's own cross-process presence locks decide which open sessions are skipped. The item reports only the bytes whose conversation DB is genuinely older than the threshold (and stays hidden when nothing is stale), while the reported freed bytes come from the CLI's own `Deleted N conversation(s), reclaimed <size>` summary.
+- **`agy` command allowlist in the SafetyGuard script ledger (`broomie-core`)**: `validate_agy_conversations_clean_args` accepts only `agy conversations clean` with bounded `--older-than <Nh|Nd|Nw>`, `--keep-recent <n>`, `--min-size <size>` values plus `--yes`, rejects every other subcommand and non-`ai.agent_storage` caller, and treats `agy` as a virtual (non-path) CLI for byte accounting.
+- **Presence-lock probe for Antigravity conversations (`broomie-cleaners`)**: `antigravity_cli_presence_held` and `antigravity_cli_active_conversation_ids` flock-probe each `presence/<conversation>.lock` stub, so a live `agy` attachment is detected without requiring the agent to be closed and without treating a stale lock file as an open session.
+
+### Changed
+
+- **Antigravity conversation cleanup no longer blocked by the `agy` process guard (`broomie-cleaners`)**: Conversation stores used to be skipped whenever an `agy` process was running (which is always, for a live agent), so the batch reported `Cleaned 0 items` while the store kept growing. They now route through the vendor CLI, which skips only its own open sessions, and the reported size counts only conversations past the age threshold.
+- **Overview dashboard redesign (`broomie-gui`)**: The Storage & Junk Footprint card now leads with per-volume `free · pct · used of total` rows over a three-segment capacity bar (free / reclaimable junk / other used) and states the reclaimable total with its share of the volume; the Disk Free tile replaces the bare free-ring with a matching segmented capacity donut plus a capacity bar; the Smart Care card condenses its two key-value blocks into one review strip (`Safe fixes · Health · Needs review`) that keeps the pre/post health score, the category breakdown pills and the deletion-mode pill. Card heights are unchanged, so the Quick Jump strip keeps its position at every audited viewport.
+
 ## [2.4.1](https://github.com/era-oss/broomie/releases/tag/v2.4.1) - 2026-12-22
 
 ### Fixed

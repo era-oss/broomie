@@ -3096,7 +3096,6 @@ gui.dash.smart_care_previewing	Smart Care está ejecutando una vista previa de s
 gui.dash.smart_care_unscanned_hint	Smart Care aún no ha escaneado — haz clic en Ejecutar correcciones seguras o Escanear elementos seguros para detectar elementos recuperables seguros.
 gui.dash.smart_care_empty_msg	Smart Care no encontró elementos recuperables seguros que corregir.
 gui.dash.smart_care_readonly	Las correcciones seguras de Smart Care están desactivadas en modo de solo lectura.
-gui.dash.score_delta	Cambio de puntuación
 gui.dash.autostart_mode	Modo de inicio automático
 gui.dash.autostart_daemon	Daemon en segundo plano
 gui.dash.autostart_gui	GUI de escritorio
@@ -3122,10 +3121,16 @@ gui.dash.smart_status_deferred	Pospuesto
 gui.dash.no_scan_yet	Haz clic en Actualizar para escanear
 gui.dash.not_scanned	Sin escanear
 gui.dash.no_sample	Sin muestra
-gui.dash.safe_reclaimable	Seguro recuperable
-gui.dash.summary_label	Resumen
 gui.dash.free_short	libre
 gui.dash.used_short	usado
+gui.dash.reclaimable_now	Basura recuperable
+gui.dash.volume_headline	{free} libres · {pct}%
+gui.dash.volume_used_of	{used} de {total} usados
+gui.dash.volume_share	{pct} del volumen
+gui.dash.reclaimable_junk_caption	recuperable
+gui.dash.peek_safe_fixes	Arreglos seguros
+gui.dash.peek_needs_review	Revisar
+gui.dash.peek_health_delta	Salud
 gui.cleaner.cat_all	Todos
 gui.cleaner.cat_system	Sistema
 gui.cleaner.cat_user_cache	Caché de usuario
