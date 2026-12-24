@@ -1448,9 +1448,9 @@ impl AppState {
                     StatusLevel::Info,
                     tr(self.language, "update.version_skipped_notice"),
                 );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
             }
             Action::OpenUpdateNotesFromModal => {
                 self.remind_later_update_popup();
@@ -1848,9 +1848,9 @@ impl AppState {
             }
         }
 
-        let mut effects = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+        let mut effects = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
             self.config.clone(),
-        ))];
+        )))];
         if mode.is_power() && self.active_tab == TabId::Settings {
             effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
         }

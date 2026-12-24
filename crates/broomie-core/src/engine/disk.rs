@@ -118,7 +118,7 @@ impl RealCoreBackend {
                 .last_disk_tree
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *tree_guard = Some(tree.clone());
+            *tree_guard = Some(std::sync::Arc::new(tree.clone()));
         }
 
         Self::emit(&events, CoreEvent::DiskTreeReady(tree)).await;

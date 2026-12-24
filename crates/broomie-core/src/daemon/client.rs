@@ -18,7 +18,7 @@ use crate::config::BroomieConfig;
 use crate::daemon::protocol::{
     BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonPushEvent,
     DaemonStatusInfo, DaemonTopic, DaemonTopicSet, FrameWriteError, ServerFrame, read_frame,
-    write_frame, write_frame_typed,
+    write_frame, write_frame_typed_buf,
 };
 use crate::daemon::pubsub::DAEMON_EVENT_BUS_CAPACITY;
 #[cfg(unix)]
@@ -157,13 +157,15 @@ impl From<PendingTerminalError> for BroomieError {
     }
 }
 
+const DAEMON_EVENT_FWD_CAPACITY: usize = 512;
+
 enum PendingRequest {
     Execute {
-        events: mpsc::UnboundedSender<CoreEvent>,
+        events: mpsc::Sender<CoreEvent>,
         done: oneshot::Sender<Result<(), PendingTerminalError>>,
     },
     AttachJob {
-        events: mpsc::UnboundedSender<CoreEvent>,
+        events: mpsc::Sender<CoreEvent>,
         done: oneshot::Sender<Result<BackgroundJobInfo, PendingTerminalError>>,
     },
     Single(oneshot::Sender<Result<ServerFrame, PendingTerminalError>>),
@@ -578,6 +580,7 @@ impl DaemonSessionManager {
         let writer_pending = Arc::clone(&pending);
         let writer_slot = Arc::downgrade(&self.slot);
         tokio::spawn(async move {
+            let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
             loop {
                 tokio::select! {
                     _ = writer_shutdown.cancelled() => break,
@@ -588,7 +591,8 @@ impl DaemonSessionManager {
                         if let Some(ref flag) = item.dispatched_to_socket {
                             flag.store(true, Ordering::Release);
                         }
-                        match write_frame_typed(&mut write_half, &item.frame).await {
+                        let flush = write_rx.is_empty();
+                        match write_frame_typed_buf(&mut write_half, &item.frame, &mut frame_buf, flush).await {
                             Ok(()) => {}
                             Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
                                 tracing::warn!(
@@ -1220,7 +1224,7 @@ impl DaemonSessionManager {
 
         let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
         let cmd_feature = cmd.feature_context().1;
-        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::unbounded_channel::<CoreEvent>();
+        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::channel::<CoreEvent>(DAEMON_EVENT_FWD_CAPACITY);
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = conn.pending.lock().await;
@@ -1404,7 +1408,7 @@ impl DaemonSessionManager {
         }
 
         let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
-        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::unbounded_channel::<CoreEvent>();
+        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::channel::<CoreEvent>(DAEMON_EVENT_FWD_CAPACITY);
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = conn.pending.lock().await;
@@ -2780,12 +2784,12 @@ fn observe_core_event_state(
     match event {
         CoreEvent::ConfigUpdated(new_cfg) => {
             if let Ok(mut w) = config_lock.write() {
-                *w = new_cfg.clone();
+                *w = new_cfg.as_ref().clone();
             }
             if let Some(cell) = local_elevation_backend
                 && let Some((local, _, _)) = cell.get()
             {
-                local.update_config_in_memory(new_cfg.clone());
+                local.update_config_in_memory(new_cfg.as_ref().clone());
             }
         }
         CoreEvent::RecoveryScanProgress { session_id, .. }
@@ -2864,8 +2868,13 @@ async fn dispatch_server_frame(
                     _ => None,
                 }
             };
-            if let Some(tx) = sender {
-                drop(tx.send(*event));
+            if let Some(tx) = sender
+                && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(*event)
+            {
+                tracing::debug!(
+                    req_id,
+                    "dropped daemon CoreEvent due to full bounded forward queue"
+                );
             }
         }
         ServerFrame::CommandDone { req_id, ok, error } => {
@@ -2919,8 +2928,13 @@ async fn dispatch_server_frame(
                     _ => None,
                 }
             };
-            if let Some(tx) = sender {
-                drop(tx.send(*event));
+            if let Some(tx) = sender
+                && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(*event)
+            {
+                tracing::debug!(
+                    req_id,
+                    "dropped daemon JobEvent due to full bounded forward queue"
+                );
             }
         }
         ServerFrame::JobDone { req_id, job } => {
@@ -4474,7 +4488,7 @@ mod tests {
             allow_active: false,
         }));
         assert!(!is_idempotent_retryable_command(&CoreCommand::SaveConfig(
-            BroomieConfig::default()
+            Box::default()
         )));
         assert!(!is_idempotent_retryable_command(
             &CoreCommand::StartRecoveryScan {
@@ -4549,7 +4563,7 @@ mod tests {
         dispatch_server_frame(
             ServerFrame::Event {
                 req_id: 1,
-                event: Box::new(CoreEvent::ConfigUpdated(updated_cfg)),
+                event: Box::new(CoreEvent::ConfigUpdated(Box::new(updated_cfg))),
             },
             &pending,
             &config_lock,

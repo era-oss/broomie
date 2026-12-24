@@ -876,6 +876,8 @@ pub trait FleetTransport: Send + Sync {
 /// over stdio with an injectable [`SshCommandRunner`].
 pub struct SshStdioFleetTransport {
     runner: Arc<dyn SshCommandRunner>,
+    control_dir: Option<Arc<crate::remote_ssh::SshControlMasterDir>>,
+    is_system: bool,
 }
 
 impl std::fmt::Debug for SshStdioFleetTransport {
@@ -886,18 +888,25 @@ impl std::fmt::Debug for SshStdioFleetTransport {
 }
 
 impl SshStdioFleetTransport {
-    /// Creates a [`SshStdioFleetTransport`] backed by `SystemSshRunner`.
+    /// Creates a [`SshStdioFleetTransport`] backed by `SystemSshRunner` with per-transport
+    /// OpenSSH `ControlMaster` multiplexing when supported by the OS.
     #[must_use]
     pub fn system(timeout: Duration) -> Self {
         Self {
             runner: Arc::new(SystemSshRunner { timeout }),
+            control_dir: crate::remote_ssh::SshControlMasterDir::create().map(Arc::new),
+            is_system: true,
         }
     }
 
     /// Creates a [`SshStdioFleetTransport`] backed by an injectable [`SshCommandRunner`].
     #[must_use]
     pub fn with_runner(runner: Arc<dyn SshCommandRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            control_dir: None,
+            is_system: false,
+        }
     }
 
     /// Builds hardened non-shell `ssh` argument vector for `broomie --json <subcommand_args...>`.
@@ -969,11 +978,19 @@ impl FleetTransport for SshStdioFleetTransport {
         &self,
         host: &FleetHost,
         subcommand_args: &[&str],
-        _timeout: Duration,
+        timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<FleetExecOutput, AnalyzerError> {
-        let args = Self::build_ssh_broomie_args(host, subcommand_args)?;
-        let out: SshCommandOutput = self.runner.run_ssh(&args, MAX_FLEET_STDOUT_BYTES, cancel)?;
+        let mut args = Self::build_ssh_broomie_args(host, subcommand_args)?;
+        if let Some(ref cm) = self.control_dir {
+            cm.prepend_ssh_control_args(&mut args);
+        }
+        let out: SshCommandOutput = if self.is_system && !timeout.is_zero() {
+            let runner = SystemSshRunner { timeout };
+            runner.run_ssh(&args, MAX_FLEET_STDOUT_BYTES, cancel)?
+        } else {
+            self.runner.run_ssh(&args, MAX_FLEET_STDOUT_BYTES, cancel)?
+        };
         Ok(FleetExecOutput {
             status_code: out.status_code,
             stdout: out.stdout,
@@ -986,11 +1003,45 @@ impl FleetTransport for SshStdioFleetTransport {
         &self,
         host: &FleetHost,
         remote_path: &str,
-        _timeout: Duration,
+        timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<RemoteSshScanReport, AnalyzerError> {
         let target = Self::build_remote_ssh_target(host, remote_path)?;
-        scan_remote_disk_ssh_with_runner(&target, self.runner.as_ref(), cancel)
+        let control_dir = self.control_dir.clone();
+        struct MuxRunner<'a> {
+            inner: &'a dyn SshCommandRunner,
+            control_dir: Option<Arc<crate::remote_ssh::SshControlMasterDir>>,
+            override_timeout: Option<Duration>,
+        }
+        impl SshCommandRunner for MuxRunner<'_> {
+            fn run_ssh(
+                &self,
+                args: &[String],
+                max_stdout_bytes: usize,
+                cancel: &CancellationToken,
+            ) -> Result<SshCommandOutput, AnalyzerError> {
+                let mut owned_args;
+                let pass_args = if let Some(ref cm) = self.control_dir {
+                    owned_args = args.to_vec();
+                    cm.prepend_ssh_control_args(&mut owned_args);
+                    owned_args.as_slice()
+                } else {
+                    args
+                };
+                if let Some(t) = self.override_timeout {
+                    let runner = SystemSshRunner { timeout: t };
+                    runner.run_ssh(pass_args, max_stdout_bytes, cancel)
+                } else {
+                    self.inner.run_ssh(pass_args, max_stdout_bytes, cancel)
+                }
+            }
+        }
+        let mux = MuxRunner {
+            inner: self.runner.as_ref(),
+            control_dir,
+            override_timeout: (self.is_system && !timeout.is_zero()).then_some(timeout),
+        };
+        scan_remote_disk_ssh_with_runner(&target, &mux, cancel)
     }
 }
 
@@ -1364,43 +1415,39 @@ where
         .clamp(1, MAX_FLEET_MAX_CONCURRENCY)
         .min(hosts.len());
     let next_idx = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<T>>> = (0..hosts.len())
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, T)>();
+    let worker_ref = &worker_fn;
+    let next_idx_ref = &next_idx;
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            let tx_w = tx.clone();
+            scope.spawn(move || {
                 loop {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
                     let Some(host) = hosts.get(idx) else {
                         break;
                     };
-                    let res = worker_fn(host);
-                    if let Ok(mut guard) = slots[idx].lock() {
-                        *guard = Some(res);
+                    let res = worker_ref(host);
+                    if tx_w.send((idx, res)).is_err() {
+                        break;
                     }
                 }
             });
         }
     });
+    drop(tx);
 
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
 
-    let mut out = Vec::with_capacity(hosts.len());
-    for slot in slots {
-        if let Ok(mut guard) = slot.lock()
-            && let Some(item) = guard.take()
-        {
-            out.push(item);
-        }
-    }
-    Ok(out)
+    let mut pairs: Vec<(usize, T)> = rx.into_iter().collect();
+    pairs.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(pairs.into_iter().map(|(_, item)| item).collect())
 }
 
 fn probe_single_host_status(

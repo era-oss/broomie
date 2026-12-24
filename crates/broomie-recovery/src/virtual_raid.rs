@@ -518,6 +518,54 @@ impl std::fmt::Debug for VirtualRaidReader {
     }
 }
 
+const MAX_POOLED_RAID_BUFS: usize = 16;
+const MAX_POOLED_RAID_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static RAID_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct RaidScratchBuf {
+    buf: Vec<u8>,
+}
+
+impl RaidScratchBuf {
+    fn take(len: usize) -> Self {
+        let mut buf = RAID_SCRATCH_POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        } else {
+            buf.truncate(len);
+        }
+        Self { buf }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for RaidScratchBuf {
+    fn drop(&mut self) {
+        if self.buf.capacity() == 0 || self.buf.capacity() > MAX_POOLED_RAID_BUF_BYTES {
+            return;
+        }
+        let recycled = std::mem::take(&mut self.buf);
+        RAID_SCRATCH_POOL.with(|pool| {
+            let mut p = pool.borrow_mut();
+            if p.len() < MAX_POOLED_RAID_BUFS {
+                p.push(recycled);
+            }
+        });
+    }
+}
+
 impl VirtualRaidReader {
     /// Opens all present member paths strictly read-only (`SourceFile::open`, `O_RDONLY`) and
     /// assembles a [`VirtualRaidReader`].
@@ -1028,21 +1076,22 @@ impl VirtualRaidReader {
 
                 // 1-missing-disk XOR reconstruction from the remaining (n - 1) members.
                 out.fill(0);
-                let mut tmp = vec![0u8; out.len()];
+                let mut tmp = RaidScratchBuf::take(out.len());
                 for slot in 0..n {
                     if slot == target_disk {
                         continue;
                     }
                     let phys = self.member_phys_offset(slot, stripe, in_chunk);
-                    self.read_member_exact(slot, phys, &mut tmp).map_err(|e| {
-                        std::io::Error::new(
-                            ErrorKind::BrokenPipe,
-                            format!(
-                                "RAID-5 degraded reconstruction failed (additional disk {slot} unreadable): {e}"
-                            ),
-                        )
-                    })?;
-                    xor_into(out, &tmp);
+                    self.read_member_exact(slot, phys, tmp.as_mut_slice())
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                ErrorKind::BrokenPipe,
+                                format!(
+                                    "RAID-5 degraded reconstruction failed (additional disk {slot} unreadable): {e}"
+                                ),
+                            )
+                        })?;
+                    xor_into(out, tmp.as_slice());
                 }
                 Ok(())
             }
@@ -1061,9 +1110,9 @@ impl VirtualRaidReader {
                     return Ok(());
                 }
 
-                // Read all available disks in the stripe for this slice.
+                // Read all available disks in the stripe for this slice using pooled scratch buffers.
                 let k = data_disks.len();
-                let mut data_bufs: Vec<Option<Vec<u8>>> = vec![None; k];
+                let mut data_bufs: Vec<Option<RaidScratchBuf>> = (0..k).map(|_| None).collect();
                 let mut missing_data_indices = Vec::new();
                 for (i, &disk) in data_disks.iter().enumerate() {
                     if i == target_data_idx {
@@ -1071,9 +1120,9 @@ impl VirtualRaidReader {
                         continue;
                     }
                     if self.members[disk].is_some() {
-                        let mut b = vec![0u8; out.len()];
+                        let mut b = RaidScratchBuf::take(out.len());
                         let phys = self.member_phys_offset(disk, stripe, in_chunk);
-                        if self.read_member_exact(disk, phys, &mut b).is_ok() {
+                        if self.read_member_exact(disk, phys, b.as_mut_slice()).is_ok() {
                             data_bufs[i] = Some(b);
                             continue;
                         }
@@ -1082,9 +1131,12 @@ impl VirtualRaidReader {
                 }
 
                 let p_buf = if self.members[p_disk].is_some() {
-                    let mut b = vec![0u8; out.len()];
+                    let mut b = RaidScratchBuf::take(out.len());
                     let phys = self.member_phys_offset(p_disk, stripe, in_chunk);
-                    if self.read_member_exact(p_disk, phys, &mut b).is_ok() {
+                    if self
+                        .read_member_exact(p_disk, phys, b.as_mut_slice())
+                        .is_ok()
+                    {
                         Some(b)
                     } else {
                         None
@@ -1094,9 +1146,12 @@ impl VirtualRaidReader {
                 };
 
                 let q_buf = if self.members[q_disk].is_some() {
-                    let mut b = vec![0u8; out.len()];
+                    let mut b = RaidScratchBuf::take(out.len());
                     let phys = self.member_phys_offset(q_disk, stripe, in_chunk);
-                    if self.read_member_exact(q_disk, phys, &mut b).is_ok() {
+                    if self
+                        .read_member_exact(q_disk, phys, b.as_mut_slice())
+                        .is_ok()
+                    {
                         Some(b)
                     } else {
                         None
@@ -1109,48 +1164,45 @@ impl VirtualRaidReader {
                     // Single data disk missing and P is available -> XOR recovery.
                     ([x], Some(p), _) => {
                         debug_assert_eq!(*x, target_data_idx);
-                        out.copy_from_slice(&p);
+                        out.copy_from_slice(p.as_slice());
                         for (i, b_opt) in data_bufs.iter().enumerate() {
                             if i != *x
                                 && let Some(b) = b_opt
                             {
-                                xor_into(out, b);
+                                xor_into(out, b.as_slice());
                             }
                         }
                         Ok(())
                     }
                     // Single data disk missing and P is also missing, Q is available -> GF(2^8) Q recovery.
-                    ([x], None, Some(q)) => {
+                    ([x], None, Some(mut q_rem)) => {
                         debug_assert_eq!(*x, target_data_idx);
-                        let mut q_rem = q;
                         for (i, b_opt) in data_bufs.iter().enumerate() {
                             if i != *x
                                 && let Some(b) = b_opt
                             {
-                                gf_mul_xor_into(&mut q_rem, gf_pow2(i), b);
+                                gf_mul_xor_into(q_rem.as_mut_slice(), gf_pow2(i), b.as_slice());
                             }
                         }
                         let inv_gx = gf_div(1, gf_pow2(*x));
                         out.fill(0);
-                        gf_mul_xor_into(out, inv_gx, &q_rem);
+                        gf_mul_xor_into(out, inv_gx, q_rem.as_slice());
                         Ok(())
                     }
                     // Two data disks missing (`x`, `y`), both P and Q available -> 2-disk RS solve.
-                    ([a, b], Some(p), Some(q)) => {
+                    ([a, b], Some(mut p_rest), Some(mut q_rest)) => {
                         let (x, y) = if *a == target_data_idx {
                             (*a, *b)
                         } else {
                             (*b, *a)
                         };
-                        let mut p_rest = p;
-                        let mut q_rest = q;
                         for (i, b_opt) in data_bufs.iter().enumerate() {
                             if i != x
                                 && i != y
                                 && let Some(buf) = b_opt
                             {
-                                xor_into(&mut p_rest, buf);
-                                gf_mul_xor_into(&mut q_rest, gf_pow2(i), buf);
+                                xor_into(p_rest.as_mut_slice(), buf.as_slice());
+                                gf_mul_xor_into(q_rest.as_mut_slice(), gf_pow2(i), buf.as_slice());
                             }
                         }
                         let gy = gf_pow2(y);
@@ -1163,12 +1215,12 @@ impl VirtualRaidReader {
                             ));
                         }
                         // numerator = gy * P_rest ^ Q_rest; D_x = numerator / (gy ^ gx)
-                        let mut num = vec![0u8; out.len()];
-                        num.copy_from_slice(&q_rest);
-                        gf_mul_xor_into(&mut num, gy, &p_rest);
+                        let mut num = RaidScratchBuf::take(out.len());
+                        num.as_mut_slice().copy_from_slice(q_rest.as_slice());
+                        gf_mul_xor_into(num.as_mut_slice(), gy, p_rest.as_slice());
                         let inv_denom = gf_div(1, denom);
                         out.fill(0);
-                        gf_mul_xor_into(out, inv_denom, &num);
+                        gf_mul_xor_into(out, inv_denom, num.as_slice());
                         Ok(())
                     }
                     _ => Err(std::io::Error::new(

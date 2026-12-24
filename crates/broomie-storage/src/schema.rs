@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS process_write_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
     ON process_write_samples (captured_at_ms, app_group, process_name);
+CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_id
+    ON process_write_samples (captured_at_ms ASC, id ASC);
 
 -- Perceptual media deduplication cache
 CREATE TABLE IF NOT EXISTS media_hashes (
@@ -80,8 +82,10 @@ CREATE TABLE IF NOT EXISTS media_hashes (
     height        INTEGER,
     bitrate       INTEGER,
     duration_ms   INTEGER,
-    updated_at_ms INTEGER NOT NULL,
-    is_lossless   INTEGER NOT NULL DEFAULT 0
+    updated_at_ms    INTEGER NOT NULL,
+    is_lossless      INTEGER NOT NULL DEFAULT 0,
+    exif_taken_at_ms INTEGER,
+    exif_checked     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
     ON media_hashes (updated_at_ms);
@@ -204,7 +208,7 @@ CREATE TABLE IF NOT EXISTS smart_samples (
     reasons_json          TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
-    ON smart_samples (device_id, sampled_at_ms DESC);
+    ON smart_samples (device_id, sampled_at_ms DESC, id DESC);
 
 -- OS privacy hardening rollback log
 CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
@@ -348,6 +352,8 @@ CREATE INDEX IF NOT EXISTS idx_net_rollups_proc_ts
     ON network_flow_rollups (process_name COLLATE NOCASE, bucket_start_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_net_rollups_country_asn
     ON network_flow_rollups (country_code COLLATE NOCASE, asn, bucket_start_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_net_rollups_bucket_secs_ts
+    ON network_flow_rollups (bucket_secs, bucket_start_ms ASC, id ASC);
 
 -- Declarative trigger rules
 CREATE TABLE IF NOT EXISTS trigger_rules (
@@ -706,6 +712,14 @@ pub(crate) const BASELINE_TABLES: &[TableSpec] = &[
             },
             ColumnSpec {
                 name: "is_lossless",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "exif_taken_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "exif_checked",
                 alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
             },
         ],
@@ -1783,6 +1797,7 @@ pub(crate) const BASELINE_INDEXES: &[&str] = &[
     "idx_dir_snapshots_path_ts",
     "idx_dir_snapshots_ts",
     "idx_proc_writes_ts_group",
+    "idx_proc_writes_ts_id",
     "idx_media_hashes_updated_at",
     "idx_sentinel_events_ts",
     "idx_recovery_sessions_updated",
@@ -1801,6 +1816,7 @@ pub(crate) const BASELINE_INDEXES: &[&str] = &[
     "idx_net_rollups_ts",
     "idx_net_rollups_proc_ts",
     "idx_net_rollups_country_asn",
+    "idx_net_rollups_bucket_secs_ts",
     "idx_app_sleep_state_status",
     "idx_quarantine_entries_status_ts",
     "idx_agent_ingest_sessions_started",

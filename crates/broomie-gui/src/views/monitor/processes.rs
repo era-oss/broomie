@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use broomie_core::monitor::{ProcessTreeRow, TopProcessEntry};
 use rune_kit::{Checkbox, TableRowNesting};
@@ -200,7 +200,7 @@ pub(super) fn render_processes_section<S: GuiHost>(
             tr(lang, "monitor.no_matches"),
         )
     } else {
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
         let mut table = Table::new(
             |s: &S| &s.gui().widgets.processes_table,
             |s: &mut S| &mut s.gui_mut().widgets.processes_table,
@@ -283,7 +283,7 @@ pub(super) fn render_process_tree_section<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let rows: Rc<Vec<ProcessTreeRow>> = Rc::new(state.process_tree_rows());
+    let rows: Arc<[ProcessTreeRow]> = state.process_tree_rows_cached();
     let total = rows.len();
 
     let body = if total == 0 {
@@ -294,11 +294,11 @@ pub(super) fn render_process_tree_section<S: GuiHost>(
             tr(lang, "monitor.no_matches"),
         )
     } else {
-        let len_rows = Rc::clone(&rows);
-        let id_rows = Rc::clone(&rows);
-        let nest_rows = Rc::clone(&rows);
-        let cell_rows = Rc::clone(&rows);
-        let theme_cell = theme.clone();
+        let len_rows = Arc::clone(&rows);
+        let id_rows = Arc::clone(&rows);
+        let nest_rows = Arc::clone(&rows);
+        let cell_rows = Arc::clone(&rows);
+        let theme_cell = crate::app::clone_theme_arc(theme);
 
         let mut table = Table::new(
             |s: &S| &s.gui().widgets.process_tree_table,

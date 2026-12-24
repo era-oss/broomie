@@ -13949,7 +13949,7 @@ async fn m3c_track_ab_commands_and_pre_mutation_snapshot_flags() {
             CoreCommand::SaveConfig(cfg)
                 if cfg.pre_mutation_policy.mode == broomie_core::PreMutationMode::ForceSnapshot
         )),
-        "expected temporary SaveConfig(ForceSnapshot)"
+        "expected temporary SaveConfig(Box::new(ForceSnapshot))"
     );
     assert_eq!(
         backend.config().pre_mutation_policy.mode,

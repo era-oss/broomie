@@ -532,9 +532,10 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         }),
                         None => cache
                             .cat_headers
-                            .iter()
-                            .find(|(hdr_row, ..)| *hdr_row == vis_row)
-                            .map(|(_, cat, count, bytes)| {
+                            .binary_search_by_key(&vis_row, |(hdr_row, ..)| *hdr_row)
+                            .ok()
+                            .map(|idx| {
+                                let (_, cat, count, bytes) = &cache.cat_headers[idx];
                                 let header_text = format!(
                                     " {} {} — {} • {}",
                                     g.expanded,

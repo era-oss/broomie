@@ -243,8 +243,9 @@ impl CleanerModule for HomeProjectScanner {
         let progress_tx = ctx.progress_tx.clone();
         let cancel_bg = cancel.clone();
 
-        run_blocking_scan(move || {
-            let mut artifacts = collect_project_artifacts(
+        let scan_root_for_cache = scan_root.clone();
+        let (items, discovered_git_repos) = run_blocking_scan(move || {
+            let (mut artifacts, git_repos) = collect_project_artifacts_and_git_repos(
                 &scan_root,
                 Some(&home_dir),
                 &excludes,
@@ -449,16 +450,20 @@ impl CleanerModule for HomeProjectScanner {
                             let total_bytes = found_bytes_counter
                                 .fetch_add(sb, Ordering::Relaxed)
                                 .saturating_add(sb);
-                            if let Some(tx) = &progress_tx
-                                && tx
-                                    .send(CleanerProgress {
-                                        module_id: "dev.projects".to_string(),
-                                        scanned_files: total_files,
-                                        found_bytes: total_bytes,
-                                    })
-                                    .is_err()
-                            {
-                                tracing::trace!("progress receiver dropped");
+                            if let Some(tx) = &progress_tx {
+                                match tx.try_send(CleanerProgress {
+                                    module_id: "dev.projects".to_string(),
+                                    scanned_files: total_files,
+                                    found_bytes: total_bytes,
+                                }) {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::trace!("dropped dev.projects progress: queue full");
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        tracing::trace!("progress receiver dropped");
+                                    }
+                                }
                             }
                         }
                         (sb, fc, sweep)
@@ -474,16 +479,22 @@ impl CleanerModule for HomeProjectScanner {
                                 let total_bytes = found_bytes_counter
                                     .fetch_add(db, Ordering::Relaxed)
                                     .saturating_add(db);
-                                if let Some(tx) = &progress_tx
-                                    && tx
-                                        .send(CleanerProgress {
-                                            module_id: "dev.projects".to_string(),
-                                            scanned_files: total_files,
-                                            found_bytes: total_bytes,
-                                        })
-                                        .is_err()
-                                {
-                                    tracing::trace!("progress receiver dropped");
+                                if let Some(tx) = &progress_tx {
+                                    match tx.try_send(CleanerProgress {
+                                        module_id: "dev.projects".to_string(),
+                                        scanned_files: total_files,
+                                        found_bytes: total_bytes,
+                                    }) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                            tracing::trace!(
+                                                "dropped dev.projects progress: queue full"
+                                            );
+                                        }
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                            tracing::trace!("progress receiver dropped");
+                                        }
+                                    }
                                 }
                             })?;
                         (sb, fc, Vec::new())
@@ -580,9 +591,11 @@ impl CleanerModule for HomeProjectScanner {
             }
 
             items.sort_by(|a, b| a.path.cmp(&b.path));
-            Ok(items)
+            Ok((items, git_repos))
         })
-        .await
+        .await?;
+        crate::registry::record_discovered_git_repos(&scan_root_for_cache, discovered_git_repos);
+        Ok(items)
     }
 }
 
@@ -592,6 +605,15 @@ fn collect_project_artifacts(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
+    collect_project_artifacts_and_git_repos(root, home, excludes, cancel).map(|(a, _)| a)
+}
+
+fn collect_project_artifacts_and_git_repos(
+    root: &Path,
+    home: Option<&Path>,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<(Vec<DetectedArtifact>, Vec<PathBuf>), CleanerError> {
     if crate::fs_util::in_jwalk_pool() {
         return collect_project_artifacts_with_parallelism(
             root,
@@ -636,18 +658,21 @@ fn collect_project_artifacts_with_parallelism(
     excludes: &[String],
     cancel: &CancellationToken,
     parallelism: jwalk::Parallelism,
-) -> Result<Vec<DetectedArtifact>, CleanerError> {
+) -> Result<(Vec<DetectedArtifact>, Vec<PathBuf>), CleanerError> {
     if !is_real_dir(root)
         || is_read_only_filesystem(root)
         || is_container_or_vm_storage_path(root, home)
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let root_dev = path_device_id(root);
     let child_mounts = Arc::new(collect_mount_points_under(root));
+    let child_mounts_outer = Arc::clone(&child_mounts);
     let collected: Arc<Mutex<Vec<DetectedArtifact>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_cb = Arc::clone(&collected);
+    let discovered_git: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let discovered_git_cb = Arc::clone(&discovered_git);
     let excludes_owned: Vec<String> = excludes.to_vec();
     let root_owned = root.to_path_buf();
     let home_owned = home.map(Path::to_path_buf);
@@ -826,9 +851,22 @@ fn collect_project_artifacts_with_parallelism(
             }
 
             let mut local_detected = Vec::new();
+            let mut local_git_entries = Vec::new();
 
             for child in children.iter_mut().flatten() {
-                if !child.file_type().is_dir() {
+                let ft = child.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if child.file_name() == ".git" {
+                    let child_path = child.path();
+                    if !is_excluded(&child_path, &excludes_owned) {
+                        local_git_entries.push((child_path, ft.is_dir()));
+                    }
+                    child.read_children = None;
+                    continue;
+                }
+                if !ft.is_dir() {
                     continue;
                 }
                 let child_path = child.path();
@@ -1044,6 +1082,11 @@ fn collect_project_artifacts_with_parallelism(
                 }
             }
 
+            if !local_git_entries.is_empty()
+                && let Ok(mut guard) = discovered_git_cb.lock()
+            {
+                guard.extend(local_git_entries);
+            }
             if !local_detected.is_empty()
                 && let Ok(mut guard) = collected_cb.lock()
             {
@@ -1074,7 +1117,24 @@ fn collect_project_artifacts_with_parallelism(
     let mut out = collected.lock().map(|v| v.clone()).unwrap_or_default();
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert(a.artifact_path.clone()));
-    Ok(out)
+
+    let raw_git = discovered_git
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    let mut git_repos = Vec::with_capacity(raw_git.len());
+    for (dot_git_path, is_dir) in raw_git {
+        if let Some(repo_root) = crate::dev::git_hygiene::validate_and_resolve_git_entry(
+            &dot_git_path,
+            is_dir,
+            &child_mounts_outer,
+            home,
+            root_dev,
+        ) {
+            git_repos.push(repo_root);
+        }
+    }
+    Ok((out, git_repos))
 }
 
 fn is_real_file(path: &Path) -> bool {

@@ -173,26 +173,26 @@ fn decode_payload(
     }
 }
 
-pub(crate) fn insert_disk_snapshot(
-    conn: &Connection,
-    rec: &DiskSnapshotRecord,
-) -> Result<(), StorageError> {
-    insert_disk_snapshot_with_encoding(conn, rec, DiskSnapshotEncoding::Zlib)
+pub(crate) fn encode_disk_snapshot_blob(
+    payload_json: &str,
+    encoding: DiskSnapshotEncoding,
+) -> Result<Vec<u8>, StorageError> {
+    match encoding {
+        DiskSnapshotEncoding::Zlib => compress_payload_zlib(payload_json),
+        DiskSnapshotEncoding::Gzip => compress_payload_gzip(payload_json),
+        DiskSnapshotEncoding::Zstd => Ok(compress_payload_zstd(payload_json)),
+    }
 }
 
-pub(crate) fn insert_disk_snapshot_with_encoding(
+pub(crate) fn insert_disk_snapshot_encoded(
     conn: &Connection,
     rec: &DiskSnapshotRecord,
     encoding: DiskSnapshotEncoding,
+    compressed_blob: &[u8],
 ) -> Result<(), StorageError> {
     let total_bytes_i64 = i64::try_from(rec.total_bytes).unwrap_or(i64::MAX);
     let file_count_i64 = i64::try_from(rec.file_count).unwrap_or(i64::MAX);
     let dir_count_i64 = i64::try_from(rec.dir_count).unwrap_or(i64::MAX);
-    let compressed_blob = match encoding {
-        DiskSnapshotEncoding::Zlib => compress_payload_zlib(&rec.payload_json)?,
-        DiskSnapshotEncoding::Gzip => compress_payload_gzip(&rec.payload_json)?,
-        DiskSnapshotEncoding::Zstd => compress_payload_zstd(&rec.payload_json),
-    };
 
     let mut stmt = conn.prepare_cached(UPSERT_DISK_SNAPSHOT_SQL)?;
     stmt.execute(params![
@@ -258,10 +258,25 @@ pub(crate) fn list_disk_snapshots(
     Ok(out)
 }
 
-pub(crate) fn load_disk_snapshot(
+pub(crate) struct RawDiskSnapshotRow {
+    record: DiskSnapshotRecord,
+    payload_json: String,
+    encoding: String,
+    blob: Option<Vec<u8>>,
+}
+
+impl RawDiskSnapshotRow {
+    pub(crate) fn decode(self) -> Result<DiskSnapshotRecord, StorageError> {
+        let mut rec = self.record;
+        rec.payload_json = decode_payload(&self.encoding, self.payload_json, self.blob)?;
+        Ok(rec)
+    }
+}
+
+pub(crate) fn load_disk_snapshot_raw(
     conn: &Connection,
     id: &str,
-) -> Result<Option<DiskSnapshotRecord>, StorageError> {
+) -> Result<Option<RawDiskSnapshotRow>, StorageError> {
     match conn.prepare_cached(
         "SELECT id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count,
                 payload_json, payload_encoding, payload_blob
@@ -277,8 +292,8 @@ pub(crate) fn load_disk_snapshot(
                     let payload_json: String = row.get(7)?;
                     let payload_encoding: String = row.get(8)?;
                     let payload_blob: Option<Vec<u8>> = row.get(9)?;
-                    Ok((
-                        DiskSnapshotRecord {
+                    Ok(RawDiskSnapshotRow {
+                        record: DiskSnapshotRecord {
                             id: row.get(0)?,
                             root_path: row.get(1)?,
                             label: row.get(2)?,
@@ -289,17 +304,12 @@ pub(crate) fn load_disk_snapshot(
                             payload_json: String::new(),
                         },
                         payload_json,
-                        payload_encoding,
-                        payload_blob,
-                    ))
+                        encoding: payload_encoding,
+                        blob: payload_blob,
+                    })
                 })
                 .optional()?;
-
-            let Some((mut rec, payload_json, encoding, blob)) = raw else {
-                return Ok(None);
-            };
-            rec.payload_json = decode_payload(&encoding, payload_json, blob)?;
-            Ok(Some(rec))
+            Ok(raw)
         }
         Err(err) if is_missing_table_error(&err) => Ok(None),
         Err(err) if is_missing_column_error(&err) => {
@@ -318,15 +328,20 @@ pub(crate) fn load_disk_snapshot(
                     let total_bytes_i64: i64 = row.get(4)?;
                     let file_count_i64: i64 = row.get(5)?;
                     let dir_count_i64: i64 = row.get(6)?;
-                    Ok(DiskSnapshotRecord {
-                        id: row.get(0)?,
-                        root_path: row.get(1)?,
-                        label: row.get(2)?,
-                        captured_at_ms: row.get(3)?,
-                        total_bytes: u64::try_from(total_bytes_i64).unwrap_or(0),
-                        file_count: u64::try_from(file_count_i64).unwrap_or(0),
-                        dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
+                    Ok(RawDiskSnapshotRow {
+                        record: DiskSnapshotRecord {
+                            id: row.get(0)?,
+                            root_path: row.get(1)?,
+                            label: row.get(2)?,
+                            captured_at_ms: row.get(3)?,
+                            total_bytes: u64::try_from(total_bytes_i64).unwrap_or(0),
+                            file_count: u64::try_from(file_count_i64).unwrap_or(0),
+                            dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
+                            payload_json: String::new(),
+                        },
                         payload_json: row.get(7)?,
+                        encoding: "json".to_string(),
+                        blob: None,
                     })
                 })
                 .optional()?;
@@ -464,5 +479,27 @@ mod tests {
         let err = decode_payload("zlib", String::new(), Some(compressed))
             .expect_err("invalid UTF-8 must return DataCorruption");
         assert!(matches!(err, StorageError::DataCorruption(_)));
+    }
+
+    #[test]
+    fn encoded_roundtrip_separates_compression_from_sqlite_io() {
+        let db = crate::StorageDb::open_in_memory().expect("open db");
+        let rec = DiskSnapshotRecord {
+            id: "snap-sc4".to_string(),
+            root_path: "/tmp".to_string(),
+            label: Some("sc4".to_string()),
+            captured_at_ms: 1_700_000_000_000,
+            total_bytes: 1024,
+            file_count: 2,
+            dir_count: 1,
+            payload_json: r#"{"name":"root","size":1024}"#.to_string(),
+        };
+        db.insert_disk_snapshot_with_encoding(&rec, DiskSnapshotEncoding::Zstd)
+            .expect("insert encoded");
+        let loaded = db
+            .load_disk_snapshot("snap-sc4")
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded, rec);
     }
 }

@@ -197,7 +197,7 @@ impl RealCoreBackend {
         let idle_days = idle_days_override.unwrap_or(cfg.idle_days);
         let (effective_filter, scan_home_projects) = Self::scan_params(profile, filter);
 
-        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<CleanerProgress>();
+        let (prog_tx, mut prog_rx) = mpsc::channel::<CleanerProgress>(256);
         let events_fwd = events.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(prog) = prog_rx.recv().await {
@@ -589,7 +589,7 @@ impl RealCoreBackend {
             only_ids: None,
             include_elevation_locked: true,
         };
-        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<CleanerProgress>();
+        let (prog_tx, mut prog_rx) = mpsc::channel::<CleanerProgress>(256);
         let events_fwd = events.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(prog) = prog_rx.recv().await {
@@ -1333,7 +1333,7 @@ impl RealCoreBackend {
             updated_cfg
         };
 
-        Self::emit(&events, CoreEvent::ConfigUpdated(saved_cfg)).await;
+        Self::emit(&events, CoreEvent::ConfigUpdated(Box::new(saved_cfg))).await;
         Self::emit(
             &events,
             CoreEvent::HygieneTimerUpdated {
@@ -1374,7 +1374,7 @@ impl RealCoreBackend {
             updated_cfg
         };
 
-        Self::emit(&events, CoreEvent::ConfigUpdated(saved_cfg)).await;
+        Self::emit(&events, CoreEvent::ConfigUpdated(Box::new(saved_cfg))).await;
         Ok(())
     }
 

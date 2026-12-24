@@ -49,8 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
 use crate::protocol::{
-    CallToolResult, JsonRpcNotification, ProgressNotificationParams, ProgressToken,
-    ToolAnnotations, ToolDefinition,
+    CallToolResult, ProgressNotificationParams, ProgressToken, ToolAnnotations, ToolDefinition,
 };
 
 /// Maximum number of root directories accepted by MCP root-list parameters
@@ -2353,15 +2352,26 @@ impl McpProgressSink {
 
     /// Emits a `notifications/progress` notification without failing the calling tool if closed.
     pub async fn emit(&self, progress: u64, total: Option<u64>, message: Option<String>) {
-        let params = serde_json::to_value(ProgressNotificationParams {
-            progress_token: self.token.clone(),
-            progress,
-            total,
-            message,
-        });
-        if let Ok(params_val) = params
-            && let Some(line) =
-                JsonRpcNotification::new("notifications/progress", Some(params_val)).to_json_line()
+        #[derive(Serialize)]
+        struct BorrowedProgressNotification<'a> {
+            jsonrpc: &'static str,
+            method: &'static str,
+            params: ProgressNotificationParams,
+            #[serde(skip)]
+            _marker: std::marker::PhantomData<&'a ()>,
+        }
+        let notification = BorrowedProgressNotification {
+            jsonrpc: "2.0",
+            method: "notifications/progress",
+            params: ProgressNotificationParams {
+                progress_token: self.token.clone(),
+                progress,
+                total,
+                message,
+            },
+            _marker: std::marker::PhantomData,
+        };
+        if let Ok(line) = serde_json::to_string(&notification)
             && let Err(err) = self.tx.send(line).await
         {
             tracing::debug!(%err, "MCP progress channel closed before delivering notification");
@@ -2652,6 +2662,19 @@ pub(crate) async fn run_command(
     run_command_with_progress(backend, cmd, cancel, None).await
 }
 
+fn is_transient_progress_event(ev: &CoreEvent) -> bool {
+    matches!(
+        ev,
+        CoreEvent::ScanProgress { .. }
+            | CoreEvent::CleanProgress { .. }
+            | CoreEvent::RecoveryScanProgress { .. }
+            | CoreEvent::RecoveryCandidateFound { .. }
+            | CoreEvent::DiskImageProgress(_)
+            | CoreEvent::DdrescueProgress(_)
+            | CoreEvent::UpdateProgress(_)
+    )
+}
+
 pub(crate) async fn run_command_with_progress(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
@@ -2667,7 +2690,9 @@ pub(crate) async fn run_command_with_progress(
             if let Some(sink) = progress {
                 forward_core_progress_event(&ev, sink).await;
             }
-            events.push(ev);
+            if !is_transient_progress_event(&ev) {
+                events.push(ev);
+            }
         }
         events
     };
@@ -3482,10 +3507,68 @@ fn validate_read_only_path_with_config(
     Ok(raw.to_path_buf())
 }
 
-fn resolve_scan_root(
+async fn validate_read_only_path_async(
+    raw: PathBuf,
+    is_explicit: bool,
+    home_path: PathBuf,
+    field: &'static str,
+    tool_name: &'static str,
+    config: &McpPathJailConfig,
+) -> Result<PathBuf, McpError> {
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        validate_read_only_path_with_config(
+            &raw,
+            is_explicit,
+            &home_path,
+            field,
+            tool_name,
+            &config,
+        )
+    })
+    .await
+    .map_err(|err| {
+        McpError::Core(BroomieError::Other(format!(
+            "path validation task failed: {err}"
+        )))
+    })?
+}
+
+async fn validate_read_only_paths_async(
+    raws: Vec<PathBuf>,
+    is_explicit: bool,
+    home_path: PathBuf,
+    field: &'static str,
+    tool_name: &'static str,
+    config: &McpPathJailConfig,
+) -> Result<Vec<PathBuf>, McpError> {
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(raws.len());
+        for raw in raws {
+            out.push(validate_read_only_path_with_config(
+                &raw,
+                is_explicit,
+                &home_path,
+                field,
+                tool_name,
+                &config,
+            )?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| {
+        McpError::Core(BroomieError::Other(format!(
+            "path validation task failed: {err}"
+        )))
+    })?
+}
+
+async fn resolve_scan_root(
     path: Option<String>,
     backend: &Arc<dyn CoreBackend>,
-    tool_name: &str,
+    tool_name: &'static str,
     path_jail: &McpPathJailConfig,
 ) -> Result<PathBuf, McpError> {
     let home = backend.paths().home;
@@ -3496,17 +3579,19 @@ fn resolve_scan_root(
                     "Invalid arguments for {tool_name}: 'path' must not be empty"
                 )));
             }
-            validate_read_only_path_with_config(
-                Path::new(&p),
+            validate_read_only_path_async(
+                PathBuf::from(p),
                 true,
-                &home,
+                home,
                 "path",
                 tool_name,
                 path_jail,
             )
+            .await
         }
         None => {
-            validate_read_only_path_with_config(&home, false, &home, "path", tool_name, path_jail)
+            validate_read_only_path_async(home.clone(), false, home, "path", tool_name, path_jail)
+                .await
         }
     }
 }
@@ -3548,7 +3633,7 @@ async fn handle_find_large_files(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_FIND_LARGE_FILES, path_jail)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_FIND_LARGE_FILES, path_jail).await?;
 
     let min_size_mb = match args.min_size_mb {
         None => DEFAULT_MIN_SIZE_MB,
@@ -3695,7 +3780,7 @@ async fn handle_scan_media_duplicates(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_MEDIA_DUPLICATES, path_jail)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_MEDIA_DUPLICATES, path_jail).await?;
     let max_hamming_distance = parse_bounded_i64(
         args.max_hamming_distance,
         "max_hamming_distance",
@@ -3779,7 +3864,7 @@ async fn handle_scan_broken_files(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES, path_jail)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES, path_jail).await?;
     let check_bad_extensions = args.check_bad_extensions.unwrap_or(true);
     let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_BROKEN_FILES)?;
 
@@ -4076,14 +4161,17 @@ async fn handle_diff_disk_snapshots(
     let after_id = parse_optional_non_empty(args.after_id, "after_id", TOOL_DIFF_DISK_SNAPSHOTS)?;
     let home = backend.paths().home;
     let root = match parse_optional_non_empty(args.root, "root", TOOL_DIFF_DISK_SNAPSHOTS)? {
-        Some(raw_root) => Some(validate_read_only_path_with_config(
-            Path::new(&raw_root),
-            true,
-            &home,
-            "root",
-            TOOL_DIFF_DISK_SNAPSHOTS,
-            path_jail,
-        )?),
+        Some(raw_root) => Some(
+            validate_read_only_path_async(
+                PathBuf::from(raw_root),
+                true,
+                home,
+                "root",
+                TOOL_DIFF_DISK_SNAPSHOTS,
+                path_jail,
+            )
+            .await?,
+        ),
         None => None,
     };
     let parsed_limit = parse_positive_bounded_usize(
@@ -4429,17 +4517,15 @@ async fn handle_list_git_worktrees(
         TOOL_LIST_GIT_WORKTREES,
         MAX_ROOT_LIST_ITEMS,
     )?;
-    let mut roots = Vec::with_capacity(raw_roots.len());
-    for raw in raw_roots {
-        roots.push(validate_read_only_path_with_config(
-            Path::new(&raw),
-            true,
-            &home,
-            "roots",
-            TOOL_LIST_GIT_WORKTREES,
-            path_jail,
-        )?);
-    }
+    let roots = validate_read_only_paths_async(
+        raw_roots.into_iter().map(PathBuf::from).collect(),
+        true,
+        home,
+        "roots",
+        TOOL_LIST_GIT_WORKTREES,
+        path_jail,
+    )
+    .await?;
 
     let events = run_command_with_progress(
         backend,
@@ -4745,7 +4831,8 @@ async fn handle_volume_space_breakdown(
     progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: VolumeSpaceBreakdownArgs = parse_args(arguments, TOOL_VOLUME_SPACE_BREAKDOWN)?;
-    let root = resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN, path_jail)?;
+    let root =
+        resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN, path_jail).await?;
 
     let events = run_command_with_progress(
         backend,
@@ -4935,14 +5022,15 @@ async fn handle_search_lost_partitions(
         )));
     }
     let home = backend.paths().home;
-    let source_path = validate_read_only_path_with_config(
-        Path::new(&args.source_path),
+    let source_path = validate_read_only_path_async(
+        PathBuf::from(args.source_path),
         true,
-        &home,
+        home,
         "source_path",
         TOOL_SEARCH_LOST_PARTITIONS,
         path_jail,
-    )?;
+    )
+    .await?;
     if !source_path.exists() {
         return Err(McpError::InvalidParams(format!(
             "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' does not exist: {}",
@@ -5333,22 +5421,28 @@ async fn handle_package_disk_ownership(
     let args: PackageDiskOwnershipArgs = parse_args(arguments, TOOL_PACKAGE_DISK_OWNERSHIP)?;
     let home = backend.paths().home;
     let root = match parse_optional_non_empty(args.root, "root", TOOL_PACKAGE_DISK_OWNERSHIP)? {
-        Some(raw_root) => validate_read_only_path_with_config(
-            Path::new(&raw_root),
-            true,
-            &home,
-            "root",
-            TOOL_PACKAGE_DISK_OWNERSHIP,
-            path_jail,
-        )?,
-        None => validate_read_only_path_with_config(
-            &home,
-            false,
-            &home,
-            "root",
-            TOOL_PACKAGE_DISK_OWNERSHIP,
-            path_jail,
-        )?,
+        Some(raw_root) => {
+            validate_read_only_path_async(
+                PathBuf::from(raw_root),
+                true,
+                home,
+                "root",
+                TOOL_PACKAGE_DISK_OWNERSHIP,
+                path_jail,
+            )
+            .await?
+        }
+        None => {
+            validate_read_only_path_async(
+                home.clone(),
+                false,
+                home,
+                "root",
+                TOOL_PACKAGE_DISK_OWNERSHIP,
+                path_jail,
+            )
+            .await?
+        }
     };
     let max_files = parse_positive_bounded_usize(
         args.max_files,
@@ -5537,17 +5631,15 @@ async fn handle_mcp_security_audit(
         TOOL_MCP_SECURITY_AUDIT,
         MAX_ROOT_LIST_ITEMS,
     )?;
-    let mut project_roots = Vec::with_capacity(raw_roots.len());
-    for raw in raw_roots {
-        project_roots.push(validate_read_only_path_with_config(
-            Path::new(&raw),
-            true,
-            &home,
-            "project_roots",
-            TOOL_MCP_SECURITY_AUDIT,
-            path_jail,
-        )?);
-    }
+    let project_roots = validate_read_only_paths_async(
+        raw_roots.into_iter().map(PathBuf::from).collect(),
+        true,
+        home,
+        "project_roots",
+        TOOL_MCP_SECURITY_AUDIT,
+        path_jail,
+    )
+    .await?;
 
     // Strictly offline/read-only: NEVER sets probe_live_schemas: true and NEVER exposes verify_live.
     let events = run_command(
@@ -5735,22 +5827,24 @@ async fn handle_file_locks(
     }
 
     let home = backend.paths().home;
-    let mut target_paths = Vec::with_capacity(args.target_paths.len());
+    let mut raw_target_paths = Vec::with_capacity(args.target_paths.len());
     for raw in args.target_paths {
         if raw.trim().is_empty() {
             return Err(McpError::InvalidParams(format!(
                 "Invalid arguments for {TOOL_FILE_LOCKS}: 'target_paths' entries must not be empty"
             )));
         }
-        target_paths.push(validate_read_only_path_with_config(
-            Path::new(&raw),
-            true,
-            &home,
-            "target_paths",
-            TOOL_FILE_LOCKS,
-            path_jail,
-        )?);
+        raw_target_paths.push(PathBuf::from(raw));
     }
+    let target_paths = validate_read_only_paths_async(
+        raw_target_paths,
+        true,
+        home,
+        "target_paths",
+        TOOL_FILE_LOCKS,
+        path_jail,
+    )
+    .await?;
 
     // Strictly read-only user-space lock inspection (RealCoreBackend skips helper IPC when read_only == true).
     let events = run_command(
@@ -5961,7 +6055,7 @@ async fn handle_scan_disk_tree(
     progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanDiskTreeArgs = parse_args(arguments, TOOL_SCAN_DISK_TREE)?;
-    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_DISK_TREE, path_jail)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_DISK_TREE, path_jail).await?;
     let max_depth = parse_positive_bounded_usize(
         args.max_depth,
         "max_depth",
@@ -6034,7 +6128,7 @@ async fn handle_find_exact_duplicates(
     progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: FindExactDuplicatesArgs = parse_args(arguments, TOOL_FIND_EXACT_DUPLICATES)?;
-    let root = resolve_scan_root(args.path, backend, TOOL_FIND_EXACT_DUPLICATES, path_jail)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_FIND_EXACT_DUPLICATES, path_jail).await?;
     let min_size_bytes = parse_bounded_i64(
         args.min_size_bytes,
         "min_size_bytes",
@@ -6463,14 +6557,17 @@ async fn handle_gguf_vram_advisor(
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/"));
-            Some(validate_read_only_path_with_config(
-                Path::new(raw),
-                false,
-                &home,
-                "model_path",
-                TOOL_GGUF_VRAM_ADVISOR,
-                path_jail,
-            )?)
+            Some(
+                validate_read_only_path_async(
+                    PathBuf::from(raw),
+                    false,
+                    home,
+                    "model_path",
+                    TOOL_GGUF_VRAM_ADVISOR,
+                    path_jail,
+                )
+                .await?,
+            )
         }
         None => None,
     };
@@ -6624,14 +6721,17 @@ async fn handle_fleet_status(
     let home = backend.paths().home;
     let inventory_path =
         match parse_optional_non_empty(args.inventory_path, "inventory_path", TOOL_FLEET_STATUS)? {
-            Some(raw) => Some(validate_read_only_path_with_config(
-                Path::new(&raw),
-                true,
-                &home,
-                "inventory_path",
-                TOOL_FLEET_STATUS,
-                path_jail,
-            )?),
+            Some(raw) => Some(
+                validate_read_only_path_async(
+                    PathBuf::from(raw),
+                    true,
+                    home,
+                    "inventory_path",
+                    TOOL_FLEET_STATUS,
+                    path_jail,
+                )
+                .await?,
+            ),
             None => None,
         };
     let tag = parse_optional_non_empty(args.tag, "tag", TOOL_FLEET_STATUS)?;
@@ -6676,24 +6776,28 @@ async fn handle_policy_validate(
         )));
     }
     let home = backend.paths().home;
-    let path = validate_read_only_path_with_config(
-        Path::new(&args.path),
+    let path = validate_read_only_path_async(
+        PathBuf::from(args.path),
         true,
-        &home,
+        home.clone(),
         "path",
         TOOL_POLICY_VALIDATE,
         path_jail,
-    )?;
+    )
+    .await?;
     let repo_root =
         match parse_optional_non_empty(args.repo_root, "repo_root", TOOL_POLICY_VALIDATE)? {
-            Some(raw) => Some(validate_read_only_path_with_config(
-                Path::new(&raw),
-                true,
-                &home,
-                "repo_root",
-                TOOL_POLICY_VALIDATE,
-                path_jail,
-            )?),
+            Some(raw) => Some(
+                validate_read_only_path_async(
+                    PathBuf::from(raw),
+                    true,
+                    home,
+                    "repo_root",
+                    TOOL_POLICY_VALIDATE,
+                    path_jail,
+                )
+                .await?,
+            ),
             None => None,
         };
 
@@ -7044,7 +7148,7 @@ async fn handle_scan_pup(
                     "Invalid arguments for {TOOL_SCAN_PUP}: 'custom_roots' exceeds maximum of {MAX_ROOT_LIST_ITEMS} items"
                 )));
             }
-            let mut validated = Vec::with_capacity(raw_roots.len());
+            let mut trimmed_roots = Vec::with_capacity(raw_roots.len());
             for raw in raw_roots {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
@@ -7052,16 +7156,17 @@ async fn handle_scan_pup(
                         "Invalid arguments for {TOOL_SCAN_PUP}: 'custom_roots' must not contain empty strings"
                     )));
                 }
-                validated.push(validate_read_only_path_with_config(
-                    Path::new(trimmed),
-                    true,
-                    &home,
-                    "custom_roots[]",
-                    TOOL_SCAN_PUP,
-                    path_jail,
-                )?);
+                trimmed_roots.push(PathBuf::from(trimmed));
             }
-            validated
+            validate_read_only_paths_async(
+                trimmed_roots,
+                true,
+                home,
+                "custom_roots[]",
+                TOOL_SCAN_PUP,
+                path_jail,
+            )
+            .await?
         }
         None => Vec::new(),
     };
@@ -7230,5 +7335,79 @@ mod tests {
         assert!(McpProfile::Full.allows_tool(TOOL_ALIAS_SCAN_MEDIA_DUPLICATES));
         assert!(!McpProfile::Dev.allows_tool(TOOL_FIND_LARGE_FILES));
         assert!(!McpProfile::Dev.allows_tool(TOOL_ALIAS_FIND_LARGE_FILES));
+    }
+
+    #[tokio::test]
+    async fn run_command_with_progress_forwards_and_drops_transient_events() {
+        use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+
+        struct ProgressBackend;
+
+        impl CoreBackend for ProgressBackend {
+            fn config(&self) -> broomie_core::BroomieConfig {
+                broomie_core::BroomieConfig::default()
+            }
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                broomie_core::platform::StandardPaths::resolve().expect("paths")
+            }
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                broomie_core::platform::PlatformProfile::detect()
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                _cmd: CoreCommand,
+                tx: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    for i in 0..3u64 {
+                        drop(
+                            tx.send(CoreEvent::ScanProgress {
+                                module_id: "test".to_string(),
+                                scanned_files: i + 1,
+                                found_bytes: (i + 1) * 100,
+                            })
+                            .await,
+                        );
+                    }
+                    drop(tx.send(CoreEvent::SnapshotsReady(Vec::new())).await);
+                    Ok(())
+                })
+            }
+        }
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(ProgressBackend);
+        let (prog_tx, mut prog_rx) = mpsc::channel::<String>(16);
+        let sink = McpProgressSink::new(prog_tx, ProgressToken::Int(7));
+        let events = run_command_with_progress(
+            &backend,
+            CoreCommand::ListSnapshots,
+            CancellationToken::new(),
+            Some(&sink),
+        )
+        .await
+        .expect("run command");
+
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], CoreEvent::SnapshotsReady(_)));
+
+        let mut forwarded = 0usize;
+        while prog_rx.try_recv().is_ok() {
+            forwarded += 1;
+        }
+        assert_eq!(forwarded, 3);
     }
 }

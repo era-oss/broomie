@@ -86,7 +86,6 @@ pub struct CommunityRulePackSyncReport {
 
 /// Homelab-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum HomelabCommand {
     ScanRemoteDiskSsh {
         target_uri: String,
@@ -251,7 +250,6 @@ impl TryFrom<CoreCommand> for HomelabCommand {
 
 /// Homelab-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum HomelabEvent {
     RemoteDiskSshReady(Box<RemoteSshScanReport>),
     RcloneDiskScanReady(Box<RcloneScanReport>),

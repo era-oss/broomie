@@ -702,9 +702,9 @@ impl AppState {
             Action::ToggleProBalance => {
                 self.config.probalance_policy.enabled = !self.config.probalance_policy.enabled;
                 self.config_dirty = true;
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
                 if self.config.probalance_policy.enabled
                     && self.guard_scan_not_active(BusyOp::ProBalance, None)
                 {
@@ -744,9 +744,9 @@ impl AppState {
             Action::ToggleNetworkSilentMode => {
                 self.config.network_silent_mode = !self.config.network_silent_mode;
                 self.config_dirty = true;
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
                 if self
                     .guard_scan_not_active(BusyOp::NetworkAnomalies, Some("scan.network_anomalies"))
                 {
@@ -998,12 +998,28 @@ impl AppState {
                 cmds
             }
             MonitorSubView::Hardware => {
+                const ONE_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+                let now = std::time::Instant::now();
                 let mut cmds = Vec::new();
                 if self.deep_sensors.is_none() {
                     cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors));
                 }
                 if !self.sleep_blockers_loaded {
                     cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleSleepBlockers));
+                }
+                if self
+                    .monitor_one_shot_smart_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                {
+                    self.monitor_one_shot_smart_at = Some(now);
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart));
+                }
+                if self
+                    .monitor_one_shot_pools_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                {
+                    self.monitor_one_shot_pools_at = Some(now);
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::InspectStoragePools));
                 }
                 cmds
             }

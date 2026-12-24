@@ -503,13 +503,13 @@ fn select_recovery_candidates_inner(
     let (sql, bind_values, used_fts) =
         build_recovery_candidates_query(session_id, filter, pagination, true);
 
-    let (mut stmt, active_binds) = match conn.prepare(&sql) {
+    let (mut stmt, active_binds) = match conn.prepare_cached(&sql) {
         Ok(stmt) => (stmt, bind_values),
         Err(err) if used_fts && is_missing_table_error(&err) => {
             // Legacy V5-V8 read-only DBs lack `recovery_candidates_fts`; fall back to LIKE.
             let (fallback_sql, fallback_binds, _) =
                 build_recovery_candidates_query(session_id, filter, pagination, false);
-            let fallback_stmt = match conn.prepare(&fallback_sql) {
+            let fallback_stmt = match conn.prepare_cached(&fallback_sql) {
                 Ok(stmt) => stmt,
                 Err(e) if is_missing_table_error(&e) => return Ok(Vec::new()),
                 Err(e) => return Err(StorageError::Sqlite(e)),

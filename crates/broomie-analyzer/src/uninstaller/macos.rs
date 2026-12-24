@@ -1,8 +1,6 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 
 use broomie_platform::{PackageManager, PlatformProfile, StandardPaths};
 
@@ -247,11 +245,13 @@ fn collect_macos_app_bundles_depth(
 }
 
 fn read_info_plist_as_xml(path: &Path) -> Option<String> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        return Some(text);
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(b"bplist") {
+    use std::io::Read;
+    let mut magic = [0u8; 6];
+    let is_bplist = {
+        let mut file = std::fs::File::open(path).ok()?;
+        matches!(file.read(&mut magic), Ok(6) if &magic == b"bplist")
+    };
+    if is_bplist {
         #[cfg(target_os = "macos")]
         {
             let args = [
@@ -275,7 +275,7 @@ fn read_info_plist_as_xml(path: &Path) -> Option<String> {
         }
         return None;
     }
-    None
+    std::fs::read_to_string(path).ok()
 }
 
 fn plist_has_localized_display_name(content: &str, plist_display: Option<&str>) -> bool {
@@ -759,67 +759,17 @@ pub fn parse_lsbom_paths(output: &str, max_entries: usize) -> Vec<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn run_lsbom_bounded(bom_path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::ffi::OsStr;
+    use std::time::Duration;
 
-    const MAX_BOM_BYTES: u64 = 512 * 1024;
+    const MAX_BOM_BYTES: usize = 512 * 1024;
     const BOM_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let mut child = Command::new("lsbom")
-        .args(["-f", "-s"])
-        .arg(bom_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let stdout = child.stdout.take()?;
-    let reader_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Err(err) = stdout.take(MAX_BOM_BYTES).read_to_end(&mut buf) {
-            tracing::debug!(error = %err, "failed reading lsbom stdout");
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + BOM_TIMEOUT;
-    let exited = loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => break true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    if let Err(err) = child.kill() {
-                        tracing::debug!(error = %err, "failed killing timed-out lsbom process");
-                    }
-                    if let Err(err) = child.wait() {
-                        tracing::debug!(error = %err, "failed reaping timed-out lsbom process");
-                    }
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(error = %err, "failed killing errored lsbom process");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(error = %err, "failed reaping errored lsbom process");
-                }
-                break false;
-            }
-        }
-    };
-
-    if !exited {
-        if reader_handle.join().is_err() {
-            tracing::debug!("lsbom reader thread panicked after cancellation");
-        }
-        return None;
-    }
-
-    let bytes = reader_handle.join().ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let args = [OsStr::new("-f"), OsStr::new("-s"), bom_path.as_os_str()];
+    let out =
+        broomie_platform::run_command_bounded_os("lsbom", &args, &[], BOM_TIMEOUT, MAX_BOM_BYTES)
+            .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -874,9 +824,9 @@ pub(super) fn collect_macos_bom_remnants(
         .collect();
     bom_paths.sort();
 
-    let mut scanned_boms = 0usize;
+    let mut filtered_boms: Vec<PathBuf> = Vec::new();
     for bom_path in bom_paths {
-        if scanned_boms >= 512 {
+        if filtered_boms.len() >= 512 {
             break;
         }
         let Some(stem) = bom_path.file_stem().and_then(|s| s.to_str()) else {
@@ -902,10 +852,44 @@ pub(super) fn collect_macos_bom_remnants(
             continue;
         }
 
-        scanned_boms += 1;
-        let Some(lsbom_out) = run_lsbom_bounded(&bom_path) else {
-            continue;
-        };
+        filtered_boms.push(bom_path);
+    }
+
+    if filtered_boms.is_empty() {
+        return;
+    }
+
+    const MAX_LSBOM_WORKERS: usize = 4;
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(1, MAX_LSBOM_WORKERS))
+        .min(filtered_boms.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx_w = tx.clone();
+            let boms_ref = &filtered_boms;
+            let idx_ref = &next_idx;
+            scope.spawn(move || {
+                loop {
+                    let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(bom_path) = boms_ref.get(idx) else {
+                        break;
+                    };
+                    if let Some(lsbom_out) = run_lsbom_bounded(bom_path)
+                        && tx_w.send((idx, lsbom_out)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    drop(tx);
+    let mut bom_outputs: Vec<(usize, String)> = rx.into_iter().collect();
+    bom_outputs.sort_unstable_by_key(|(idx, _)| *idx);
+
+    for (_, lsbom_out) in bom_outputs {
         for target_path in parse_lsbom_paths(&lsbom_out, 2000) {
             if !is_safe_bom_remnant_path(&target_path)
                 || !std::fs::symlink_metadata(&target_path)

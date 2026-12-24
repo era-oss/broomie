@@ -7,20 +7,23 @@ use crate::{is_missing_column_error, is_missing_table_error};
 
 const UPSERT_MEDIA_HASH_SQL: &str = "INSERT INTO media_hashes (
         path, mtime_secs, size_bytes, kind, dhash, audio_key,
-        width, height, bitrate, duration_ms, updated_at_ms, is_lossless
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        width, height, bitrate, duration_ms, updated_at_ms, is_lossless,
+        exif_taken_at_ms, exif_checked
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
     ON CONFLICT(path) DO UPDATE SET
-        mtime_secs    = excluded.mtime_secs,
-        size_bytes    = excluded.size_bytes,
-        kind          = excluded.kind,
-        dhash         = excluded.dhash,
-        audio_key     = excluded.audio_key,
-        width         = excluded.width,
-        height        = excluded.height,
-        bitrate       = excluded.bitrate,
-        duration_ms   = excluded.duration_ms,
-        updated_at_ms = excluded.updated_at_ms,
-        is_lossless   = excluded.is_lossless";
+        mtime_secs       = excluded.mtime_secs,
+        size_bytes       = excluded.size_bytes,
+        kind             = excluded.kind,
+        dhash            = excluded.dhash,
+        audio_key        = excluded.audio_key,
+        width            = excluded.width,
+        height           = excluded.height,
+        bitrate          = excluded.bitrate,
+        duration_ms      = excluded.duration_ms,
+        updated_at_ms    = excluded.updated_at_ms,
+        is_lossless      = excluded.is_lossless,
+        exif_taken_at_ms = excluded.exif_taken_at_ms,
+        exif_checked     = excluded.exif_checked";
 
 /// Cached perceptual hash or audio fingerprint metadata for a media file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +53,12 @@ pub struct MediaHashRecord {
     /// Whether this media item uses a lossless format/codec.
     #[serde(default)]
     pub is_lossless: bool,
+    /// Cached EXIF capture timestamp in Unix epoch milliseconds, if present.
+    #[serde(default)]
+    pub exif_taken_at_ms: Option<i64>,
+    /// Whether EXIF capture metadata has already been inspected for this file state.
+    #[serde(default)]
+    pub exif_checked: bool,
 }
 
 pub(crate) fn select_media_hash(
@@ -59,27 +68,38 @@ pub(crate) fn select_media_hash(
     size_bytes: u64,
 ) -> Result<Option<MediaHashRecord>, StorageError> {
     let size_i64 = i64::try_from(size_bytes).unwrap_or(i64::MAX);
-    let (mut stmt, has_lossless_col) = match conn.prepare_cached(
+    let (mut stmt, has_lossless_col, has_exif_cols) = match conn.prepare_cached(
         "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
-                width, height, bitrate, duration_ms, updated_at_ms, is_lossless
+                width, height, bitrate, duration_ms, updated_at_ms, is_lossless,
+                exif_taken_at_ms, exif_checked
          FROM media_hashes
          WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
     ) {
-        Ok(stmt) => (stmt, true),
+        Ok(stmt) => (stmt, true, true),
         Err(err) if is_missing_table_error(&err) => return Ok(None),
-        Err(err) if is_missing_column_error(&err) => {
-            let legacy = match conn.prepare_cached(
-                "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
-                        width, height, bitrate, duration_ms, updated_at_ms
-                 FROM media_hashes
-                 WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
-            ) {
-                Ok(stmt) => stmt,
-                Err(e) if is_missing_table_error(&e) => return Ok(None),
-                Err(e) => return Err(StorageError::Sqlite(e)),
-            };
-            (legacy, false)
-        }
+        Err(err) if is_missing_column_error(&err) => match conn.prepare_cached(
+            "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                    width, height, bitrate, duration_ms, updated_at_ms, is_lossless
+             FROM media_hashes
+             WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
+        ) {
+            Ok(stmt) => (stmt, true, false),
+            Err(e) if is_missing_table_error(&e) => return Ok(None),
+            Err(e) if is_missing_column_error(&e) => {
+                let legacy = match conn.prepare_cached(
+                    "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                            width, height, bitrate, duration_ms, updated_at_ms
+                     FROM media_hashes
+                     WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
+                ) {
+                    Ok(stmt) => stmt,
+                    Err(e2) if is_missing_table_error(&e2) => return Ok(None),
+                    Err(e2) => return Err(StorageError::Sqlite(e2)),
+                };
+                (legacy, false, false)
+            }
+            Err(e) => return Err(StorageError::Sqlite(e)),
+        },
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
@@ -101,6 +121,11 @@ pub(crate) fn select_media_hash(
             } else {
                 false
             };
+            let (exif_taken_at_ms, exif_checked) = if has_exif_cols {
+                (row.get::<_, Option<i64>>(12)?, row.get::<_, i64>(13)? != 0)
+            } else {
+                (None, false)
+            };
 
             Ok(MediaHashRecord {
                 path,
@@ -116,6 +141,8 @@ pub(crate) fn select_media_hash(
                 updated_at: DateTime::from_timestamp_millis(updated_at_ms)
                     .unwrap_or(DateTime::UNIX_EPOCH),
                 is_lossless,
+                exif_taken_at_ms,
+                exif_checked,
             })
         })
         .optional()?;
@@ -174,6 +201,7 @@ fn execute_upsert(stmt: &mut Statement<'_>, record: &MediaHashRecord) -> Result<
         .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
     let updated_at_ms = record.updated_at.timestamp_millis();
     let is_lossless_i64 = i64::from(record.is_lossless);
+    let exif_checked_i64 = i64::from(record.exif_checked);
 
     stmt.execute(params![
         record.path,
@@ -188,6 +216,8 @@ fn execute_upsert(stmt: &mut Statement<'_>, record: &MediaHashRecord) -> Result<
         duration_i64,
         updated_at_ms,
         is_lossless_i64,
+        record.exif_taken_at_ms,
+        exif_checked_i64,
     ])?;
     Ok(())
 }

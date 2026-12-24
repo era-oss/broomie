@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+#[cfg(not(unix))]
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ const POST_KILL_POLL_STEP: Duration = Duration::from_millis(10);
 /// Tokio `spawn_blocking` workers) cannot wedge indefinitely.
 ///
 /// Returns `true` if reaped inline within `grace`, or `false` if detached for background reaping.
-fn reap_child_bounded(mut child: Child, grace: Duration) -> bool {
+pub(crate) fn reap_child_bounded(mut child: Child, grace: Duration) -> bool {
     let reap_deadline = Instant::now() + grace;
     loop {
         match child.try_wait() {
@@ -42,12 +43,16 @@ fn reap_child_bounded(mut child: Child, grace: Duration) -> bool {
     false
 }
 
-fn kill_and_reap_bounded(mut child: Child, grace: Duration) -> bool {
+pub(crate) fn kill_and_reap_bounded(mut child: Child, grace: Duration) -> bool {
     drop(child.kill());
     reap_child_bounded(child, grace)
 }
 
 /// Runs a read-only external command with a hard wall-clock timeout and stdout byte cap.
+///
+/// On Unix, drains stdout directly via non-blocking `O_NONBLOCK` + `poll(2)` with zero reader
+/// thread and zero idle polling sleeps. On non-Unix targets, falls back to a bounded reader
+/// thread and adaptive `try_wait` backoff.
 ///
 /// Returns `Some(stdout)` if the process exits before `timeout` (regardless of exit code,
 /// because diagnostic tools like `smartctl` encode SMART status flags in non-zero exit codes).
@@ -62,7 +67,7 @@ pub(crate) fn run_command_bounded(
         return None;
     }
 
-    let mut child = Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -70,8 +75,126 @@ pub(crate) fn run_command_bounded(
         .spawn()
         .ok()?;
 
-    let mut stdout = child.stdout.take()?;
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    #[cfg(unix)]
+    {
+        run_command_bounded_unix(child, timeout, cap)
+    }
+    #[cfg(not(unix))]
+    {
+        run_command_bounded_threaded(child, timeout, cap)
+    }
+}
+
+#[cfg(unix)]
+fn run_command_bounded_unix(mut child: Child, timeout: Duration, cap: usize) -> Option<String> {
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is a valid open pipe descriptor owned by `stdout`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+        return None;
+    }
+    // SAFETY: `fd` is a valid open pipe descriptor and `flags` came from `F_GETFL`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+        return None;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut eof = false;
+
+    while !eof {
+        let now = Instant::now();
+        if now >= deadline {
+            kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let timeout_ms =
+            i32::try_from(rem.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(i32::MAX);
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid single `libc::pollfd` entry for the live pipe `fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+            return None;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            break;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let saw_hup = (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0;
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let remaining = cap.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if saw_hup {
+                            eof = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(stdout);
+    let mut poll_step = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => return Some(String::from_utf8_lossy(&buf).into_owned()),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+                    return None;
+                }
+                std::thread::sleep(deadline.saturating_duration_since(now).min(poll_step));
+                poll_step = (poll_step * 2).min(Duration::from_millis(10));
+            }
+            Err(_) => {
+                kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_command_bounded_threaded(mut child: Child, timeout: Duration, cap: usize) -> Option<String> {
+    let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::sync_channel(1);
 
     std::thread::spawn(move || {
@@ -94,6 +217,7 @@ pub(crate) fn run_command_bounded(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut poll_step = Duration::from_millis(1);
     let exited = loop {
         match child.try_wait() {
             Ok(Some(_status)) => break true,
@@ -103,10 +227,9 @@ pub(crate) fn run_command_bounded(
                     kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
                     break false;
                 }
-                let sleep_for = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(10));
+                let sleep_for = deadline.saturating_duration_since(now).min(poll_step);
                 std::thread::sleep(sleep_for);
+                poll_step = (poll_step * 2).min(Duration::from_millis(10));
             }
             Err(_) => {
                 kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
@@ -141,6 +264,19 @@ mod tests {
         let (program, args) = ("sh", ["-c", "printf 'hello world'"]);
         let out = run_command_bounded(program, &args, Duration::from_secs(10), 5);
         assert_eq!(out.as_deref(), Some("hello"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mr8_run_command_bounded_drains_past_cap_without_blocking() {
+        // Emit > 128 KiB (exceeds standard 64 KiB pipe buffer) while capping retained output to 16 B.
+        let out = run_command_bounded(
+            "sh",
+            &["-c", "head -c 131072 /dev/zero | tr '\\0' 'A'"],
+            Duration::from_secs(5),
+            16,
+        );
+        assert_eq!(out.as_deref(), Some("AAAAAAAAAAAAAAAA"));
     }
 
     #[test]

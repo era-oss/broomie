@@ -888,9 +888,18 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::SetMonitorSubView(sub) => match sub {
             crate::state::MonitorSubView::Hardware => {
+                const ONE_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+                let now = std::time::Instant::now();
                 let mut cmds = Vec::new();
                 if s.gui.deep_sensors.is_none() {
                     cmds.push(CoreCommand::SampleDeepSensors);
+                }
+                if s.gui
+                    .monitor_one_shot_smart_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                {
+                    s.gui.monitor_one_shot_smart_at = Some(now);
+                    cmds.push(CoreCommand::SamplePredictiveSmart);
                 }
                 if !s.gui.sleep_blockers_loaded {
                     cmds.push(CoreCommand::SampleSleepBlockers);
@@ -917,8 +926,15 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 }
             }
             crate::state::MonitorSubView::Automation => {
+                const ONE_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+                let now = std::time::Instant::now();
                 let mut cmds = Vec::new();
-                if s.gui.boot_profile.is_none() {
+                if s.gui.boot_profile.is_none()
+                    || s.gui
+                        .monitor_one_shot_boot_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                {
+                    s.gui.monitor_one_shot_boot_at = Some(now);
                     cmds.push(CoreCommand::ProfileBootTime);
                     cmds.push(CoreCommand::SampleBootProfileDeltas);
                 } else if s.gui.boot_profile_deltas.is_empty() {
@@ -1148,7 +1164,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         | GuiAction::SetProBalanceTargetNice(_)
         | GuiAction::ToggleProBalanceFgPressure => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::RunProBalancePass { dry_run } => {
             if !dry_run && s.gui.backend_read_only {
@@ -1195,7 +1211,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ToggleNetworkSilentMode => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             let _ = s.try_spawn_scan_cmd(
                 TaskSlot::MonitorProbe,
                 CoreCommand::SampleNetworkAnomalies,
@@ -1248,7 +1264,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ApplyPrometheusBindSetting => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::RenderPrometheusMetrics => {
             s.gui.busy = true;

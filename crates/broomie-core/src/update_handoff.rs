@@ -643,14 +643,21 @@ fn run_unified_macos_privileged_batch(
         "do shell script \"{}\" with administrator privileges",
         escape_applescript(&batch_cmd)
     );
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(&applescript)
-        .output()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "osascript".to_string(),
-            reason: e.to_string(),
-        })?;
+    let args = [
+        std::ffi::OsStr::new("-e"),
+        std::ffi::OsStr::new(&applescript),
+    ];
+    let out = broomie_platform::run_command_bounded_os(
+        "osascript",
+        &args,
+        &[],
+        Duration::from_secs(120),
+        64 * 1024,
+    )
+    .map_err(|e| BroomieError::CommandFailed {
+        program: "osascript".to_string(),
+        reason: e.to_string(),
+    })?;
     if !out.status.success() {
         return Err(BroomieError::CommandFailed {
             program: "osascript".to_string(),

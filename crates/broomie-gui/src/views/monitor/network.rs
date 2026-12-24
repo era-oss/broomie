@@ -384,7 +384,7 @@ fn render_live_traffic_ports<S: GuiHost>(
         let len_r = Rc::clone(&rows_rc);
         let id_r = Rc::clone(&rows_rc);
         let cell_r = Rc::clone(&rows_rc);
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
 
         let table = Table::new(
             |s: &S| &s.gui().widgets.network_procs_table,
@@ -863,7 +863,7 @@ fn render_dev_listening_ports_card<S: GuiHost>(
         let id_r = Rc::clone(&rows_rc);
         let cell_r = Rc::clone(&rows_rc);
         let ts_cell = Rc::clone(&ts_exposures_rc);
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
 
         let table = Table::new(
             |s: &S| &s.gui().widgets.dev_ports_table,
@@ -1185,7 +1185,7 @@ fn render_socket_connections_card<S: GuiHost>(
         let len_r = Rc::clone(&rows_rc);
         let id_r = Rc::clone(&rows_rc);
         let cell_r = Rc::clone(&rows_rc);
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
 
         let table = Table::new(
             |s: &S| &s.gui().widgets.socket_connections_table,
@@ -1811,15 +1811,18 @@ pub(super) fn render_pcap_section<S: GuiHost>(
             true,
         ));
         if !insp.packets.is_empty() {
-            let pkts_rc = Rc::new(insp.packets.iter().take(60).cloned().collect::<Vec<_>>());
-            let len_p = Rc::clone(&pkts_rc);
-            let cell_p = Rc::clone(&pkts_rc);
-            let theme_cell = theme.clone();
+            let pkt_count = insp.packets.len().min(60);
+            let theme_cell = crate::app::clone_theme_arc(theme);
 
             let table = Table::new(
                 |s: &S| &s.gui().widgets.pcap_packets_table,
                 |s: &mut S| &mut s.gui_mut().widgets.pcap_packets_table,
-                move |_| len_p.len(),
+                |s: &S| {
+                    s.gui()
+                        .last_pcap_inspect
+                        .as_ref()
+                        .map_or(0, |i| i.packets.len().min(60))
+                },
                 move |_, i| Cow::Owned(i.to_string()),
             )
             .column(
@@ -1854,8 +1857,13 @@ pub(super) fn render_pcap_section<S: GuiHost>(
             })
             .scroll_wide(true)
             .scroll_bar(true)
-            .cell(move |_s: &S, i, col_id| {
-                let Some(pkt) = cell_p.get(i) else {
+            .cell(move |s: &S, i, col_id| {
+                let Some(pkt) = s
+                    .gui()
+                    .last_pcap_inspect
+                    .as_ref()
+                    .and_then(|insp| insp.packets.get(i))
+                else {
                     return Cell::text("");
                 };
                 match col_id {
@@ -1887,7 +1895,7 @@ pub(super) fn render_pcap_section<S: GuiHost>(
             })
             .build(host, k);
 
-            let table_h = (pkts_rc.len() as f32 * 32.0 + 38.0).clamp(150.0, 280.0);
+            let table_h = (pkt_count as f32 * 32.0 + 38.0).clamp(150.0, 280.0);
             body = body.child(
                 el().w_full()
                     .min_w(0.0)

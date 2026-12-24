@@ -141,7 +141,6 @@ pub struct HelperServiceStatus {
 
 /// Agents-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum AgentsCommand {
     ScanAgents,
     ReapAgents {
@@ -407,7 +406,6 @@ impl TryFrom<CoreCommand> for AgentsCommand {
 
 /// Agents-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum AgentsEvent {
     AgentTick(AgentTreeSnapshot),
     AgentsReaped(ReapReport),

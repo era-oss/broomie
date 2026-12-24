@@ -371,7 +371,8 @@ pub(crate) async fn run_sentinel_daemon_with_paths_and_ready(
     }
 
     let db_path = paths.broomie_telemetry_db();
-    let db = match StorageDb::open(&db_path) {
+    // Single background watcher thread writes sequentially; skip spawning a WAL reader pool.
+    let db = match StorageDb::open_single(&db_path) {
         Ok(db) => Some(db),
         Err(err) if err.is_newer_schema_version() => {
             tracing::warn!(

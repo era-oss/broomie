@@ -1001,9 +1001,9 @@ where
     }
     let mut updated_cfg = original_cfg.clone();
     updated_cfg.pre_mutation_policy.mode = requested_mode;
-    run_command(backend, CoreCommand::SaveConfig(updated_cfg)).await?;
+    run_command(backend, CoreCommand::SaveConfig(Box::new(updated_cfg))).await?;
     let res = fut.await;
-    drop(run_command(backend, CoreCommand::SaveConfig(original_cfg)).await);
+    drop(run_command(backend, CoreCommand::SaveConfig(Box::new(original_cfg))).await);
     res
 }
 

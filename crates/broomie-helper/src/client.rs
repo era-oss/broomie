@@ -1,15 +1,23 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
+use tokio::sync::Mutex;
 
 use crate::peer_auth::resolve_helper_socket_endpoint;
 use crate::protocol::{
     EbpfEventFilter, EbpfProbeMode, EbpfRuntimeEvent, HelperCapabilities, HelperError,
-    HelperRequest, HelperResponse, PrivilegedSensorReading, SafeIoPriority, SystemFileLock,
-    read_bounded_frame,
+    HelperRequest, HelperResponse, MAX_EBPF_TIMEOUT_MS, PrivilegedSensorReading, SafeIoPriority,
+    SystemFileLock, read_bounded_frame,
 };
+
+/// Default client-side RPC read timeout (exceeds `MAX_EBPF_TIMEOUT_MS = 30s` with headroom).
+pub const DEFAULT_HELPER_CLIENT_TIMEOUT: Duration =
+    Duration::from_millis(MAX_EBPF_TIMEOUT_MS + 10_000);
 
 /// Duplex async stream connected to a `broomie-helper` socket or named pipe.
 enum HelperStream {
@@ -69,10 +77,25 @@ impl AsyncWrite for HelperStream {
 
 /// Async IPC client for the opt-in `broomie-helper` service.
 ///
+/// Reuses a single verified persistent duplex connection (matching `HelperServer`'s keep-alive
+/// loop) with a single coalesced write per request, client-side read timeout, and automatic
+/// one-shot reconnect on EOF or transport reset.
+///
 /// Used ONLY by `broomie-core` / `broomie-cli` — NEVER imported or used by `broomie-mcp`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HelperClient {
     socket_path: PathBuf,
+    read_timeout: Duration,
+    conn: Arc<Mutex<Option<BufReader<HelperStream>>>>,
+}
+
+impl fmt::Debug for HelperClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelperClient")
+            .field("socket_path", &self.socket_path)
+            .field("read_timeout", &self.read_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HelperClient {
@@ -80,7 +103,16 @@ impl HelperClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            read_timeout: DEFAULT_HELPER_CLIENT_TIMEOUT,
+            conn: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Overrides the per-RPC read timeout enforced on responses from `broomie-helper`.
+    #[must_use]
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Creates a client using `BROOMIE_HELPER_SOCKET` or the OS default endpoint.
@@ -99,21 +131,83 @@ impl HelperClient {
         self.send_raw_json(&raw).await
     }
 
-    /// Sends a single raw JSON line frame and decodes the response frame.
+    /// Sends a single raw JSON line frame and decodes the response frame, reusing the persistent
+    /// connection and reconnecting once if the server closed an idle socket.
     pub async fn send_raw_json(&self, raw_json: &str) -> Result<HelperResponse, HelperError> {
         use tokio::io::AsyncWriteExt;
 
-        let mut stream = self.connect_verified().await?;
         let trimmed = raw_json.trim_end_matches(['\r', '\n']);
-        stream.write_all(trimmed.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
-        let mut reader = BufReader::new(stream);
-        let line = read_bounded_frame(&mut reader).await?.ok_or_else(|| {
-            HelperError::FrameError("helper closed connection without response".to_string())
-        })?;
-        let resp: HelperResponse = serde_json::from_str(&line)?;
-        Ok(resp)
+        let mut frame = Vec::with_capacity(trimmed.len() + 1);
+        frame.extend_from_slice(trimmed.as_bytes());
+        frame.push(b'\n');
+
+        let mut guard = self.conn.lock().await;
+        for attempt in 0..2u8 {
+            let had_cached = guard.is_some();
+            if had_cached {
+                #[cfg(unix)]
+                if let Err(err) = crate::peer_auth::validate_unix_connect_target(&self.socket_path)
+                {
+                    *guard = None;
+                    return Err(err);
+                }
+            } else {
+                let stream = self.connect_verified().await?;
+                *guard = Some(BufReader::new(stream));
+            }
+            let Some(reader) = guard.as_mut() else {
+                break;
+            };
+            let io_res = async {
+                reader.get_mut().write_all(&frame).await?;
+                reader.get_mut().flush().await?;
+                match tokio::time::timeout(self.read_timeout, read_bounded_frame(reader)).await {
+                    Ok(res) => res,
+                    Err(_elapsed) => Err(HelperError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "helper RPC timed out waiting for response",
+                    ))),
+                }
+            }
+            .await;
+
+            match io_res {
+                Ok(Some(line)) => {
+                    let resp: HelperResponse = serde_json::from_str(&line)?;
+                    return Ok(resp);
+                }
+                Ok(None) => {
+                    *guard = None;
+                    if had_cached && attempt == 0 {
+                        continue;
+                    }
+                    return Err(HelperError::FrameError(
+                        "helper closed connection without response".to_string(),
+                    ));
+                }
+                Err(HelperError::Io(err)) => {
+                    *guard = None;
+                    let retryable = matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    );
+                    if had_cached && attempt == 0 && retryable {
+                        continue;
+                    }
+                    return Err(HelperError::Io(err));
+                }
+                Err(other) => {
+                    *guard = None;
+                    return Err(other);
+                }
+            }
+        }
+        Err(HelperError::FrameError(
+            "helper closed connection without response".to_string(),
+        ))
     }
 
     /// Performs a `Ping` handshake and returns `(protocol_version, capabilities)`.
@@ -273,5 +367,110 @@ impl HelperClient {
                 "HelperClient is unsupported on this OS".to_string(),
             ))
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::protocol::HELPER_PROTOCOL_VERSION;
+    use crate::server::{HelperServerConfig, serve_stream_with_verified_peer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn helper_client_reuses_connection_reconnects_after_eof_and_enforces_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new().prefix("brh-").tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.path().join("h.sock");
+        let uid = nix::unistd::geteuid().as_raw();
+        let config = HelperServerConfig {
+            socket_path: sock_path.clone(),
+            allowed_uid: uid,
+            allowed_sid: None,
+        };
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let conn1_closed = Arc::new(Notify::new());
+        let conn1_closed_bg = Arc::clone(&conn1_closed);
+        let release_stalled = Arc::new(Notify::new());
+        let release_stalled_bg = Arc::clone(&release_stalled);
+        let listener =
+            crate::peer_auth::bind_unix_helper_listener_for_uid(&config.socket_path, uid)?;
+        let server_task = tokio::spawn(async move {
+            // Connection 1: serve two Ping requests on the same socket, then close after idle.
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+            let peer = crate::server::PeerIdentity::UnixUid(uid);
+            drop(
+                serve_stream_with_verified_peer(
+                    stream,
+                    peer.clone(),
+                    peer.clone(),
+                    Duration::from_millis(100),
+                )
+                .await,
+            );
+            conn1_closed_bg.notify_one();
+            // Connection 2: serve one Ping after client reconnects.
+            if let Ok((stream, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                drop(
+                    serve_stream_with_verified_peer(
+                        stream,
+                        peer.clone(),
+                        peer,
+                        Duration::from_secs(5),
+                    )
+                    .await,
+                );
+            }
+            // Connection 3: accept and stall silently until client times out and releases.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                release_stalled_bg.notified().await;
+                drop(stream.shutdown().await);
+            }
+        });
+
+        let client = HelperClient::new(&sock_path).with_read_timeout(Duration::from_secs(2));
+        let (v1, _) = client.ping().await?;
+        let (v2, _) = client.ping().await?;
+        assert_eq!(v1, HELPER_PROTOCOL_VERSION);
+        assert_eq!(v2, HELPER_PROTOCOL_VERSION);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "consecutive RPCs must reuse one persistent connection"
+        );
+
+        // Wait deterministically for server idle timeout to close connection 1, then reconnect.
+        tokio::time::timeout(Duration::from_secs(2), conn1_closed.notified()).await?;
+        let (v3, _) = client.ping().await?;
+        assert_eq!(v3, HELPER_PROTOCOL_VERSION);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "client must reconnect transparently after idle EOF"
+        );
+
+        // Force a fresh stalled connection and verify read timeout fires instead of hanging.
+        let stalled_client =
+            HelperClient::new(&sock_path).with_read_timeout(Duration::from_millis(120));
+        let err = stalled_client.ping().await;
+        assert!(
+            matches!(err, Err(HelperError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut on stalled helper, got {err:?}"
+        );
+
+        release_stalled.notify_one();
+        drop(server_task.await);
+        Ok(())
     }
 }

@@ -9,8 +9,8 @@ use std::ffi::OsString;
 use std::fs::{File, Metadata};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::process::{Command, ExitStatus};
+use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use image::imageops::FilterType;
@@ -37,6 +37,7 @@ const MAX_IMAGE_WIDTH: u32 = 32_768;
 const MAX_IMAGE_HEIGHT: u32 = 32_768;
 const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_THUMBNAIL_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+#[allow(dead_code)]
 const MAX_CONCURRENT_MEDIA_WORKERS: usize = 4;
 const MIN_FRAME_LUMA_RANGE: u8 = 12;
 const MIN_FRAME_H_GRAD_SUM: u32 = 64;
@@ -216,6 +217,11 @@ pub struct CachedMediaHash {
     pub duration_ms: Option<u64>,
     /// Whether the container/codec is lossless (e.g. PNG/FLAC/ALAC).
     pub is_lossless: bool,
+    /// Cached EXIF capture timestamp (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime`), if present.
+    pub exif_taken_at: Option<DateTime<Utc>>,
+    /// Whether EXIF extraction has already been performed for this cached record (avoids re-opening
+    /// JPEGs that have no EXIF metadata on subsequent cache hits).
+    pub exif_checked: bool,
 }
 
 /// Optional persistence layer for perceptual media hashes keyed by `(path, mtime_secs, size_bytes)`.
@@ -464,7 +470,14 @@ pub fn find_media_duplicates(
 ) -> Result<MediaDuplicateReport, AnalyzerError> {
     let (_walk_root, _root_meta, walker) = prepare_safe_walk(root, cancel)?;
 
-    let has_ffmpeg = include_video && ffmpeg_is_available(cancel);
+    let ffmpeg_bin = broomie_platform::find_executable_in_enriched_path("ffmpeg");
+    let ffprobe_bin = include_video
+        .then(|| broomie_platform::find_executable_in_enriched_path("ffprobe"))
+        .flatten();
+    let has_ffmpeg = include_video
+        && ffmpeg_bin
+            .as_deref()
+            .is_some_and(|bin| ffmpeg_bin_is_available(bin, cancel));
     let video_skipped_no_ffmpeg = include_video && !has_ffmpeg;
 
     let mut candidates: Vec<CandidateFile> = Vec::new();
@@ -560,30 +573,27 @@ pub fn find_media_duplicates(
         return Err(AnalyzerError::Cancelled);
     }
 
-    let worker_count = std::thread::available_parallelism()
-        .map_or(2, |n| n.get().clamp(1, MAX_CONCURRENT_MEDIA_WORKERS));
-    let processed: Vec<ProcessedCandidate> = match rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .build()
-    {
-        Ok(pool) => pool.install(|| {
+    let ffmpeg_ref = ffmpeg_bin.as_deref();
+    let ffprobe_ref = ffprobe_bin.as_deref();
+    let processed: Vec<ProcessedCandidate> = match crate::shared_walk_pool() {
+        Some(pool) => pool.install(|| {
             candidates
                 .into_par_iter()
                 .map(|cand| {
                     if cancel.is_cancelled() {
                         return ProcessedCandidate::Skipped { kind: cand.kind };
                     }
-                    process_candidate(cand, cache, cancel)
+                    process_candidate(cand, cache, ffmpeg_ref, ffprobe_ref, false, cancel)
                 })
                 .collect()
         }),
-        Err(_) => candidates
+        None => candidates
             .into_iter()
             .map(|cand| {
                 if cancel.is_cancelled() {
                     return ProcessedCandidate::Skipped { kind: cand.kind };
                 }
-                process_candidate(cand, cache, cancel)
+                process_candidate(cand, cache, ffmpeg_ref, ffprobe_ref, false, cancel)
             })
             .collect(),
     };
@@ -713,16 +723,37 @@ struct DecodedAudioMetadata {
 fn process_candidate(
     cand: CandidateFile,
     cache: Option<&dyn MediaHashCache>,
+    ffmpeg_bin: Option<&Path>,
+    ffprobe_bin: Option<&Path>,
+    check_cloud_placeholder: bool,
     cancel: &CancellationToken,
 ) -> ProcessedCandidate {
     if let Some(c) = cache
         && let Some(cached) = c.get(&cand.path, cand.mtime_secs, cand.size_bytes)
         && cached.kind == cand.kind
     {
-        let exif_taken_at = if cand.kind == MediaKind::Image && is_jpeg_path(&cand.path) {
-            read_jpeg_exif_taken_at_from_path(&cand.path)
+        let (exif_taken_at, backfill_cache) = if cached.exif_checked {
+            (cached.exif_taken_at, None)
+        } else if cand.kind == MediaKind::Image && is_jpeg_path(&cand.path) {
+            let parsed = read_jpeg_exif_taken_at_from_path(&cand.path);
+            let updated = CachedMediaHash {
+                path: cand.path.clone(),
+                mtime_secs: cand.mtime_secs,
+                size_bytes: cand.size_bytes,
+                kind: cand.kind,
+                dhash: cached.dhash,
+                audio_key: cached.audio_key.clone(),
+                width: cached.width,
+                height: cached.height,
+                bitrate: cached.bitrate,
+                duration_ms: cached.duration_ms,
+                is_lossless: cached.is_lossless || cand.is_lossless,
+                exif_taken_at: parsed,
+                exif_checked: true,
+            };
+            (parsed, Some(updated))
         } else {
-            None
+            (None, None)
         };
         let acoustic_fp = if cand.kind == MediaKind::Audio {
             cached.dhash
@@ -747,7 +778,7 @@ fn process_candidate(
         return match cand.kind {
             MediaKind::Image => ProcessedCandidate::Image {
                 item,
-                new_cache: None,
+                new_cache: backfill_cache,
                 cache_hit: true,
             },
             MediaKind::Audio => ProcessedCandidate::Audio {
@@ -765,51 +796,61 @@ fn process_candidate(
     }
 
     match cand.kind {
-        MediaKind::Image => match decode_image_metadata_with_exif(&cand.path) {
-            Some(DecodedImageMetadata {
-                width,
-                height,
-                dhash,
-                exif_taken_at,
-            }) => {
-                let cache_rec = CachedMediaHash {
-                    path: cand.path.clone(),
-                    mtime_secs: cand.mtime_secs,
-                    size_bytes: cand.size_bytes,
-                    kind: MediaKind::Image,
+        MediaKind::Image => {
+            match decode_image_metadata_with_exif(&cand.path, check_cloud_placeholder) {
+                Some(DecodedImageMetadata {
+                    width,
+                    height,
                     dhash,
-                    audio_key: None,
-                    width: Some(width),
-                    height: Some(height),
-                    bitrate: None,
-                    duration_ms: None,
-                    is_lossless: cand.is_lossless,
-                };
-                ProcessedCandidate::Image {
-                    item: MediaItem {
-                        path: cand.path,
-                        kind: MediaKind::Image,
+                    exif_taken_at,
+                }) => {
+                    let cache_rec = CachedMediaHash {
+                        path: cand.path.clone(),
+                        mtime_secs: cand.mtime_secs,
                         size_bytes: cand.size_bytes,
+                        kind: MediaKind::Image,
+                        dhash,
+                        audio_key: None,
                         width: Some(width),
                         height: Some(height),
                         bitrate: None,
                         duration_ms: None,
                         is_lossless: cand.is_lossless,
-                        dhash,
-                        audio_key: None,
-                        is_recommended_keep: false,
                         exif_taken_at,
-                        acoustic_fp: None,
-                    },
-                    new_cache: Some(cache_rec),
-                    cache_hit: false,
+                        exif_checked: true,
+                    };
+                    ProcessedCandidate::Image {
+                        item: MediaItem {
+                            path: cand.path,
+                            kind: MediaKind::Image,
+                            size_bytes: cand.size_bytes,
+                            width: Some(width),
+                            height: Some(height),
+                            bitrate: None,
+                            duration_ms: None,
+                            is_lossless: cand.is_lossless,
+                            dhash,
+                            audio_key: None,
+                            is_recommended_keep: false,
+                            exif_taken_at,
+                            acoustic_fp: None,
+                        },
+                        new_cache: Some(cache_rec),
+                        cache_hit: false,
+                    }
                 }
+                None => ProcessedCandidate::Skipped {
+                    kind: MediaKind::Image,
+                },
             }
-            None => ProcessedCandidate::Skipped {
-                kind: MediaKind::Image,
-            },
-        },
-        MediaKind::Audio => match decode_audio_metadata(&cand.path, cand.is_lossless, cancel) {
+        }
+        MediaKind::Audio => match decode_audio_metadata(
+            &cand.path,
+            cand.is_lossless,
+            ffmpeg_bin,
+            check_cloud_placeholder,
+            cancel,
+        ) {
             Some(meta) => {
                 let cache_rec = CachedMediaHash {
                     path: cand.path.clone(),
@@ -823,6 +864,8 @@ fn process_candidate(
                     bitrate: meta.bitrate,
                     duration_ms: meta.duration_ms,
                     is_lossless: meta.is_lossless,
+                    exif_taken_at: None,
+                    exif_checked: true,
                 };
                 ProcessedCandidate::Audio {
                     item: MediaItem {
@@ -849,7 +892,13 @@ fn process_candidate(
                 kind: MediaKind::Audio,
             },
         },
-        MediaKind::Video => match extract_video_frame_dhash(&cand.path, cancel) {
+        MediaKind::Video => match extract_video_frame_dhash(
+            &cand.path,
+            ffmpeg_bin,
+            ffprobe_bin,
+            check_cloud_placeholder,
+            cancel,
+        ) {
             Some((width, height, dhash)) => {
                 let cache_rec = CachedMediaHash {
                     path: cand.path.clone(),
@@ -863,6 +912,8 @@ fn process_candidate(
                     bitrate: None,
                     duration_ms: None,
                     is_lossless: cand.is_lossless,
+                    exif_taken_at: None,
+                    exif_checked: true,
                 };
                 ProcessedCandidate::Video {
                     item: MediaItem {
@@ -1119,12 +1170,15 @@ fn decode_jpeg_with_zune_from_file(file: &mut File) -> Option<DecodedImageMetada
 
 #[allow(dead_code)]
 fn decode_image_metadata(path: &Path) -> Option<(u32, u32, Option<u64>)> {
-    let meta = decode_image_metadata_with_exif(path)?;
+    let meta = decode_image_metadata_with_exif(path, true)?;
     Some((meta.width, meta.height, meta.dhash))
 }
 
-fn decode_image_metadata_with_exif(path: &Path) -> Option<DecodedImageMetadata> {
-    if broomie_platform::is_cloud_placeholder(path) {
+fn decode_image_metadata_with_exif(
+    path: &Path,
+    check_cloud_placeholder: bool,
+) -> Option<DecodedImageMetadata> {
+    if check_cloud_placeholder && broomie_platform::is_cloud_placeholder(path) {
         return None;
     }
     if is_jpeg_path(path)
@@ -1174,12 +1228,19 @@ fn decode_image_metadata_with_exif(path: &Path) -> Option<DecodedImageMetadata> 
             return None;
         }
     }
-    let mut reader = match ImageReader::new(BufReader::new(file)).with_guessed_format() {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::debug!(path = %path.display(), error = %err, "failed to guess image format");
-            return None;
+    let mut reader = match format {
+        Some(fmt) => {
+            let mut r = ImageReader::new(BufReader::new(file));
+            r.set_format(fmt);
+            r
         }
+        None => match ImageReader::new(BufReader::new(file)).with_guessed_format() {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::debug!(path = %path.display(), error = %err, "failed to guess image format");
+                return None;
+            }
+        },
     };
     reader.limits(strict_image_limits());
     match reader.decode() {
@@ -1224,12 +1285,17 @@ pub fn decode_media_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, Anal
 
     if let Some((MediaKind::Video, _)) = classify_media_path(path) {
         let cancel = CancellationToken::new();
-        if !ffmpeg_is_available(&cancel) {
+        let Some(ffmpeg_bin) = broomie_platform::find_executable_in_enriched_path("ffmpeg") else {
+            return Err(AnalyzerError::Unsupported(
+                "ffmpeg is required to extract video thumbnails".to_string(),
+            ));
+        };
+        if !ffmpeg_bin_is_available(&ffmpeg_bin, &cancel) {
             return Err(AnalyzerError::Unsupported(
                 "ffmpeg is required to extract video thumbnails".to_string(),
             ));
         }
-        let frames = run_ffmpeg_frames_single_invocation(path, &[0.0], &cancel);
+        let frames = run_ffmpeg_frames_single_invocation(path, Some(&ffmpeg_bin), &[0.0], &cancel);
         let first = frames.into_iter().next().ok_or_else(|| {
             AnalyzerError::ParseError(format!(
                 "failed to extract video frame thumbnail from '{}'",
@@ -1359,9 +1425,11 @@ fn is_mp4_lossless(path: &Path) -> bool {
 fn decode_audio_metadata(
     path: &Path,
     default_is_lossless: bool,
+    ffmpeg_bin: Option<&Path>,
+    check_cloud_placeholder: bool,
     cancel: &CancellationToken,
 ) -> Option<DecodedAudioMetadata> {
-    if broomie_platform::is_cloud_placeholder(path) {
+    if check_cloud_placeholder && broomie_platform::is_cloud_placeholder(path) {
         return None;
     }
     let tagged = match lofty::read_from_path(path) {
@@ -1410,7 +1478,8 @@ fn decode_audio_metadata(
         None
     };
 
-    let fp_with_kind = compute_audio_fingerprint_with_kind(path, cancel);
+    let fp_with_kind =
+        compute_audio_fingerprint_with_kind(path, ffmpeg_bin, check_cloud_placeholder, cancel);
     let acoustic_fp = fp_with_kind.map(|(fp, _)| fp);
     let fp_kind = fp_with_kind.map(|(_, kind)| kind);
 
@@ -1880,8 +1949,12 @@ fn decode_wav_pcm_samples(data: &[u8]) -> Option<(Vec<f32>, u32)> {
     decode_wav_pcm_samples_from_reader(&mut cursor, len)
 }
 
-fn decode_audio_pcm_via_ffmpeg(path: &Path, cancel: &CancellationToken) -> Option<(Vec<f32>, u32)> {
-    let ffmpeg_bin = broomie_platform::find_executable_in_enriched_path("ffmpeg")?;
+fn decode_audio_pcm_via_ffmpeg(
+    path: &Path,
+    ffmpeg_bin: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Option<(Vec<f32>, u32)> {
+    let ffmpeg_bin = ffmpeg_bin?;
     let input_arg = ffmpeg_input_arg(path);
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-threads", "1", "-v", "error", "-t", "60", "-i"])
@@ -1914,9 +1987,11 @@ fn decode_audio_pcm_via_ffmpeg(path: &Path, cancel: &CancellationToken) -> Optio
 
 fn compute_audio_fingerprint_with_kind(
     path: &Path,
+    ffmpeg_bin: Option<&Path>,
+    check_cloud_placeholder: bool,
     cancel: &CancellationToken,
 ) -> Option<(u64, AudioFingerprintKind)> {
-    if broomie_platform::is_cloud_placeholder(path) {
+    if check_cloud_placeholder && broomie_platform::is_cloud_placeholder(path) {
         return None;
     }
     let mut file = File::open(path).ok()?;
@@ -1935,7 +2010,7 @@ fn compute_audio_fingerprint_with_kind(
         file.rewind().ok()?;
     }
 
-    if let Some((samples, sr)) = decode_audio_pcm_via_ffmpeg(path, cancel)
+    if let Some((samples, sr)) = decode_audio_pcm_via_ffmpeg(path, ffmpeg_bin, cancel)
         && let Some(fp) = compute_acoustic_fingerprint_from_pcm(&samples, sr)
     {
         return Some((fp, AudioFingerprintKind::FftSimHash));
@@ -1953,7 +2028,9 @@ fn compute_audio_fingerprint_with_kind(
 #[must_use]
 pub fn compute_audio_fingerprint(path: &Path) -> Option<u64> {
     let cancel = CancellationToken::new();
-    compute_audio_fingerprint_with_kind(path, &cancel).map(|(fp, _)| fp)
+    let ffmpeg_bin = broomie_platform::find_executable_in_enriched_path("ffmpeg");
+    compute_audio_fingerprint_with_kind(path, ffmpeg_bin.as_deref(), true, &cancel)
+        .map(|(fp, _)| fp)
 }
 
 /// Computes a 64-bit audio perceptual fingerprint from an in-memory audio byte buffer.
@@ -2250,65 +2327,45 @@ fn run_command_bounded(
         return None;
     }
 
-    cmd.stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(if capture_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-
-    let mut child = cmd.spawn().ok()?;
-    let reader_handle = if capture_stdout {
-        let stdout = child.stdout.take()?;
-        Some(std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            drop(stdout.take(MAX_FFMPEG_FRAME_BYTES).read_to_end(&mut buf));
-            buf
-        }))
+    let program = cmd.get_program().to_str()?;
+    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+    let max_bytes = if capture_stdout {
+        usize::try_from(MAX_FFMPEG_FRAME_BYTES).unwrap_or(usize::MAX)
     } else {
-        None
+        0
     };
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            drop(child.kill());
-            drop(child.wait());
-            if let Some(handle) = reader_handle {
-                drop(handle.join());
-            }
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
-                if let Some(handle) = reader_handle {
-                    drop(handle.join());
-                }
-                return None;
-            }
-        }
+    let should_cancel = || cancel.is_cancelled();
+    let out = broomie_platform::run_command_bounded_os_with_cancel(
+        program,
+        &args,
+        &[],
+        None,
+        timeout,
+        max_bytes,
+        Some(&should_cancel),
+    )
+    .ok()?;
+    let stdout_bytes = if capture_stdout {
+        out.stdout
+    } else {
+        Vec::new()
     };
-
-    let stdout_bytes = match reader_handle {
-        Some(handle) => handle.join().ok()?,
-        None => Vec::new(),
-    };
-    Some((status, stdout_bytes))
+    Some((out.status, stdout_bytes))
 }
 
-fn ffmpeg_is_available(cancel: &CancellationToken) -> bool {
-    let Some(ffmpeg_bin) = broomie_platform::find_executable_in_enriched_path("ffmpeg") else {
-        return false;
-    };
+fn ffmpeg_bin_is_available(ffmpeg_bin: &Path, cancel: &CancellationToken) -> bool {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-version");
     run_command_bounded(&mut cmd, FFMPEG_VERSION_TIMEOUT, false, cancel)
         .is_some_and(|(status, _)| status.success())
+}
+
+#[allow(dead_code)]
+fn ffmpeg_is_available(cancel: &CancellationToken) -> bool {
+    let Some(ffmpeg_bin) = broomie_platform::find_executable_in_enriched_path("ffmpeg") else {
+        return false;
+    };
+    ffmpeg_bin_is_available(&ffmpeg_bin, cancel)
 }
 
 fn ffmpeg_input_arg(path: &Path) -> OsString {
@@ -2329,12 +2386,10 @@ fn ffmpeg_input_arg(path: &Path) -> OsString {
 
 fn probe_video_metadata(
     path: &Path,
+    ffprobe_bin: Option<&Path>,
     cancel: &CancellationToken,
 ) -> (Option<u32>, Option<u32>, Option<f64>) {
-    if broomie_platform::is_cloud_placeholder(path) {
-        return (None, None, None);
-    }
-    let Some(ffprobe_bin) = broomie_platform::find_executable_in_enriched_path("ffprobe") else {
+    let Some(ffprobe_bin) = ffprobe_bin else {
         return (None, None, None);
     };
     let input_arg = ffmpeg_input_arg(path);
@@ -2481,10 +2536,11 @@ pub fn split_png_stream(stream: &[u8]) -> Vec<&[u8]> {
 
 fn run_ffmpeg_frames_single_invocation(
     path: &Path,
+    ffmpeg_bin: Option<&Path>,
     timestamps_secs: &[f64],
     cancel: &CancellationToken,
 ) -> Vec<Vec<u8>> {
-    let Some(ffmpeg_bin) = broomie_platform::find_executable_in_enriched_path("ffmpeg") else {
+    let Some(ffmpeg_bin) = ffmpeg_bin else {
         return Vec::new();
     };
     let input_arg = ffmpeg_input_arg(path);
@@ -2522,17 +2578,20 @@ fn run_ffmpeg_frames_single_invocation(
 
 fn extract_video_frame_dhash(
     path: &Path,
+    ffmpeg_bin: Option<&Path>,
+    ffprobe_bin: Option<&Path>,
+    check_cloud_placeholder: bool,
     cancel: &CancellationToken,
 ) -> Option<(Option<u32>, Option<u32>, Option<u64>)> {
-    if broomie_platform::is_cloud_placeholder(path) {
+    if check_cloud_placeholder && broomie_platform::is_cloud_placeholder(path) {
         return None;
     }
-    let (width, height, duration) = probe_video_metadata(path, cancel);
+    let (width, height, duration) = probe_video_metadata(path, ffprobe_bin, cancel);
     if cancel.is_cancelled() {
         return None;
     }
     let timestamps = video_probe_timestamps_secs(duration);
-    let frames = run_ffmpeg_frames_single_invocation(path, &timestamps, cancel);
+    let frames = run_ffmpeg_frames_single_invocation(path, ffmpeg_bin, &timestamps, cancel);
     let mut decoded_any_frame = false;
 
     for png_bytes in frames {
@@ -3527,7 +3586,7 @@ mod tests {
         #[cfg(unix)]
         {
             let cancel = CancellationToken::new();
-            let start = Instant::now();
+            let start = std::time::Instant::now();
             let mut cmd = Command::new("sleep");
             cmd.arg("10");
             let res = run_command_bounded(&mut cmd, Duration::from_millis(60), false, &cancel);
@@ -3557,7 +3616,7 @@ mod tests {
                 .unwrap();
         }
         let cancel = CancellationToken::new();
-        let alac_meta = decode_audio_metadata(&alac_path, false, &cancel).unwrap();
+        let alac_meta = decode_audio_metadata(&alac_path, false, None, true, &cancel).unwrap();
         assert!(alac_meta.is_lossless, "ALAC .m4a must be marked lossless");
         assert_eq!(
             alac_meta.audio_key.as_deref(),
@@ -3921,7 +3980,7 @@ mod tests {
         let bytes = std::fs::read(&jpg_path).unwrap();
         assert_eq!(read_jpeg_sof_dimensions(&bytes), Some((160, 120)));
 
-        let meta = decode_image_metadata_with_exif(&jpg_path).unwrap();
+        let meta = decode_image_metadata_with_exif(&jpg_path, true).unwrap();
         assert_eq!((meta.width, meta.height), (160, 120));
         assert!(meta.dhash.is_some());
 
@@ -4193,7 +4252,7 @@ mod tests {
             f.flush().unwrap();
         }
         let cancel = CancellationToken::new();
-        let (fp, kind) = compute_audio_fingerprint_with_kind(&big_wav, &cancel)
+        let (fp, kind) = compute_audio_fingerprint_with_kind(&big_wav, None, true, &cancel)
             .expect(">16 MiB WAV must still yield FFT SimHash");
         assert_ne!(fp, 0);
         assert_eq!(kind, AudioFingerprintKind::FftSimHash);
@@ -4298,5 +4357,59 @@ mod tests {
             .find(|g| g.items.iter().any(|i| i.path.ends_with("a1.flac")))
             .expect("a1 cluster");
         assert_eq!(a_group.items.len(), 3);
+    }
+
+    #[test]
+    fn cached_media_hash_reuses_exif_taken_at_without_reopening_jpeg() {
+        struct StaticCache(CachedMediaHash);
+        impl MediaHashCache for StaticCache {
+            fn get(
+                &self,
+                _path: &Path,
+                _mtime_secs: i64,
+                _size_bytes: u64,
+            ) -> Option<CachedMediaHash> {
+                Some(self.0.clone())
+            }
+            fn put_batch(&self, _records: &[CachedMediaHash]) {}
+        }
+
+        let expected = DateTime::from_timestamp_millis(1_700_000_000_000).expect("ts");
+        let missing_path = PathBuf::from("/nonexistent/broomie_ac9_cache_hit.jpg");
+        let cache = StaticCache(CachedMediaHash {
+            path: missing_path.clone(),
+            mtime_secs: 100,
+            size_bytes: 1234,
+            kind: MediaKind::Image,
+            dhash: Some(0xABCD),
+            audio_key: None,
+            width: Some(640),
+            height: Some(480),
+            bitrate: None,
+            duration_ms: None,
+            is_lossless: false,
+            exif_taken_at: Some(expected),
+            exif_checked: true,
+        });
+        let cand = CandidateFile {
+            path: missing_path,
+            kind: MediaKind::Image,
+            size_bytes: 1234,
+            mtime_secs: 100,
+            is_lossless: false,
+        };
+        let cancel = CancellationToken::new();
+        match process_candidate(cand, Some(&cache), None, None, false, &cancel) {
+            ProcessedCandidate::Image {
+                item,
+                new_cache,
+                cache_hit,
+            } => {
+                assert!(cache_hit);
+                assert!(new_cache.is_none());
+                assert_eq!(item.exif_taken_at, Some(expected));
+            }
+            _ => panic!("expected cached image hit"),
+        }
     }
 }

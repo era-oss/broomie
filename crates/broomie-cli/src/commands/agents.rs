@@ -1461,8 +1461,13 @@ pub(crate) async fn run_ingest(
     let bind_spec = format_bind_host_port(bind, port);
     let bind_addr = parse_loopback_bind_spec(&bind_spec, port).into_diagnostic()?;
     let paths = backend.paths();
-    let db_path = paths.data_dir.join("telemetry.db");
-    let storage = Arc::new(StorageDb::open(&db_path).into_diagnostic()?);
+    let storage = match backend.storage_arc() {
+        Some(existing) => existing,
+        None => {
+            let db_path = paths.data_dir.join("telemetry.db");
+            Arc::new(StorageDb::open(&db_path).into_diagnostic()?)
+        }
+    };
     let pricing = Arc::new(PricingCatalog::load(&paths).unwrap_or_default());
 
     let listener = tokio::net::TcpListener::bind(bind_addr)

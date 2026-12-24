@@ -353,8 +353,10 @@ pub fn format_age_secs(secs: u64) -> String {
 
 /// Serializes `value` as pretty-printed JSON and writes a trailing newline to `out`.
 pub fn write_json<T: Serialize>(out: &mut dyn Write, value: &T) -> miette::Result<()> {
-    let json = serde_json::to_string_pretty(value).into_diagnostic()?;
-    writeln!(out, "{json}").into_diagnostic()?;
+    let mut writer = std::io::BufWriter::new(&mut *out);
+    serde_json::to_writer_pretty(&mut writer, value).into_diagnostic()?;
+    writeln!(writer).into_diagnostic()?;
+    writer.flush().into_diagnostic()?;
     Ok(())
 }
 

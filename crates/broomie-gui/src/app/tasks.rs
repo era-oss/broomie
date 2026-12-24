@@ -66,8 +66,10 @@ pub struct GuiTaskManager {
     next_gen: u64,
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
+    pub(super) daemon_jobs_in_flight: Arc<AtomicBool>,
     pub(super) last_network_poll: Option<Instant>,
     icon_loader: AppIconLoader,
+    app_icons_poll_key: Option<(usize, String, Option<String>)>,
     pub(super) lang: Language,
 }
 
@@ -96,8 +98,10 @@ impl GuiTaskManager {
             next_gen: 1,
             last_diag_id,
             last_jobs_poll: Instant::now(),
+            daemon_jobs_in_flight: Arc::new(AtomicBool::new(false)),
             last_network_poll: None,
             icon_loader,
+            app_icons_poll_key: None,
             lang: Language::En,
         }
     }
@@ -108,6 +112,25 @@ impl GuiTaskManager {
 
     pub(super) fn set_lang(&mut self, lang: Language) {
         self.lang = lang;
+    }
+
+    /// Queues visible Uninstaller app icons only when the app list, search query, or selection
+    /// changed since the previous poll tick.
+    pub(super) fn enqueue_visible_app_icons_if_dirty(&mut self, gui: &mut GuiState) {
+        if gui.installed_apps.is_empty() {
+            self.app_icons_poll_key = None;
+            return;
+        }
+        let next_key = (
+            gui.installed_apps.len(),
+            gui.apps_search_query.clone(),
+            gui.selected_app_id.clone(),
+        );
+        if self.app_icons_poll_key.as_ref() == Some(&next_key) {
+            return;
+        }
+        self.app_icons_poll_key = Some(next_key);
+        self.enqueue_visible_app_icons(gui);
     }
 
     /// Queues non-blocking background decoding for the currently selected and filtered
@@ -171,24 +194,7 @@ impl GuiTaskManager {
         self.active_dedup_keys.contains_key(key)
     }
 
-    pub(super) fn active_label_for_cmds(
-        &self,
-        cmds: &[CoreCommand],
-        slot: TaskSlot,
-        lang: Language,
-    ) -> String {
-        for cmd in cmds {
-            if let Some(key) = broomie_core::scan_dedup_key(cmd)
-                && let Some(&active_slot) = self.active_dedup_keys.get(key)
-                && let Some(info) = self.meta.get(&active_slot)
-            {
-                return if info.total_steps > 1 {
-                    active_slot.default_label(lang).to_string()
-                } else {
-                    info.label.clone()
-                };
-            }
-        }
+    pub(super) fn active_label_for_slot(&self, slot: TaskSlot, lang: Language) -> String {
         if let Some(info) = self.meta.get(&slot) {
             return if info.total_steps > 1 {
                 slot.default_label(lang).to_string()
@@ -647,6 +653,19 @@ impl GuiTaskManager {
                                     matches!(ev, CoreEvent::UpdateApplied(_));
                                 let refresh_audit_snapshot_refs =
                                     matches!(ev, CoreEvent::AuditLogsReady(_));
+                                let media_quality_paths: Vec<PathBuf> = match &ev {
+                                    CoreEvent::MediaDuplicatesReady(report) => report
+                                        .groups
+                                        .iter()
+                                        .flat_map(|g| g.items.iter())
+                                        .filter(|it| {
+                                            it.kind == broomie_core::analyzer::MediaKind::Image
+                                        })
+                                        .take(64)
+                                        .map(|it| it.path.clone())
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
                                 if let CoreEvent::Error(ref msg) = ev {
                                     if slot == TaskSlot::Update
                                         && !broomie_core::is_daemon_busy_error_message(msg)
@@ -663,6 +682,34 @@ impl GuiTaskManager {
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if !media_quality_paths.is_empty() {
+                                    let expected_gen = s.gui.media_quality_gen;
+                                    let q_handle = s.app_handle.clone();
+                                    s.rt_handle.spawn_blocking(move || {
+                                        let mut computed = Vec::new();
+                                        for path in media_quality_paths {
+                                            if std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                                                !broomie_core::platform::is_cloud_placeholder_metadata(&m)
+                                            }) && let Some(metrics) =
+                                                broomie_core::analyzer::analyze_image_quality_from_path(&path)
+                                            {
+                                                computed.push((path, metrics));
+                                            }
+                                        }
+                                        if computed.is_empty() {
+                                            return;
+                                        }
+                                        q_handle.update_if(move |app: &mut RuneAppState, _tx: &mut Tx| {
+                                            if app.gui.media_quality_gen != expected_gen {
+                                                return false;
+                                            }
+                                            for (path, metrics) in computed {
+                                                app.gui.media_quality_by_path.insert(path, metrics);
+                                            }
+                                            app.window_visible
+                                        });
+                                    });
+                                }
                                 if trigger_auto_restart && s.gui.auto_restart_after_update {
                                     s.gui.auto_restart_after_update = false;
                                     crate::app::dispatch::restart_after_update(s, tx);
@@ -839,7 +886,7 @@ impl GuiTaskManager {
                                     && !cancel_err.is_cancelled()
                                     && !s.gui.has_media_thumbnail(&path)
                                 {
-                                    s.gui.media_thumbnails_failed.insert(path);
+                                    s.gui.record_media_thumbnail_failed(path);
                                 }
                             }
                             if s.tasks.is_same_or_unreplaced(slot, gen_id) {
@@ -1072,7 +1119,7 @@ pub(super) fn handle_slot_post_completion(
         s.gui.media_thumbnails_requested.clear();
         for path in unresolved {
             if !s.gui.has_media_thumbnail(&path) {
-                s.gui.media_thumbnails_failed.insert(path);
+                s.gui.record_media_thumbnail_failed(path);
             }
         }
     }
@@ -1537,35 +1584,62 @@ pub(super) fn build_section_navigation_hydration_commands(
     section: GuiSection,
 ) -> Option<(TaskSlot, Vec<CoreCommand>)> {
     match section {
-        GuiSection::Monitor => Some((
-            TaskSlot::MonitorInit,
-            vec![
-                CoreCommand::SampleResources,
-                CoreCommand::SampleAggregatedApps {
-                    include_background_services: gui.monitor_show_bg_services,
-                },
-                CoreCommand::SampleHardwareHealth,
-                CoreCommand::SamplePredictiveSmart,
-                CoreCommand::SampleProcessNetwork { top: 10 },
-                CoreCommand::SampleProcessBandwidth {
-                    enable_packet_probe: None,
-                },
-                CoreCommand::SampleDeepSensors,
-                CoreCommand::ProfileBootTime,
-                CoreCommand::ListTriggerRules,
-                CoreCommand::EvaluateTriggersNow,
-                CoreCommand::ListAppSleepStates,
-                CoreCommand::SampleNetworkTimeline {
-                    since_hours: gui.net_tm_since_hours,
-                    bucket_secs: 60,
-                    process_filter: (!gui.net_tm_process_filter.trim().is_empty())
-                        .then(|| gui.net_tm_process_filter.trim().to_string()),
-                    country_filter: (!gui.net_tm_country_filter.trim().is_empty())
-                        .then(|| gui.net_tm_country_filter.trim().to_string()),
-                },
-                CoreCommand::SampleNetworkAnomalies,
-            ],
-        )),
+        GuiSection::Monitor => {
+            const ONE_SHOT_TTL: Duration = Duration::from_secs(60);
+            let now = Instant::now();
+            let mut cmds = vec![CoreCommand::SampleResources];
+            match gui.monitor_subview {
+                MonitorSubView::Overview => {
+                    cmds.push(CoreCommand::SampleHardwareHealth);
+                }
+                MonitorSubView::Processes => {
+                    cmds.push(CoreCommand::SampleAggregatedApps {
+                        include_background_services: gui.monitor_show_bg_services,
+                    });
+                }
+                MonitorSubView::Hardware => {
+                    cmds.push(CoreCommand::SampleHardwareHealth);
+                    cmds.push(CoreCommand::SampleDeepSensors);
+                    if gui
+                        .monitor_one_shot_smart_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                    {
+                        cmds.push(CoreCommand::SamplePredictiveSmart);
+                    }
+                    if !gui.sleep_blockers_loaded {
+                        cmds.push(CoreCommand::SampleSleepBlockers);
+                    }
+                }
+                MonitorSubView::Network => {
+                    cmds.push(CoreCommand::SampleProcessNetwork { top: 10 });
+                    cmds.push(CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: None,
+                    });
+                    cmds.push(CoreCommand::SampleNetworkTimeline {
+                        since_hours: gui.net_tm_since_hours,
+                        bucket_secs: 60,
+                        process_filter: (!gui.net_tm_process_filter.trim().is_empty())
+                            .then(|| gui.net_tm_process_filter.trim().to_string()),
+                        country_filter: (!gui.net_tm_country_filter.trim().is_empty())
+                            .then(|| gui.net_tm_country_filter.trim().to_string()),
+                    });
+                    cmds.push(CoreCommand::SampleNetworkAnomalies);
+                }
+                MonitorSubView::Automation => {
+                    if gui.boot_profile.is_none()
+                        || gui
+                            .monitor_one_shot_boot_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                    {
+                        cmds.push(CoreCommand::ProfileBootTime);
+                    }
+                    cmds.push(CoreCommand::ListTriggerRules);
+                    cmds.push(CoreCommand::EvaluateTriggersNow);
+                    cmds.push(CoreCommand::ListAppSleepStates);
+                }
+            }
+            Some((TaskSlot::MonitorInit, cmds))
+        }
         GuiSection::JunkRadar => Some((
             TaskSlot::Radar,
             vec![
@@ -2456,7 +2530,7 @@ mod tests {
             // Non-scan Mutation (SaveConfig) is NEVER blocked by running scans!
             s.spawn_command(
                 TaskSlot::Mutation,
-                CoreCommand::SaveConfig(s.gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
             );
         });
         tokio::time::timeout(Duration::from_secs(2), async {

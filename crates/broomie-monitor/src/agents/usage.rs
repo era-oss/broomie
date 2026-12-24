@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use broomie_platform::StandardPaths;
 use broomie_storage::{AgentUsageOffsetRecord, StorageDb};
 use chrono::{DateTime, Utc};
@@ -1057,18 +1059,19 @@ fn trim_ascii_line(mut bytes: &[u8]) -> &[u8] {
 }
 
 fn contains_usage_hint(line: &[u8]) -> bool {
-    memchr_contains(line, b"usage")
-        || memchr_contains(line, b"token")
-        || memchr_contains(line, b"turn_context")
-        || memchr_contains(line, b"session_meta")
-        || memchr_contains(line, b"model")
-}
-
-fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    static USAGE_HINT_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .build([
+                b"usage".as_slice(),
+                b"token".as_slice(),
+                b"turn_context".as_slice(),
+                b"session_meta".as_slice(),
+                b"model".as_slice(),
+            ])
+            .unwrap_or_else(|err| unreachable!("static AhoCorasick usage patterns valid: {err}"))
+    });
+    USAGE_HINT_MATCHER.is_match(line)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2222,5 +2225,18 @@ mod tests {
 
         let reserialized = serde_json::to_string(&agg).expect("reserialize");
         assert!(!reserialized.contains("\"seen_sessions\""));
+    }
+
+    #[test]
+    fn mr4_contains_usage_hint_matches_all_keywords_and_rejects_noise() {
+        assert!(contains_usage_hint(br#"{"usage":{"input_tokens":1}}"#));
+        assert!(contains_usage_hint(br#"{"total_tokens":42}"#));
+        assert!(contains_usage_hint(br#"{"type":"turn_context"}"#));
+        assert!(contains_usage_hint(br#"{"type":"session_meta"}"#));
+        assert!(contains_usage_hint(br#"{"model":"claude"}"#));
+        assert!(!contains_usage_hint(
+            br#"{"type":"tool_result","text":"hello world"}"#
+        ));
+        assert!(!contains_usage_hint(b""));
     }
 }

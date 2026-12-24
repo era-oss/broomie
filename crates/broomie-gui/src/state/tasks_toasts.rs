@@ -1,8 +1,6 @@
 #[cfg(feature = "rune-ui")]
 use std::collections::BTreeSet;
-use std::path::Path;
-#[cfg(feature = "rune-ui")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use broomie_core::platform::OsKind;
@@ -377,6 +375,20 @@ impl GuiState {
             || self.recovery.evacuation_wizard_open
     }
 
+    /// Maximum number of failed media thumbnail paths retained to bound memory on long sessions.
+    pub const MAX_FAILED_MEDIA_THUMBNAILS: usize = 1024;
+
+    /// Records a failed media thumbnail path, evicting older entries if past
+    /// [`Self::MAX_FAILED_MEDIA_THUMBNAILS`].
+    pub fn record_media_thumbnail_failed(&mut self, path: PathBuf) {
+        if self.media_thumbnails_failed.len() >= Self::MAX_FAILED_MEDIA_THUMBNAILS
+            && !self.media_thumbnails_failed.contains(&path)
+        {
+            self.media_thumbnails_failed.pop_first();
+        }
+        self.media_thumbnails_failed.insert(path);
+    }
+
     /// Promotes `path` inside [`Self::media_thumbnail_lru`] and evicts oldest entries past 256
     /// across bytes cache, decoded pixels, and pending request markers uniformly.
     pub fn record_media_thumbnail_lru(&mut self, path: &Path) {
@@ -446,7 +458,7 @@ impl GuiState {
     ) {
         self.media_thumbnails_requested.remove(&path);
         if width == 0 || height == 0 || rgba.is_empty() {
-            self.media_thumbnails_failed.insert(path);
+            self.record_media_thumbnail_failed(path);
             return;
         }
         self.media_thumbnails_failed.remove(&path);

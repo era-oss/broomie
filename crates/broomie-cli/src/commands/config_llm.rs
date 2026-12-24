@@ -381,7 +381,7 @@ async fn run_llm_add(
     }
     let active_after = cfg.llm.active_profile_id.clone();
     let enabled_after = cfg.llm.enabled;
-    run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+    run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     let payload = ConfigLlmProfileMutationOutput {
         action: "added".to_string(),
@@ -537,7 +537,7 @@ async fn run_llm_use(
         cfg.llm.enabled = true;
     }
     let enabled_after = cfg.llm.enabled;
-    run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+    run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     let payload = ConfigLlmProfileMutationOutput {
         action: "selected".to_string(),
@@ -579,7 +579,7 @@ async fn run_llm_toggle(
     let mut cfg = load_effective_config(backend)?;
     cfg.llm.enabled = enabled;
     let active_id = cfg.llm.active_profile_id.clone();
-    run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+    run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     let payload = ConfigLlmToggleOutput {
         enabled,
@@ -777,7 +777,7 @@ async fn run_llm_remove(
     }
     let active_after = cfg.llm.active_profile_id.clone();
     let enabled_after = cfg.llm.enabled;
-    run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+    run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     if !keep_key {
         delete_profile_api_key(keychain, &removed.id).map_err(|e| miette!("{e}"))?;

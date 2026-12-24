@@ -10,10 +10,12 @@
 //! - Caches bounded chunk windows (default `1 MiB`, max `4 MiB`) to minimize SSH round-trips.
 //! - Hard-blocks remote destinations and enforces `SameDrive` protection on loopback/local targets.
 
-use std::io::ErrorKind;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +34,15 @@ pub const MAX_SSH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default SSH connect timeout in seconds.
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u16 = 15;
+
+/// Number of cached remote windows in [`SshBlockReader`]'s LRU cache.
+const SSH_CACHE_SLOTS: usize = 16;
+/// Maximum stderr bytes captured from an SSH subprocess.
+const SSH_MAX_STDERR_BYTES: usize = 16 * 1024;
+/// Post-kill inline reap grace before detaching stuck SSH children.
+const SSH_REAP_GRACE: Duration = Duration::from_millis(200);
+/// Default SSH ControlPersist idle duration (seconds) for multiplexed read-only sessions.
+const SSH_CONTROL_PERSIST_SECS: u16 = 60;
 
 /// Parsed and strictly validated `ssh://` recovery source specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +270,19 @@ pub fn validate_remote_path(path: &str) -> Result<(), RecoveryError> {
 /// Builds the hardened `ssh` argument list for executing an allowlisted read-only remote command.
 #[must_use]
 pub fn build_hardened_ssh_args(spec: &SshSourceSpec, remote_cmd: &str) -> Vec<String> {
+    build_hardened_ssh_args_with_control_path(spec, remote_cmd, None)
+}
+
+/// Builds the hardened `ssh` argument list with optional Unix `ControlMaster` multiplexing socket.
+///
+/// Preserves `StrictHostKeyChecking=yes`, `BatchMode=yes`, `ForwardAgent=no`, `ForwardX11=no`,
+/// and `ClearAllForwardings=yes` unconditionally.
+#[must_use]
+pub fn build_hardened_ssh_args_with_control_path(
+    spec: &SshSourceSpec,
+    remote_cmd: &str,
+    control_path: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
@@ -273,6 +297,18 @@ pub fn build_hardened_ssh_args(spec: &SshSourceSpec, remote_cmd: &str) -> Vec<St
         "-o".to_string(),
         format!("ConnectTimeout={}", spec.connect_timeout_secs),
     ];
+    if let Some(ctrl_path) = control_path {
+        let path_str = ctrl_path.to_string_lossy();
+        // Keep well below Unix sun_path limit (104 bytes on macOS, 108 on Linux).
+        if !path_str.is_empty() && path_str.len() < 100 && !path_str.contains('\0') {
+            args.push("-o".to_string());
+            args.push("ControlMaster=auto".to_string());
+            args.push("-o".to_string());
+            args.push(format!("ControlPersist={SSH_CONTROL_PERSIST_SECS}"));
+            args.push("-o".to_string());
+            args.push(format!("ControlPath={path_str}"));
+        }
+    }
     if let Some(port) = spec.port {
         args.push("-p".to_string());
         args.push(port.to_string());
@@ -306,6 +342,44 @@ pub fn build_readonly_dd_command(
     ))
 }
 
+/// Builds a strictly read-only POSIX `dd` command using the largest power-of-two block size
+/// (`512`..=`1 MiB`) that evenly divides both byte offset and byte count, drastically cutting
+/// remote `read(2)` syscalls while keeping zero `of=` writes and zero shell metacharacters.
+pub fn build_readonly_dd_command_aligned(
+    remote_path: &str,
+    sector_offset: u64,
+    sector_count: u64,
+) -> Result<String, RecoveryError> {
+    validate_remote_path(remote_path)?;
+    let total_bytes = sector_count.saturating_mul(512);
+    if sector_count == 0 || total_bytes > MAX_SSH_CHUNK_BYTES as u64 {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "SSH dd sector_count {sector_count} out of safe bounds"
+        )));
+    }
+    let byte_offset = sector_offset.saturating_mul(512);
+    let mut bs: u64 = 512;
+    for candidate in [
+        1024 * 1024u64,
+        256 * 1024,
+        64 * 1024,
+        32 * 1024,
+        16 * 1024,
+        4096,
+        512,
+    ] {
+        if byte_offset.is_multiple_of(candidate) && total_bytes.is_multiple_of(candidate) {
+            bs = candidate;
+            break;
+        }
+    }
+    let skip = byte_offset / bs;
+    let count = total_bytes / bs;
+    Ok(format!(
+        "dd if={remote_path} bs={bs} skip={skip} count={count} status=none"
+    ))
+}
+
 /// Builds the strictly read-only allowlisted remote size probe command.
 pub fn build_readonly_size_command(remote_path: &str) -> Result<String, RecoveryError> {
     validate_remote_path(remote_path)?;
@@ -331,38 +405,215 @@ pub trait SshTransport: Send + Sync {
     ) -> Result<Vec<u8>, RecoveryError>;
 }
 
+struct BoundedCmdOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn reap_ssh_child_bounded(mut child: Child) {
+    let deadline = Instant::now() + SSH_REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+        }
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("broomie-ssh-reap".into())
+        .spawn(move || {
+            drop(child.wait());
+        })
+    {
+        tracing::debug!(%err, "failed to spawn background ssh reaper thread");
+    }
+}
+
+fn spawn_capped_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = max_bytes.saturating_sub(buf.len());
+                    if rem > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(rem)]);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        drop(tx.send(buf));
+    });
+    rx
+}
+
+fn run_ssh_command_bounded(
+    args: &[String],
+    timeout: Duration,
+    max_stdout: usize,
+) -> std::io::Result<BoundedCmdOutput> {
+    let mut child = Command::new("ssh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|s| spawn_capped_pipe_reader(s, max_stdout));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| spawn_capped_pipe_reader(s, SSH_MAX_STDERR_BYTES));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    reap_ssh_child_bounded(child);
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "ssh command exceeded wall-clock read timeout",
+                    ));
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Err(err) => {
+                drop(child.kill());
+                reap_ssh_child_bounded(child);
+                return Err(err);
+            }
+        }
+    };
+
+    let drain_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50));
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(50)).ok())
+        .unwrap_or_default();
+
+    Ok(BoundedCmdOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+fn ssh_read_timeout(spec: &SshSourceSpec) -> Duration {
+    Duration::from_secs(
+        u64::from(spec.connect_timeout_secs)
+            .max(15)
+            .saturating_add(30),
+    )
+}
+
+fn exec_ssh_size_probe(
+    spec: &SshSourceSpec,
+    control_path: Option<&Path>,
+) -> Result<u64, RecoveryError> {
+    let cmd = build_readonly_size_command(&spec.remote_path)?;
+    let args = build_hardened_ssh_args_with_control_path(spec, &cmd, control_path);
+    let output = run_ssh_command_bounded(&args, ssh_read_timeout(spec), 256).map_err(|e| {
+        RecoveryError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to invoke ssh for {}: {e}", spec.display_uri()),
+        ))
+    })?;
+    if !output.success {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "ssh size probe failed for {} (exit {:?}): {stderr}",
+                spec.display_uri(),
+                output.exit_code
+            ),
+        )));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    raw.parse::<u64>().map_err(|_| {
+        RecoveryError::InvalidFormat(format!(
+            "invalid remote size output from {}: '{raw}'",
+            spec.display_uri()
+        ))
+    })
+}
+
+fn exec_ssh_read_sectors(
+    spec: &SshSourceSpec,
+    sector_offset: u64,
+    sector_count: u64,
+    control_path: Option<&Path>,
+) -> Result<Vec<u8>, RecoveryError> {
+    let cmd = build_readonly_dd_command_aligned(&spec.remote_path, sector_offset, sector_count)?;
+    let args = build_hardened_ssh_args_with_control_path(spec, &cmd, control_path);
+    let max_expected = (sector_count as usize).saturating_mul(512);
+    let output =
+        run_ssh_command_bounded(&args, ssh_read_timeout(spec), max_expected).map_err(|e| {
+            RecoveryError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to invoke ssh dd for {}: {e}", spec.display_uri()),
+            ))
+        })?;
+    if !output.success {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::BrokenPipe,
+            format!(
+                "ssh read failed at sector {sector_offset} for {} (exit {:?}): {stderr}",
+                spec.display_uri(),
+                output.exit_code
+            ),
+        )));
+    }
+    let mut bytes = output.stdout;
+    if bytes.len() > max_expected {
+        bytes.truncate(max_expected);
+    }
+    Ok(bytes)
+}
+
 /// Production hardened SSH transport invoking the host `ssh` binary directly (never via `sh -c`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshTransport;
 
 impl SshTransport for SystemSshTransport {
     fn probe_remote_size(&self, spec: &SshSourceSpec) -> Result<u64, RecoveryError> {
-        let cmd = build_readonly_size_command(&spec.remote_path)?;
-        let args = build_hardened_ssh_args(spec, &cmd);
-        let output = Command::new("ssh").args(&args).output().map_err(|e| {
-            RecoveryError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to invoke ssh for {}: {e}", spec.display_uri()),
-            ))
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(RecoveryError::Io(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "ssh size probe failed for {} (exit {:?}): {stderr}",
-                    spec.display_uri(),
-                    output.status.code()
-                ),
-            )));
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        raw.parse::<u64>().map_err(|_| {
-            RecoveryError::InvalidFormat(format!(
-                "invalid remote size output from {}: '{raw}'",
-                spec.display_uri()
-            ))
-        })
+        exec_ssh_size_probe(spec, None)
     }
 
     fn read_remote_sectors(
@@ -371,31 +622,107 @@ impl SshTransport for SystemSshTransport {
         sector_offset: u64,
         sector_count: u64,
     ) -> Result<Vec<u8>, RecoveryError> {
-        let cmd = build_readonly_dd_command(&spec.remote_path, sector_offset, sector_count)?;
-        let args = build_hardened_ssh_args(spec, &cmd);
-        let output = Command::new("ssh").args(&args).output().map_err(|e| {
-            RecoveryError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to invoke ssh dd for {}: {e}", spec.display_uri()),
-            ))
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(RecoveryError::Io(std::io::Error::new(
-                ErrorKind::BrokenPipe,
-                format!(
-                    "ssh read failed at sector {sector_offset} for {} (exit {:?}): {stderr}",
-                    spec.display_uri(),
-                    output.status.code()
-                ),
-            )));
+        exec_ssh_read_sectors(spec, sector_offset, sector_count, None)
+    }
+}
+
+/// Multiplexed SSH transport owning a private `0700` `ControlPath` socket directory for the
+/// lifetime of an [`SshBlockReader`].
+struct PooledSshTransport {
+    #[cfg(unix)]
+    _socket_dir: Option<tempfile::TempDir>,
+    #[cfg(unix)]
+    control_path: Option<PathBuf>,
+}
+
+impl PooledSshTransport {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .prefix("bssh-")
+                .tempdir()
+                .ok()
+                .filter(|d| {
+                    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))
+                        .is_ok()
+                });
+            let control_path = dir.as_ref().map(|d| d.path().join("c")).filter(|p| {
+                let s = p.to_string_lossy();
+                s.len() < 100
+            });
+            Self {
+                _socket_dir: dir,
+                control_path,
+            }
         }
-        let max_expected = (sector_count as usize).saturating_mul(512);
-        let mut bytes = output.stdout;
-        if bytes.len() > max_expected {
-            bytes.truncate(max_expected);
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
-        Ok(bytes)
+    }
+
+    fn control_path(&self) -> Option<&Path> {
+        #[cfg(unix)]
+        {
+            self.control_path.as_deref()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+}
+
+impl SshTransport for PooledSshTransport {
+    fn probe_remote_size(&self, spec: &SshSourceSpec) -> Result<u64, RecoveryError> {
+        exec_ssh_size_probe(spec, self.control_path())
+    }
+
+    fn read_remote_sectors(
+        &self,
+        spec: &SshSourceSpec,
+        sector_offset: u64,
+        sector_count: u64,
+    ) -> Result<Vec<u8>, RecoveryError> {
+        exec_ssh_read_sectors(spec, sector_offset, sector_count, self.control_path())
+    }
+}
+
+struct SshWindowLru {
+    entries: Vec<(u64, Arc<[u8]>)>,
+    inflight: HashMap<u64, Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl SshWindowLru {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(SSH_CACHE_SLOTS),
+            inflight: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<[u8]>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            self.entries.push(entry);
+            Some(arc)
+        } else {
+            Some(Arc::clone(&self.entries[pos].1))
+        }
+    }
+
+    fn put(&mut self, key: u64, val: Arc<[u8]>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= SSH_CACHE_SLOTS {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, val));
     }
 }
 
@@ -404,13 +731,14 @@ pub struct SshBlockReader {
     spec: SshSourceSpec,
     transport: Arc<dyn SshTransport>,
     total_len: u64,
-    cache: Mutex<Option<(u64, Vec<u8>)>>,
+    cache: Mutex<SshWindowLru>,
 }
 
 impl SshBlockReader {
-    /// Connects read-only to `spec` using [`SystemSshTransport`] and probes remote size.
+    /// Connects read-only to `spec` using a multiplexed [`PooledSshTransport`] and probes remote
+    /// size.
     pub fn connect(spec: SshSourceSpec) -> Result<Self, RecoveryError> {
-        Self::connect_with_transport(spec, Arc::new(SystemSshTransport))
+        Self::connect_with_transport(spec, Arc::new(PooledSshTransport::new()))
     }
 
     /// Connects read-only to `spec` using a caller-supplied [`SshTransport`] (e.g. mock transport
@@ -425,7 +753,7 @@ impl SshBlockReader {
             spec,
             transport,
             total_len,
-            cache: Mutex::new(None),
+            cache: Mutex::new(SshWindowLru::new()),
         })
     }
 
@@ -435,28 +763,72 @@ impl SshBlockReader {
         &self.spec
     }
 
-    fn fetch_window(&self, aligned_off: u64) -> std::io::Result<Vec<u8>> {
-        if let Ok(guard) = self.cache.lock()
-            && let Some((cached_off, ref cached_data)) = *guard
-            && cached_off == aligned_off
-        {
-            return Ok(cached_data.clone());
-        }
+    fn fetch_window(&self, aligned_off: u64) -> std::io::Result<Arc<[u8]>> {
+        // Check cache or coalesce behind an in-flight fetch for the same aligned offset.
+        let flight = loop {
+            let waiter = {
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(hit) = guard.get(aligned_off) {
+                    return Ok(hit);
+                }
+                if let Some(existing) = guard.inflight.get(&aligned_off) {
+                    Err(Arc::clone(existing))
+                } else {
+                    let flight = Arc::new((Mutex::new(false), Condvar::new()));
+                    guard.inflight.insert(aligned_off, Arc::clone(&flight));
+                    Ok(flight)
+                }
+            };
+            match waiter {
+                Ok(flight) => break flight,
+                Err(existing) => {
+                    let mut done = existing
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while !*done {
+                        done = existing
+                            .1
+                            .wait(done)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                }
+            }
+        };
 
         let remaining = self.total_len.saturating_sub(aligned_off);
         let chunk_bytes = (self.spec.chunk_size_bytes as u64).min(remaining.div_ceil(512) * 512);
         let sector_offset = aligned_off / 512;
         let sector_count = (chunk_bytes / 512).max(1);
 
-        let data = self
+        let fetch_res = self
             .transport
             .read_remote_sectors(&self.spec, sector_offset, sector_count)
-            .map_err(|e| std::io::Error::new(ErrorKind::BrokenPipe, e.to_string()))?;
+            .map(Arc::<[u8]>::from)
+            .map_err(|e| std::io::Error::new(ErrorKind::BrokenPipe, e.to_string()));
 
-        if let Ok(mut guard) = self.cache.lock() {
-            *guard = Some((aligned_off, data.clone()));
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Ok(ref arc) = fetch_res {
+                guard.put(aligned_off, Arc::clone(arc));
+            }
+            guard.inflight.remove(&aligned_off);
         }
-        Ok(data)
+        {
+            let mut done = flight
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *done = true;
+            flight.1.notify_all();
+        }
+        fetch_res
     }
 }
 
@@ -548,4 +920,119 @@ pub fn export_remote_candidates(
         dry_run,
         forbidden_prefixes,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMockTransport {
+        data: Vec<u8>,
+        reads: AtomicUsize,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl SshTransport for CountingMockTransport {
+        fn probe_remote_size(&self, _spec: &SshSourceSpec) -> Result<u64, RecoveryError> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn read_remote_sectors(
+            &self,
+            _spec: &SshSourceSpec,
+            sector_offset: u64,
+            sector_count: u64,
+        ) -> Result<Vec<u8>, RecoveryError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref gate) = self.gate {
+                let mut ready = gate.0.lock().unwrap_or_else(|p| p.into_inner());
+                while !*ready {
+                    ready = gate.1.wait(ready).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            let start = (sector_offset as usize).saturating_mul(512);
+            let len = (sector_count as usize).saturating_mul(512);
+            let end = start.saturating_add(len).min(self.data.len());
+            Ok(self.data[start..end].to_vec())
+        }
+    }
+
+    #[test]
+    fn mr1_aligned_dd_and_control_path_preserve_hardening() -> Result<(), RecoveryError> {
+        let cmd = build_readonly_dd_command_aligned("/volume1/disk.img", 0, 2048)?;
+        assert_eq!(
+            cmd,
+            "dd if=/volume1/disk.img bs=1048576 skip=0 count=1 status=none"
+        );
+        let unaligned = build_readonly_dd_command_aligned("/volume1/disk.img", 1, 3)?;
+        assert_eq!(
+            unaligned,
+            "dd if=/volume1/disk.img bs=512 skip=1 count=3 status=none"
+        );
+        let spec = SshSourceSpec::parse("ssh://admin@nas.local/volume1/disk.img")?;
+        let argv = build_hardened_ssh_args_with_control_path(
+            &spec,
+            &cmd,
+            Some(Path::new("/tmp/bssh-x/c")),
+        );
+        assert!(argv.contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(argv.contains(&"ControlMaster=auto".to_string()));
+        assert!(argv.contains(&"ControlPath=/tmp/bssh-x/c".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn mr3_lru_avoids_thrashing_and_coalesces_concurrent_misses() -> Result<(), RecoveryError> {
+        let spec =
+            SshSourceSpec::parse("ssh://admin@nas.local/volume1/disk.img")?.with_chunk_size(512);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport = Arc::new(CountingMockTransport {
+            data: (0..(4 * 512)).map(|i| (i % 251) as u8).collect(),
+            reads: AtomicUsize::new(0),
+            gate: Some(Arc::clone(&gate)),
+        });
+        let reader = Arc::new(SshBlockReader::connect_with_transport(
+            spec,
+            transport.clone(),
+        )?);
+
+        // Two concurrent reads to the same uncached window coalesce into a single transport call.
+        let r1 = Arc::clone(&reader);
+        let r2 = Arc::clone(&reader);
+        let t1 = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            r1.read_at(0, &mut b).map(|n| (n, b))
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            r2.read_at(0, &mut b).map(|n| (n, b))
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while transport.reads.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        {
+            let mut ready = gate.0.lock().unwrap_or_else(|p| p.into_inner());
+            *ready = true;
+            gate.1.notify_all();
+        }
+        let res1 = t1
+            .join()
+            .map_err(|_| RecoveryError::InvalidFormat("t1 panic".into()))??;
+        let res2 = t2
+            .join()
+            .map_err(|_| RecoveryError::InvalidFormat("t2 panic".into()))??;
+        assert_eq!(res1, res2);
+        assert_eq!(res1.0, 4);
+
+        // Alternating window reads hit the 16-slot LRU without refetching.
+        let mut buf = [0u8; 4];
+        assert_eq!(reader.read_at(512, &mut buf)?, 4);
+        assert_eq!(reader.read_at(0, &mut buf)?, 4);
+        assert_eq!(reader.read_at(512, &mut buf)?, 4);
+        assert_eq!(transport.reads.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
 }

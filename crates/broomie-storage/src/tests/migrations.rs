@@ -70,6 +70,8 @@ fn open_read_only_v2_reads_blocks_writes_and_handles_legacy_v1_gracefully() {
         duration_ms: None,
         updated_at: now,
         is_lossless: true,
+        exif_taken_at_ms: None,
+        exif_checked: false,
     };
     let event = SentinelEventRecord {
         id: None,

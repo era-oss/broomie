@@ -1,4 +1,8 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use broomie_core::monitor::{
     ProcessTreeRow, ResourceSnapshot, SystemHealthScore, TopProcessEntry,
@@ -32,6 +36,71 @@ pub fn windowed_monitor_series(hist: &VecDeque<f32>, window: MonitorTimeWindow) 
     let take = window.sample_count().min(hist.len());
     let skip = hist.len().saturating_sub(take);
     hist.iter().skip(skip).copied().collect()
+}
+
+type ProcessTreeCacheKey = (
+    u64,
+    String,
+    String,
+    ProcessSort,
+    SortDirection,
+    ProcessQuickFilter,
+    bool,
+    u64,
+    u64,
+);
+
+/// Interior-mutable memoization cache for flattened process tree rows.
+#[derive(Debug, Default)]
+pub struct ProcessTreeCache {
+    inner: RefCell<Option<(ProcessTreeCacheKey, Arc<[ProcessTreeRow]>)>>,
+}
+
+impl Clone for ProcessTreeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+fn process_tree_cache_key(state: &GuiState, procs: &[TopProcessEntry]) -> ProcessTreeCacheKey {
+    let mut proc_h = DefaultHasher::new();
+    procs.len().hash(&mut proc_h);
+    for p in procs {
+        p.pid.hash(&mut proc_h);
+        p.ppid.hash(&mut proc_h);
+        p.cpu_percent.to_bits().hash(&mut proc_h);
+        p.mem_bytes.hash(&mut proc_h);
+        p.name.hash(&mut proc_h);
+    }
+    let mut collapsed_sum = 0u64;
+    let mut collapsed_xor = 0u64;
+    for &pid in &state.collapsed_process_pids {
+        let v = u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        collapsed_sum = collapsed_sum.wrapping_add(v);
+        collapsed_xor ^= v;
+    }
+    let collapsed_sig =
+        (state.collapsed_process_pids.len() as u64) ^ collapsed_sum.rotate_left(13) ^ collapsed_xor;
+    let mut pinned_h = DefaultHasher::new();
+    state.pinned_pids.len().hash(&mut pinned_h);
+    state.pinned_process_names.len().hash(&mut pinned_h);
+    for &pid in &state.pinned_pids {
+        pid.hash(&mut pinned_h);
+    }
+    for name in &state.pinned_process_names {
+        name.hash(&mut pinned_h);
+    }
+    (
+        proc_h.finish(),
+        state.search_query.clone(),
+        state.monitor_port_filter.clone(),
+        state.process_sort,
+        state.process_sort_dir,
+        state.process_quick_filter,
+        state.process_pinned_only,
+        collapsed_sig,
+        pinned_h.finish(),
+    )
 }
 
 impl GuiState {
@@ -322,12 +391,30 @@ impl GuiState {
         procs
     }
 
+    /// Returns memoized flattened collapsible process tree rows matching active filters & sort.
+    #[must_use]
+    pub fn process_tree_rows_cached(&self) -> Arc<[ProcessTreeRow]> {
+        let Some(res) = &self.resources else {
+            return Arc::from([]);
+        };
+        let key = process_tree_cache_key(self, &res.top_processes);
+        if let Some((cached_key, rows)) = self.process_tree_cache.inner.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Arc::clone(rows);
+        }
+        let built: Arc<[ProcessTreeRow]> = Arc::from(self.compute_process_tree_rows(res));
+        *self.process_tree_cache.inner.borrow_mut() = Some((key, Arc::clone(&built)));
+        built
+    }
+
     /// Returns flattened collapsible process tree rows matching active filters and sort order.
     #[must_use]
     pub fn process_tree_rows(&self) -> Vec<ProcessTreeRow> {
-        let Some(res) = &self.resources else {
-            return Vec::new();
-        };
+        self.process_tree_rows_cached().to_vec()
+    }
+
+    fn compute_process_tree_rows(&self, res: &ResourceSnapshot) -> Vec<ProcessTreeRow> {
         let raw_query = if !self.monitor_port_filter.trim().is_empty() {
             self.monitor_port_filter.trim()
         } else {

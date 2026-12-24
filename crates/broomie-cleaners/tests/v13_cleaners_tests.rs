@@ -357,7 +357,7 @@ async fn npkill_streaming_progress_in_project_scan_and_nodejs() {
     let cancel = CancellationToken::new();
 
     // 1. Project scanner streaming
-    let (tx_proj, mut rx_proj) = mpsc::unbounded_channel::<CleanerProgress>();
+    let (tx_proj, mut rx_proj) = mpsc::channel::<CleanerProgress>(256);
     let ctx_proj = ScanContext {
         profile: &profile,
         paths: &paths,
@@ -393,7 +393,7 @@ async fn npkill_streaming_progress_in_project_scan_and_nodejs() {
     );
 
     // 2. NodeDevCleaner streaming
-    let (tx_node, mut rx_node) = mpsc::unbounded_channel::<CleanerProgress>();
+    let (tx_node, mut rx_node) = mpsc::channel::<CleanerProgress>(256);
     let ctx_node = ScanContext {
         profile: &profile,
         paths: &paths,

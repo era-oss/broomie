@@ -410,32 +410,54 @@ pub fn discover_installed_rustup_toolchains(paths: &StandardPaths) -> Vec<Instal
     }
 
     if paths.is_real_home() {
-        for tc in &mut toolchains {
-            let Some(ref sysroot) = tc.sysroot else {
-                continue;
-            };
-            let rustc_bin =
-                sysroot
-                    .join("bin")
-                    .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
-            if !rustc_bin.is_file() {
-                continue;
-            }
-            if let Ok(out) = run_command_bounded(
-                &rustc_bin.to_string_lossy(),
-                &["-vV"],
-                &[],
-                Duration::from_secs(2),
-                64 * 1024,
-            ) && out.status.success()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    if let Some(rel) = line.strip_prefix("release:") {
-                        tc.rustc_version = Some(rel.trim().to_string());
-                    } else if let Some(ch) = line.strip_prefix("commit-hash:") {
-                        tc.commit_hash = Some(ch.trim().to_string());
-                    }
+        let rustc_name = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+        let probed: Vec<Option<(Option<String>, Option<String>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = toolchains
+                .iter()
+                .map(|tc| {
+                    scope.spawn(move || {
+                        let sysroot = tc.sysroot.as_ref()?;
+                        let rustc_bin = sysroot.join("bin").join(rustc_name);
+                        if !rustc_bin.is_file() {
+                            return None;
+                        }
+                        let out = run_command_bounded(
+                            &rustc_bin.to_string_lossy(),
+                            &["-vV"],
+                            &[],
+                            Duration::from_secs(2),
+                            64 * 1024,
+                        )
+                        .ok()?;
+                        if !out.status.success() {
+                            return None;
+                        }
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        let mut ver = None;
+                        let mut hash = None;
+                        for line in text.lines() {
+                            if let Some(rel) = line.strip_prefix("release:") {
+                                ver = Some(rel.trim().to_string());
+                            } else if let Some(ch) = line.strip_prefix("commit-hash:") {
+                                hash = Some(ch.trim().to_string());
+                            }
+                        }
+                        Some((ver, hash))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        for (tc, info) in toolchains.iter_mut().zip(probed) {
+            if let Some((ver, hash)) = info {
+                if ver.is_some() {
+                    tc.rustc_version = ver;
+                }
+                if hash.is_some() {
+                    tc.commit_hash = hash;
                 }
             }
         }

@@ -34,7 +34,9 @@ use crate::carver::validation::{
 };
 use crate::drives::check_destination;
 use crate::fs_meta::{FreeExtentMap, compute_recoverability};
-use crate::io_engine::{AlignedBounceBuffer, ReadAt, ResilientReader, stream_extents_to_writer};
+use crate::io_engine::{
+    AlignedBounceBuffer, ReadAt, ResilientReader, stream_extents_to_writer_with_buf,
+};
 use crate::model::{
     ConflictPolicy, DestinationCheck, Extent, MediaCategory, Recoverability, RecoveryCandidate,
     RecoveryError, RecoveryExportItemResult, RecoveryExportSummary, RecoveryScanConfig,
@@ -744,6 +746,22 @@ struct CarveScanCtx<'a, P, C> {
     on_candidate: &'a mut C,
 }
 
+const SEEN_STARTS_PRUNE_THRESHOLD: usize = 65_536;
+
+impl<P, C> CarveScanCtx<'_, P, C> {
+    fn prune_seen_starts_below(&mut self, cutoff: u64) {
+        if self.seen_starts.len() > SEEN_STARTS_PRUNE_THRESHOLD {
+            self.seen_starts.retain(|&off| off >= cutoff);
+        }
+    }
+}
+
+fn ranges_strictly_ascending(ranges: &[Extent]) -> bool {
+    ranges
+        .windows(2)
+        .all(|w| w[0].offset.saturating_add(w[0].length) <= w[1].offset)
+}
+
 fn carve_single_threaded<P, C>(
     sector_size: u32,
     sec_align: u64,
@@ -757,6 +775,7 @@ where
 {
     let mut resilient = ResilientReader::new(ctx.reader, sector_size)?;
     let mut buf = AlignedBounceBuffer::new(CARVE_WINDOW_BYTES, sec_align as usize);
+    let prune_safe = ranges_strictly_ascending(ranges);
 
     for (area_idx, area) in ranges.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -822,6 +841,11 @@ where
                 compute_window_advance(cursor, read_n, window_end, area_end, jump_to, sec_align);
             ctx.bytes_scanned = ctx.bytes_scanned.saturating_add(advance);
             cursor = cursor.saturating_add(advance);
+            if prune_safe {
+                let retain_margin =
+                    (CARVE_OVERLAP_BYTES as u64).saturating_add(ctx.prefilter.max_backtrack as u64);
+                ctx.prune_seen_starts_below(cursor.saturating_sub(retain_margin));
+            }
 
             (ctx.on_progress)(RecoveryScanProgress {
                 phase: "carving".to_string(),
@@ -866,6 +890,7 @@ where
 
     let reader = ctx.reader;
     let align = sec_align as usize;
+    let prune_safe = ranges_strictly_ascending(ranges);
     let (req_tx, req_rx) = mpsc::sync_channel::<PrefetchReq>(2);
     let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<ReadResult, RecoveryError>>(2);
 
@@ -1088,6 +1113,11 @@ where
                 );
                 ctx.bytes_scanned = ctx.bytes_scanned.saturating_add(advance);
                 cursor = cursor.saturating_add(advance);
+                if prune_safe {
+                    let retain_margin = (CARVE_OVERLAP_BYTES as u64)
+                        .saturating_add(ctx.prefilter.max_backtrack as u64);
+                    ctx.prune_seen_starts_below(cursor.saturating_sub(retain_margin));
+                }
 
                 (ctx.on_progress)(RecoveryScanProgress {
                     phase: "carving".to_string(),
@@ -1828,6 +1858,7 @@ pub fn export_candidates(
         dry_run,
         items: Vec::with_capacity(candidates.len()),
     };
+    let mut copy_buf = vec![0u8; 1024 * 1024];
 
     for cand in candidates {
         let base_name = candidate_filename(cand);
@@ -1880,7 +1911,13 @@ pub fn export_candidates(
                 actual_written = streamed;
                 return Ok(());
             }
-            actual_written = stream_extents_to_writer(reader, &cand.extents, cand.size_bytes, out)?;
+            actual_written = stream_extents_to_writer_with_buf(
+                reader,
+                &cand.extents,
+                cand.size_bytes,
+                out,
+                &mut copy_buf,
+            )?;
             Ok(())
         });
 

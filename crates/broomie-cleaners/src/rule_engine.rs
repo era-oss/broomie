@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel_and_cache, has_glob_meta, is_excluded,
-    is_protected_cleaner_target, is_symlink_or_reparse_point, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_dir_if_safe_for_clean_with_ownership,
-    run_blocking_scan, run_walk_with_serial_fallback, shared_protected_scan_context,
+    PathDedupSet, emit_progress, expand_glob_path_with_cancel_and_cache, has_glob_meta,
+    is_excluded, is_protected_cleaner_target, is_symlink_or_reparse_point, make_item_id,
+    matching_process_pids, measure_dir_if_safe_for_clean_with_ownership, run_blocking_scan,
+    run_walk_with_serial_fallback, shared_protected_scan_context,
 };
 use crate::simple_regex::SimpleRegex;
 use crate::traits::{
@@ -585,13 +585,22 @@ impl CleanerModule for RuleCleaner {
         let need_procs = !rule_ref.process_names.is_empty()
             || rule_ref.targets.iter().any(|t| !t.process_names.is_empty())
             || rule_ref.category == CleanerCategory::Browser;
-        let (all_procs, live_pids): (Vec<broomie_platform::ProcessInfo>, HashSet<u32>) =
+        let (all_procs, live_pids): (Arc<Vec<broomie_platform::ProcessInfo>>, Arc<HashSet<u32>>) =
             if !need_procs {
-                (Vec::new(), HashSet::new())
-            } else {
-                let procs = list_processes_blocking_safe(ctx.inspector)?;
-                let live = procs.iter().map(|p| p.pid).collect();
+                (Arc::new(Vec::new()), Arc::new(HashSet::new()))
+            } else if let Some((procs, live)) = crate::registry::current_scan_light_procs() {
                 (procs, live)
+            } else {
+                let is_multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                if is_multi_thread {
+                    tokio::task::block_in_place(|| {
+                        crate::registry::load_scan_light_procs(ctx.inspector)
+                    })?
+                } else {
+                    crate::registry::load_scan_light_procs(ctx.inspector)?
+                }
             };
 
         let compiled = Arc::clone(&self.compiled);
@@ -702,8 +711,13 @@ impl CleanerModule for RuleCleaner {
                             return Err(CleanerError::Cancelled);
                         }
                         if template_has_glob && !compiled.glob_set.is_empty() {
-                            let matched_norm = matched.to_string_lossy().replace('\\', "/");
-                            if !compiled.glob_set.is_match(matched_norm.as_str()) {
+                            let matched_norm = matched.to_string_lossy();
+                            let matched_cmp = if matched_norm.contains('\\') {
+                                std::borrow::Cow::Owned(matched_norm.replace('\\', "/"))
+                            } else {
+                                matched_norm
+                            };
+                            if !compiled.glob_set.is_match(matched_cmp.as_ref()) {
                                 continue;
                             }
                         }
@@ -718,7 +732,7 @@ impl CleanerModule for RuleCleaner {
 
                         let mut candidate_paths =
                             if target_excludes.is_empty() && regexes.exclude.is_none() {
-                                vec![matched]
+                                vec![matched.clone()]
                             } else {
                                 expand_dir_honoring_excludes_and_regex(
                                     &matched,
@@ -763,13 +777,15 @@ impl CleanerModule for RuleCleaner {
                             if seen_paths.overlaps(&path) || target_seen_paths.overlaps(&path) {
                                 continue;
                             }
-                            if is_excluded(&path, &target_excludes)
+                            let already_checked_match = path == matched;
+                            if (!already_checked_match && is_excluded(&path, &target_excludes))
                                 || is_protected_cleaner_target(&path)
                                 || is_shared_temp_entry_unowned(&path)
                             {
                                 continue;
                             }
-                            if let Some(ex_re) = &regexes.exclude
+                            if !already_checked_match
+                                && let Some(ex_re) = &regexes.exclude
                                 && path_matches_regex(&path, ex_re)
                             {
                                 continue;
@@ -1119,43 +1135,6 @@ fn path_matches_regex(path: &Path, regex: &SimpleRegex) -> bool {
     regex.is_match(&norm)
 }
 
-fn dir_has_excluded_descendant(
-    dir: &Path,
-    excludes: &[String],
-    exclude_regex: Option<&SimpleRegex>,
-    cancel: &CancellationToken,
-) -> Result<bool, CleanerError> {
-    run_walk_with_serial_fallback(dir, |walker| {
-        for entry_res in walker {
-            if cancel.is_cancelled() {
-                return Err(CleanerError::Cancelled);
-            }
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    if err.is_busy() {
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
-                    }
-                    // Fail closed: if any child cannot be traversed, do not emit the parent directory blindly.
-                    return Ok(true);
-                }
-            };
-            if entry.depth() == 0 {
-                continue;
-            }
-            if is_excluded(&entry.path(), excludes)
-                || exclude_regex.is_some_and(|re| path_matches_regex(&entry.path(), re))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-}
-
 fn expand_dir_honoring_excludes_and_regex(
     path: &Path,
     excludes: &[String],
@@ -1171,47 +1150,121 @@ fn expand_dir_honoring_excludes_and_regex(
     if !meta.is_dir() {
         return Ok(vec![path.to_path_buf()]);
     }
-    if !dir_has_excluded_descendant(path, excludes, exclude_regex, cancel)? {
-        return Ok(vec![path.to_path_buf()]);
+
+    // Single iterative post-order DFS: each directory is read once.
+    // Fail-closed: any unreadable directory, entry error, or metadata error sets `has_excluded = true`
+    // and propagates up to all ancestors so no parent directory is emitted blindly.
+    struct DirFrame {
+        dir: PathBuf,
+        parent: Option<usize>,
+        has_excluded: bool,
+        safe_files: Vec<PathBuf>,
+        safe_targets: Vec<PathBuf>,
     }
 
-    let mut safe_targets = Vec::new();
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(cur) = stack.pop() {
+    enum Work {
+        Enter(PathBuf, Option<usize>),
+        Exit(usize),
+    }
+
+    let mut nodes: Vec<DirFrame> = Vec::new();
+    let mut stack = vec![Work::Enter(path.to_path_buf(), None)];
+    let mut root_result: (bool, Vec<PathBuf>) = (false, Vec::new());
+
+    while let Some(work) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
-        let Ok(rd) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for child in children {
-            if cancel.is_cancelled() {
-                return Err(CleanerError::Cancelled);
-            }
-            if is_excluded(&child, excludes)
-                || exclude_regex.is_some_and(|re| path_matches_regex(&child, re))
-            {
-                continue;
-            }
-            let Ok(cmeta) = std::fs::symlink_metadata(&child) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&cmeta) {
-                continue;
-            }
-            if cmeta.is_dir() {
-                if dir_has_excluded_descendant(&child, excludes, exclude_regex, cancel)? {
-                    stack.push(child);
-                } else {
-                    safe_targets.push(child);
+        match work {
+            Work::Enter(dir, parent) => {
+                let idx = nodes.len();
+                let mut has_excluded = false;
+                let mut safe_files = Vec::new();
+                let mut child_dirs = Vec::new();
+
+                match std::fs::read_dir(&dir) {
+                    Ok(rd) => {
+                        for entry_res in rd {
+                            if cancel.is_cancelled() {
+                                return Err(CleanerError::Cancelled);
+                            }
+                            let Ok(entry) = entry_res else {
+                                // Fail closed: unreadable dir entry prevents emitting ancestor blindly.
+                                has_excluded = true;
+                                continue;
+                            };
+                            let child_path = entry.path();
+                            if is_excluded(&child_path, excludes)
+                                || exclude_regex
+                                    .is_some_and(|re| path_matches_regex(&child_path, re))
+                            {
+                                has_excluded = true;
+                                continue;
+                            }
+                            let Ok(cmeta) = entry.metadata() else {
+                                has_excluded = true;
+                                continue;
+                            };
+                            if is_symlink_or_reparse_point(&cmeta) {
+                                continue;
+                            }
+                            if cmeta.is_dir() {
+                                child_dirs.push(child_path);
+                            } else if cmeta.is_file() {
+                                safe_files.push(child_path);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Fail closed: unreadable directory prevents emitting itself or ancestors.
+                        has_excluded = true;
+                    }
                 }
-            } else if cmeta.is_file() {
-                safe_targets.push(child);
+
+                nodes.push(DirFrame {
+                    dir,
+                    parent,
+                    has_excluded,
+                    safe_files,
+                    safe_targets: Vec::new(),
+                });
+                stack.push(Work::Exit(idx));
+                for child_dir in child_dirs.into_iter().rev() {
+                    stack.push(Work::Enter(child_dir, Some(idx)));
+                }
+            }
+            Work::Exit(idx) => {
+                let frame = std::mem::replace(
+                    &mut nodes[idx],
+                    DirFrame {
+                        dir: PathBuf::new(),
+                        parent: None,
+                        has_excluded: false,
+                        safe_files: Vec::new(),
+                        safe_targets: Vec::new(),
+                    },
+                );
+                let (has_excluded, emitted) = if frame.has_excluded {
+                    let mut out = frame.safe_targets;
+                    out.extend(frame.safe_files);
+                    (true, out)
+                } else {
+                    (false, vec![frame.dir])
+                };
+                if let Some(parent_idx) = frame.parent {
+                    let parent = &mut nodes[parent_idx];
+                    if has_excluded {
+                        parent.has_excluded = true;
+                    }
+                    parent.safe_targets.extend(emitted);
+                } else {
+                    root_result = (has_excluded, emitted);
+                }
             }
         }
     }
+
+    let mut safe_targets = root_result.1;
     safe_targets.sort();
     Ok(safe_targets)
 }
@@ -1255,33 +1308,6 @@ fn collect_matching_files_in_dir(
     })?;
     out.sort();
     Ok(out)
-}
-
-#[derive(Default)]
-struct PathDedupSet {
-    paths: HashSet<PathBuf>,
-    strict_ancestors: HashSet<PathBuf>,
-}
-
-impl PathDedupSet {
-    fn overlaps(&self, path: &Path) -> bool {
-        if self.strict_ancestors.contains(path) {
-            return true;
-        }
-        path.ancestors()
-            .any(|ancestor| self.paths.contains(ancestor))
-    }
-
-    fn insert(&mut self, path: PathBuf) {
-        let mut cur = path.parent();
-        while let Some(parent) = cur {
-            if !self.strict_ancestors.insert(parent.to_path_buf()) {
-                break;
-            }
-            cur = parent.parent();
-        }
-        self.paths.insert(path);
-    }
 }
 
 fn is_shared_temp_entry_unowned(path: &Path) -> bool {
@@ -1667,5 +1693,78 @@ RegKey1=HKCU\Software\SampleWinapp2App\Recent
         assert!(set.overlaps(&reverse_child));
         assert!(set.overlaps(&reverse_parent));
         assert!(!set.overlaps(Path::new("/tmp/other2")));
+    }
+
+    #[test]
+    fn expand_dir_honoring_excludes_splits_nested_exclude_and_keeps_siblings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("cache");
+        let safe_dir = root.join("safe_dir");
+        let mixed_dir = root.join("mixed_dir");
+        let deep_safe = mixed_dir.join("deep_safe");
+        let deep_keep = mixed_dir.join("keep_me");
+        std::fs::create_dir_all(&safe_dir).expect("mkdir safe");
+        std::fs::create_dir_all(&deep_safe).expect("mkdir deep_safe");
+        std::fs::create_dir_all(&deep_keep).expect("mkdir deep_keep");
+        std::fs::write(safe_dir.join("a.bin"), b"1").expect("write a");
+        std::fs::write(deep_safe.join("b.bin"), b"2").expect("write b");
+        std::fs::write(deep_keep.join("secret.txt"), b"3").expect("write secret");
+        std::fs::write(mixed_dir.join("top.bin"), b"4").expect("write top");
+
+        let excludes = vec![deep_keep.to_string_lossy().into_owned()];
+        let targets = expand_dir_honoring_excludes_and_regex(
+            &root,
+            &excludes,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("expand");
+
+        assert!(targets.contains(&safe_dir), "whole safe sibling kept");
+        assert!(targets.contains(&deep_safe), "whole nested safe dir kept");
+        assert!(
+            targets.contains(&mixed_dir.join("top.bin")),
+            "direct safe file under split dir kept"
+        );
+        assert!(
+            !targets.contains(&root) && !targets.contains(&mixed_dir),
+            "ancestors of excluded dir must be split, never emitted whole"
+        );
+        assert!(
+            !targets.iter().any(|p| p.starts_with(&deep_keep)),
+            "excluded subtree must never appear"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_dir_honoring_excludes_fails_closed_on_unreadable_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip if running as root (chmod 000 still readable).
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("cache");
+        let safe_dir = root.join("safe");
+        let unreadable = root.join("locked");
+        std::fs::create_dir_all(&safe_dir).expect("mkdir safe");
+        std::fs::create_dir_all(&unreadable).expect("mkdir locked");
+        std::fs::write(safe_dir.join("a.bin"), b"1").expect("write");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let targets =
+            expand_dir_honoring_excludes_and_regex(&root, &[], None, &CancellationToken::new())
+                .expect("expand");
+
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700))
+            .expect("restore chmod");
+
+        assert!(
+            !targets.contains(&root) && !targets.contains(&unreadable),
+            "unreadable dir and its ancestor must fail closed"
+        );
+        assert!(targets.contains(&safe_dir));
     }
 }

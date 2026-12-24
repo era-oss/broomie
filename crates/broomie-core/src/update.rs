@@ -6,13 +6,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::process::Stdio;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1848,74 +1844,39 @@ pub(crate) fn run_bounded_binary_command(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BroomieError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: program.to_string(),
-            reason: e.to_string(),
-        })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let started = Instant::now();
-
-    let (status, stdout_bytes, stderr_bytes, overflowed) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || read_bounded_bytes(stdout_pipe, max_bytes));
-        let err_handle = scope.spawn(move || read_bounded_bytes(stderr_pipe, 64 * 1024));
-
-        let wait_res = loop {
-            if started.elapsed() >= timeout {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(%err, program, "failed killing timed-out update child");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(%err, program, "failed reaping timed-out update child");
-                }
-                break Err(BroomieError::CommandFailed {
+    let os_args: Vec<&std::ffi::OsStr> = args.iter().map(|s| std::ffi::OsStr::new(*s)).collect();
+    let capture_cap = max_bytes.saturating_add(1);
+    let out =
+        broomie_platform::run_command_bounded_os(program, &os_args, &[], timeout, capture_cap)
+            .map_err(|err| match err {
+                broomie_platform::BoundedCommandError::TimedOut => BroomieError::CommandFailed {
                     program: program.to_string(),
                     reason: format!("timed out after {}s", timeout.as_secs()),
-                });
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(e) => {
-                    break Err(BroomieError::CommandFailed {
-                        program: program.to_string(),
-                        reason: e.to_string(),
-                    });
-                }
-            }
-        };
+                },
+                other => BroomieError::CommandFailed {
+                    program: program.to_string(),
+                    reason: other.to_string(),
+                },
+            })?;
 
-        let (out, over) = out_handle.join().unwrap_or_default();
-        let (err, _) = err_handle.join().unwrap_or_default();
-        (wait_res, out, err, over)
-    });
-
-    let status = status?;
-    if overflowed {
+    if out.stdout.len() > max_bytes {
         return Err(BroomieError::CommandFailed {
             program: program.to_string(),
             reason: format!("output exceeded {max_bytes} byte limit"),
         });
     }
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(BroomieError::CommandFailed {
             program: program.to_string(),
             reason: if stderr.is_empty() {
-                format!("exited with status {status}")
+                format!("exited with status {}", out.status)
             } else {
                 stderr
             },
         });
     }
-    Ok(stdout_bytes)
+    Ok(out.stdout)
 }
 
 #[cfg(target_os = "macos")]

@@ -224,51 +224,39 @@ fn evenly_spaced_time_labels(max_len: usize) -> Vec<String> {
     if max_len == 1 {
         return vec!["Now".to_string()];
     }
+    let last = max_len - 1;
     let stride = max_len.div_ceil(12).max(1);
-    let visible: Vec<usize> = (0..max_len).filter(|i| i % stride == 0).collect();
-    let vlen = visible.len();
-    let mut show = vec![false; max_len];
-    if max_len == 2 {
-        show[0] = true;
-        show[1] = true;
-    } else if max_len <= 4 {
-        show[0] = true;
-        show[max_len - 1] = true;
+    let vlen = last / stride + 1;
+    let (p0, p1, p2, p3, p4) = if max_len <= 4 {
+        (0, last, usize::MAX, usize::MAX, usize::MAX)
     } else if max_len <= 6 {
-        show[0] = true;
-        show[(max_len - 1) / 2] = true;
-        show[max_len - 1] = true;
+        (0, last / 2, last, usize::MAX, usize::MAX)
     } else if max_len <= 8 {
-        show[0] = true;
-        show[(max_len - 1) / 3] = true;
-        show[(2 * (max_len - 1)) / 3] = true;
-        show[max_len - 1] = true;
+        (0, last / 3, (2 * last) / 3, last, usize::MAX)
     } else if vlen >= 5 {
-        for q in 0..=4 {
-            let v_idx = ((q * (vlen - 1)) + 2) / 4;
-            if let Some(&idx) = visible.get(v_idx) {
-                show[idx] = true;
-            }
-        }
-        show[max_len - 1] = true;
+        let vmax = vlen - 1;
+        (
+            0,
+            ((vmax + 2) / 4) * stride,
+            ((2 * vmax + 2) / 4) * stride,
+            ((3 * vmax + 2) / 4) * stride,
+            vmax * stride,
+        )
     } else {
-        for &idx in &visible {
-            show[idx] = true;
+        (0, stride, stride * 2, stride * 3, usize::MAX)
+    };
+    let mut labels = Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        let show = i == last || i == p0 || i == p1 || i == p2 || i == p3 || i == p4;
+        if !show {
+            labels.push(String::new());
+        } else if i == last {
+            labels.push("Now".to_string());
+        } else {
+            labels.push(format!("-{}s", (last - i) * 2));
         }
-        show[max_len - 1] = true;
     }
-
-    (0..max_len)
-        .map(|i| {
-            if !show[i] {
-                String::new()
-            } else if i + 1 == max_len {
-                "Now".to_string()
-            } else {
-                format!("-{}s", (max_len - 1 - i) * 2)
-            }
-        })
-        .collect()
+    labels
 }
 
 fn build_line_chart_base(

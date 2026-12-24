@@ -611,22 +611,29 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
 
     // 25 messages sent, 1 notification -> 24 responses expected
     assert_eq!(responses.len(), 24);
-    assert_eq!(responses[0]["id"], 1);
-    assert_eq!(
-        responses[0]["result"]["protocolVersion"],
-        MCP_PROTOCOL_VERSION
-    );
+    let by_id: std::collections::HashMap<i64, &Value> = responses
+        .iter()
+        .filter_map(|resp| resp["id"].as_i64().map(|id| (id, resp)))
+        .collect();
+    assert_eq!(by_id.len(), 24, "expected 24 unique response IDs");
 
-    assert_eq!(responses[1]["id"], 2);
+    let init_resp = by_id[&1];
+    assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+    let list_resp = by_id[&2];
     assert_eq!(
-        responses[1]["result"]["tools"].as_array().map(Vec::len),
+        list_resp["result"]["tools"].as_array().map(Vec::len),
         Some(66)
     );
 
-    for (idx, expected_id) in (2..24).zip(3_i64..=24) {
-        assert_eq!(responses[idx]["id"], expected_id);
-        assert_eq!(responses[idx]["result"]["isError"], false);
-        let payload_text = responses[idx]["result"]["content"][0]["text"]
+    // Concurrent JoinSet execution may complete out of submission order; verify each ID strictly.
+    for expected_id in 3_i64..=24 {
+        let resp = by_id
+            .get(&expected_id)
+            .copied()
+            .unwrap_or_else(|| panic!("missing response for id {expected_id}"));
+        assert_eq!(resp["result"]["isError"], false);
+        let payload_text = resp["result"]["content"][0]["text"]
             .as_str()
             .expect("tool content text");
         let parsed: Value = serde_json::from_str(payload_text).expect("valid JSON tool payload");

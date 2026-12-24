@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::Ipv6Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -450,10 +450,13 @@ impl SshCommandRunner for SystemSshRunner {
         });
 
         let deadline = Instant::now() + timeout;
+        let stop_child = |child: &mut std::process::Child| {
+            drop(child.kill());
+            drop(child.wait());
+        };
         let status = loop {
             if cancel.is_cancelled() {
-                drop(child.kill());
-                drop(child.wait());
+                stop_child(&mut child);
                 return Err(AnalyzerError::Cancelled);
             }
             match child.try_wait() {
@@ -461,8 +464,7 @@ impl SshCommandRunner for SystemSshRunner {
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        drop(child.kill());
-                        drop(child.wait());
+                        stop_child(&mut child);
                         return Err(AnalyzerError::CommandFailed {
                             program: "ssh".to_string(),
                             reason: format!("ssh timed out after {}s", timeout.as_secs()),
@@ -474,8 +476,7 @@ impl SshCommandRunner for SystemSshRunner {
                     std::thread::sleep(sleep_for);
                 }
                 Err(err) => {
-                    drop(child.kill());
-                    drop(child.wait());
+                    stop_child(&mut child);
                     return Err(AnalyzerError::CommandFailed {
                         program: "ssh".to_string(),
                         reason: err.to_string(),
@@ -484,6 +485,8 @@ impl SshCommandRunner for SystemSshRunner {
             }
         };
 
+        // Use bounded `recv_timeout` instead of unconditional `join()` so an OpenSSH
+        // `ControlMaster` background daemon inheriting stdout/stderr FDs cannot stall exit.
         let drain_wait = deadline
             .saturating_duration_since(Instant::now())
             .clamp(Duration::from_millis(200), Duration::from_secs(5));
@@ -499,6 +502,93 @@ impl SshCommandRunner for SystemSshRunner {
             stderr: stderr_str,
             truncated,
         })
+    }
+}
+
+/// Private `0700` temporary directory holding an OpenSSH `ControlMaster` socket so multiple
+/// read-only SSH calls to the same host (e.g. fleet structured probe + agentless fallback) reuse
+/// one authenticated TCP/SSH session.
+///
+/// Strictly preserves host-key checking (never sets `StrictHostKeyChecking=no`).
+#[derive(Debug)]
+pub(crate) struct SshControlMasterDir {
+    dir: PathBuf,
+}
+
+impl SshControlMasterDir {
+    #[cfg(unix)]
+    pub(crate) fn create() -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::DirBuilderExt;
+        // OpenSSH expands `%C` to a 40-char SHA-1 hex digest plus an optional temporary suffix;
+        // keep the directory path <= 42 bytes so macOS `sun_path` (< 104 bytes) never overflows.
+        const MAX_CM_DIR_BYTES: usize = 42;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut bases = vec![std::env::temp_dir()];
+        let tmp_fallback = PathBuf::from("/tmp");
+        if bases[0] != tmp_fallback {
+            bases.push(tmp_fallback);
+        }
+        for base in bases {
+            let dir = base.join(format!("broomie-cm-{pid}-{seq}"));
+            if dir.as_os_str().as_bytes().len() <= MAX_CM_DIR_BYTES {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                if builder.create(&dir).is_ok() {
+                    return Some(Self { dir });
+                }
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0);
+                let alt = base.join(format!("broomie-cm-{pid}-{seq}-{nanos}"));
+                if alt.as_os_str().as_bytes().len() <= MAX_CM_DIR_BYTES {
+                    let mut b2 = std::fs::DirBuilder::new();
+                    b2.mode(0o700);
+                    if b2.create(&alt).is_ok() {
+                        return Some(Self { dir: alt });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn create() -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn socket_pattern(&self) -> PathBuf {
+        self.dir.join("cm-%C")
+    }
+
+    pub(crate) fn prepend_ssh_control_args(&self, args: &mut Vec<String>) {
+        let control_path = format!("ControlPath={}", self.socket_pattern().display());
+        let prefix = [
+            "-o".to_string(),
+            "ControlMaster=auto".to_string(),
+            "-o".to_string(),
+            control_path,
+            "-o".to_string(),
+            "ControlPersist=60".to_string(),
+        ];
+        args.splice(0..0, prefix);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for SshControlMasterDir {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.dir) {
+            tracing::trace!(dir = %self.dir.display(), error = %err, "ssh control dir cleanup");
+        }
     }
 }
 
@@ -561,8 +651,9 @@ fn normalize_rel_segments(root: &str, entry_path: &str) -> Option<Vec<String>> {
     let rel = if trimmed_root == "/" {
         trimmed_entry.strip_prefix('/')?
     } else {
-        let prefix_with_slash = format!("{trimmed_root}/");
-        trimmed_entry.strip_prefix(&prefix_with_slash)?
+        trimmed_entry
+            .strip_prefix(trimmed_root)?
+            .strip_prefix('/')?
     };
 
     if rel.is_empty() {
@@ -591,13 +682,20 @@ fn parse_remote_line(line: &str) -> Option<ParsedRemoteLine> {
         return None;
     }
 
-    // Try `find -printf '%y\t%s\t%b\t%T@\t%p\n'` format first.
-    let tab_parts: Vec<&str> = line.splitn(5, '\t').collect();
-    if tab_parts.len() == 5 && tab_parts[0].len() == 1 {
-        let kind = tab_parts[0].chars().next()?;
+    // Try `find -printf '%y\t%s\t%b\t%T@\t%p\n'` format first without allocating a Vec.
+    let mut parts = line.splitn(5, '\t');
+    if let (Some(kind_str), Some(size_str), Some(blocks_str), Some(mtime_str), Some(path_str)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) && kind_str.len() == 1
+    {
+        let kind = kind_str.chars().next()?;
         if let (Ok(apparent), Ok(blocks)) = (
-            tab_parts[1].trim().parse::<u64>(),
-            tab_parts[2].trim().parse::<u64>(),
+            size_str.trim().parse::<u64>(),
+            blocks_str.trim().parse::<u64>(),
         ) {
             let is_dir = kind == 'd';
             let allocated = if is_dir {
@@ -606,8 +704,8 @@ fn parse_remote_line(line: &str) -> Option<ParsedRemoteLine> {
                 blocks.saturating_mul(512)
             };
             let apparent_bytes = if is_dir { 0 } else { apparent };
-            let modified_at = parse_epoch_timestamp(tab_parts[3]);
-            let path = tab_parts[4].to_string();
+            let modified_at = parse_epoch_timestamp(mtime_str);
+            let path = path_str.to_string();
             return Some(ParsedRemoteLine::FindEntry {
                 is_dir,
                 apparent_bytes,
@@ -805,23 +903,30 @@ pub fn parse_remote_ssh_listing(
         entry_count = entry_count.saturating_add(1);
 
         let mut cur = &mut root;
-        let mut cur_path = target.remote_path.clone();
         for (idx, seg) in segments.iter().enumerate() {
-            if cur_path == "/" {
-                cur_path = format!("/{seg}");
-            } else {
-                cur_path = format!("{cur_path}/{seg}");
-            }
             let is_last = idx + 1 == segments.len();
-            cur = cur
-                .children
-                .entry(seg.clone())
-                .or_insert_with(|| BuildNode {
-                    name: seg.clone(),
-                    path: cur_path.clone(),
-                    is_dir: !is_last,
-                    ..Default::default()
-                });
+            let next_path = if cur.children.contains_key(seg.as_str()) {
+                None
+            } else if cur.path == "/" {
+                Some(format!("/{seg}"))
+            } else {
+                Some(format!("{}/{seg}", cur.path))
+            };
+            if let Some(path) = next_path {
+                cur.children.insert(
+                    seg.clone(),
+                    BuildNode {
+                        name: seg.clone(),
+                        path,
+                        is_dir: !is_last,
+                        ..Default::default()
+                    },
+                );
+            }
+            let Some(child) = cur.children.get_mut(seg.as_str()) else {
+                break;
+            };
+            cur = child;
             if !is_last {
                 cur.is_dir = true;
             }
@@ -909,7 +1014,10 @@ pub fn scan_remote_disk_ssh_with_runner(
         });
     }
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stdout_str = match std::str::from_utf8(&output.stdout) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(&output.stdout),
+    };
     let (tree, extras, entry_count) = parse_remote_ssh_listing(target, &stdout_str)?;
 
     Ok(RemoteSshScanReport {

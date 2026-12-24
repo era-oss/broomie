@@ -98,7 +98,7 @@ pub async fn run_upgrade(
             cfg.skipped_package_versions.insert(k.clone(), v.clone());
         }
         if !args.dry_run {
-            let _ = run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+            let _ = run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
         }
         if !json {
             for (k, v) in &persisted_skips {

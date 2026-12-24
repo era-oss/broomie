@@ -297,7 +297,7 @@ impl GuiState {
                         ],
                     );
                 }
-                let mut config = config;
+                let mut config = *config;
                 config.ensure_builtin_hygiene_profiles();
                 if let Some(learned) = config
                     .media_selection_learning
@@ -579,12 +579,21 @@ impl GuiState {
                     self.media_thumbnails_failed.remove(&path);
                     self.record_media_thumbnail_lru(&path);
                     #[cfg(feature = "rune-ui")]
-                    if !self.widgets.media_thumbnail_pixels.contains_key(&path) {
-                        self.widgets.sync_media_thumbnail_pixels(&path, &png_bytes);
+                    let decoded_into_pixels = {
+                        if !self.widgets.media_thumbnail_pixels.contains_key(&path) {
+                            self.widgets.sync_media_thumbnail_pixels(&path, &png_bytes);
+                        }
+                        self.widgets.media_thumbnail_pixels.contains_key(&path)
+                    };
+                    #[cfg(not(feature = "rune-ui"))]
+                    let decoded_into_pixels = false;
+                    if decoded_into_pixels {
+                        self.media_thumbnail_cache.remove(&path);
+                    } else {
+                        self.media_thumbnail_cache.insert(path, png_bytes);
                     }
-                    self.media_thumbnail_cache.insert(path, png_bytes);
                 } else if !self.has_media_thumbnail(&path) {
-                    self.media_thumbnails_failed.insert(path);
+                    self.record_media_thumbnail_failed(path);
                 }
             }
             CoreEvent::WslVhdxCompacted(report) => {
@@ -1448,28 +1457,7 @@ impl GuiState {
                     ],
                 );
                 self.media_quality_by_path.clear();
-                let mut inspected = 0usize;
-                for grp in &report.groups {
-                    for item in &grp.items {
-                        if inspected >= 64 {
-                            break;
-                        }
-                        if item.kind == broomie_core::analyzer::MediaKind::Image
-                            && std::fs::symlink_metadata(&item.path).is_ok_and(|m| {
-                                !broomie_core::platform::is_cloud_placeholder_metadata(&m)
-                            })
-                            && let Some(metrics) =
-                                broomie_core::analyzer::analyze_image_quality_from_path(&item.path)
-                        {
-                            self.media_quality_by_path
-                                .insert(item.path.clone(), metrics);
-                            inspected += 1;
-                        }
-                    }
-                    if inspected >= 64 {
-                        break;
-                    }
-                }
+                self.media_quality_gen = self.media_quality_gen.wrapping_add(1);
                 self.media_duplicates = Some(report);
                 self.reset_list_page(GuiListKind::DiskMediaDupes);
                 self.media_thumbnails_requested.clear();

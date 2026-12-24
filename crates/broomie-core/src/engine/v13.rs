@@ -2697,6 +2697,7 @@ impl RealCoreBackend {
                         t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("apply")
                     });
                     let inspector = self.inspector.clone();
+                    let signaler = self.signaler.clone();
                     let storage = self.storage.clone();
                     let read_only = self.read_only;
                     let self_pid = std::process::id();
@@ -2717,7 +2718,7 @@ impl RealCoreBackend {
                                     match crate::sleep_mode::sleep_app(
                                         db,
                                         inspector.as_ref(),
-                                        &broomie_platform::SysProcessBackend::new(),
+                                        signaler.as_ref(),
                                         &grp.group_id,
                                         &grp.display_name,
                                         &grp.pids,

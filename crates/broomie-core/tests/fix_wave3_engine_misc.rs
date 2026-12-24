@@ -14,7 +14,6 @@ use broomie_core::analyzer::InstallSnapshot;
 use broomie_core::cleaners::fs_util::is_excluded;
 #[cfg(unix)]
 use broomie_core::cleaners::{GitRepoOptimizePreset, GitRepoOptimizeRequest};
-use broomie_core::config::BroomieConfig;
 use broomie_core::monitor::{
     FlightBlastRadiusInput, build_flight_session_record, compute_flight_blast_radius,
 };
@@ -786,10 +785,7 @@ async fn core34_mock_read_only_rejects_all_previously_unguarded_mutators() {
     let tmp = TempDir::new().expect("tempdir");
 
     let mutating_cmds: Vec<(&str, CoreCommand)> = vec![
-        (
-            "SaveConfig",
-            CoreCommand::SaveConfig(BroomieConfig::default()),
-        ),
+        ("SaveConfig", CoreCommand::SaveConfig(Box::default())),
         (
             "CleanItemsElevated",
             CoreCommand::CleanItemsElevated {

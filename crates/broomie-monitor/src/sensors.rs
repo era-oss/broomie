@@ -917,11 +917,19 @@ fn collect_linux_hwmon_fans() -> Vec<FanSensorReading> {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_thermal_throttle() -> ThermalThrottleState {
-    let mut throttle_counts = Vec::new();
-    let mut active_flags = Vec::new();
-    let mut has_any_sensor = false;
+struct LinuxThrottleSysfsPaths {
+    count_paths: Vec<std::path::PathBuf>,
+    status_paths: Vec<std::path::PathBuf>,
+    zones: Vec<(
+        std::path::PathBuf,
+        Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    )>,
+}
 
+#[cfg(target_os = "linux")]
+fn discover_linux_throttle_sysfs_paths() -> LinuxThrottleSysfsPaths {
+    let mut count_paths = Vec::new();
+    let mut status_paths = Vec::new();
     if let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") {
         for entry in cpus.flatten().take(128) {
             let fname = entry.file_name().to_string_lossy().into_owned();
@@ -929,46 +937,86 @@ fn collect_linux_thermal_throttle() -> ThermalThrottleState {
                 continue;
             }
             let tt_dir = entry.path().join("thermal_throttle");
-            if let Some(cnt) = read_sysfs_u64(&tt_dir.join("package_throttle_count")) {
-                has_any_sensor = true;
-                throttle_counts.push(cnt);
+            for name in ["package_throttle_count", "core_throttle_count"] {
+                let p = tt_dir.join(name);
+                if p.exists() {
+                    count_paths.push(p);
+                }
             }
-            if let Some(cnt) = read_sysfs_u64(&tt_dir.join("core_throttle_count")) {
-                has_any_sensor = true;
-                throttle_counts.push(cnt);
-            }
-            if let Some(st) = read_sysfs_u64(&tt_dir.join("package_thermal_status")) {
-                has_any_sensor = true;
-                active_flags.push(st > 0);
-            }
-            if let Some(st) = read_sysfs_u64(&tt_dir.join("core_thermal_status")) {
-                has_any_sensor = true;
-                active_flags.push(st > 0);
+            for name in ["package_thermal_status", "core_thermal_status"] {
+                let p = tt_dir.join(name);
+                if p.exists() {
+                    status_paths.push(p);
+                }
             }
         }
     }
 
-    if let Ok(zones) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in zones.flatten().take(64) {
+    let mut zones = Vec::new();
+    if let Ok(zone_entries) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in zone_entries.flatten().take(64) {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if !fname.starts_with("thermal_zone") {
                 continue;
             }
             let zone_dir = entry.path();
-            if let Some(temp_mc) = read_sysfs_u64(&zone_dir.join("temp")) {
-                has_any_sensor = true;
-                // Check critical/hot trip points if exposed.
-                for trip_idx in 0..8 {
-                    let type_path = zone_dir.join(format!("trip_point_{trip_idx}_type"));
-                    let temp_path = zone_dir.join(format!("trip_point_{trip_idx}_temp"));
-                    if let (Ok(kind), Some(trip_mc)) = (
-                        std::fs::read_to_string(type_path),
-                        read_sysfs_u64(&temp_path),
-                    ) {
-                        let k = kind.trim().to_ascii_lowercase();
-                        if trip_mc > 0 && temp_mc >= trip_mc && (k == "critical" || k == "hot") {
-                            active_flags.push(true);
-                        }
+            let temp_path = zone_dir.join("temp");
+            if !temp_path.exists() {
+                continue;
+            }
+            let mut trips = Vec::new();
+            for trip_idx in 0..8 {
+                let type_path = zone_dir.join(format!("trip_point_{trip_idx}_type"));
+                let trip_temp_path = zone_dir.join(format!("trip_point_{trip_idx}_temp"));
+                if type_path.exists() && trip_temp_path.exists() {
+                    trips.push((type_path, trip_temp_path));
+                }
+            }
+            zones.push((temp_path, trips));
+        }
+    }
+
+    LinuxThrottleSysfsPaths {
+        count_paths,
+        status_paths,
+        zones,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_thermal_throttle() -> ThermalThrottleState {
+    use std::sync::OnceLock;
+
+    static CACHED_PATHS: OnceLock<LinuxThrottleSysfsPaths> = OnceLock::new();
+    let paths = CACHED_PATHS.get_or_init(discover_linux_throttle_sysfs_paths);
+
+    let mut throttle_counts = Vec::with_capacity(paths.count_paths.len());
+    let mut active_flags = Vec::with_capacity(paths.status_paths.len());
+    let mut has_any_sensor = false;
+
+    for p in &paths.count_paths {
+        if let Some(cnt) = read_sysfs_u64(p) {
+            has_any_sensor = true;
+            throttle_counts.push(cnt);
+        }
+    }
+    for p in &paths.status_paths {
+        if let Some(st) = read_sysfs_u64(p) {
+            has_any_sensor = true;
+            active_flags.push(st > 0);
+        }
+    }
+    for (temp_path, trips) in &paths.zones {
+        if let Some(temp_mc) = read_sysfs_u64(temp_path) {
+            has_any_sensor = true;
+            for (type_path, trip_temp_path) in trips {
+                if let (Ok(kind), Some(trip_mc)) = (
+                    std::fs::read_to_string(type_path),
+                    read_sysfs_u64(trip_temp_path),
+                ) {
+                    let k = kind.trim().to_ascii_lowercase();
+                    if trip_mc > 0 && temp_mc >= trip_mc && (k == "critical" || k == "hot") {
+                        active_flags.push(true);
                     }
                 }
             }
@@ -1062,17 +1110,33 @@ fn sample_linux_deep_sensors(
         || gpus.iter().any(|g| g.vendor == "NVIDIA");
     let mut nvidia_compute_apps = Vec::new();
     if has_nvidia_dev {
+        // Fill utilization via cached NVML first so callers get fast, fork-free GPU busy updates.
+        if let Some(nvml_busy) = crate::resources::linux_nvml_max_usage() {
+            for gpu in gpus.iter_mut().filter(|g| g.vendor == "NVIDIA") {
+                if gpu.busy_percent.is_none() {
+                    gpu.busy_percent = Some(nvml_busy);
+                }
+            }
+        }
+        let need_gpu_query = gpus.iter().any(|g| {
+            g.vendor == "NVIDIA"
+                && (g.vram_used_bytes.is_none()
+                    || g.temp_celsius.is_none()
+                    || g.power_watts.is_none())
+        }) || !gpus.iter().any(|g| g.vendor == "NVIDIA");
         let (raw_gpu_opt, raw_apps_opt) = std::thread::scope(|s| {
-            let gpu_handle = s.spawn(|| {
-                run_command_bounded(
-                    "nvidia-smi",
-                    &[
-                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
-                        "--format=csv,noheader,nounits",
-                    ],
-                    Duration::from_millis(450),
-                    64 * 1024,
-                )
+            let gpu_handle = need_gpu_query.then(|| {
+                s.spawn(|| {
+                    run_command_bounded(
+                        "nvidia-smi",
+                        &[
+                            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
+                            "--format=csv,noheader,nounits",
+                        ],
+                        Duration::from_millis(450),
+                        64 * 1024,
+                    )
+                })
             });
             let apps_handle = s.spawn(|| {
                 run_command_bounded(
@@ -1086,7 +1150,7 @@ fn sample_linux_deep_sensors(
                 )
             });
             (
-                gpu_handle.join().ok().flatten(),
+                gpu_handle.and_then(|h| h.join().ok().flatten()),
                 apps_handle.join().ok().flatten(),
             )
         });
@@ -1100,7 +1164,10 @@ fn sample_linux_deep_sensors(
     }
 
     let mut process_gpu_usage = Vec::new();
-    if let Ok(mut procs) = inspector.list_processes_light() {
+    // Only scan `/proc/<pid>/fdinfo` when a non-NVIDIA DRM GPU (AMD/Intel/etc.) is present,
+    // since NVIDIA per-process usage is sourced via NVML / `nvidia-smi --query-compute-apps`.
+    let has_drm_fdinfo_gpu = gpus.iter().any(|g| g.vendor != "NVIDIA");
+    if has_drm_fdinfo_gpu && let Ok(mut procs) = inspector.list_processes_light() {
         use std::fmt::Write as _;
         use std::io::Read as _;
 
@@ -1159,7 +1226,7 @@ fn sample_linux_deep_sensors(
             }
         }
         process_gpu_usage = agg.into_values().collect();
-    } else {
+    } else if has_drm_fdinfo_gpu {
         notes.push("Process list unavailable for DRM fdinfo GPU attribution.".to_string());
     }
 

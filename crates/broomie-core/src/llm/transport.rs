@@ -5,7 +5,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use broomie_platform::http::{
-    HttpClientError, HttpRequestOptions, HttpResponse, IpCidr, SsrfPolicy, execute,
+    HttpClientError, HttpRequestOptions, HttpResponse, IpCidr, SsrfPolicy, execute_owned,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -49,7 +49,7 @@ pub fn execute_wire_http(
     opts.ssrf_policy = ssrf_policy;
     opts.allowed_redirect_hosts = Some(Vec::new());
 
-    let resp = execute(&opts, cancel).map_err(map_http_error)?;
+    let resp = execute_owned(opts, cancel).map_err(map_http_error)?;
     if !(200..300).contains(&resp.status) {
         let retry_after = resp
             .header("retry-after")

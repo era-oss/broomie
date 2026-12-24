@@ -108,6 +108,37 @@ pub static ALL_PLURAL_KEYS: &[&str] = &ALL_PLURAL_KEYS_BUF;
 /// Looks up `key` across all modular domain tables for `lang`.
 #[must_use]
 pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
+    if key.starts_with("cli.") {
+        return cli::lookup(lang, key);
+    }
+    if key.starts_with("gui.") {
+        return gui_views::lookup(lang, key)
+            .or_else(|| gui_ui::lookup(lang, key))
+            .or_else(|| gui_migrated::lookup(lang, key))
+            .or_else(|| recovery::lookup(lang, key))
+            .or_else(|| monitor::lookup(lang, key));
+    }
+    if key.starts_with("gui_") {
+        return gui_ui::lookup(lang, key)
+            .or_else(|| gui_migrated::lookup(lang, key))
+            .or_else(|| recovery::lookup(lang, key))
+            .or_else(|| monitor::lookup(lang, key));
+    }
+    if key.starts_with("tui_") {
+        return tui_migrated::lookup(lang, key);
+    }
+    if key.starts_with("tui.") {
+        return tui::lookup(lang, key).or_else(|| tui_migrated::lookup(lang, key));
+    }
+    if key.starts_with("nav.") {
+        return common::lookup(lang, key);
+    }
+    if key.starts_with("cleaner.") {
+        return cleaner::lookup(lang, key);
+    }
+    if key.starts_with("agents.") {
+        return agents::lookup(lang, key);
+    }
     if let Some(v) = common::lookup(lang, key) {
         return Some(v);
     }
@@ -156,6 +187,37 @@ pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
 /// Looks up `(en, vi)` for `key` across all modular domain tables in a single pass.
 #[must_use]
 pub fn lookup_en_vi(key: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if key.starts_with("cli.") {
+        return cli::lookup_en_vi(key);
+    }
+    if key.starts_with("gui.") {
+        return gui_views::lookup_en_vi(key)
+            .or_else(|| gui_ui::lookup_en_vi(key))
+            .or_else(|| gui_migrated::lookup_en_vi(key))
+            .or_else(|| recovery::lookup_en_vi(key))
+            .or_else(|| monitor::lookup_en_vi(key));
+    }
+    if key.starts_with("gui_") {
+        return gui_ui::lookup_en_vi(key)
+            .or_else(|| gui_migrated::lookup_en_vi(key))
+            .or_else(|| recovery::lookup_en_vi(key))
+            .or_else(|| monitor::lookup_en_vi(key));
+    }
+    if key.starts_with("tui_") {
+        return tui_migrated::lookup_en_vi(key);
+    }
+    if key.starts_with("tui.") {
+        return tui::lookup_en_vi(key).or_else(|| tui_migrated::lookup_en_vi(key));
+    }
+    if key.starts_with("nav.") {
+        return common::lookup_en_vi(key);
+    }
+    if key.starts_with("cleaner.") {
+        return cleaner::lookup_en_vi(key);
+    }
+    if key.starts_with("agents.") {
+        return agents::lookup_en_vi(key);
+    }
     if let Some(v) = common::lookup_en_vi(key) {
         return Some(v);
     }

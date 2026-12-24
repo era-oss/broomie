@@ -1022,6 +1022,49 @@ pub fn sample_socket_inspection_with_processes(
 }
 
 #[cfg(target_os = "linux")]
+fn read_socket_inode_from_fd_entry(
+    fd_dir: &str,
+    file_name: &std::ffi::OsStr,
+    path_buf: &mut Vec<u8>,
+) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    path_buf.clear();
+    path_buf.extend_from_slice(fd_dir.as_bytes());
+    path_buf.push(b'/');
+    path_buf.extend_from_slice(file_name.as_bytes());
+    path_buf.push(0);
+
+    // Avoid heap allocations for regular files/pipes/memfds: socket targets are `socket:[<u64>]`.
+    let mut target_buf = [0u8; 64];
+    // SAFETY: `path_buf` is NUL-terminated and `target_buf` is valid writable stack storage of
+    // length `target_buf.len()`.
+    let n = unsafe {
+        libc::readlink(
+            path_buf.as_ptr().cast::<libc::c_char>(),
+            target_buf.as_mut_ptr().cast::<libc::c_char>(),
+            target_buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let bytes = &target_buf[..usize::try_from(n).ok()?];
+    let rest = bytes.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
+    let mut inode = 0u64;
+    if rest.is_empty() {
+        return None;
+    }
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        inode = inode.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(inode)
+}
+
+#[cfg(target_os = "linux")]
 fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
     use std::collections::HashSet;
     use std::fmt::Write as _;
@@ -1056,6 +1099,7 @@ fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketCon
     let mut out = Vec::new();
     let mut seen_inodes = HashSet::new();
     let mut fd_dir = String::with_capacity(32);
+    let mut path_buf = Vec::with_capacity(64);
 
     for (&pid, proc_name) in pid_to_name {
         fd_dir.clear();
@@ -1067,17 +1111,9 @@ fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketCon
         };
         seen_inodes.clear();
         for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            let target_str = target.to_string_lossy();
-            let Some(inode_str) = target_str
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
+            let Some(inode) =
+                read_socket_inode_from_fd_entry(&fd_dir, &entry.file_name(), &mut path_buf)
             else {
-                continue;
-            };
-            let Ok(inode) = inode_str.parse::<u64>() else {
                 continue;
             };
             if !seen_inodes.insert(inode) {
@@ -1229,24 +1265,18 @@ pub fn sample_single_process_endpoints(pid: u32, process_name: &str) -> (Vec<u16
         if inode_map.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        let fd_dir = format!("/proc/{pid}/fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
             return (Vec::new(), Vec::new());
         };
         let mut seen_inodes = HashSet::new();
         let mut listening = BTreeSet::new();
         let mut remotes = BTreeSet::new();
+        let mut path_buf = Vec::with_capacity(64);
         for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            let target_str = target.to_string_lossy();
-            let Some(inode_str) = target_str
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
+            let Some(inode) =
+                read_socket_inode_from_fd_entry(&fd_dir, &entry.file_name(), &mut path_buf)
             else {
-                continue;
-            };
-            let Ok(inode) = inode_str.parse::<u64>() else {
                 continue;
             };
             if !seen_inodes.insert(inode) {
@@ -3109,6 +3139,7 @@ fn map_linux_proc_fd_inodes_single(
 
     let mut inode_to_pid: HashMap<u64, u32> = HashMap::with_capacity(target_inodes.len());
     let mut fd_dir = String::with_capacity(32);
+    let mut path_buf = Vec::with_capacity(64);
 
     for pid in pids {
         if inode_to_pid.len() >= target_inodes.len() {
@@ -3122,17 +3153,9 @@ fn map_linux_proc_fd_inodes_single(
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            let target_str = target.to_string_lossy();
-            let Some(inode_str) = target_str
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
+            let Some(inode) =
+                read_socket_inode_from_fd_entry(&fd_dir, &entry.file_name(), &mut path_buf)
             else {
-                continue;
-            };
-            let Ok(inode) = inode_str.parse::<u64>() else {
                 continue;
             };
             if target_inodes.contains(&inode) {
@@ -3162,6 +3185,7 @@ fn map_linux_proc_fd_inodes_multi(
     let mut inode_to_pids: HashMap<u64, Vec<u32>> = HashMap::with_capacity(target_inodes.len());
     let mut seen_for_pid = HashSet::new();
     let mut fd_dir = String::with_capacity(32);
+    let mut path_buf = Vec::with_capacity(64);
 
     for pid in pids {
         fd_dir.clear();
@@ -3173,17 +3197,9 @@ fn map_linux_proc_fd_inodes_multi(
         };
         seen_for_pid.clear();
         for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            let target_str = target.to_string_lossy();
-            let Some(inode_str) = target_str
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
+            let Some(inode) =
+                read_socket_inode_from_fd_entry(&fd_dir, &entry.file_name(), &mut path_buf)
             else {
-                continue;
-            };
-            let Ok(inode) = inode_str.parse::<u64>() else {
                 continue;
             };
             if target_inodes.contains(&inode) && seen_for_pid.insert(inode) {

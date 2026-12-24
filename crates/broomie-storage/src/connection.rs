@@ -11,13 +11,27 @@ use crate::migrations::{apply_migrations, check_not_newer_schema, ensure_increme
 const READER_POOL_MIN: usize = 2;
 const READER_POOL_MAX: usize = 4;
 const READER_CHECKOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WRITER_CACHE_SIZE_KIB: i64 = -16_384; // 16 MiB
+const READER_CACHE_SIZE_KIB: i64 = -4_096; // 4 MiB
+// Safe only on explicit `immutable=1` handles (no cross-process `incremental_vacuum` SIGBUS).
+const IMMUTABLE_MMAP_SIZE_BYTES: i64 = 64 * 1024 * 1024;
+const OPEN_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 static OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]
+struct ReaderPoolState {
+    conns: Vec<Connection>,
+    created: usize,
+}
+
+#[derive(Debug)]
 pub(crate) struct ReaderPool {
-    pub(crate) conns: Mutex<Vec<Connection>>,
+    path: PathBuf,
+    force_immutable: bool,
+    pub(crate) max_conns: usize,
+    state: Mutex<ReaderPoolState>,
     available: Condvar,
 }
 
@@ -43,10 +57,10 @@ impl Drop for ReaderGuard<'_> {
         if let Some(conn) = self.conn.take() {
             let mut guard = self
                 .pool
-                .conns
+                .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.push(conn);
+            guard.conns.push(conn);
             self.pool.available.notify_one();
         }
     }
@@ -62,20 +76,23 @@ impl ReaderPool {
         initial: Option<Connection>,
         force_immutable: bool,
     ) -> Result<Self, StorageError> {
-        let count = std::thread::available_parallelism()
+        let max_conns = std::thread::available_parallelism()
             .map(|n| n.get().clamp(READER_POOL_MIN, READER_POOL_MAX))
             .unwrap_or(READER_POOL_MAX);
-        let mut conns = Vec::with_capacity(count);
+        let mut conns = Vec::with_capacity(max_conns);
         if let Some(conn) = initial {
             conns.push(conn);
-        }
-        while conns.len() < count {
-            // Once the pool's open mode is chosen, never silently flip to immutable=1 mid-pool.
+        } else {
+            // Seed a single eager connection and open additional readers lazily under contention.
             let (conn, _) = open_read_only_connection(path, false, force_immutable)?;
             conns.push(conn);
         }
+        let created = conns.len();
         Ok(Self {
-            conns: Mutex::new(conns),
+            path: path.to_path_buf(),
+            force_immutable,
+            max_conns,
+            state: Mutex::new(ReaderPoolState { conns, created }),
             available: Condvar::new(),
         })
     }
@@ -89,10 +106,25 @@ impl ReaderPool {
         timeout: std::time::Duration,
     ) -> Result<ReaderGuard<'_>, StorageError> {
         let deadline = std::time::Instant::now() + timeout;
-        let mut guard = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let conn = loop {
-            if let Some(conn) = guard.pop() {
+            if let Some(conn) = guard.conns.pop() {
                 break conn;
+            }
+            if guard.created < self.max_conns {
+                guard.created += 1;
+                drop(guard);
+                // Open the new read-only connection outside the pool lock to avoid blocking returns.
+                match open_read_only_connection(&self.path, false, self.force_immutable) {
+                    Ok((conn, _)) => break conn,
+                    Err(err) => {
+                        let mut rollback =
+                            self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        rollback.created = rollback.created.saturating_sub(1);
+                        self.available.notify_one();
+                        return Err(err);
+                    }
+                }
             }
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return Err(StorageError::Lock(
@@ -104,7 +136,7 @@ impl ReaderPool {
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
             guard = next_guard;
-            if wait_res.timed_out() && guard.is_empty() {
+            if wait_res.timed_out() && guard.conns.is_empty() && guard.created >= self.max_conns {
                 return Err(StorageError::Lock(
                     "timed out waiting for storage reader pool connection".to_string(),
                 ));
@@ -126,10 +158,30 @@ pub struct StorageDb {
     read_only: bool,
 }
 
+impl Drop for StorageDb {
+    fn drop(&mut self) {
+        // Close pooled readers before the writer so SQLite sees zero remaining local
+        // connections on writer close and checkpoints/truncates `-wal` into the main DB.
+        drop(self.readers.take());
+        drop(self.writer.take());
+    }
+}
+
 impl StorageDb {
     /// Opens (or creates) the SQLite database at `path`, configures WAL + busy timeout,
     /// applies schema migrations, and initializes the concurrent WAL reader pool.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        Self::open_inner(path, true)
+    }
+
+    /// Opens (or creates) the SQLite database with a single writer connection and no reader pool.
+    ///
+    /// Preferred for short-lived CLI commands that do not need concurrent WAL reads.
+    pub fn open_single(path: &Path) -> Result<Self, StorageError> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, with_reader_pool: bool) -> Result<Self, StorageError> {
         let _open_guard = OPEN_MUTEX
             .lock()
             .map_err(|_| StorageError::Lock("storage open mutex poisoned".to_string()))?;
@@ -146,6 +198,8 @@ impl StorageDb {
         let mut conn = Connection::open(path)?;
         // Set busy_timeout before WAL/migrations so concurrent processes wait instead of failing immediately.
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
         register_unicode_lower(&conn)?;
         retry_on_busy(|| {
             check_not_newer_schema(&conn)?;
@@ -167,13 +221,17 @@ impl StorageDb {
             apply_migrations(&mut conn)?;
             ensure_incremental_auto_vacuum(&conn)
         })?;
-        let readers = ReaderPool::open(path, false)?;
+        let readers = if with_reader_pool {
+            Some(ReaderPool::open(path, false)?)
+        } else {
+            None
+        };
         #[cfg(unix)]
         harden_sqlite_files_0600_unix(path);
-        tracing::debug!(path = %path.display(), "opened broomie storage database");
+        tracing::debug!(path = %path.display(), with_reader_pool, "opened broomie storage database");
         Ok(Self {
             writer: Some(Mutex::new(conn)),
-            readers: Some(readers),
+            readers,
             db_path: Some(path.to_path_buf()),
             read_only: false,
         })
@@ -223,6 +281,7 @@ impl StorageDb {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         register_unicode_lower(&conn)?;
         apply_migrations(&mut conn)?;
         Ok(Self {
@@ -351,9 +410,17 @@ impl StorageDb {
     }
 }
 
-fn configure_read_only_connection(conn: &Connection) -> Result<(), StorageError> {
+fn configure_read_only_connection(
+    conn: &Connection,
+    is_immutable: bool,
+) -> Result<(), StorageError> {
     conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", READER_CACHE_SIZE_KIB)?;
+    if is_immutable && cfg!(target_pointer_width = "64") && !cfg!(windows) {
+        conn.pragma_update(None, "mmap_size", IMMUTABLE_MMAP_SIZE_BYTES)?;
+    }
     register_unicode_lower(conn)?;
     Ok(())
 }
@@ -443,7 +510,7 @@ fn open_read_only_connection(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
-            Ok(conn) => match configure_read_only_connection(&conn) {
+            Ok(conn) => match configure_read_only_connection(&conn, false) {
                 Ok(()) => return Ok((conn, false)),
                 Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, msg)))
                     if matches!(err.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen) =>
@@ -477,7 +544,7 @@ fn open_read_only_connection(
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    configure_read_only_connection(&conn)?;
+    configure_read_only_connection(&conn, true)?;
     Ok((conn, true))
 }
 
@@ -639,22 +706,60 @@ fn retry_on_busy<T, F>(mut op: F) -> Result<T, StorageError>
 where
     F: FnMut() -> Result<T, StorageError>,
 {
+    let deadline = std::time::Instant::now() + OPEN_RETRY_BUDGET;
     let mut backoff_ms = 5_u64;
-    for attempt in 0..25 {
+    loop {
         match op() {
             Ok(v) => return Ok(v),
             Err(StorageError::Sqlite(err))
-                if attempt < 24
+                if std::time::Instant::now() < deadline
                     && matches!(
                         err.sqlite_error_code(),
                         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
                     ) =>
             {
-                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let sleep_dur = std::time::Duration::from_millis(backoff_ms).min(remaining);
+                if sleep_dur.is_zero() {
+                    return Err(StorageError::Sqlite(err));
+                }
+                std::thread::sleep(sleep_dur);
                 backoff_ms = (backoff_ms * 2).min(50);
             }
             Err(err) => return Err(err),
         }
     }
-    op()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmap_size_is_zero_on_mutable_and_bounded_on_immutable_ro() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("mmap.db");
+        {
+            let db = StorageDb::open(&db_path).expect("open mutable db");
+            let writer_mmap: i64 = db
+                .with_writer(|conn| Ok(conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?))
+                .expect("query writer mmap_size");
+            assert_eq!(writer_mmap, 0);
+            let reader_mmap: i64 = db
+                .with_reader(|conn| Ok(conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?))
+                .expect("query reader mmap_size");
+            assert_eq!(reader_mmap, 0);
+        }
+        let imm = StorageDb::open_read_only_immutable(&db_path)
+            .expect("open immutable ro")
+            .expect("db exists");
+        let imm_mmap: i64 = imm
+            .with_reader(|conn| Ok(conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?))
+            .expect("query immutable mmap_size");
+        if cfg!(target_pointer_width = "64") && !cfg!(windows) {
+            assert_eq!(imm_mmap, IMMUTABLE_MMAP_SIZE_BYTES);
+        } else {
+            assert_eq!(imm_mmap, 0);
+        }
+    }
 }

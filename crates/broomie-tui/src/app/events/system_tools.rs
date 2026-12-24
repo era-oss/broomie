@@ -217,7 +217,7 @@ impl AppState {
                 self.theme_kind = cfg.theme;
                 self.language = cfg.lang;
                 self.icon_set = cfg.icon_set;
-                self.config = cfg;
+                self.config = *cfg;
                 self.config_dirty = false;
                 self.dev_sweep_refresh_needed = Some(self.effective_dev_sweep_stale_days());
                 self.set_banner(

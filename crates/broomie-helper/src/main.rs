@@ -78,7 +78,7 @@ fn parse_args() -> Result<CliOptions, String> {
 }
 
 fn run_foreground_server(config: HelperServerConfig) -> ExitCode {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -380,7 +380,7 @@ mod windows_scm {
         state.status_handle.store(handle, Ordering::Release);
         report_status(&state, SERVICE_START_PENDING, 0, 5_000, NO_ERROR, 0);
 
-        let rt = match tokio::runtime::Builder::new_multi_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {

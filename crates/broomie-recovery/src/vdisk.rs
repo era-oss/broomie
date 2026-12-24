@@ -27,7 +27,8 @@ const MAX_TABLE_ENTRIES: usize = 4 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
-const CACHE_SLOTS: usize = 8;
+const CACHE_SLOTS: usize = 64;
+const CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const EWF_MAGIC: [u8; 8] = [0x45, 0x56, 0x46, 0x09, 0x0D, 0x0A, 0xFF, 0x00];
 
 /// Recognized virtual disk container format.
@@ -105,24 +106,67 @@ enum VirtualDiskBackend {
     E01(E01State),
 }
 
-type SmallCache = Mutex<Vec<(u64, Arc<[u8]>)>>;
+struct ByteBoundedLru {
+    entries: Vec<(u64, Arc<[u8]>)>,
+    total_bytes: usize,
+}
+
+impl ByteBoundedLru {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<[u8]>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        // Promote hit to the MRU tail so random B-tree/FAT/MFT reads stay cached.
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            self.entries.push(entry);
+            Some(arc)
+        } else {
+            Some(Arc::clone(&self.entries[pos].1))
+        }
+    }
+
+    fn put(&mut self, key: u64, val: Arc<[u8]>) {
+        let val_len = val.len();
+        if val_len > CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old) = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.entries.len() >= CACHE_SLOTS
+            || self.total_bytes.saturating_add(val_len) > CACHE_MAX_BYTES
+        {
+            if let Some((_, evicted)) = self.entries.first().cloned() {
+                self.entries.remove(0);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(val_len);
+        self.entries.push((key, val));
+    }
+}
+
+type SmallCache = Mutex<ByteBoundedLru>;
 
 fn cache_get(cache: &SmallCache, key: u64) -> Option<Arc<[u8]>> {
-    let guard = cache.lock().ok()?;
-    guard
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| Arc::clone(v))
+    let mut guard = cache.lock().ok()?;
+    guard.get(key)
 }
 
 fn cache_put(cache: &SmallCache, key: u64, val: Arc<[u8]>) {
     if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            guard.remove(pos);
-        } else if guard.len() >= CACHE_SLOTS {
-            guard.remove(0);
-        }
-        guard.push((key, val));
+        guard.put(key, val);
     }
 }
 
@@ -882,7 +926,7 @@ fn open_qcow2(reader: Arc<dyn ReadAt>) -> Result<VirtualDiskReader, RecoveryErro
             cluster_size,
             l2_entries,
             l1,
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(ByteBoundedLru::new()),
         }),
     })
 }
@@ -1057,7 +1101,7 @@ fn open_vmdk_sparse(reader: Arc<dyn ReadAt>) -> Result<VirtualDiskReader, Recove
             num_gtes_per_gt,
             gd,
             compressed,
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(ByteBoundedLru::new()),
         }),
     })
 }
@@ -1403,7 +1447,7 @@ fn open_dmg(
         backend: VirtualDiskBackend::Dmg(DmgState {
             inner: reader,
             chunks,
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(ByteBoundedLru::new()),
         }),
     })
 }
@@ -1789,7 +1833,7 @@ fn open_e01_segments(
             segments: readers,
             chunk_size,
             chunks,
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(ByteBoundedLru::new()),
         }),
     })
 }

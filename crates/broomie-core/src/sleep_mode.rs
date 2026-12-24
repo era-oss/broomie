@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::process::{Command, Stdio};
+use std::ffi::OsStr;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -292,13 +293,15 @@ pub struct SystemServiceSleepRunner;
 
 impl SystemServiceSleepRunner {
     fn run_direct(program: &str, args: &[&str]) -> Result<(i32, String, String), BroomieError> {
-        let out = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| BroomieError::Other(format!("failed to invoke {program}: {e}")))?;
+        let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
+        let out = broomie_platform::run_command_bounded_os(
+            program,
+            &os_args,
+            &[],
+            Duration::from_secs(30),
+            256 * 1024,
+        )
+        .map_err(|e| BroomieError::Other(format!("failed to invoke {program}: {e}")))?;
         Ok((
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).trim().to_string(),

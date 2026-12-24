@@ -1249,10 +1249,7 @@ async fn read_only_backend_rejects_all_mutating_and_decrypting_commands_with_zer
 
     // Core config & clean mutators also fail closed with zero disk mutation.
     for (label, cmd) in [
-        (
-            "SaveConfig",
-            CoreCommand::SaveConfig(BroomieConfig::default()),
-        ),
+        ("SaveConfig", CoreCommand::SaveConfig(Box::default())),
         (
             "CleanCollectorBasket",
             CoreCommand::CleanCollectorBasket {

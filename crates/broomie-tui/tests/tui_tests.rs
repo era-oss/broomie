@@ -2214,7 +2214,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
 
     // ConfigUpdated clears config_dirty
     state.config_dirty = true;
-    state.apply_event(CoreEvent::ConfigUpdated(state.config.clone()));
+    state.apply_event(CoreEvent::ConfigUpdated(Box::new(state.config.clone())));
     assert!(!state.config_dirty);
 }
 
@@ -3371,13 +3371,19 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
 
-    // 1. Entering TabId::Monitor & refreshing (`s`/`r`) dispatch SampleHardwareHealth & SampleProcessNetwork { top: 10 }
+    // 1. Entering TabId::Monitor on Overview dispatches SampleHardwareHealth (and NOT SampleProcessNetwork lazily);
+    // selecting Network subview or refreshing (`s`/`r`) dispatches SampleProcessNetwork { top: 10 }.
     let enter_mon = state.apply_action(Action::SelectTab(TabId::Monitor));
     assert!(enter_mon.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth)
     )));
-    assert!(enter_mon.iter().any(|e| matches!(
+    assert!(!enter_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { .. })
+    )));
+    let enter_net = state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
+    assert!(enter_net.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 })
     )));
@@ -3391,11 +3397,12 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 })
     )));
 
-    for eff in enter_mon {
+    for eff in enter_mon.into_iter().chain(enter_net) {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
         }
     }
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Overview));
     assert!(state.hardware_health.is_some());
     assert!(!state.process_network.is_empty());
 
@@ -5621,7 +5628,7 @@ async fn idle_tui_poll_interval_drops_when_idle() {
 
     state.is_busy = false;
     state.push_toast(StatusLevel::Info, "test", "hello");
-    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(750));
 }
 
 #[tokio::test]
@@ -5705,9 +5712,14 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
     state.apply_action(Action::RecoveryToggleAllowFailingDrive);
     assert!(!state.recovery_allow_failing_drive);
 
-    // 3. Monitor entry & refresh dispatch SamplePredictiveSmart and render grades + Backblaze sectors + image-first alert
+    // 3. Monitor entry stays lazy on Overview; selecting Hardware subview or refreshing dispatches SamplePredictiveSmart.
     let enter_mon = state.apply_action(Action::SelectTab(TabId::Monitor));
-    assert!(enter_mon.iter().any(|e| matches!(
+    assert!(!enter_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart)
+    )));
+    let enter_hw = state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
+    assert!(enter_hw.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart)
     )));
@@ -5716,11 +5728,12 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
         e,
         TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart)
     )));
-    for eff in enter_mon {
+    for eff in enter_mon.into_iter().chain(enter_hw) {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
         }
     }
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Overview));
     assert_eq!(state.predictive_smart_reports.len(), 2);
 
     // Inject Healthy, Warning, and Failing predictive reports with Backblaze sector counts
@@ -6617,7 +6630,7 @@ async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
     dispatch_into_state(
         &backend_vt,
         &mut state,
-        CoreCommand::SaveConfig(cfg.clone()),
+        CoreCommand::SaveConfig(Box::new(cfg.clone())),
     )
     .await;
     cfg.ui_mode = broomie_core::UiMode::Power;

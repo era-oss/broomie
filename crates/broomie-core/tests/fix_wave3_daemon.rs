@@ -806,7 +806,7 @@ async fn core38_config_updates_sync_across_ipc_local_backend_and_fallback() {
     let (tx1, _rx1) = mpsc::channel(4);
     client
         .execute(
-            CoreCommand::SaveConfig(cfg1.clone()),
+            CoreCommand::SaveConfig(Box::new(cfg1.clone())),
             tx1,
             CancellationToken::new(),
         )
@@ -837,7 +837,11 @@ async fn core38_config_updates_sync_across_ipc_local_backend_and_fallback() {
     cfg2.keep_latest_sdk_count = 11;
     let (tx2, _rx2) = mpsc::channel(4);
     client
-        .execute(CoreCommand::SaveConfig(cfg2), tx2, CancellationToken::new())
+        .execute(
+            CoreCommand::SaveConfig(Box::new(cfg2)),
+            tx2,
+            CancellationToken::new(),
+        )
         .await
         .expect("SaveConfig in LocalFallback");
     assert_eq!(

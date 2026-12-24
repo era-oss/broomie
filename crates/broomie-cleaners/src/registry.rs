@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -35,6 +36,101 @@ use crate::traits::{CleanItem, CleanMethod, CleanerModule, ScanContext, ScanFilt
 
 tokio::task_local! {
     static SWEEP_DAYS_OVERRIDE: Option<u64>;
+    static ACTIVE_PROC_CACHE: Arc<SharedProcCache>;
+    static ACTIVE_HOME_GIT_CACHE: Arc<SharedHomeGitCache>;
+}
+
+pub(crate) type LightProcessSnapshot = (Arc<Vec<ProcessInfo>>, Arc<HashSet<u32>>);
+
+#[derive(Default)]
+struct SharedProcCache {
+    light: OnceLock<LightProcessSnapshot>,
+    init_lock: Mutex<()>,
+}
+
+impl SharedProcCache {
+    fn get_or_load(
+        &self,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<LightProcessSnapshot, PlatformError> {
+        if let Some(pair) = self.light.get() {
+            return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pair) = self.light.get() {
+            return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        }
+        let procs = Arc::new(inspector.list_processes_light()?);
+        let live = Arc::new(procs.iter().map(|p| p.pid).collect());
+        if self
+            .light
+            .set((Arc::clone(&procs), Arc::clone(&live)))
+            .is_err()
+        {
+            tracing::trace!("shared light process cache populated concurrently");
+        }
+        Ok((procs, live))
+    }
+}
+
+pub(crate) fn current_scan_light_procs() -> Option<LightProcessSnapshot> {
+    ACTIVE_PROC_CACHE
+        .try_with(|c| {
+            c.light
+                .get()
+                .map(|pair| (Arc::clone(&pair.0), Arc::clone(&pair.1)))
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn load_scan_light_procs(
+    inspector: &dyn ProcessInspector,
+) -> Result<LightProcessSnapshot, PlatformError> {
+    if let Some(hit) = current_scan_light_procs() {
+        return Ok(hit);
+    }
+    // Call `inspector.list_processes_light()` WITHOUT holding `ACTIVE_PROC_CACHE.init_lock`:
+    // when `inspector` is `CachingProcessInspector`, it shares `SharedProcCache` and acquires
+    // `init_lock` itself (holding it here would self-deadlock).
+    let raw = inspector.list_processes_light()?;
+    if let Some(hit) = current_scan_light_procs() {
+        return Ok(hit);
+    }
+    let procs = Arc::new(raw);
+    let live = Arc::new(procs.iter().map(|p| p.pid).collect());
+    Ok((procs, live))
+}
+
+#[derive(Default)]
+struct SharedHomeGitCache {
+    by_root: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+}
+
+pub(crate) fn record_discovered_git_repos(root: &Path, repos: Vec<PathBuf>) {
+    if ACTIVE_HOME_GIT_CACHE
+        .try_with(|cache| {
+            if let Ok(mut guard) = cache.by_root.lock() {
+                guard.insert(crate::fs_util::normalize_lexical_path(root), repos);
+            }
+        })
+        .is_err()
+    {
+        tracing::trace!("no active shared home git cache for scan");
+    }
+}
+
+pub(crate) fn take_discovered_git_repos(root: &Path) -> Option<Vec<PathBuf>> {
+    ACTIVE_HOME_GIT_CACHE
+        .try_with(|cache| {
+            cache
+                .by_root
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&crate::fs_util::normalize_lexical_path(root)))
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn current_sweep_days_override() -> Option<u64> {
@@ -191,8 +287,28 @@ impl CleanerRegistry {
         filter: &ScanFilter,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
+        let shared_procs = Arc::new(SharedProcCache::default());
+        let shared_home_git = Arc::new(SharedHomeGitCache::default());
+        ACTIVE_PROC_CACHE
+            .scope(
+                Arc::clone(&shared_procs),
+                ACTIVE_HOME_GIT_CACHE.scope(
+                    Arc::clone(&shared_home_git),
+                    self.scan_all_scoped(ctx, filter, cancel, shared_procs),
+                ),
+            )
+            .await
+    }
+
+    async fn scan_all_scoped(
+        &self,
+        ctx: &ScanContext<'_>,
+        filter: &ScanFilter,
+        cancel: &CancellationToken,
+        shared_procs: Arc<SharedProcCache>,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
         let selected = self.matching_modules(ctx.profile, filter);
-        let caching_inspector = CachingProcessInspector::new(ctx.inspector);
+        let caching_inspector = CachingProcessInspector::new(ctx.inspector, shared_procs);
         let cached_ctx = ScanContext {
             profile: ctx.profile,
             paths: ctx.paths,
@@ -210,31 +326,64 @@ impl CleanerRegistry {
             .into_iter()
             .partition(|m| m.meta().id != "system.macos");
 
-        let mut governed_roots: Vec<(String, PathBuf)> = Vec::new();
+        let mut governed_by_owner: HashMap<String, crate::fs_util::PathDedupSet> = HashMap::new();
         for module in &specialized_main {
             let owner_id = module.meta().id;
-            for root in module.governed_roots(&cached_ctx) {
-                governed_roots.push((owner_id.clone(), normalize_dedup_path(&root)));
+            let roots = module.governed_roots(&cached_ctx);
+            if !roots.is_empty() {
+                let set = governed_by_owner.entry(owner_id).or_default();
+                for root in roots {
+                    set.insert(normalize_dedup_path(&root));
+                }
             }
         }
 
-        let mut all_items = Vec::new();
-        let mut seen_file_delete_paths: Vec<PathBuf> = Vec::new();
-        let mut seen_sweep_paths: Vec<PathBuf> = Vec::new();
+        let has_projects = specialized_main
+            .iter()
+            .any(|m| m.meta().id == "dev.projects");
+        let (specialized_main, git_after_projects): (Vec<_>, Vec<_>) =
+            if has_projects && cached_ctx.scan_home_projects {
+                specialized_main
+                    .into_iter()
+                    .partition(|m| m.meta().id != "dev.git_hygiene")
+            } else {
+                (specialized_main, Vec::new())
+            };
 
-        // Phase 1: specialized built-ins (including SdkRetentionCleaner & AgentStorageCleaner) run
-        // first so their age-gated / Keep-Latest-N items deterministically win deduplication.
+        let mut all_items = Vec::new();
+        let mut seen_file_delete_paths = crate::fs_util::PathDedupSet::default();
+        let mut seen_sweep_paths = crate::fs_util::PathDedupSet::default();
+
+        // Phase 1a: specialized built-ins (including HomeProjectScanner, SdkRetentionCleaner &
+        // AgentStorageCleaner) run first so their age-gated / Keep-Latest-N items deterministically
+        // win deduplication and HomeProjectScanner populates shared `.git` discovery.
         run_scan_phase(
             specialized_main,
             &cached_ctx,
             filter,
             cancel,
-            &governed_roots,
+            &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
             &mut all_items,
         )
         .await?;
+
+        // Phase 1b: GitHygieneCleaner reuses `.git` roots discovered during HomeProjectScanner's
+        // single `$HOME` walk instead of launching a redundant concurrent `$HOME` traversal.
+        if !git_after_projects.is_empty() {
+            run_scan_phase(
+                git_after_projects,
+                &cached_ctx,
+                filter,
+                cancel,
+                &governed_by_owner,
+                &mut seen_file_delete_paths,
+                &mut seen_sweep_paths,
+                &mut all_items,
+            )
+            .await?;
+        }
 
         // Phase 2: declarative RuleCleaners run after Phase 1.
         run_scan_phase(
@@ -242,7 +391,7 @@ impl CleanerRegistry {
             &cached_ctx,
             filter,
             cancel,
-            &governed_roots,
+            &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
             &mut all_items,
@@ -256,7 +405,7 @@ impl CleanerRegistry {
             &cached_ctx,
             filter,
             cancel,
-            &governed_roots,
+            &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
             &mut all_items,
@@ -267,24 +416,34 @@ impl CleanerRegistry {
     }
 }
 
-fn normalize_dedup_path(path: &Path) -> PathBuf {
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn normalize_dedup_key(raw: &str, case_insensitive: bool) -> String {
+    let stripped = crate::fs_util::strip_windows_verbatim_prefix(raw);
+    let mut norm = stripped.replace('\\', "/");
+    if case_insensitive {
+        norm.make_ascii_lowercase();
+    }
+    while norm.len() > 1 && norm.ends_with('/') {
+        let bytes = norm.as_bytes();
+        // Preserve drive root like `c:/` on Windows.
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        norm.pop();
+    }
+    norm
+}
+
+pub(crate) fn normalize_dedup_path(path: &Path) -> PathBuf {
     let lex = crate::fs_util::normalize_lexical_path(path);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        PathBuf::from(
-            lex.to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase(),
-        )
+        PathBuf::from(normalize_dedup_key(&lex.to_string_lossy(), true))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         lex
     }
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 const SCAN_MODULE_CONCURRENCY: usize = 8;
@@ -294,9 +453,9 @@ async fn run_scan_phase(
     ctx: &ScanContext<'_>,
     filter: &ScanFilter,
     cancel: &CancellationToken,
-    governed_roots: &[(String, PathBuf)],
-    seen_file_delete_paths: &mut Vec<PathBuf>,
-    seen_sweep_paths: &mut Vec<PathBuf>,
+    governed_by_owner: &HashMap<String, crate::fs_util::PathDedupSet>,
+    seen_file_delete_paths: &mut crate::fs_util::PathDedupSet,
+    seen_sweep_paths: &mut crate::fs_util::PathDedupSet,
     all_items: &mut Vec<CleanItem>,
 ) -> Result<(), CleanerError> {
     if modules.is_empty() {
@@ -377,29 +536,23 @@ async fn run_scan_phase(
                 return true;
             }
             let norm = normalize_dedup_path(&item.path);
-            let blocked_by_governed = governed_roots
+            let blocked_by_governed = governed_by_owner
                 .iter()
-                .any(|(owner_id, root)| *owner_id != item.cleaner_id && paths_overlap(&norm, root));
+                .any(|(owner_id, set)| *owner_id != item.cleaner_id && set.overlaps(&norm));
             if blocked_by_governed {
                 return false;
             }
             if item.cleaner_id == "dev.rust.sweep" {
-                if seen_sweep_paths
-                    .iter()
-                    .any(|existing| paths_overlap(&norm, existing))
-                {
+                if seen_sweep_paths.overlaps(&norm) {
                     return false;
                 }
-                seen_sweep_paths.push(norm);
+                seen_sweep_paths.insert(norm);
                 return true;
             }
-            if seen_file_delete_paths
-                .iter()
-                .any(|existing| paths_overlap(&norm, existing))
-            {
+            if seen_file_delete_paths.overlaps(&norm) {
                 return false;
             }
-            seen_file_delete_paths.push(norm);
+            seen_file_delete_paths.insert(norm);
             true
         });
         all_items.extend(items);
@@ -413,19 +566,17 @@ async fn run_scan_phase(
 struct CachingProcessInspector<'a> {
     inner: &'a dyn ProcessInspector,
     cached: OnceLock<Vec<ProcessInfo>>,
-    cached_light: OnceLock<Vec<ProcessInfo>>,
+    shared_light: Arc<SharedProcCache>,
     full_init_lock: Mutex<()>,
-    light_init_lock: Mutex<()>,
 }
 
 impl<'a> CachingProcessInspector<'a> {
-    fn new(inner: &'a dyn ProcessInspector) -> Self {
+    fn new(inner: &'a dyn ProcessInspector, shared_light: Arc<SharedProcCache>) -> Self {
         Self {
             inner,
             cached: OnceLock::new(),
-            cached_light: OnceLock::new(),
+            shared_light,
             full_init_lock: Mutex::new(()),
-            light_init_lock: Mutex::new(()),
         }
     }
 }
@@ -450,25 +601,12 @@ impl ProcessInspector for CachingProcessInspector<'_> {
     }
 
     fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
-        if let Some(procs) = self.cached_light.get() {
-            return Ok(procs.clone());
-        }
-        let _guard = self
-            .light_init_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(procs) = self.cached_light.get() {
-            return Ok(procs.clone());
-        }
-        let procs = self.inner.list_processes_light()?;
-        if self.cached_light.set(procs.clone()).is_err() {
-            tracing::trace!("light process cache populated concurrently");
-        }
-        Ok(procs)
+        let (procs, _) = self.shared_light.get_or_load(self.inner)?;
+        Ok((*procs).clone())
     }
 
     fn inspect_process_light(&self, pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
-        if let Some(procs) = self.cached_light.get() {
+        if let Some((procs, _)) = self.shared_light.light.get() {
             return Ok(procs.iter().find(|p| p.pid == pid).cloned());
         }
         if let Some(procs) = self.cached.get() {
@@ -487,5 +625,64 @@ impl ProcessInspector for CachingProcessInspector<'_> {
 
     fn protected_ancestor_pids(&self) -> Vec<u32> {
         self.inner.protected_ancestor_pids()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_dedup_set_normalizes_and_detects_overlaps() {
+        let mut set = crate::fs_util::PathDedupSet::default();
+        let a = normalize_dedup_path(Path::new("/tmp/broomie/cache/app"));
+        let b = normalize_dedup_path(Path::new("/tmp/broomie/cache/app/sub/file.bin"));
+        let sibling = normalize_dedup_path(Path::new("/tmp/broomie/cache/app2/file.bin"));
+        set.insert(a.clone());
+        assert!(set.overlaps(&a));
+        assert!(set.overlaps(&b));
+        assert!(!set.overlaps(&sibling));
+
+        // Unconditional cross-platform check of Windows verbatim/UNC and case-folding logic.
+        assert_eq!(
+            normalize_dedup_key(r"\\?\C:\Users\Dev\Cache", true),
+            "c:/users/dev/cache"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\?\C:\Users\Dev\Cache\", true),
+            "c:/users/dev/cache"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"c:\users\dev\cache\Sub\a.tmp", true),
+            "c:/users/dev/cache/sub/a.tmp"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\?\UNC\Server\Share\Dir", true),
+            "//server/share/dir"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\server\share\dir\sub\a.tmp", true),
+            "//server/share/dir/sub/a.tmp"
+        );
+        assert_eq!(normalize_dedup_key(r"C:\", true), "c:/");
+        assert_eq!(
+            normalize_dedup_key("/tmp/Broomie/Cache", false),
+            "/tmp/Broomie/Cache"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_parent = normalize_dedup_path(Path::new(r"\\?\C:\Users\Dev\Cache"));
+            let win_child = normalize_dedup_path(Path::new(r"c:\users\dev\cache\Sub\a.tmp"));
+            let mut win_set = crate::fs_util::PathDedupSet::default();
+            win_set.insert(win_parent);
+            assert!(win_set.overlaps(&win_child));
+
+            let unc_parent = normalize_dedup_path(Path::new(r"\\?\UNC\Server\Share\Cache"));
+            let unc_child = normalize_dedup_path(Path::new(r"\\server\share\cache\Sub\b.tmp"));
+            let mut unc_set = crate::fs_util::PathDedupSet::default();
+            unc_set.insert(unc_parent);
+            assert!(unc_set.overlaps(&unc_child));
+        }
     }
 }

@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::AgentUsageReport;
@@ -31,6 +31,9 @@ use crate::triggers::TriggerAlertEvent;
 pub const MAX_PROMETHEUS_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PROMETHEUS_CACHE_TTL: Duration = Duration::from_millis(500);
+
+type RenderCache = Mutex<Option<(Instant, Arc<String>)>>;
 
 /// Combined telemetry input rendered by [`render_prometheus_metrics`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1357,6 +1360,7 @@ async fn handle_prometheus_connection<F, S>(
     mut stream: TcpStream,
     state_fn: Arc<F>,
     config: Arc<PrometheusServerConfig>,
+    render_cache: Arc<RenderCache>,
     cancel: CancellationToken,
 ) where
     F: Fn() -> S + Send + Sync + 'static,
@@ -1543,24 +1547,40 @@ async fn handle_prometheus_connection<F, S>(
         return;
     }
 
-    let state_for_blocking = Arc::clone(&state_fn);
-    let Ok(snapshot) = tokio::task::spawn_blocking(move || state_for_blocking()).await else {
-        drop(
-            tokio::time::timeout(
-                CONNECTION_IO_TIMEOUT,
-                write_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    "",
-                    b"snapshot collection failed\n",
-                ),
-            )
-            .await,
-        );
-        return;
+    let payload: Arc<String> = {
+        let mut guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            g = render_cache.lock() => g,
+        };
+        if let Some((cached_at, ref cached_payload)) = *guard
+            && cached_at.elapsed() < PROMETHEUS_CACHE_TTL
+        {
+            Arc::clone(cached_payload)
+        } else {
+            let state_for_blocking = Arc::clone(&state_fn);
+            let Ok(snapshot) = tokio::task::spawn_blocking(move || state_for_blocking()).await
+            else {
+                drop(
+                    tokio::time::timeout(
+                        CONNECTION_IO_TIMEOUT,
+                        write_http_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "text/plain; charset=utf-8",
+                            "",
+                            b"snapshot collection failed\n",
+                        ),
+                    )
+                    .await,
+                );
+                return;
+            };
+            let rendered = Arc::new(snapshot.render_prometheus_text());
+            *guard = Some((Instant::now(), Arc::clone(&rendered)));
+            rendered
+        }
     };
-    let payload = snapshot.render_prometheus_text();
     let content_type = "application/openmetrics-text; version=1.0.0; charset=utf-8";
     if method == "HEAD" {
         let header = format!(
@@ -1624,6 +1644,7 @@ where
 
     let state_fn = Arc::new(state_fn);
     let config = Arc::new(config);
+    let render_cache = Arc::new(Mutex::new(None));
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut conn_tasks = tokio::task::JoinSet::new();
 
@@ -1645,10 +1666,12 @@ where
                         };
                         let state = Arc::clone(&state_fn);
                         let cfg = Arc::clone(&config);
+                        let cache = Arc::clone(&render_cache);
                         let conn_cancel = cancel.child_token();
                         conn_tasks.spawn(async move {
                             let _permit = permit;
-                            handle_prometheus_connection(stream, state, cfg, conn_cancel).await;
+                            handle_prometheus_connection(stream, state, cfg, cache, conn_cancel)
+                                .await;
                         });
                     }
                     Err(err) => {

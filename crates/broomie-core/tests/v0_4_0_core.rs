@@ -434,7 +434,7 @@ async fn f13_persistence_audit_and_virustotal_opt_in_guard_and_parser() {
         .await
         .is_err()
     );
-    dispatch(&mock, CoreCommand::SaveConfig(secret_cfg)).await;
+    dispatch(&mock, CoreCommand::SaveConfig(Box::new(secret_cfg))).await;
     let vt_evs = dispatch(
         &mock,
         CoreCommand::LookupVirusTotalHash {

@@ -489,11 +489,12 @@ async fn run_config_set(
     let final_cfg = if dry_run {
         updated
     } else {
-        let events = run_command(backend, CoreCommand::SaveConfig(updated.clone())).await?;
+        let events =
+            run_command(backend, CoreCommand::SaveConfig(Box::new(updated.clone()))).await?;
         events
             .into_iter()
             .find_map(|ev| match ev {
-                CoreEvent::ConfigUpdated(saved) => Some(saved),
+                CoreEvent::ConfigUpdated(saved) => Some(*saved),
                 _ => None,
             })
             .unwrap_or(updated)
@@ -553,11 +554,12 @@ async fn run_config_reset(
     let final_cfg = if dry_run {
         defaults
     } else {
-        let events = run_command(backend, CoreCommand::SaveConfig(defaults.clone())).await?;
+        let events =
+            run_command(backend, CoreCommand::SaveConfig(Box::new(defaults.clone()))).await?;
         events
             .into_iter()
             .find_map(|ev| match ev {
-                CoreEvent::ConfigUpdated(saved) => Some(saved),
+                CoreEvent::ConfigUpdated(saved) => Some(*saved),
                 _ => None,
             })
             .unwrap_or(defaults)
@@ -865,7 +867,9 @@ async fn run_config_whitelist(
                     cfg.whitelist_domains.push(trimmed.clone());
                     changed = true;
                     if !dry_run {
-                        let _ = run_command(backend, CoreCommand::SaveConfig(cfg.clone())).await?;
+                        let _ =
+                            run_command(backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
+                                .await?;
                     }
                 }
                 let payload = ConfigWhitelistUpdateOutput {
@@ -969,7 +973,8 @@ async fn run_config_whitelist(
                     .into());
                 }
                 if !dry_run {
-                    let _ = run_command(backend, CoreCommand::SaveConfig(cfg.clone())).await?;
+                    let _ = run_command(backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
+                        .await?;
                 }
                 let payload = ConfigWhitelistUpdateOutput {
                     dry_run,
@@ -1065,7 +1070,7 @@ async fn run_config_whitelist(
                 let changed = !cfg.whitelist_domains.is_empty();
                 cfg.whitelist_domains.clear();
                 if changed && !dry_run {
-                    let _ = run_command(backend, CoreCommand::SaveConfig(cfg)).await?;
+                    let _ = run_command(backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
                 }
                 let payload = ConfigWhitelistUpdateOutput {
                     dry_run,

@@ -1,8 +1,8 @@
-use std::io::Read;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use broomie_platform::StandardPaths;
+use broomie_platform::{
+    BoundedCommandError, StandardPaths, run_command_bounded_in_dir_with_cancel,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -319,99 +319,26 @@ fn run_uninstall_command_bounded(
     if cancel.is_cancelled() {
         return CommandRunOutcome::Cancelled;
     }
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => return CommandRunOutcome::SpawnError(err.to_string()),
-    };
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = stdout_pipe.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            drop(
-                pipe.by_ref()
-                    .take(max_output_bytes as u64)
-                    .read_to_end(&mut buf),
-            );
-            let mut devnull = std::io::sink();
-            drop(std::io::copy(&mut pipe, &mut devnull));
-        })
-    });
-    let stderr_handle = stderr_pipe.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            drop(
-                pipe.by_ref()
-                    .take(max_output_bytes as u64)
-                    .read_to_end(&mut buf),
-            );
-            let mut devnull = std::io::sink();
-            drop(std::io::copy(&mut pipe, &mut devnull));
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if cancel.is_cancelled() {
-            drop(child.kill());
-            drop(child.wait());
-            if let Some(h) = stdout_handle {
-                drop(h.join());
-            }
-            if let Some(h) = stderr_handle {
-                drop(h.join());
-            }
-            return CommandRunOutcome::Cancelled;
+    let should_cancel = || cancel.is_cancelled();
+    match run_command_bounded_in_dir_with_cancel(
+        program,
+        args,
+        &[],
+        None,
+        timeout,
+        max_output_bytes,
+        Some(&should_cancel),
+    ) {
+        Ok(out) => CommandRunOutcome::Exited {
+            code: out.status.code(),
+            success: out.status.success(),
+            stderr: out.stderr,
+        },
+        Err(BoundedCommandError::Cancelled) => CommandRunOutcome::Cancelled,
+        Err(BoundedCommandError::TimedOut) => CommandRunOutcome::TimedOut,
+        Err(BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err)) => {
+            CommandRunOutcome::SpawnError(err.to_string())
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
-                    if let Some(h) = stdout_handle {
-                        drop(h.join());
-                    }
-                    if let Some(h) = stderr_handle {
-                        drop(h.join());
-                    }
-                    return CommandRunOutcome::TimedOut;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                drop(child.kill());
-                drop(child.wait());
-                if let Some(h) = stdout_handle {
-                    drop(h.join());
-                }
-                if let Some(h) = stderr_handle {
-                    drop(h.join());
-                }
-                return CommandRunOutcome::SpawnError(err.to_string());
-            }
-        }
-    };
-
-    if let Some(h) = stdout_handle {
-        drop(h.join());
-    }
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    CommandRunOutcome::Exited {
-        code: status.code(),
-        success: status.success(),
-        stderr,
     }
 }
 

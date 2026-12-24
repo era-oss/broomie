@@ -6539,7 +6539,7 @@ async fn pass1_gui_core_regressions_verified() {
         onboarding_completed: true,
         ..BroomieConfig::default()
     };
-    state.apply_event(CoreEvent::ConfigUpdated(external_cfg));
+    state.apply_event(CoreEvent::ConfigUpdated(Box::new(external_cfg)));
     assert!(state.settings_dirty);
     assert_eq!(state.settings_draft.idle_days, 77);
     assert_eq!(
@@ -10216,7 +10216,7 @@ async fn live_update_popup_queue_and_persistence() {
             if let CoreCommand::SaveConfig(ref cfg) = cmd
                 && let Ok(mut guard) = self.saved_configs.lock()
             {
-                guard.push(cfg.clone());
+                guard.push(cfg.as_ref().clone());
                 self.notify.notify_waiters();
             }
             self.inner.execute(cmd, events, cancel)
@@ -10400,7 +10400,8 @@ async fn live_update_popup_queue_and_persistence() {
     rt.update(|s, tx| {
         let mut server_cfg = s.gui.config.clone();
         server_cfg.auto_check_updates = true;
-        s.gui.apply_event(CoreEvent::ConfigUpdated(server_cfg));
+        s.gui
+            .apply_event(CoreEvent::ConfigUpdated(Box::new(server_cfg)));
         assert!(
             !s.gui.settings_draft.auto_check_updates,
             "dirty draft value must survive ConfigUpdated"
@@ -13197,7 +13198,7 @@ async fn live_ui_mode_toggle_persists_save_config() {
         }
     })
     .await
-    .expect("SaveConfig(UiMode::Power) dispatched");
+    .expect("SaveConfig(Box::new(UiMode::Power)) dispatched");
 }
 
 #[tokio::test]

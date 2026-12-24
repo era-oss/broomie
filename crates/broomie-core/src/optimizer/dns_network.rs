@@ -367,7 +367,7 @@ impl OptimizationRule for MacosSqliteVacuumRule {
     }
 
     fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
-        let Ok(procs) = SysProcessBackend::new().list_processes() else {
+        let Ok(procs) = SysProcessBackend::new().list_processes_light() else {
             // Fail-closed: if process table cannot be read, do not recommend vacuuming app DBs.
             return Vec::new();
         };

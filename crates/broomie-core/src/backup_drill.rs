@@ -8,12 +8,12 @@
 //! - Cleans up the ephemeral sandbox automatically and persists results into `backup_drill_runs`
 //!   (`SCHEMA_V15`).
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use broomie_storage::{BackupDrillRunRecord, StorageDb};
 use chrono::{DateTime, Utc};
@@ -25,6 +25,10 @@ static DRILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SANDBOX_LIST_ENTRIES: usize = 20_000;
 const MAX_LOCAL_SNAPSHOT_WALK_DEPTH: usize = 10;
+const DRILL_LIST_TIMEOUT: Duration = Duration::from_secs(120);
+const DRILL_RESTORE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_DRILL_LIST_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DRILL_RESTORE_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Supported backup tools for opt-in sandboxed restore drills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,10 +170,24 @@ pub trait BackupDrillCommandRunner: Send + Sync {
     ) -> (bool, String);
 }
 
-/// Production non-shell runner using `std::process::Command` (with `args`, zero shell) and
-/// direct read-only local snapshot reads for Snapper/ZFS/Time Machine directories.
+/// Production non-shell runner using `broomie_platform::run_command_bounded_os_in_dir` (zero
+/// shell, strict wall-clock timeouts, and bounded output capture) and direct read-only local
+/// snapshot reads for Snapper/ZFS/Time Machine directories.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemBackupDrillRunner;
+
+impl SystemBackupDrillRunner {
+    fn run_bounded(
+        program: &str,
+        args: &[&OsStr],
+        cwd: Option<&Path>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<broomie_platform::BoundedCommandOutput, BroomieError> {
+        broomie_platform::run_command_bounded_os_in_dir(program, args, &[], cwd, timeout, max_bytes)
+            .map_err(|e| BroomieError::Other(format!("failed to invoke {program}: {e}")))
+    }
+}
 
 impl BackupDrillCommandRunner for SystemBackupDrillRunner {
     fn list_snapshot_files(
@@ -202,13 +220,20 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
             BackupDrillToolKind::Restic => {
                 let snap = snapshot_id.unwrap_or("latest");
                 validate_snapshot_id_arg(snap)?;
-                let out = Command::new("restic")
-                    .args(["-r", repo_or_volume, "ls", "--json", snap])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| BroomieError::Other(format!("failed to invoke restic: {e}")))?;
+                let args = [
+                    OsStr::new("-r"),
+                    OsStr::new(repo_or_volume),
+                    OsStr::new("ls"),
+                    OsStr::new("--json"),
+                    OsStr::new(snap),
+                ];
+                let out = Self::run_bounded(
+                    "restic",
+                    &args,
+                    None,
+                    DRILL_LIST_TIMEOUT,
+                    MAX_DRILL_LIST_OUTPUT_BYTES,
+                )?;
                 if !out.status.success() {
                     return Err(BroomieError::Other(format!(
                         "restic ls failed ({}): {}",
@@ -225,13 +250,18 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
                     )
                 })?;
                 validate_snapshot_id_arg(snap)?;
-                let out = Command::new("borg")
-                    .args(["list", "--json-lines", snap])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| BroomieError::Other(format!("failed to invoke borg: {e}")))?;
+                let args = [
+                    OsStr::new("list"),
+                    OsStr::new("--json-lines"),
+                    OsStr::new(snap),
+                ];
+                let out = Self::run_bounded(
+                    "borg",
+                    &args,
+                    None,
+                    DRILL_LIST_TIMEOUT,
+                    MAX_DRILL_LIST_OUTPUT_BYTES,
+                )?;
                 if !out.status.success() {
                     return Err(BroomieError::Other(format!(
                         "borg list failed ({}): {}",
@@ -250,13 +280,18 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
                     )
                 })?;
                 validate_snapshot_id_arg(snap)?;
-                let out = Command::new("kopia")
-                    .args(["ls", "--recursive", snap])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| BroomieError::Other(format!("failed to invoke kopia: {e}")))?;
+                let args = [
+                    OsStr::new("ls"),
+                    OsStr::new("--recursive"),
+                    OsStr::new(snap),
+                ];
+                let out = Self::run_bounded(
+                    "kopia",
+                    &args,
+                    None,
+                    DRILL_LIST_TIMEOUT,
+                    MAX_DRILL_LIST_OUTPUT_BYTES,
+                )?;
                 if !out.status.success() {
                     return Err(BroomieError::Other(format!(
                         "kopia ls failed ({}): {}",
@@ -300,18 +335,25 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
             BackupDrillToolKind::Restic => {
                 let snap = snapshot_id.unwrap_or("latest");
                 validate_snapshot_id_arg(snap)?;
-                let mut cmd = Command::new("restic");
-                cmd.args(["-r", repo_or_volume, "restore", snap, "--target"])
-                    .arg(sandbox_dir);
+                let mut args: Vec<&OsStr> = vec![
+                    OsStr::new("-r"),
+                    OsStr::new(repo_or_volume),
+                    OsStr::new("restore"),
+                    OsStr::new(snap),
+                    OsStr::new("--target"),
+                    sandbox_dir.as_os_str(),
+                ];
                 for rel in rel_paths {
-                    cmd.args(["--include", rel]);
+                    args.push(OsStr::new("--include"));
+                    args.push(OsStr::new(rel.as_str()));
                 }
-                let out = cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| BroomieError::Other(format!("failed to invoke restic: {e}")))?;
+                let out = Self::run_bounded(
+                    "restic",
+                    &args,
+                    None,
+                    DRILL_RESTORE_TIMEOUT,
+                    MAX_DRILL_RESTORE_OUTPUT_BYTES,
+                )?;
                 if !out.status.success() {
                     return Err(BroomieError::Other(format!(
                         "restic restore failed ({}): {}",
@@ -328,17 +370,17 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
                     )
                 })?;
                 validate_snapshot_id_arg(snap)?;
-                let mut cmd = Command::new("borg");
-                cmd.current_dir(sandbox_dir).args(["extract", snap]);
+                let mut args: Vec<&OsStr> = vec![OsStr::new("extract"), OsStr::new(snap)];
                 for rel in rel_paths {
-                    cmd.arg(rel);
+                    args.push(OsStr::new(rel.as_str()));
                 }
-                let out = cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| BroomieError::Other(format!("failed to invoke borg: {e}")))?;
+                let out = Self::run_bounded(
+                    "borg",
+                    &args,
+                    Some(sandbox_dir),
+                    DRILL_RESTORE_TIMEOUT,
+                    MAX_DRILL_RESTORE_OUTPUT_BYTES,
+                )?;
                 if !out.status.success() {
                     return Err(BroomieError::Other(format!(
                         "borg extract failed ({}): {}",
@@ -362,14 +404,18 @@ impl BackupDrillCommandRunner for SystemBackupDrillRunner {
                         fs::create_dir_all(parent)?;
                     }
                     let target_obj = format!("{snap}/{}", clean_rel.to_string_lossy());
-                    let out = Command::new("kopia")
-                        .args(["restore", &target_obj])
-                        .arg(&dst)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                        .map_err(|e| BroomieError::Other(format!("failed to invoke kopia: {e}")))?;
+                    let args = [
+                        OsStr::new("restore"),
+                        OsStr::new(target_obj.as_str()),
+                        dst.as_os_str(),
+                    ];
+                    let out = Self::run_bounded(
+                        "kopia",
+                        &args,
+                        None,
+                        DRILL_RESTORE_TIMEOUT,
+                        MAX_DRILL_RESTORE_OUTPUT_BYTES,
+                    )?;
                     if !out.status.success() {
                         return Err(BroomieError::Other(format!(
                             "kopia restore failed ({}): {}",

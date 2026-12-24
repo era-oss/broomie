@@ -83,6 +83,33 @@ pub(crate) fn list_agent_usage_offsets(
     Ok(out)
 }
 
+pub(crate) fn list_agent_usage_offsets_limited(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<AgentUsageOffsetRecord>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = format!(
+        "SELECT {AGENT_USAGE_OFFSET_COLUMNS}
+         FROM agent_usage_offsets
+         ORDER BY updated_at_ms DESC, file_path ASC
+         LIMIT ?1"
+    );
+    let mut stmt = match conn.prepare_cached(&sql) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let rows = stmt.query_map(params![limit_i64], map_agent_usage_offset_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn upsert_agent_usage_offsets_batch(
     conn: &mut Connection,
     records: &[AgentUsageOffsetRecord],

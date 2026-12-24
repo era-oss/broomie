@@ -20,7 +20,7 @@ use crate::daemon::build_id;
 use crate::daemon::protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonEvent,
     DaemonStatusInfo, DaemonTopic, FrameWriteError, ServerFrame, read_frame, write_frame,
-    write_frame_typed,
+    write_frame_typed_buf,
 };
 use crate::daemon::pubsub::{ConnectionSubscription, DaemonEventBus, resource_tick_event};
 use crate::daemon::transport::{
@@ -637,12 +637,21 @@ impl ServerState {
     }
 
     async fn sample_resources_lite_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
+        let (snap, _already_published) = self.sample_resources_lite_warm_or_live_tracked().await?;
+        Ok(snap)
+    }
+
+    /// Returns `(snapshot, already_published_to_event_bus)` so callers emitting regular
+    /// `ResourceTick` heartbeats never double-publish on a warm-cache miss.
+    async fn sample_resources_lite_warm_or_live_tracked(
+        &self,
+    ) -> Result<(ResourceSnapshot, bool), BroomieError> {
         {
             let guard = self.warm_resource.read().await;
             if let Some((captured, snap, _is_full)) = guard.as_ref()
                 && captured.elapsed() < RESOURCE_WARM_TTL
             {
-                return Ok(snap.clone());
+                return Ok((snap.clone(), false));
             }
         }
         let snap = self.backend.sample_resources_lite_snapshot().await?;
@@ -656,10 +665,13 @@ impl ServerState {
             }
         }
         self.warm_telemetry_ready.store(true, Ordering::SeqCst);
-        if self.event_bus.has_subscribers(DaemonTopic::ResourceTick) {
+        let published = if self.event_bus.has_subscribers(DaemonTopic::ResourceTick) {
             self.event_bus.publish(resource_tick_event(&snap));
-        }
-        Ok(snap)
+            true
+        } else {
+            false
+        };
+        Ok((snap, published))
     }
 
     async fn sample_hardware_health_cached(&self) -> Result<HardwareHealthSnapshot, BroomieError> {
@@ -1642,7 +1654,10 @@ fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHand
                     .is_none_or(|t| now.duration_since(t) >= PUBSUB_RESOURCE_PUSH_INTERVAL)
             {
                 last_resource_push = Some(now);
-                if let Ok(snap) = state.sample_resources_lite_warm_or_live().await {
+                if let Ok((snap, already_published)) =
+                    state.sample_resources_lite_warm_or_live_tracked().await
+                    && !already_published
+                {
                     // Publish even if satisfied from warm cache so subscribers receive regular ticks.
                     state.event_bus.publish(resource_tick_event(&snap));
                 }
@@ -1653,27 +1668,28 @@ fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHand
                     .is_none_or(|t| now.duration_since(t) >= PUBSUB_AGENT_BURN_PUSH_INTERVAL)
             {
                 last_burn_push = Some(now);
+                let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(16);
+                let bus = Arc::clone(&state.event_bus);
+                let obs_handle = tokio::spawn(async move {
+                    while let Some(ev) = ev_rx.recv().await {
+                        bus.observe_core_event(&ev);
+                    }
+                });
                 for cmd in [
                     CoreCommand::ScanAgents,
                     CoreCommand::ScanAgentUsage {
                         persist_offsets: false,
                     },
                 ] {
-                    let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(8);
-                    let bus = Arc::clone(&state.event_bus);
-                    let obs_handle = tokio::spawn(async move {
-                        while let Some(ev) = ev_rx.recv().await {
-                            bus.observe_core_event(&ev);
-                        }
-                    });
                     drop(
                         state
                             .backend
-                            .execute(cmd, ev_tx, cancel.child_token())
+                            .execute(cmd, ev_tx.clone(), cancel.child_token())
                             .await,
                     );
-                    drop(obs_handle.await);
                 }
+                drop(ev_tx);
+                drop(obs_handle.await);
             }
 
             if want_smart
@@ -1888,6 +1904,7 @@ async fn handle_client_connection(
     let writer_in_flight = Arc::clone(&in_flight);
     let writer_handle = tokio::spawn(async move {
         let mut failed_reqs: HashSet<u64> = HashSet::new();
+        let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut out_closed = false;
         let mut push_closed = false;
         loop {
@@ -1912,11 +1929,14 @@ async fn handle_client_connection(
                 },
                 _ = writer_shutdown.cancelled() => {
                     while let Ok(f) = out_rx.try_recv() {
+                        let flush = out_rx.is_empty();
                         if write_server_frame_isolated(
                             &mut write_half,
                             &f,
                             &mut failed_reqs,
                             &writer_in_flight,
+                            &mut frame_buf,
+                            flush,
                         )
                         .await
                         .is_err()
@@ -1927,11 +1947,14 @@ async fn handle_client_connection(
                     break;
                 }
             };
+            let flush = out_rx.is_empty() && push_rx.is_empty();
             if write_server_frame_isolated(
                 &mut write_half,
                 &frame,
                 &mut failed_reqs,
                 &writer_in_flight,
+                &mut frame_buf,
+                flush,
             )
             .await
             .is_err()
@@ -2453,6 +2476,8 @@ async fn write_server_frame_isolated<W>(
     frame: &ServerFrame,
     failed_reqs: &mut HashSet<u64>,
     in_flight: &Mutex<HashMap<u64, CancellationToken>>,
+    frame_buf: &mut Vec<u8>,
+    flush: bool,
 ) -> Result<(), ()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -2467,7 +2492,7 @@ where
         return Ok(());
     }
 
-    match write_frame_typed(write_half, frame).await {
+    match write_frame_typed_buf(write_half, frame, frame_buf, flush).await {
         Ok(()) => Ok(()),
         Err(FrameWriteError::Transport(io_err)) => {
             tracing::warn!(
@@ -2515,7 +2540,7 @@ where
                     message: reason,
                 },
             };
-            match write_frame_typed(write_half, &fallback).await {
+            match write_frame_typed_buf(write_half, &fallback, frame_buf, flush).await {
                 Ok(()) => Ok(()),
                 Err(FrameWriteError::Transport(io_err)) => {
                     tracing::warn!(
@@ -3966,7 +3991,7 @@ mod tests {
             &mut w,
             &ClientFrame::Execute {
                 req_id: 41,
-                cmd: Box::new(CoreCommand::SaveConfig(BroomieConfig::default())),
+                cmd: Box::new(CoreCommand::SaveConfig(Box::default())),
             },
         )
         .await

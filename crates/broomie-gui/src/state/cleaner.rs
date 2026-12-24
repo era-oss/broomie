@@ -1137,10 +1137,23 @@ impl GuiState {
             })
             .unwrap_or(0);
         let filtered = self.compute_filtered_cleaner_indices(&base);
+        let max_bytes = self
+            .scan_summary
+            .as_ref()
+            .map(|summary| {
+                filtered
+                    .iter()
+                    .filter_map(|&idx| summary.items.get(idx).map(|it| it.size_bytes))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .unwrap_or(1);
         let src_len = self.scan_summary.as_ref().map_or(0, |s| s.items.len());
         self.cached_cleaner_item_indices = base;
         self.cached_user_cache_count = user_count;
         self.cached_filtered_cleaner_indices = filtered;
+        self.cached_cleaner_max_bytes = max_bytes;
         self.cached_cleaner_filter_key = (
             src_len,
             self.search_query.clone(),
@@ -6481,7 +6494,7 @@ mod tests {
         // Syncing ConfigUpdated with empty whitelist_domains flips middle.example.is_allowlisted
         // in place -> must bump cleaner_data_version and invalidate the cached domain list.
         let cfg_empty = state.config.clone();
-        state.apply_event(broomie_core::CoreEvent::ConfigUpdated(cfg_empty));
+        state.apply_event(broomie_core::CoreEvent::ConfigUpdated(Box::new(cfg_empty)));
         assert!(
             state.filtered_browser_domains().is_empty(),
             "ConfigUpdated in-place browser_domains sync must invalidate domain cache"
@@ -6716,5 +6729,35 @@ mod tests {
         assert!(!state.are_all_agent_storage_selected());
         assert!(!state.selected_agent_storage_ids.contains("ag:45d"));
         assert!(state.selected_agent_storage_ids.contains("ag:5d"));
+    }
+
+    #[test]
+    fn rebuild_cleaner_cache_computes_max_bytes_for_filtered_items() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        let mut i1 = test_item("c1", "Sys Small");
+        i1.size_bytes = 500;
+        let mut i2 = test_item("c2", "Browser Big");
+        i2.category = CleanerCategory::Browser;
+        i2.size_bytes = 4_096;
+        let mut i3 = test_item("c3", "Sys Mid");
+        i3.size_bytes = 1_024;
+        state.scan_summary = Some(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![i1, i2, i3],
+            total_bytes: 5_620,
+            selected_bytes: 5_620,
+            duration_ms: 1,
+        });
+        state.rebuild_cleaner_cache();
+        assert_eq!(state.cached_cleaner_max_bytes, 4_096);
+
+        state.cleaner_category_filter = CleanerCategoryFilter::System;
+        state.rebuild_cleaner_cache();
+        assert_eq!(state.cached_cleaner_max_bytes, 1_024);
+
+        state.cleaner_category_filter = CleanerCategoryFilter::All;
+        state.search_query = "no-such-item".to_string();
+        state.rebuild_cleaner_cache();
+        assert_eq!(state.cached_cleaner_max_bytes, 1);
     }
 }

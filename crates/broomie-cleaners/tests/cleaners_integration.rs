@@ -427,7 +427,7 @@ async fn home_project_scanner_detects_prunes_and_classifies() {
         )],
         100,
     );
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
 
     let ctx = ScanContext {
         profile: &profile,
