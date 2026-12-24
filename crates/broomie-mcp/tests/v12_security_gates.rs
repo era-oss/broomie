@@ -62,10 +62,12 @@ fn snapshot_tree(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 fn snapshot_tree_no_shm(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
     snapshot_tree(root)
         .into_iter()
-        .filter(|(p, _, _)| {
-            !p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with("-shm"))
+        .filter(|(p, _, bytes)| {
+            // SQLite WAL read-only opens on a writable dir may materialize `-shm` and an empty
+            // 0-byte `-wal` sidecar after the writer checkpoints and unlinks `-wal` on close;
+            // any non-empty `-wal` must still fail closed.
+            let name = p.file_name().and_then(|n| n.to_str());
+            !name.is_some_and(|n| n.ends_with("-shm") || (n.ends_with("-wal") && bytes.is_empty()))
         })
         .collect()
 }

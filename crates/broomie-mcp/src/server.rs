@@ -35,8 +35,9 @@ pub const ENV_MCP_RATE_LIMIT_RPS: &str = "BROOMIE_MCP_RATE_LIMIT_RPS";
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 const RESPONSE_QUEUE_CAPACITY: usize = 64;
-const MAX_PENDING_PIPELINED: usize = 4096;
-const MAX_CONCURRENT_TOOL_CALLS: usize = 8;
+const MAX_PENDING_PIPELINED: usize = 256;
+const MAX_PENDING_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CONCURRENT_TOOL_CALLS: usize = 8;
 const MAX_RATE_LIMIT_CONFIG: usize = 10_000;
 
 /// Bounded per-client token-bucket rate-limit configuration.
@@ -412,8 +413,9 @@ where
     let mut rate_limiter = TokenBucketRateLimiter::new(options.rate_limit);
     let mut tools_tx_opt = Some(tools_tx);
     let mut resp_tx_opt = Some(resp_tx);
-    let mut pending_tasks: VecDeque<WorkerTask> = VecDeque::new();
+    let mut pending_tasks: VecDeque<(WorkerTask, usize)> = VecDeque::new();
     let mut pending_responses: VecDeque<String> = VecDeque::new();
+    let mut pending_bytes: usize = 0;
     let mut next_invocation_id: u64 = 0;
     let mut eof_reached = false;
 
@@ -432,6 +434,7 @@ where
                         break;
                     };
                     if let Some(resp_line) = pending_responses.pop_front() {
+                        pending_bytes = pending_bytes.saturating_sub(resp_line.len());
                         permit.send(resp_line);
                     }
                 }
@@ -439,18 +442,19 @@ where
                     let Some(permit) = maybe_permit else {
                         break;
                     };
-                    if let Some(task) = pending_tasks.pop_front() {
+                    if let Some((task, task_bytes)) = pending_tasks.pop_front() {
+                        pending_bytes = pending_bytes.saturating_sub(task_bytes);
                         permit.send(task);
                     }
                 }
-                read_res = line_reader.read_line(), if !eof_reached && (pending_tasks.len() + pending_responses.len() < MAX_PENDING_PIPELINED) => {
+                read_res = line_reader.read_line(), if !eof_reached && (pending_tasks.len() + pending_responses.len() < MAX_PENDING_PIPELINED) && (pending_bytes < MAX_PENDING_QUEUE_BYTES) => {
                     match read_res? {
                         None => {
                             eof_reached = true;
                         }
                         Some(BoundedLine::TooLarge) => {
                             if let Some(err_line) = parse_error_line("Parse error: frame exceeds maximum line size", None)
-                                && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                && !enqueue_response(err_line, &mut pending_responses, &mut pending_bytes, &resp_tx_opt)
                             {
                                 break;
                             }
@@ -458,7 +462,7 @@ where
                         Some(BoundedLine::Bytes(bytes)) => {
                             let Ok(line) = String::from_utf8(bytes) else {
                                 if let Some(err_line) = parse_error_line("Parse error: invalid UTF-8", None)
-                                    && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                    && !enqueue_response(err_line, &mut pending_responses, &mut pending_bytes, &resp_tx_opt)
                                 {
                                     break;
                                 }
@@ -467,10 +471,11 @@ where
                             if line.trim().is_empty() {
                                 continue;
                             }
-                            tracing::debug!(bytes = line.len(), "received MCP JSON-RPC line");
+                            let line_bytes = line.len();
+                            tracing::debug!(bytes = line_bytes, "received MCP JSON-RPC line");
                             match parse_and_route_with_profile(&line, options.execution.profile) {
                                 ParsedRequest::ImmediateResponse(resp_line) => {
-                                    if !enqueue_bounded(resp_line, &mut pending_responses, &resp_tx_opt) {
+                                    if !enqueue_response(resp_line, &mut pending_responses, &mut pending_bytes, &resp_tx_opt) {
                                         break;
                                     }
                                 }
@@ -494,7 +499,7 @@ where
                                 } => {
                                     if let Err(retry_after_ms) = rate_limiter.try_acquire() {
                                         if let Some(err_line) = rate_limit_error_line(id, retry_after_ms)
-                                            && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                            && !enqueue_response(err_line, &mut pending_responses, &mut pending_bytes, &resp_tx_opt)
                                         {
                                             break;
                                         }
@@ -520,7 +525,7 @@ where
                                         },
                                         cancel,
                                     };
-                                    if !enqueue_bounded(task, &mut pending_tasks, &tools_tx_opt) {
+                                    if !enqueue_task(task, line_bytes, &mut pending_tasks, &mut pending_bytes, &tools_tx_opt) {
                                         remove_in_flight(&in_flight, &id_key, invocation_id);
                                         break;
                                     }
@@ -528,7 +533,7 @@ where
                                 ParsedRequest::ResourceRead { id, id_key, uri } => {
                                     if let Err(retry_after_ms) = rate_limiter.try_acquire() {
                                         if let Some(err_line) = rate_limit_error_line(id, retry_after_ms)
-                                            && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                            && !enqueue_response(err_line, &mut pending_responses, &mut pending_bytes, &resp_tx_opt)
                                         {
                                             break;
                                         }
@@ -550,7 +555,7 @@ where
                                         kind: WorkerKind::ResourceRead { uri },
                                         cancel,
                                     };
-                                    if !enqueue_bounded(task, &mut pending_tasks, &tools_tx_opt) {
+                                    if !enqueue_task(task, line_bytes, &mut pending_tasks, &mut pending_bytes, &tools_tx_opt) {
                                         remove_in_flight(&in_flight, &id_key, invocation_id);
                                         break;
                                     }
@@ -603,10 +608,11 @@ async fn reserve_opt<T>(tx: Option<&mpsc::Sender<T>>) -> Option<mpsc::Permit<'_,
     }
 }
 
-fn enqueue_bounded<T>(
-    item: T,
-    pending: &mut VecDeque<T>,
-    tx_opt: &Option<mpsc::Sender<T>>,
+fn enqueue_response(
+    item: String,
+    pending: &mut VecDeque<String>,
+    pending_bytes: &mut usize,
+    tx_opt: &Option<mpsc::Sender<String>>,
 ) -> bool {
     let Some(tx) = tx_opt.as_ref() else {
         return false;
@@ -615,13 +621,42 @@ fn enqueue_bounded<T>(
         match tx.try_send(item) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(item)) => {
+                *pending_bytes = pending_bytes.saturating_add(item.len());
                 pending.push_back(item);
                 true
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     } else {
+        *pending_bytes = pending_bytes.saturating_add(item.len());
         pending.push_back(item);
+        true
+    }
+}
+
+fn enqueue_task(
+    item: WorkerTask,
+    item_bytes: usize,
+    pending: &mut VecDeque<(WorkerTask, usize)>,
+    pending_bytes: &mut usize,
+    tx_opt: &Option<mpsc::Sender<WorkerTask>>,
+) -> bool {
+    let Some(tx) = tx_opt.as_ref() else {
+        return false;
+    };
+    if pending.is_empty() {
+        match tx.try_send(item) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                *pending_bytes = pending_bytes.saturating_add(item_bytes);
+                pending.push_back((item, item_bytes));
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    } else {
+        *pending_bytes = pending_bytes.saturating_add(item_bytes);
+        pending.push_back((item, item_bytes));
         true
     }
 }
@@ -934,17 +969,7 @@ pub(crate) fn route_parsed_value_with_profile(parsed: Value, profile: McpProfile
             ))
         }
         "ping" => response_or_noop(JsonRpcResponse::success(id, json!({}))),
-        "tools/list" => {
-            let cached_result = cached_tools_list_result_json(profile);
-            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
-            let mut line = String::with_capacity(32 + id_json.len() + cached_result.len());
-            line.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
-            line.push_str(&id_json);
-            line.push_str(",\"result\":");
-            line.push_str(cached_result);
-            line.push('}');
-            ParsedRequest::ImmediateResponse(line)
-        }
+        "tools/list" => cached_success_response(id, cached_tools_list_result_json(profile)),
         "tools/call" => {
             let Some(params_obj) = params.and_then(Value::as_object) else {
                 return response_or_noop(JsonRpcResponse::error(
@@ -1011,18 +1036,10 @@ pub(crate) fn route_parsed_value_with_profile(parsed: Value, profile: McpProfile
                 progress_token,
             }
         }
-        "resources/list" => response_or_noop(JsonRpcResponse::success(
-            id,
-            json!({
-                "resources": list_resources()
-            }),
-        )),
-        "resources/templates/list" => response_or_noop(JsonRpcResponse::success(
-            id,
-            json!({
-                "resourceTemplates": list_resource_templates()
-            }),
-        )),
+        "resources/list" => cached_success_response(id, cached_resources_list_result_json()),
+        "resources/templates/list" => {
+            cached_success_response(id, cached_resource_templates_list_result_json())
+        }
         "resources/read" => {
             let Some(params_obj) = params.and_then(Value::as_object) else {
                 return response_or_noop(JsonRpcResponse::error(
@@ -1054,12 +1071,7 @@ pub(crate) fn route_parsed_value_with_profile(parsed: Value, profile: McpProfile
                 uri: uri.to_string(),
             }
         }
-        "prompts/list" => response_or_noop(JsonRpcResponse::success(
-            id,
-            json!({
-                "prompts": list_prompts()
-            }),
-        )),
+        "prompts/list" => cached_success_response(id, cached_prompts_list_result_json()),
         "prompts/get" => {
             let Some(params_obj) = params.and_then(Value::as_object) else {
                 return response_or_noop(JsonRpcResponse::error(
@@ -1120,6 +1132,41 @@ pub(crate) fn route_parsed_value_with_profile(parsed: Value, profile: McpProfile
             None,
         )),
     }
+}
+
+fn cached_success_response(id: Value, cached_result: &str) -> ParsedRequest {
+    let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
+    let mut line = String::with_capacity(32 + id_json.len() + cached_result.len());
+    line.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    line.push_str(&id_json);
+    line.push_str(",\"result\":");
+    line.push_str(cached_result);
+    line.push('}');
+    ParsedRequest::ImmediateResponse(line)
+}
+
+fn cached_resources_list_result_json() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| {
+        serde_json::to_string(&json!({ "resources": list_resources() }))
+            .unwrap_or_else(|_| "{\"resources\":[]}".to_string())
+    })
+}
+
+fn cached_resource_templates_list_result_json() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| {
+        serde_json::to_string(&json!({ "resourceTemplates": list_resource_templates() }))
+            .unwrap_or_else(|_| "{\"resourceTemplates\":[]}".to_string())
+    })
+}
+
+fn cached_prompts_list_result_json() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| {
+        serde_json::to_string(&json!({ "prompts": list_prompts() }))
+            .unwrap_or_else(|_| "{\"prompts\":[]}".to_string())
+    })
 }
 
 fn cached_tools_list_result_json(profile: McpProfile) -> &'static str {

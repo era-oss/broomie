@@ -119,9 +119,9 @@ impl AppState {
                         tr(self.language, "tui_m.update.channel_label")
                     ),
                 );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
                 effects.push(TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
                     target_package: UpdatePackage::Cli,
@@ -144,9 +144,9 @@ impl AppState {
                         tr(self.language, "settings.auto_check_updates")
                     ),
                 );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
             }
             Action::ResetSkippedUpdateVersion => {
                 if self.config.skipped_update_version.take().is_some() {
@@ -158,9 +158,9 @@ impl AppState {
                             tr(self.language, "settings.skipped_update_version")
                         ),
                     );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                 }
             }
             Action::CopySystemInfo => {
@@ -190,9 +190,9 @@ impl AppState {
                 self.config.llm.enabled = next;
                 self.config.explainer_ai_opt_in = next;
                 self.config_dirty = true;
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
             }
             Action::LlmOverlayOpenPresetPicker => {
                 self.llm_overlay_models_picker = false;
@@ -212,7 +212,7 @@ impl AppState {
                                 self.config.llm.profiles.len().saturating_sub(1);
                             refresh_tui_llm_keychain_presence(self);
                             effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
-                                self.config.clone(),
+                                Box::new(self.config.clone()),
                             )));
                         }
                     }
@@ -235,17 +235,17 @@ impl AppState {
                     {
                         prof.model = model.id;
                         self.config_dirty = true;
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                             self.config.clone(),
-                        )));
+                        ))));
                     }
                     self.llm_overlay_models_picker = false;
                 } else if let Some(pid) = selected_llm_profile_id(self) {
                     self.config.llm.active_profile_id = Some(pid);
                     self.config_dirty = true;
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                 }
             }
             Action::LlmOverlayPromptApiKey => {
@@ -261,9 +261,9 @@ impl AppState {
             }
             Action::LlmOverlayFetchModels => {
                 if let Some(profile_id) = selected_llm_profile_id(self) {
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ListLlmModels {
                         profile_id,
                     }));
@@ -271,9 +271,9 @@ impl AppState {
             }
             Action::LlmOverlayTestConnection => {
                 if let Some(profile_id) = selected_llm_profile_id(self) {
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                     effects.push(TuiEffect::DispatchCore(CoreCommand::TestLlmProfile {
                         profile_id,
                     }));
@@ -303,9 +303,9 @@ impl AppState {
                     self.llm_overlay_selected =
                         clamp_index(self.llm_overlay_selected, self.config.llm.profiles.len());
                     self.config_dirty = true;
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                 }
             }
             Action::VerifyAuditChain => {
@@ -341,9 +341,9 @@ impl AppState {
                     StatusLevel::Info,
                     format!("{}: {mode_str}", tr(self.language, "tui_m.pm.policy_badge")),
                 );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
             }
             Action::RefreshBackupAudit => {
                 effects.push(TuiEffect::DispatchCore(CoreCommand::AuditBackups));

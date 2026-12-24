@@ -119,7 +119,6 @@ impl CleanSummary {
 
 /// Clean-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CleanCommand {
     ScanCleaners {
         profile: ScanProfile,
@@ -586,7 +585,6 @@ impl TryFrom<CoreCommand> for CleanCommand {
 
 /// Clean-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CleanEvent {
     ScanProgress {
         module_id: String,
@@ -1004,7 +1002,7 @@ mod tests {
             None
         );
         assert_eq!(
-            scan_dedup_key(&CoreCommand::SaveConfig(BroomieConfig::default())),
+            scan_dedup_key(&CoreCommand::SaveConfig(Box::default())),
             None
         );
         assert_eq!(

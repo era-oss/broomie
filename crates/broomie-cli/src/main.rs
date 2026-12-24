@@ -349,11 +349,24 @@ fn main() {
         }
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .into_diagnostic()
-    {
+    let needs_full_runtime = cli.command.is_none()
+        || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty())
+        || matches!(
+            &cli.command,
+            Some(Commands::Daemon(d)) if matches!(d.command, DaemonSubcommand::Run { .. })
+        )
+        || matches!(
+            &cli.command,
+            Some(Commands::Mcp(m))
+                if m.command.is_none()
+                    && matches!(m.transport, cli::McpTransportArg::StreamableHttp)
+        );
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    if !needs_full_runtime {
+        // Keep single-shot CLI and stdio MCP lightweight instead of spawning one worker per core.
+        rt_builder.worker_threads(2);
+    }
+    let rt = match rt_builder.enable_all().build().into_diagnostic() {
         Ok(rt) => rt,
         Err(err) => exit_with_report(err, json, fallback_lang),
     };
@@ -421,7 +434,14 @@ async fn async_main(
             );
         }
     }
-    if !is_mcp && let Some(ref cleanup_paths) = paths {
+    let run_post_update_cleanup = !is_mcp
+        && (is_tui
+            || is_daemon_run
+            || matches!(
+                &cli.command,
+                Some(Commands::Status(_)) | Some(Commands::Update(_)) | Some(Commands::Upgrade(_))
+            ));
+    if run_post_update_cleanup && let Some(ref cleanup_paths) = paths {
         let p = cleanup_paths.clone();
         let state_dir = cleanup_paths.state_dir.clone();
         let exe = std::env::current_exe().ok();

@@ -1565,8 +1565,7 @@ mod tests {
         assert_eq!(helper_ro.access_class, AccessClass::Credentialed);
         assert!(helper_ro.background_allowed);
 
-        let save_cfg: CoreCommand =
-            crate::events::SystemCommand::SaveConfig(Default::default()).into();
+        let save_cfg: CoreCommand = crate::events::SystemCommand::SaveConfig(Box::default()).into();
         assert_eq!(save_cfg.command_policy().domain, CommandDomain::System);
         assert_eq!(
             save_cfg.command_policy().access_class,

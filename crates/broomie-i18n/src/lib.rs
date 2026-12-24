@@ -147,6 +147,41 @@ pub(crate) fn substitute_args(tmpl: &str, args: &[&str]) -> String {
     out
 }
 
+pub(crate) fn substitute_fmt_cow<'a>(
+    tmpl: &'a str,
+    args: &[(&str, &str)],
+) -> std::borrow::Cow<'a, str> {
+    if args.is_empty() || !tmpl.contains('{') {
+        return std::borrow::Cow::Borrowed(tmpl);
+    }
+    std::borrow::Cow::Owned(substitute_fmt(tmpl, args))
+}
+
+pub(crate) fn substitute_args_cow<'a>(tmpl: &'a str, args: &[&str]) -> std::borrow::Cow<'a, str> {
+    if args.is_empty() || !tmpl.contains('{') {
+        return std::borrow::Cow::Borrowed(tmpl);
+    }
+    std::borrow::Cow::Owned(substitute_args(tmpl, args))
+}
+
+/// Looks up a localized template via [`tr`] and substitutes `{name}` named placeholders,
+/// borrowing `&'static str` without heap allocation when no substitution is needed.
+#[must_use]
+pub fn tr_fmt_cow(
+    lang: Language,
+    key: &str,
+    args: &[(&str, &str)],
+) -> std::borrow::Cow<'static, str> {
+    substitute_fmt_cow(tr(lang, key), args)
+}
+
+/// Looks up a localized template via [`tr`] and substitutes `{0}`, `{1}`, ... or sequential `{}`
+/// placeholders, borrowing `&'static str` without heap allocation when no substitution is needed.
+#[must_use]
+pub fn tr_args_cow(lang: Language, key: &str, args: &[&str]) -> std::borrow::Cow<'static, str> {
+    substitute_args_cow(tr(lang, key), args)
+}
+
 /// Looks up a localized template via [`tr`] and substitutes `{name}` named placeholders.
 #[must_use]
 pub fn tr_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
@@ -269,6 +304,23 @@ mod tests {
         assert_eq!(tr_pick(Language::En, "Hello", "Xin chào"), "Hello");
         assert_eq!(tr_pick(Language::Vi, "Hello", ""), "Hello");
         assert_eq!(tr_pick(Language::Vi, "Hello", "Xin chào"), "Xin chào");
+        assert!(matches!(
+            tr_fmt_cow(Language::En, "nav.section.overview", &[]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            tr_args_cow(Language::En, "nav.section.overview", &["ignored"]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            tr_fmt_cow(
+                Language::En,
+                "cleaner.trash_pending_notice",
+                &[("size", "2.5 GB")]
+            )
+            .as_ref(),
+            "Items moved to OS Trash still use 2.5 GB of disk space until Trash is emptied."
+        );
         assert!(has_key("nav.section.overview"));
         assert!(!has_key("__nonexistent_key__"));
     }

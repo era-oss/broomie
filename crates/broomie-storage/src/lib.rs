@@ -528,7 +528,7 @@ impl StorageDb {
 
     /// Inserts or updates a persisted [`DiskSnapshotRecord`] keyed by `id`.
     pub fn insert_disk_snapshot(&self, rec: &DiskSnapshotRecord) -> Result<(), StorageError> {
-        self.with_writer(|conn| disk_snapshots::insert_disk_snapshot(conn, rec))
+        self.insert_disk_snapshot_with_encoding(rec, DiskSnapshotEncoding::Zlib)
     }
 
     /// Inserts or updates a persisted [`DiskSnapshotRecord`] using the requested compression encoding.
@@ -537,8 +537,11 @@ impl StorageDb {
         rec: &DiskSnapshotRecord,
         encoding: DiskSnapshotEncoding,
     ) -> Result<(), StorageError> {
+        // Compress outside the writer mutex so CPU-heavy encoding never blocks concurrent writes.
+        let compressed_blob =
+            disk_snapshots::encode_disk_snapshot_blob(&rec.payload_json, encoding)?;
         self.with_writer(|conn| {
-            disk_snapshots::insert_disk_snapshot_with_encoding(conn, rec, encoding)
+            disk_snapshots::insert_disk_snapshot_encoded(conn, rec, encoding, &compressed_blob)
         })
     }
 
@@ -558,7 +561,10 @@ impl StorageDb {
     ///
     /// Returns `Ok(None)` if not found or if `disk_snapshots` is absent in a legacy read-only DB.
     pub fn load_disk_snapshot(&self, id: &str) -> Result<Option<DiskSnapshotRecord>, StorageError> {
-        self.with_reader(|conn| disk_snapshots::load_disk_snapshot(conn, id))
+        // Decompress after returning the pooled reader connection.
+        let raw = self.with_reader(|conn| disk_snapshots::load_disk_snapshot_raw(conn, id))?;
+        raw.map(disk_snapshots::RawDiskSnapshotRow::decode)
+            .transpose()
     }
 
     /// Deletes a persisted disk snapshot by `id`.
@@ -822,6 +828,16 @@ impl StorageDb {
         self.with_reader(agent_usage::list_agent_usage_offsets)
     }
 
+    /// Lists up to `limit` most recently updated [`AgentUsageOffsetRecord`] entries.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_usage_offsets` is absent in a legacy read-only DB.
+    pub fn list_agent_usage_offsets_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AgentUsageOffsetRecord>, StorageError> {
+        self.with_reader(|conn| agent_usage::list_agent_usage_offsets_limited(conn, limit))
+    }
+
     /// Inserts or updates a batch of [`AgentUsageOffsetRecord`] entries in a single transaction.
     pub fn upsert_agent_usage_offsets_batch(
         &self,
@@ -864,7 +880,11 @@ impl StorageDb {
         &self,
         rec: &AgentFlightSessionRecord,
     ) -> Result<(), StorageError> {
-        self.with_writer(|conn| agent_flights::upsert_agent_flight_session(conn, rec))
+        // Truncate and compress outside the writer mutex.
+        let payloads = agent_flights::prepare_flight_session_payloads(rec)?;
+        self.with_writer(|conn| {
+            agent_flights::upsert_agent_flight_session_prepared(conn, rec, &payloads)
+        })
     }
 
     /// Fetches a single [`AgentFlightSessionRecord`] by `session_id`.
@@ -874,7 +894,9 @@ impl StorageDb {
         &self,
         session_id: &str,
     ) -> Result<Option<AgentFlightSessionRecord>, StorageError> {
-        self.with_reader(|conn| agent_flights::select_agent_flight_session(conn, session_id))
+        let raw = self
+            .with_reader(|conn| agent_flights::select_agent_flight_session_raw(conn, session_id))?;
+        raw.map(agent_flights::RawFlightRow::decode).transpose()
     }
 
     /// Lists up to `limit` most recent [`AgentFlightSessionRecord`] entries ordered newest first.
@@ -884,7 +906,11 @@ impl StorageDb {
         &self,
         limit: usize,
     ) -> Result<Vec<AgentFlightSessionRecord>, StorageError> {
-        self.with_reader(|conn| agent_flights::list_agent_flight_sessions(conn, limit))
+        let raw =
+            self.with_reader(|conn| agent_flights::list_agent_flight_sessions_raw(conn, limit))?;
+        raw.into_iter()
+            .map(agent_flights::RawFlightRow::decode)
+            .collect()
     }
 
     /// Updates the `status` and optional `ended_at` timestamp on an [`AgentFlightSessionRecord`].

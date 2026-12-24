@@ -271,6 +271,7 @@ impl RcloneRunner for SystemRcloneRunner {
             drop(out_h.join());
             drop(err_h.join());
         };
+        let mut poll_ms = 1u64;
         let status = loop {
             if cancel.is_cancelled() {
                 stop_child(&mut child, out_handle, err_handle);
@@ -286,7 +287,13 @@ impl RcloneRunner for SystemRcloneRunner {
                             reason: format!("rclone lsjson timed out after {}s", timeout.as_secs()),
                         });
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = match poll_ms {
+                        1 => 2,
+                        2 => 5,
+                        5 => 10,
+                        _ => 20,
+                    };
                 }
                 Err(err) => {
                     stop_child(&mut child, out_handle, err_handle);
@@ -339,8 +346,6 @@ pub struct RcloneScanReport {
 struct RcloneJsonEntry {
     #[serde(rename = "Path")]
     path: String,
-    #[serde(rename = "Name", default)]
-    name: String,
     #[serde(rename = "Size", default)]
     size: i64,
     #[serde(rename = "ModTime", default)]
@@ -409,12 +414,15 @@ impl DirBuilder {
         }
 
         let head = segments[0];
+        let sub = if let Some(existing) = self.subdirs.get_mut(head) {
+            existing
+        } else {
+            let dir_path = PathBuf::from(format!("{root_prefix}{head}"));
+            self.subdirs
+                .entry(head.to_string())
+                .or_insert_with(|| DirBuilder::new(head.to_string(), dir_path))
+        };
         let next_prefix = format!("{root_prefix}{head}/");
-        let dir_path = PathBuf::from(format!("{root_prefix}{head}"));
-        let sub = self
-            .subdirs
-            .entry(head.to_string())
-            .or_insert_with(|| DirBuilder::new(head.to_string(), dir_path));
         sub.insert_entry(&segments[1..], is_dir, size, modified_at, &next_prefix);
     }
 
@@ -500,7 +508,6 @@ pub fn parse_rclone_lsjson(
         if segments.is_empty() {
             continue;
         }
-        let _ = &entry.name;
         let size = u64::try_from(entry.size.max(0)).unwrap_or(0);
         let modified_at = entry
             .mod_time
@@ -547,7 +554,10 @@ pub fn scan_rclone_disk_with_runner(
         });
     }
 
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stdout_str = match std::str::from_utf8(&out.stdout) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(&out.stdout),
+    };
     let tree = parse_rclone_lsjson(&target, &stdout_str)?;
     let total_bytes = tree.size_bytes;
     let file_count = tree.file_count;

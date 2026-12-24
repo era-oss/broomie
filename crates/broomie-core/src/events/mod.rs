@@ -125,7 +125,6 @@ pub(super) const fn default_macb_cluster_window_secs() -> i64 {
 
 /// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CoreCommand {
     DetectPlatform,
     ScanCleaners {
@@ -419,7 +418,7 @@ pub enum CoreCommand {
     DeleteRecoverySession {
         session_id: String,
     },
-    SaveConfig(BroomieConfig),
+    SaveConfig(Box<BroomieConfig>),
     // v0.3.0 commands
     ScanCloudStorage,
     DeduplicateGroupZeroLoss {
@@ -1109,7 +1108,6 @@ pub enum CoreCommand {
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CoreEvent {
     PlatformDetected(Box<PlatformProfile>),
     ScanProgress {
@@ -1260,7 +1258,7 @@ pub enum CoreEvent {
         session_id: String,
         deleted: bool,
     },
-    ConfigUpdated(BroomieConfig),
+    ConfigUpdated(Box<BroomieConfig>),
     // v0.3.0 events
     CloudStorageReady(Box<CloudStorageSummary>),
     ZeroLossDedupeCompleted(Box<ZeroLossDedupeReport>),
@@ -1665,6 +1663,11 @@ pub trait CoreBackend: Send + Sync {
 
     /// Returns a [`DaemonControl`] handle when this backend is connected to the Broomie daemon.
     fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+        None
+    }
+
+    /// Returns a shared writable [`broomie_storage::StorageDb`] handle when backed by one.
+    fn storage_arc(&self) -> Option<Arc<broomie_storage::StorageDb>> {
         None
     }
 }

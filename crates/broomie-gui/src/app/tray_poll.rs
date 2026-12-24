@@ -37,7 +37,9 @@ pub(super) const AGENTS_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const JOBS_DRAWER_PUBSUB_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const DAEMON_JOBS_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MIN_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DAEMON_PUBSUB_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const DAEMON_PUBSUB_RECONNECT_MAX: Duration = Duration::from_secs(30);
@@ -446,7 +448,7 @@ pub struct RuneAppState {
     pub(super) tasks: GuiTaskManager,
     pub(super) home_dir: PathBuf,
     pub(super) tray: Option<Tray>,
-    pub(super) tray_rx: Option<mpsc::UnboundedReceiver<TrayEvent>>,
+    pub(super) tray_rx: Option<mpsc::Receiver<TrayEvent>>,
     pub(super) last_tray_fingerprint: Option<TrayFingerprint>,
     pub(super) window_visible: bool,
     pub(super) popup_menu: Option<PopupMenuRequest>,
@@ -584,17 +586,16 @@ impl RuneAppState {
         notify_if_busy: bool,
     ) -> SpawnOutcome {
         self.tasks.set_lang(self.gui.active_lang());
-        let running_jobs = self.gui.background_jobs.clone();
         let outcome = self.tasks.try_spawn_commands(
             slot,
-            cmds.clone(),
+            cmds,
             SpawnPolicy::IgnoreIfRunning,
-            &running_jobs,
+            &self.gui.background_jobs,
         );
         if outcome == SpawnOutcome::AlreadyRunning {
             if notify_if_busy {
                 let lang = self.gui.active_lang();
-                let label = self.tasks.active_label_for_cmds(&cmds, slot, lang);
+                let label = self.tasks.active_label_for_slot(slot, lang);
                 self.gui.status_message =
                     tr_fmt(lang, "tasks.already_running", &[("label", &label)]);
             }
@@ -884,11 +885,11 @@ impl RuneAppState {
             .icon_name("broomie")
             .menu(menu);
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         let wake_handle = self.app_handle.clone();
         match Tray::new(spec, move |ev: TrayEvent| {
-            if tx.send(ev).is_err() {
-                tracing::trace!("tray event receiver dropped");
+            if let Err(err) = tx.try_send(ev) {
+                tracing::trace!(%err, "tray event dropped or receiver closed");
             }
             wake_handle.wake();
         }) {
@@ -1007,11 +1008,36 @@ impl RuneAppState {
         let Some(ctrl) = self.backend.daemon_control() else {
             return;
         };
+        if self
+            .tasks
+            .daemon_jobs_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        struct InFlightGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let guard = InFlightGuard(Arc::clone(&self.tasks.daemon_jobs_in_flight));
         let backend = Arc::clone(&self.backend);
         let handle = self.app_handle.clone();
         self.rt_handle.spawn(async move {
-            let status_res = ctrl.daemon_status().await;
-            if let Err(err) = &status_res
+            let _in_flight = guard;
+            let (status_res, jobs_res) = tokio::join!(
+                tokio::time::timeout(DAEMON_JOBS_RPC_TIMEOUT, ctrl.daemon_status()),
+                tokio::time::timeout(DAEMON_JOBS_RPC_TIMEOUT, ctrl.list_background_jobs()),
+            );
+            let status_res = status_res.ok();
+            if let Some(Err(err)) = &status_res
                 && is_daemon_ipc_disconnect_error(err)
                 && !matches!(backend.runtime_info().mode, BackendMode::Daemon { .. })
             {
@@ -1030,8 +1056,8 @@ impl RuneAppState {
                 });
                 return;
             }
-            let status = status_res.ok();
-            let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
+            let status = status_res.and_then(Result::ok);
+            let jobs = jobs_res.ok().and_then(Result::ok).unwrap_or_default();
             handle.update_if(move |s: &mut RuneAppState, _tx: &mut Tx| {
                 let status_changed = s.gui.daemon_status != status;
                 let jobs_changed = s.gui.background_jobs != jobs;
@@ -1435,7 +1461,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         && s.gui.apps_subview == AppsSubView::Uninstaller
         && !s.gui.installed_apps.is_empty()
     {
-        s.tasks.enqueue_visible_app_icons(&mut s.gui);
+        s.tasks.enqueue_visible_app_icons_if_dirty(&mut s.gui);
     }
     if s.tasks.drain_app_icon_results(&mut s.gui) {
         changed = true;
@@ -1596,7 +1622,12 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     if s.window_visible {
         let has_active_work = s.gui.active_jobs_and_tasks_count() > 0 || s.gui.update_applying;
         if s.gui.jobs_drawer_open || has_active_work {
-            if now.duration_since(s.tasks.last_jobs_poll) >= JOBS_DRAWER_POLL_INTERVAL {
+            let poll_interval = if s.tray_overlays.daemon_pubsub_active {
+                JOBS_DRAWER_PUBSUB_POLL_INTERVAL
+            } else {
+                JOBS_DRAWER_POLL_INTERVAL
+            };
+            if now.duration_since(s.tasks.last_jobs_poll) >= poll_interval {
                 s.tasks.last_jobs_poll = now;
                 s.refresh_daemon_jobs_async();
             }
@@ -1608,8 +1639,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 }
                 tx.wake_after_key(WAKE_JOBS_DRAWER, JOBS_DRAWER_TICK_INTERVAL);
             } else if s.gui.jobs_drawer_open {
-                let remaining =
-                    remaining_poll_delay(s.tasks.last_jobs_poll, JOBS_DRAWER_POLL_INTERVAL, now);
+                let remaining = remaining_poll_delay(s.tasks.last_jobs_poll, poll_interval, now);
                 tx.wake_after_key(WAKE_JOBS_DRAWER, remaining);
             }
         } else {
@@ -2049,7 +2079,7 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
             .as_ref()
             .map(|res| res.clean_summary.clone())
     });
-    let Some(summary) = clean_summary else {
+    let Some(summary) = clean_summary.map(Arc::new) else {
         let lang = s.gui.active_lang();
         s.gui.push_toast(
             GuiToastLevel::Warn,
@@ -2060,12 +2090,13 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
         schedule_toast_prune(&s.gui, tx);
         return;
     };
-    let selected_items = s
-        .gui
-        .scan_summary
-        .as_ref()
-        .map(|scan| scan.items.clone())
-        .unwrap_or_default();
+    let selected_items = Arc::new(
+        s.gui
+            .scan_summary
+            .as_ref()
+            .map(|scan| scan.items.clone())
+            .unwrap_or_default(),
+    );
     let lang = s.gui.active_lang();
     let mut opts = FileDialogOptions::default().filter(
         tr(lang, "gui_m.dialog.filter_markdown_json"),
@@ -2078,8 +2109,8 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
         move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
             Ok(Some(path)) => {
                 let handle = app.app_handle.clone();
-                let summary_bg = summary.clone();
-                let items_bg = selected_items.clone();
+                let summary_bg = Arc::clone(&summary);
+                let items_bg = Arc::clone(&selected_items);
                 let path_bg = path.clone();
                 app.rt_handle.spawn(async move {
                     let write_res = tokio::task::spawn_blocking(move || {

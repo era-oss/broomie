@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use broomie_analyzer::{CachedMediaHash, MediaHashCache, MediaKind};
 use broomie_storage::{MediaHashRecord, StorageDb};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 /// SQLite-backed [`MediaHashCache`] adapter backed by [`StorageDb`].
 ///
@@ -67,6 +67,8 @@ impl MediaHashCache for StorageMediaHashCache {
                     duration_ms: rec.duration_ms,
                     updated_at: now,
                     is_lossless: rec.is_lossless,
+                    exif_taken_at_ms: rec.exif_taken_at.map(|dt| dt.timestamp_millis()),
+                    exif_checked: rec.exif_checked,
                 })
             })
             .collect();
@@ -110,5 +112,9 @@ fn record_to_cached(rec: MediaHashRecord) -> Option<CachedMediaHash> {
         bitrate: rec.bitrate,
         duration_ms: rec.duration_ms,
         is_lossless: rec.is_lossless,
+        exif_taken_at: rec
+            .exif_taken_at_ms
+            .and_then(DateTime::from_timestamp_millis),
+        exif_checked: rec.exif_checked,
     })
 }

@@ -100,7 +100,16 @@ async fn stdio_profile_filtering_and_alias_normalization_across_all_profiles() {
             .collect();
         assert_eq!(lines.len(), 3);
 
-        let list_tools_arr = lines[0]["result"]["tools"].as_array().expect("tools array");
+        // Concurrent JoinSet execution may deliver fast rejections before spawn_blocking path checks.
+        let by_id: std::collections::HashMap<i64, &Value> = lines
+            .iter()
+            .filter_map(|line| line["id"].as_i64().map(|id| (id, line)))
+            .collect();
+        assert_eq!(by_id.len(), 3, "expected responses for IDs 1, 2, and 3");
+
+        let list_tools_arr = by_id[&1]["result"]["tools"]
+            .as_array()
+            .expect("tools array");
         assert_eq!(list_tools_arr.len(), expected_count);
 
         let expected_names: BTreeSet<String> = list_tools_for_profile(profile)
@@ -115,13 +124,13 @@ async fn stdio_profile_filtering_and_alias_normalization_across_all_profiles() {
 
         if allowed_sample == TOOL_EXPLAIN_ENTITY {
             // Required params missing -> -32602 (means it passed profile filter!)
-            assert_eq!(lines[1]["error"]["code"], error_codes::INVALID_PARAMS);
+            assert_eq!(by_id[&2]["error"]["code"], error_codes::INVALID_PARAMS);
         } else {
-            assert_eq!(lines[1]["result"]["isError"], false);
+            assert_eq!(by_id[&2]["result"]["isError"], false);
         }
 
         // Blocked / out-of-profile tool returns clean isError: true rejection.
-        assert_eq!(lines[2]["result"]["isError"], true);
+        assert_eq!(by_id[&3]["result"]["isError"], true);
     }
 
     // Legacy unprefixed names and canonical `broomie_*` aliases work identically under `core` & `recovery`.

@@ -1,5 +1,3 @@
-use std::sync::PoisonError;
-
 use chrono::{Duration, Utc};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -336,6 +334,8 @@ fn media_hashes_upsert_lookup_dhash_batch_and_prune() {
         duration_ms: None,
         updated_at: t0,
         is_lossless: true,
+        exif_taken_at_ms: Some(1_699_999_000_000),
+        exif_checked: true,
     };
     db.upsert_media_hash(&img).expect("upsert image");
 
@@ -390,6 +390,8 @@ fn media_hashes_upsert_lookup_dhash_batch_and_prune() {
             duration_ms: Some(245_123),
             updated_at: t0,
             is_lossless: true,
+            exif_taken_at_ms: None,
+            exif_checked: false,
         },
         MediaHashRecord {
             path: "/music/new.mp3".to_string(),
@@ -404,6 +406,8 @@ fn media_hashes_upsert_lookup_dhash_batch_and_prune() {
             duration_ms: Some(180_000),
             updated_at: t1,
             is_lossless: false,
+            exif_taken_at_ms: None,
+            exif_checked: true,
         },
     ];
     db.upsert_media_hashes_batch(&batch).expect("batch upsert");
@@ -865,6 +869,8 @@ fn audits_batch_wal_checkpoint_and_prune_retention_all() {
         duration_ms: None,
         updated_at: old,
         is_lossless: true,
+        exif_taken_at_ms: None,
+        exif_checked: false,
     })
     .expect("old media");
 
@@ -1514,11 +1520,7 @@ fn reader_pool_checkout_times_out_and_handles_missing_tables_on_prune() {
     let db_path = tmp.path().join("pool.db");
     let db = StorageDb::open(&db_path).expect("open db");
     let pool = db.readers.as_ref().expect("reader pool");
-    let pool_len = pool
-        .conns
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len();
+    let pool_len = pool.max_conns;
     let mut guards = Vec::with_capacity(pool_len);
     for _ in 0..pool_len {
         guards.push(

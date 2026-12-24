@@ -1477,9 +1477,9 @@ impl AppState {
         if self.backend_read_only {
             Vec::new()
         } else {
-            let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+            let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                 self.config.clone(),
-            ))];
+            )))];
             if !self.is_scan_active(BusyOp::CleanerScan, Some("scan.browser_domains")) {
                 eff.push(TuiEffect::DispatchCore(
                     CoreCommand::InspectBrowserDomainStorage,

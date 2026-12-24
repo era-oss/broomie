@@ -1016,13 +1016,37 @@ fn segment_matches_any_exact_or_glob(seg_stripped: &str, targets: &[&str]) -> bo
     if !has_glob_meta(seg_stripped) {
         return targets.iter().any(|t| seg_stripped.eq_ignore_ascii_case(t));
     }
-    let Ok(glob) = globset::GlobBuilder::new(seg_stripped)
-        .case_insensitive(true)
-        .build()
-    else {
+    static LINT_GLOB_CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, Option<globset::GlobMatcher>>>,
+    > = std::sync::OnceLock::new();
+    const MAX_LINT_GLOB_CACHE: usize = 512;
+
+    let cache =
+        LINT_GLOB_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let cached_matcher = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(seg_stripped)
+        .cloned();
+    let matcher_opt = match cached_matcher {
+        Some(m) => m,
+        None => {
+            let compiled = globset::GlobBuilder::new(seg_stripped)
+                .case_insensitive(true)
+                .build()
+                .ok()
+                .map(|g| g.compile_matcher());
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_LINT_GLOB_CACHE {
+                guard.clear();
+            }
+            guard.insert(seg_stripped.to_string(), compiled.clone());
+            compiled
+        }
+    };
+    let Some(matcher) = matcher_opt else {
         return true;
     };
-    let matcher = glob.compile_matcher();
     targets.iter().any(|t| matcher.is_match(t))
 }
 

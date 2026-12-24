@@ -3,9 +3,9 @@
 //! Each `.tsv` file stores `key\tvalue` rows (with literal `\n` escaped as `\\n`).
 //! Single-line values slice directly into the `include_str!` static buffer with
 //! zero heap allocation; only entries containing `\n` allocate once via `Box::leak`
-//! inside a `OnceLock` map.
+//! inside a `OnceLock` sorted table searched via binary search (zero SipHash overhead
+//! and compact contiguous memory layout).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use broomie_platform::Language;
@@ -22,8 +22,8 @@ static DE_PLURAL: &str = include_str!("../locales/de_plural.tsv");
 static FR_PLURAL: &str = include_str!("../locales/fr_plural.tsv");
 static ES_PLURAL: &str = include_str!("../locales/es_plural.tsv");
 
-type StdMap = HashMap<&'static str, &'static str>;
-type PluralMap = HashMap<&'static str, (&'static str, &'static str)>;
+type StdMap = Box<[(&'static str, &'static str)]>;
+type PluralMap = Box<[(&'static str, (&'static str, &'static str))]>;
 
 static JA_STD_MAP: OnceLock<StdMap> = OnceLock::new();
 static ZH_CN_STD_MAP: OnceLock<StdMap> = OnceLock::new();
@@ -48,7 +48,7 @@ fn unescape_value(raw: &'static str) -> &'static str {
 
 fn parse_std_tsv(src: &'static str) -> StdMap {
     let approx_rows = src.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-    let mut map = HashMap::with_capacity(approx_rows);
+    let mut entries = Vec::with_capacity(approx_rows);
     for raw_line in src.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.trim().is_empty() || line.starts_with('#') {
@@ -61,14 +61,16 @@ fn parse_std_tsv(src: &'static str) -> StdMap {
         if key.is_empty() || raw_val.trim().is_empty() {
             continue;
         }
-        map.insert(key, unescape_value(raw_val));
+        entries.push((key, unescape_value(raw_val)));
     }
-    map
+    entries.sort_by_key(|&(k, _)| k);
+    entries.dedup_by_key(|(k, _)| *k);
+    entries.into_boxed_slice()
 }
 
 fn parse_plural_tsv(src: &'static str) -> PluralMap {
     let approx_rows = src.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-    let mut map = HashMap::with_capacity(approx_rows);
+    let mut entries = Vec::with_capacity(approx_rows);
     for raw_line in src.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.trim().is_empty() || line.starts_with('#') {
@@ -84,9 +86,11 @@ fn parse_plural_tsv(src: &'static str) -> PluralMap {
         if key.is_empty() || (raw_one.trim().is_empty() && raw_other.trim().is_empty()) {
             continue;
         }
-        map.insert(key, (unescape_value(raw_one), unescape_value(raw_other)));
+        entries.push((key, (unescape_value(raw_one), unescape_value(raw_other))));
     }
-    map
+    entries.sort_by_key(|&(k, _)| k);
+    entries.dedup_by_key(|(k, _)| *k);
+    entries.into_boxed_slice()
 }
 
 /// Looks up a standard translation for `key` in `Ja | ZhCn | De | Fr | Es`.
@@ -100,7 +104,9 @@ pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
         Language::Es => ES_STD_MAP.get_or_init(|| parse_std_tsv(ES_STD)),
         Language::En | Language::Vi => return None,
     };
-    map.get(key).copied()
+    map.binary_search_by_key(&key, |&(k, _)| k)
+        .ok()
+        .map(|idx| map[idx].1)
 }
 
 /// Looks up `(one, other)` plural templates for `key` in `Ja | ZhCn | De | Fr | Es`.
@@ -114,7 +120,9 @@ pub fn lookup_plural(lang: Language, key: &str) -> Option<(&'static str, &'stati
         Language::Es => ES_PLURAL_MAP.get_or_init(|| parse_plural_tsv(ES_PLURAL)),
         Language::En | Language::Vi => return None,
     };
-    map.get(key).copied()
+    map.binary_search_by_key(&key, |&(k, _)| k)
+        .ok()
+        .map(|idx| map[idx].1)
 }
 
 #[cfg(test)]
@@ -167,20 +175,29 @@ mod tests {
         let sample: &'static str =
             "# comment\nkey.single\thello world\r\nkey.multi\tline1\\nline2\n";
         let parsed = parse_std_tsv(sample);
-        assert_eq!(parsed.get("key.single"), Some(&"hello world"));
+        let single = parsed
+            .binary_search_by_key(&"key.single", |&(k, _)| k)
+            .ok()
+            .map(|i| parsed[i].1);
+        assert_eq!(single, Some("hello world"));
         // Single-line entry slices directly into `sample` without heap allocation.
-        let single_ptr = parsed["key.single"].as_ptr() as usize;
+        let single_ptr = single.map_or(0, |s| s.as_ptr() as usize);
         let sample_start = sample.as_ptr() as usize;
         let sample_end = sample_start + sample.len();
         assert!(single_ptr >= sample_start && single_ptr < sample_end);
-        assert_eq!(parsed.get("key.multi"), Some(&"line1\nline2"));
+        let multi = parsed
+            .binary_search_by_key(&"key.multi", |&(k, _)| k)
+            .ok()
+            .map(|i| parsed[i].1);
+        assert_eq!(multi, Some("line1\nline2"));
 
         let plural_sample: &'static str = "p.items\t{count} item\t{count} items\\nextra\n";
         let plural_parsed = parse_plural_tsv(plural_sample);
-        assert_eq!(
-            plural_parsed.get("p.items"),
-            Some(&("{count} item", "{count} items\nextra"))
-        );
+        let p_items = plural_parsed
+            .binary_search_by_key(&"p.items", |&(k, _)| k)
+            .ok()
+            .map(|i| plural_parsed[i].1);
+        assert_eq!(p_items, Some(("{count} item", "{count} items\nextra")));
     }
 
     #[test]

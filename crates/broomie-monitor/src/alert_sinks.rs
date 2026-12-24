@@ -947,14 +947,49 @@ pub fn dispatch_alert_to_sinks(
     policy: &AlertDeliveryPolicy,
     cancel: &CancellationToken,
 ) -> Vec<AlertSinkBatchOutcome> {
-    sinks
-        .iter()
-        .enumerate()
-        .map(|(sink_index, sink)| AlertSinkBatchOutcome {
-            sink_index,
-            sink_kind: sink.kind_name(),
-            result: dispatch_alert(sink, alert, policy, cancel),
-        })
+    if sinks.len() <= 1 {
+        return sinks
+            .iter()
+            .enumerate()
+            .map(|(sink_index, sink)| AlertSinkBatchOutcome {
+                sink_index,
+                sink_kind: sink.kind_name(),
+                result: dispatch_alert(sink, alert, policy, cancel),
+            })
+            .collect();
+    }
+
+    const MAX_CONCURRENT_SINKS: usize = 8;
+    let slots: Vec<std::sync::Mutex<Option<AlertSinkBatchOutcome>>> = (0..sinks.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = sinks.len().min(MAX_CONCURRENT_SINKS);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let sink_index = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(sink) = sinks.get(sink_index) else {
+                        break;
+                    };
+                    let outcome = AlertSinkBatchOutcome {
+                        sink_index,
+                        sink_kind: sink.kind_name(),
+                        result: dispatch_alert(sink, alert, policy, cancel),
+                    };
+                    if let Ok(mut slot) = slots[sink_index].lock() {
+                        *slot = Some(outcome);
+                    }
+                }
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
         .collect()
 }
 
@@ -1277,7 +1312,8 @@ mod tests {
 
         let outcomes = dispatch_alert_to_sinks(&sinks, &alert, &policy, &cancel);
         assert_eq!(outcomes.len(), 7);
-        for outcome in &outcomes {
+        for (idx, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(outcome.sink_index, idx);
             let receipt = match &outcome.result {
                 Ok(r) => r,
                 Err(err) => panic!("sink {} failed: {err}", outcome.sink_kind),
@@ -1291,44 +1327,55 @@ mod tests {
         };
         assert_eq!(captured.len(), 7);
 
+        let by_target: HashMap<&str, &CapturedHttpRequest> = captured
+            .iter()
+            .map(|req| (req.target.as_str(), req))
+            .collect();
+        let req_for = |path: &str| -> &CapturedHttpRequest {
+            match by_target.get(path) {
+                Some(r) => r,
+                None => panic!("missing mock request for {path}"),
+            }
+        };
+
         // 1. ntfy Bearer
-        assert_eq!(captured[0].method, "POST");
-        assert_eq!(captured[0].target, "/broomie-ops");
+        let ntfy_bearer = req_for("/broomie-ops");
+        assert_eq!(ntfy_bearer.method, "POST");
         assert_eq!(
-            captured[0].headers.get("authorization").map(String::as_str),
+            ntfy_bearer.headers.get("authorization").map(String::as_str),
             Some("Bearer tk_ntfy_secret")
         );
         assert_eq!(
-            captured[0].headers.get("x-title").map(String::as_str),
+            ntfy_bearer.headers.get("x-title").map(String::as_str),
             Some("Disk Space Low on NVMe0")
         );
         assert_eq!(
-            captured[0].headers.get("x-priority").map(String::as_str),
+            ntfy_bearer.headers.get("x-priority").map(String::as_str),
             Some("5")
         );
         assert_eq!(
-            captured[0].headers.get("x-tags").map(String::as_str),
+            ntfy_bearer.headers.get("x-tags").map(String::as_str),
             Some("ops,disk,nvme")
         );
 
         // 2. ntfy Basic (`alice:pw` -> `YWxpY2U6cHc=`)
-        assert_eq!(captured[1].target, "/broomie-basic");
+        let ntfy_basic = req_for("/broomie-basic");
         assert_eq!(
-            captured[1].headers.get("authorization").map(String::as_str),
+            ntfy_basic.headers.get("authorization").map(String::as_str),
             Some("Basic YWxpY2U6cHc=")
         );
         assert_eq!(
-            captured[1].headers.get("x-priority").map(String::as_str),
+            ntfy_basic.headers.get("x-priority").map(String::as_str),
             Some("4")
         );
 
         // 3. Gotify
-        assert_eq!(captured[2].target, "/gotify/message");
+        let gotify = req_for("/gotify/message");
         assert_eq!(
-            captured[2].headers.get("x-gotify-key").map(String::as_str),
+            gotify.headers.get("x-gotify-key").map(String::as_str),
             Some("AgotifyToken123")
         );
-        let gotify_json: serde_json::Value = match serde_json::from_slice(&captured[2].body) {
+        let gotify_json: serde_json::Value = match serde_json::from_slice(&gotify.body) {
             Ok(v) => v,
             Err(err) => panic!("gotify json: {err}"),
         };
@@ -1337,8 +1384,8 @@ mod tests {
         assert_eq!(gotify_json["extras"]["broomie"]["severity"], "critical");
 
         // 4. Discord
-        assert_eq!(captured[3].target, "/discord/webhook");
-        let discord_json: serde_json::Value = match serde_json::from_slice(&captured[3].body) {
+        let discord = req_for("/discord/webhook");
+        let discord_json: serde_json::Value = match serde_json::from_slice(&discord.body) {
             Ok(v) => v,
             Err(err) => panic!("discord json: {err}"),
         };
@@ -1350,8 +1397,8 @@ mod tests {
         assert_eq!(discord_json["embeds"][0]["color"], 0xE7_4C_3C);
 
         // 5. Telegram
-        assert_eq!(captured[4].target, "/bot123456:ABC-DEF/sendMessage");
-        let tg_json: serde_json::Value = match serde_json::from_slice(&captured[4].body) {
+        let telegram = req_for("/bot123456:ABC-DEF/sendMessage");
+        let tg_json: serde_json::Value = match serde_json::from_slice(&telegram.body) {
             Ok(v) => v,
             Err(err) => panic!("telegram json: {err}"),
         };
@@ -1365,8 +1412,8 @@ mod tests {
         );
 
         // 6. Slack Block Kit
-        assert_eq!(captured[5].target, "/slack/hook");
-        let slack_json: serde_json::Value = match serde_json::from_slice(&captured[5].body) {
+        let slack = req_for("/slack/hook");
+        let slack_json: serde_json::Value = match serde_json::from_slice(&slack.body) {
             Ok(v) => v,
             Err(err) => panic!("slack json: {err}"),
         };
@@ -1378,12 +1425,12 @@ mod tests {
         assert_eq!(slack_json["blocks"][0]["type"], "header");
 
         // 7. Generic JSON Webhook
-        assert_eq!(captured[6].target, "/custom/events");
+        let webhook = req_for("/custom/events");
         assert_eq!(
-            captured[6].headers.get("x-broomie-env").map(String::as_str),
+            webhook.headers.get("x-broomie-env").map(String::as_str),
             Some("homelab")
         );
-        let webhook_json: serde_json::Value = match serde_json::from_slice(&captured[6].body) {
+        let webhook_json: serde_json::Value = match serde_json::from_slice(&webhook.body) {
             Ok(v) => v,
             Err(err) => panic!("webhook json: {err}"),
         };

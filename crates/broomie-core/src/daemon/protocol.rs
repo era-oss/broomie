@@ -569,6 +569,52 @@ impl ServerFrame {
     }
 }
 
+const MAX_RETAINED_FRAME_WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// Writes a single serialized NDJSON frame (newline-terminated) using a reusable scratch buffer
+/// and optional flush coalescing, distinguishing pre-write framing rejection from transport I/O.
+pub(crate) async fn write_frame_typed_buf<W, T>(
+    writer: &mut W,
+    frame: &T,
+    buf: &mut Vec<u8>,
+    flush: bool,
+) -> Result<(), FrameWriteError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    buf.clear();
+    serde_json::to_writer(&mut *buf, frame).map_err(|e| {
+        buf.clear();
+        FrameWriteError::RejectedBeforeWrite(format!("failed to serialize daemon frame: {e}"))
+    })?;
+    if buf.len() >= MAX_DAEMON_FRAME_BYTES {
+        let len = buf.len();
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_FRAME_WRITE_BUF_BYTES {
+            buf.shrink_to(MAX_RETAINED_FRAME_WRITE_BUF_BYTES);
+        }
+        return Err(FrameWriteError::RejectedBeforeWrite(format!(
+            "daemon frame exceeds {} byte limit ({len} bytes)",
+            MAX_DAEMON_FRAME_BYTES
+        )));
+    }
+    buf.push(b'\n');
+    let write_res = writer
+        .write_all(buf)
+        .await
+        .map_err(FrameWriteError::Transport);
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_FRAME_WRITE_BUF_BYTES {
+        buf.shrink_to(MAX_RETAINED_FRAME_WRITE_BUF_BYTES);
+    }
+    write_res?;
+    if flush {
+        writer.flush().await.map_err(FrameWriteError::Transport)?;
+    }
+    Ok(())
+}
+
 /// Writes a single serialized NDJSON frame (newline-terminated), distinguishing pre-write framing
 /// rejection from transport I/O failures so callers can isolate oversized frames per request.
 pub(crate) async fn write_frame_typed<W, T>(
@@ -579,23 +625,8 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut line = serde_json::to_vec(frame).map_err(|e| {
-        FrameWriteError::RejectedBeforeWrite(format!("failed to serialize daemon frame: {e}"))
-    })?;
-    if line.len() >= MAX_DAEMON_FRAME_BYTES {
-        return Err(FrameWriteError::RejectedBeforeWrite(format!(
-            "daemon frame exceeds {} byte limit ({} bytes)",
-            MAX_DAEMON_FRAME_BYTES,
-            line.len()
-        )));
-    }
-    line.push(b'\n');
-    writer
-        .write_all(&line)
-        .await
-        .map_err(FrameWriteError::Transport)?;
-    writer.flush().await.map_err(FrameWriteError::Transport)?;
-    Ok(())
+    let mut line = Vec::new();
+    write_frame_typed_buf(writer, frame, &mut line, true).await
 }
 
 /// Writes a single serialized NDJSON frame (newline-terminated) bounded by [`MAX_DAEMON_FRAME_BYTES`].
@@ -757,10 +788,11 @@ where
     R: AsyncBufRead + Unpin,
     T: for<'de> Deserialize<'de>,
 {
-    let Some(line) = read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES).await? else {
+    let Some(line_bytes) = read_bounded_line(reader, MAX_DAEMON_FRAME_BYTES).await? else {
         return Ok(None);
     };
-    let parsed = serde_json::from_str::<T>(&line).map_err(|e| {
+    let parsed = serde_json::from_slice::<T>(&line_bytes).map_err(|e| {
+        let line = String::from_utf8_lossy(&line_bytes);
         let env = extract_safe_ndjson_envelope(&line);
         let err_msg = sanitize_serde_json_error(&e);
         BroomieError::Other(format!(
@@ -780,7 +812,7 @@ where
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
-) -> Result<Option<String>, BroomieError> {
+) -> Result<Option<Vec<u8>>, BroomieError> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
@@ -819,9 +851,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             "empty NDJSON frame received".to_string(),
         ));
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|e| BroomieError::Other(format!("daemon frame is not valid UTF-8: {e}")))
+    Ok(Some(buf))
 }
 
 /// Returns a self-describing JSON Schema for the Broomie daemon IPC protocol.

@@ -60,7 +60,6 @@ pub struct AiModelsVramReport {
 
 /// Disk-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum DiskCommand {
     ScanDisk {
         root: PathBuf,
@@ -559,7 +558,6 @@ impl TryFrom<CoreCommand> for DiskCommand {
 
 /// Disk-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum DiskEvent {
     DiskTreeReady(DiskTreeNode),
     HiddenSpaceInsightsReady(Vec<HiddenSpaceInsight>),

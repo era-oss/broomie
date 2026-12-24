@@ -83,6 +83,34 @@ pub(super) fn resolve_cached_theme_scaled(
     })
 }
 
+thread_local! {
+    static ACTIVE_RENDER_THEME: std::cell::RefCell<Option<Arc<BroomieTheme>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveRenderThemeGuard;
+
+impl Drop for ActiveRenderThemeGuard {
+    fn drop(&mut self) {
+        ACTIVE_RENDER_THEME.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+/// Returns an `Arc<BroomieTheme>` handle matching `theme` without deep-cloning
+/// [`BroomieTheme`] / [`rune_kit::Kit`] during active shell renders.
+pub(crate) fn clone_theme_arc(theme: &BroomieTheme) -> Arc<BroomieTheme> {
+    ACTIVE_RENDER_THEME.with(|slot| {
+        if let Some(active) = slot.borrow().as_ref()
+            && std::ptr::eq(active.as_ref(), theme)
+        {
+            return Arc::clone(active);
+        }
+        Arc::new(theme.clone())
+    })
+}
+
 fn render_shell<S: GuiHost>(
     host: &S,
     cx: &mut Cx<S>,
@@ -109,6 +137,10 @@ fn render_shell<S: GuiHost>(
     };
     let theme_arc =
         resolve_cached_theme_scaled(active_theme_kind, cx.system_dark(), gui.ui_font_scale);
+    ACTIVE_RENDER_THEME.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::clone(&theme_arc));
+    });
+    let _theme_guard = ActiveRenderThemeGuard;
     let theme = &*theme_arc;
     let k = &theme.kit;
 

@@ -8,6 +8,7 @@
 //! - Emits recovered tables/rows to a new `.sqlite` binary database or `.sql` dump on a separate
 //!   volume (`SameDrive` hard-blocked, atomic `0o600` no-clobber writes)
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,12 @@ const MAX_SALVAGE_PAGES: u32 = 2_000_000;
 const MAX_OVERFLOW_HOPS: usize = 4096;
 const MAX_ROWS_PER_TABLE: usize = 500_000;
 const OUT_PAGE_SIZE: usize = 4096;
+/// Sequential WAL read chunk target (2 MiB, aligned down to a multiple of frame stride).
+const WAL_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
+/// Strict RAM budget for the latest WAL page overlay map (64 MiB).
+const MAX_WAL_LATEST_BYTES: usize = 64 * 1024 * 1024;
+/// Strict RAM budget for superseded historical WAL frames (32 MiB).
+const MAX_WAL_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Output container format for salvaged SQLite records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,12 +649,12 @@ struct PageStore<'a> {
 }
 
 impl PageStore<'_> {
-    fn read_page(&self, page_no: u32) -> Option<Vec<u8>> {
+    fn read_page(&self, page_no: u32) -> Option<Cow<'_, [u8]>> {
         if page_no == 0 || page_no > self.total_pages {
             return None;
         }
         if let Some(wal_page) = self.wal_latest.get(&page_no) {
-            return Some(wal_page.clone());
+            return Some(Cow::Borrowed(wal_page.as_slice()));
         }
         let off = u64::from(page_no - 1).checked_mul(self.page_size as u64)?;
         let mut buf = vec![0u8; self.page_size];
@@ -655,7 +662,7 @@ impl PageStore<'_> {
         if got == 0 {
             return None;
         }
-        Some(buf)
+        Some(Cow::Owned(buf))
     }
 
     fn is_wal_page(&self, page_no: u32) -> bool {
@@ -770,29 +777,75 @@ fn parse_wal_frames(
     let salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
     let salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
 
-    let frame_stride = 24u64 + u64::from(wal_ps);
+    let frame_stride = 24usize.saturating_add(wal_ps as usize);
+    let page_len = wal_ps as usize;
+    let frames_per_chunk = (WAL_READ_BUF_BYTES / frame_stride).max(1);
+    let chunk_cap = frames_per_chunk.saturating_mul(frame_stride);
+    let mut read_buf = vec![0u8; chunk_cap];
+    let mut latest_bytes = 0usize;
+    let mut history_bytes = 0usize;
+    let mut latest_capped_warned = false;
+    let mut history_capped_warned = false;
+
     let mut pos = 32u64;
     let mut count = 0usize;
-    while pos + frame_stride <= wal_len && count < 200_000 {
-        let mut fhdr = [0u8; 24];
-        if wal.read_exact_or_eof(pos, &mut fhdr).unwrap_or(0) < 24 {
+    let mut stop = false;
+    while !stop && pos.saturating_add(frame_stride as u64) <= wal_len && count < 200_000 {
+        let remaining_frames = 200_000usize.saturating_sub(count);
+        let available_frames =
+            usize::try_from((wal_len - pos) / frame_stride as u64).unwrap_or(frames_per_chunk);
+        let batch_frames = available_frames.min(frames_per_chunk).min(remaining_frames);
+        if batch_frames == 0 {
             break;
         }
-        let pgno = u32::from_be_bytes([fhdr[0], fhdr[1], fhdr[2], fhdr[3]]);
-        let fs1 = u32::from_be_bytes([fhdr[8], fhdr[9], fhdr[10], fhdr[11]]);
-        let fs2 = u32::from_be_bytes([fhdr[12], fhdr[13], fhdr[14], fhdr[15]]);
-        if pgno == 0 || fs1 != salt1 || fs2 != salt2 {
+        let to_read = batch_frames.saturating_mul(frame_stride);
+        let got = wal
+            .read_exact_or_eof(pos, &mut read_buf[..to_read])
+            .unwrap_or(0);
+        let full_frames = got / frame_stride;
+        if full_frames == 0 {
             break;
         }
-        let mut page = vec![0u8; wal_ps as usize];
-        if wal.read_exact_or_eof(pos + 24, &mut page).unwrap_or(0) < wal_ps as usize {
-            break;
+
+        for f_idx in 0..full_frames {
+            let f_off = f_idx * frame_stride;
+            let fhdr = &read_buf[f_off..f_off + 24];
+            let pgno = u32::from_be_bytes([fhdr[0], fhdr[1], fhdr[2], fhdr[3]]);
+            let fs1 = u32::from_be_bytes([fhdr[8], fhdr[9], fhdr[10], fhdr[11]]);
+            let fs2 = u32::from_be_bytes([fhdr[12], fhdr[13], fhdr[14], fhdr[15]]);
+            if pgno == 0 || fs1 != salt1 || fs2 != salt2 {
+                stop = true;
+                break;
+            }
+            let page_slice = &read_buf[f_off + 24..f_off + frame_stride];
+            if let Some(existing) = latest.get_mut(&pgno) {
+                if history_bytes.saturating_add(page_len) <= MAX_WAL_HISTORY_BYTES {
+                    let prev = std::mem::replace(existing, page_slice.to_vec());
+                    history_bytes = history_bytes.saturating_add(prev.len());
+                    history.push((pgno, prev));
+                } else {
+                    existing.copy_from_slice(page_slice);
+                    if !history_capped_warned {
+                        history_capped_warned = true;
+                        warnings.push(
+                            "Companion -wal history exceeded 32 MiB budget; older superseded frames omitted."
+                                .to_string(),
+                        );
+                    }
+                }
+            } else if latest_bytes.saturating_add(page_len) <= MAX_WAL_LATEST_BYTES {
+                latest.insert(pgno, page_slice.to_vec());
+                latest_bytes = latest_bytes.saturating_add(page_len);
+            } else if !latest_capped_warned {
+                latest_capped_warned = true;
+                warnings.push(
+                    "Companion -wal latest overlay exceeded 64 MiB budget; remaining new pages skipped."
+                        .to_string(),
+                );
+            }
+            count += 1;
         }
-        if let Some(prev) = latest.insert(pgno, page) {
-            history.push((pgno, prev));
-        }
-        count += 1;
-        pos += frame_stride;
+        pos = pos.saturating_add((full_frames * frame_stride) as u64);
     }
     *frames_parsed = count;
 }
@@ -1794,5 +1847,43 @@ mod tests {
         assert!(!corrupt_rep.header_valid);
         assert!(corrupt_rep.orphan_rows >= 2);
         Ok(())
+    }
+
+    #[test]
+    fn mr2_parse_wal_frames_batches_reads_and_replaces_latest_in_place() {
+        let ps = 512u32;
+        let stride = 24 + ps as usize;
+        let num_frames = 12usize;
+        let mut wal = vec![0u8; 32 + num_frames * stride];
+        wal[0..4].copy_from_slice(&WAL_MAGIC_LE.to_be_bytes());
+        wal[8..12].copy_from_slice(&ps.to_be_bytes());
+        wal[16..20].copy_from_slice(&0xAAu32.to_be_bytes());
+        wal[20..24].copy_from_slice(&0xBBu32.to_be_bytes());
+        for i in 0..num_frames {
+            let base = 32 + i * stride;
+            let pgno = if i % 2 == 0 { 2u32 } else { 3u32 };
+            wal[base..base + 4].copy_from_slice(&pgno.to_be_bytes());
+            wal[base + 8..base + 12].copy_from_slice(&0xAAu32.to_be_bytes());
+            wal[base + 12..base + 16].copy_from_slice(&0xBBu32.to_be_bytes());
+            wal[base + 24] = i as u8;
+        }
+        let mut latest = HashMap::new();
+        let mut history = Vec::new();
+        let mut parsed = 0usize;
+        let mut warnings = Vec::new();
+        parse_wal_frames(
+            &MemorySource::new(wal),
+            ps,
+            &mut latest,
+            &mut history,
+            &mut parsed,
+            &mut warnings,
+        );
+        assert_eq!(parsed, num_frames);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(history.len(), num_frames - 2);
+        assert_eq!(latest.get(&2).and_then(|v| v.first().copied()), Some(10));
+        assert_eq!(latest.get(&3).and_then(|v| v.first().copied()), Some(11));
+        assert!(warnings.is_empty());
     }
 }

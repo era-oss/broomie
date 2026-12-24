@@ -17,7 +17,7 @@ use broomie_platform::{
     VolumeSanitizationProfile, is_read_only_filesystem, probe_volume_sanitization_profile,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -277,7 +277,7 @@ pub fn wipe_free_space(
 /// Variant of [`wipe_free_space`] emitting incremental [`CleanerProgress`] updates every 1 MiB.
 pub fn wipe_free_space_with_progress(
     options: &WipeFreeSpaceOptions,
-    progress_tx: Option<&UnboundedSender<CleanerProgress>>,
+    progress_tx: Option<&Sender<CleanerProgress>>,
     cancel: &CancellationToken,
 ) -> Result<WipeFreeSpaceReport, CleanerError> {
     let profile = probe_volume_sanitization_profile(&options.target_dir);
@@ -302,17 +302,23 @@ where
 pub fn wipe_free_space_with_profile(
     options: &WipeFreeSpaceOptions,
     volume_profile: &VolumeSanitizationProfile,
-    progress_tx: Option<&UnboundedSender<CleanerProgress>>,
+    progress_tx: Option<&Sender<CleanerProgress>>,
     cancel: &CancellationToken,
 ) -> Result<WipeFreeSpaceReport, CleanerError> {
     wipe_free_space_with_profile_observer(
         options,
         volume_profile,
         |progress| {
-            if let Some(tx) = progress_tx
-                && tx.send(progress).is_err()
-            {
-                tracing::trace!("wipe progress receiver dropped");
+            if let Some(tx) = progress_tx {
+                match tx.try_send(progress) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        tracing::trace!("dropped wipe progress update: queue full");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::trace!("wipe progress receiver dropped");
+                    }
+                }
             }
         },
         cancel,

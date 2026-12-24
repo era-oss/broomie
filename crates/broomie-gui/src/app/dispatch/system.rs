@@ -1804,7 +1804,7 @@ pub(super) fn try_dispatch_live(
         GuiAction::SaveSettings => {
             let cfg = s.gui.settings_draft.clone();
             s.gui.widgets.clear_vt_api_key();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             s.gui.settings_save_pending = true;
         }
         GuiAction::SetDeletionMode(DeletionMode::Shred) => {
@@ -1821,7 +1821,7 @@ pub(super) fn try_dispatch_live(
         | GuiAction::ResetSkippedUpdateVersion
         | GuiAction::ToggleAutoCheckUpdates => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::OpenUpdateReleaseUrl => {
             let url = resolve_safe_update_release_url(&s.gui);
@@ -2106,7 +2106,7 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::CompleteOnboarding | GuiAction::SkipOnboarding => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::CopyPathToClipboard(path) => {
             let value = path.display().to_string();
@@ -2152,7 +2152,7 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::ToggleTrayPopoverEnabled | GuiAction::ToggleTrayFloatingWidget => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.sync_from_gui(&s.gui);
         }

@@ -872,17 +872,12 @@ fn build_pkg_lens_parallelism() -> jwalk::Parallelism {
     if rayon::current_thread_index().is_some() {
         return jwalk::Parallelism::Serial;
     }
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    match rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|idx| format!("broomie-pkglens-{idx}"))
-        .build()
-    {
-        Ok(pool) => jwalk::Parallelism::RayonExistingPool {
-            pool: std::sync::Arc::new(pool),
+    match crate::shared_walk_pool() {
+        Some(pool) => jwalk::Parallelism::RayonExistingPool {
+            pool: std::sync::Arc::clone(pool),
             busy_timeout: None,
         },
-        Err(_) => jwalk::Parallelism::Serial,
+        None => jwalk::Parallelism::Serial,
     }
 }
 
@@ -975,17 +970,26 @@ fn classify_collected_files_for_host(
     } = query_os_package_owners(cancel)?;
 
     if !prefix_owners.is_empty() {
+        let prefix_map: HashMap<&str, &str> = prefix_owners
+            .iter()
+            .map(|(prefix, pkg)| (prefix.as_str(), pkg.as_str()))
+            .collect();
         for (path, _) in &files {
             if !owner_map.contains_key(path) {
                 let norm_lower = lexical_norm_slashes(path).to_ascii_lowercase();
-                for (prefix, pkg) in &prefix_owners {
-                    if norm_lower == *prefix
-                        || (norm_lower.starts_with(prefix.as_str())
-                            && norm_lower.as_bytes().get(prefix.len()) == Some(&b'/'))
-                    {
-                        owner_map.insert(path.clone(), pkg.clone());
+                let mut cur = norm_lower.as_str();
+                loop {
+                    if let Some(&pkg) = prefix_map.get(cur) {
+                        owner_map.insert(path.clone(), pkg.to_string());
                         break;
                     }
+                    let Some((parent, _)) = cur.rsplit_once('/') else {
+                        break;
+                    };
+                    if parent.is_empty() {
+                        break;
+                    }
+                    cur = parent;
                 }
             }
         }
@@ -1279,36 +1283,71 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
         && out.status.success()
     {
         let pkgs = parse_pkgutil_pkgs(&String::from_utf8_lossy(&out.stdout));
+        let targets: Vec<&str> = pkgs.iter().take(64).map(String::as_str).collect();
         let mut pkgutil_files_loaded = 0usize;
-        for pkg_id in pkgs.iter().take(64) {
+        if !targets.is_empty() {
+            const MAX_PKGUTIL_WORKERS: usize = 4;
+            let workers = std::thread::available_parallelism()
+                .map_or(2, |n| n.get().clamp(1, MAX_PKGUTIL_WORKERS))
+                .min(targets.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let tx_w = tx.clone();
+                    let targets_ref = &targets;
+                    let idx_ref = &next_idx;
+                    scope.spawn(move || {
+                        loop {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&pkg_id) = targets_ref.get(idx) else {
+                                break;
+                            };
+                            let prefix = broomie_platform::run_command_bounded(
+                                "/usr/sbin/pkgutil",
+                                &["--pkg-info", pkg_id],
+                                &[("LC_ALL", "C")],
+                                Duration::from_secs(3),
+                                256 * 1024,
+                            )
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .and_then(|o| {
+                                parse_pkgutil_pkg_info_prefix(&String::from_utf8_lossy(&o.stdout))
+                            })
+                            .unwrap_or_else(|| PathBuf::from("/"));
+
+                            if let Ok(files_out) = broomie_platform::run_command_bounded(
+                                "/usr/sbin/pkgutil",
+                                &["--only-files", "--files", pkg_id],
+                                &[("LC_ALL", "C")],
+                                Duration::from_secs(4),
+                                2 * 1024 * 1024,
+                            ) && files_out.status.success()
+                            {
+                                let parsed = parse_pkgutil_files_map(
+                                    pkg_id,
+                                    &prefix,
+                                    &String::from_utf8_lossy(&files_out.stdout),
+                                );
+                                if tx_w.send((idx, parsed)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            drop(tx);
             if cancel.is_cancelled() {
                 return Err(AnalyzerError::Cancelled);
             }
-            let prefix = broomie_platform::run_command_bounded(
-                "/usr/sbin/pkgutil",
-                &["--pkg-info", pkg_id],
-                &[("LC_ALL", "C")],
-                Duration::from_secs(3),
-                256 * 1024,
-            )
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_pkgutil_pkg_info_prefix(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_else(|| PathBuf::from("/"));
-
-            if let Ok(files_out) = broomie_platform::run_command_bounded(
-                "/usr/sbin/pkgutil",
-                &["--only-files", "--files", pkg_id],
-                &[("LC_ALL", "C")],
-                Duration::from_secs(4),
-                2 * 1024 * 1024,
-            ) && files_out.status.success()
-            {
-                let parsed = parse_pkgutil_files_map(
-                    pkg_id,
-                    &prefix,
-                    &String::from_utf8_lossy(&files_out.stdout),
-                );
+            let mut results: Vec<(usize, HashMap<PathBuf, String>)> = rx.into_iter().collect();
+            results.sort_unstable_by_key(|(idx, _)| *idx);
+            for (_, parsed) in results {
                 pkgutil_files_loaded += parsed.len();
                 owner_map.extend(parsed);
             }

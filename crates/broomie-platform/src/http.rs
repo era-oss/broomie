@@ -12,12 +12,13 @@
 //! - Explicit global/connect timeouts, cooperative [`CancellationToken`] cancellation, and strict
 //!   streaming byte caps (`max_response_bytes`) that bound RAM usage even on large downloads.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ pub const DEFAULT_USER_AGENT: &str = concat!("broomie/", env!("CARGO_PKG_VERSION
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const ERROR_PREVIEW_BYTES: u64 = 4096;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CANCEL_POLL_MAX_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_POOLED_AGENTS_TOTAL: usize = 16;
+const MAX_POOLED_AGENTS_PER_KEY: usize = 4;
 
 /// Supported HTTP methods for [`execute`] and [`stream_to_writer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +60,7 @@ impl HttpMethod {
 }
 
 /// IPv4 or IPv6 CIDR block used for SSRF private-network allowlisting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpCidr {
     V4 { network: u32, prefix: u8 },
     V6 { network: u128, prefix: u8 },
@@ -167,7 +171,7 @@ fn v6_mask(prefix: u8) -> u128 {
 }
 
 /// Outbound SSRF protection policy checked against all resolved destination IPs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SsrfPolicy {
     /// Block loopback addresses (`127.0.0.0/8`, `::1`). Default: `true`.
     pub block_loopback: bool,
@@ -535,27 +539,59 @@ pub fn is_redirect_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
         .any(|pattern| match_allowlist_pattern(&host_lower, pattern))
 }
 
+struct RequestResolverCtx {
+    allowed_redirect_hosts: Option<Vec<String>>,
+    resolve_count: usize,
+    rejection: Option<ResolverRejection>,
+}
+
+thread_local! {
+    static CURRENT_REQUEST_RESOLVER_CTX: RefCell<Option<RequestResolverCtx>> =
+        const { RefCell::new(None) };
+}
+
+struct RequestResolverGuard;
+
+impl RequestResolverGuard {
+    fn enter(allowed_redirect_hosts: Option<Vec<String>>) -> Self {
+        CURRENT_REQUEST_RESOLVER_CTX.with(|slot| {
+            *slot.borrow_mut() = Some(RequestResolverCtx {
+                allowed_redirect_hosts,
+                resolve_count: 0,
+                rejection: None,
+            });
+        });
+        Self
+    }
+
+    fn take_rejection(&self) -> Option<ResolverRejection> {
+        CURRENT_REQUEST_RESOLVER_CTX.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .and_then(|ctx| ctx.rejection.take())
+        })
+    }
+}
+
+impl Drop for RequestResolverGuard {
+    fn drop(&mut self) {
+        CURRENT_REQUEST_RESOLVER_CTX.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
 #[derive(Debug)]
 struct SsrfSafeResolver {
     policy: SsrfPolicy,
-    allowed_redirect_hosts: Option<Vec<String>>,
-    resolve_count: AtomicUsize,
     inner: DefaultResolver,
-    rejection: Arc<Mutex<Option<ResolverRejection>>>,
 }
 
 impl SsrfSafeResolver {
-    fn new(
-        policy: SsrfPolicy,
-        allowed_redirect_hosts: Option<Vec<String>>,
-        rejection: Arc<Mutex<Option<ResolverRejection>>>,
-    ) -> Self {
+    fn new(policy: SsrfPolicy) -> Self {
         Self {
             policy,
-            allowed_redirect_hosts,
-            resolve_count: AtomicUsize::new(0),
             inner: DefaultResolver::default(),
-            rejection,
         }
     }
 }
@@ -567,16 +603,26 @@ impl Resolver for SsrfSafeResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let hop_index = self.resolve_count.fetch_add(1, Ordering::SeqCst);
         let host = uri.host().unwrap_or_default().to_string();
-        if hop_index > 0
-            && let Some(allowed_hosts) = &self.allowed_redirect_hosts
-            && !is_redirect_host_allowed(&host, allowed_hosts)
-        {
-            let msg = format!("redirect host `{host}` is not allowed by redirect host policy");
-            if let Ok(mut guard) = self.rejection.lock() {
-                *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
+        let redirect_blocked = CURRENT_REQUEST_RESOLVER_CTX.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(ctx) = borrow.as_mut() else {
+                return false;
+            };
+            let hop_index = ctx.resolve_count;
+            ctx.resolve_count = ctx.resolve_count.saturating_add(1);
+            if hop_index > 0
+                && let Some(allowed_hosts) = &ctx.allowed_redirect_hosts
+                && !is_redirect_host_allowed(&host, allowed_hosts)
+            {
+                ctx.rejection =
+                    Some(ResolverRejection::RedirectHostNotAllowed { host: host.clone() });
+                return true;
             }
+            false
+        });
+        if redirect_blocked {
+            let msg = format!("redirect host `{host}` is not allowed by redirect host policy");
             return Err(ureq::Error::Other(Box::new(SsrfBlockedMarker(msg))));
         }
 
@@ -587,13 +633,15 @@ impl Resolver for SsrfSafeResolver {
         for addr in &resolved {
             if let Err(reason) = self.policy.check_ip(addr.ip()) {
                 let msg = format!("SSRF blocked `{host}` ({}): {reason}", addr.ip());
-                if let Ok(mut guard) = self.rejection.lock() {
-                    *guard = Some(ResolverRejection::Ssrf {
-                        host,
-                        ip: addr.ip(),
-                        reason: reason.to_string(),
-                    });
-                }
+                CURRENT_REQUEST_RESOLVER_CTX.with(|slot| {
+                    if let Some(ctx) = slot.borrow_mut().as_mut() {
+                        ctx.rejection = Some(ResolverRejection::Ssrf {
+                            host: host.clone(),
+                            ip: addr.ip(),
+                            reason: reason.to_string(),
+                        });
+                    }
+                });
                 return Err(ureq::Error::Other(Box::new(SsrfBlockedMarker(msg))));
             }
         }
@@ -668,10 +716,118 @@ fn shared_connector() -> SharedConnector {
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgentPoolKey {
+    https_only: bool,
+    ssrf_policy: SsrfPolicy,
+}
+
+#[derive(Default)]
+struct AgentPoolState {
+    idle: HashMap<AgentPoolKey, Vec<Agent>>,
+    total_idle: usize,
+}
+
+/// Exclusive checkout pool of `ureq::Agent` instances keyed by `(https_only, SsrfPolicy)`.
+///
+/// Each in-flight request exclusively owns its checked-out `Agent`, so cancelling one request
+/// (which calls `Agent::shutdown()`) never interrupts concurrent requests sharing the same policy
+/// tier, and no mutable per-request resolver state is ever shared across threads.
+struct AgentPool {
+    state: Mutex<AgentPoolState>,
+}
+
+impl AgentPool {
+    fn shared() -> &'static Self {
+        static POOL: OnceLock<AgentPool> = OnceLock::new();
+        POOL.get_or_init(|| Self {
+            state: Mutex::new(AgentPoolState::default()),
+        })
+    }
+
+    fn checkout(&self, key: &AgentPoolKey) -> Agent {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(bucket) = guard.idle.get_mut(key)
+            && let Some(agent) = bucket.pop()
+        {
+            guard.total_idle = guard.total_idle.saturating_sub(1);
+            return agent;
+        }
+        let cfg = Config::builder()
+            .https_only(key.https_only)
+            .http_status_as_error(false)
+            .redirect_auth_headers(RedirectAuthHeaders::Never)
+            .proxy(None)
+            .tls_config(shared_tls_config().clone())
+            .build();
+        let resolver = SsrfSafeResolver::new(key.ssrf_policy.clone());
+        Agent::with_parts(cfg, shared_connector(), resolver)
+    }
+
+    fn checkin(&self, key: AgentPoolKey, agent: Agent) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.total_idle >= MAX_POOLED_AGENTS_TOTAL {
+                return;
+            }
+            let bucket = guard.idle.entry(key).or_default();
+            if bucket.len() < MAX_POOLED_AGENTS_PER_KEY {
+                bucket.push(agent);
+                guard.total_idle = guard.total_idle.saturating_add(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_count(&self, key: &AgentPoolKey) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.idle.get(key).map(Vec::len))
+            .unwrap_or(0)
+    }
+}
+
+struct PooledAgentLease {
+    key: Option<AgentPoolKey>,
+    agent: Option<Agent>,
+    reusable: bool,
+}
+
+impl PooledAgentLease {
+    fn acquire(key: AgentPoolKey) -> Self {
+        let agent = AgentPool::shared().checkout(&key);
+        Self {
+            key: Some(key),
+            agent: Some(agent),
+            reusable: true,
+        }
+    }
+
+    fn agent(&self) -> &Agent {
+        // Always `Some` until `Drop`.
+        self.agent.as_ref().unwrap_or_else(|| unreachable!())
+    }
+
+    fn mark_poisoned(&mut self) {
+        self.reusable = false;
+    }
+}
+
+impl Drop for PooledAgentLease {
+    fn drop(&mut self) {
+        if self.reusable
+            && let (Some(key), Some(agent)) = (self.key.take(), self.agent.take())
+        {
+            AgentPool::shared().checkin(key, agent);
+        }
+    }
+}
+
 struct CancelEntry {
     id: u64,
     cancel: CancellationToken,
     agent: Agent,
+    was_shutdown: Arc<AtomicBool>,
 }
 
 struct CancelWatcherState {
@@ -718,8 +874,10 @@ impl CancelWatcher {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let mut poll_interval = CANCEL_POLL_INTERVAL;
         loop {
             if guard.entries.is_empty() {
+                poll_interval = CANCEL_POLL_INTERVAL;
                 guard = match self.cvar.wait(guard) {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
@@ -730,12 +888,15 @@ impl CancelWatcher {
             let mut idx = 0;
             while idx < guard.entries.len() {
                 if guard.entries[idx].cancel.is_cancelled() {
-                    to_shutdown.push(guard.entries.swap_remove(idx).agent);
+                    let entry = guard.entries.swap_remove(idx);
+                    entry.was_shutdown.store(true, Ordering::Release);
+                    to_shutdown.push(entry.agent);
                 } else {
                     idx += 1;
                 }
             }
             if !to_shutdown.is_empty() {
+                poll_interval = CANCEL_POLL_INTERVAL;
                 drop(guard);
                 for agent in to_shutdown {
                     agent.shutdown();
@@ -746,15 +907,25 @@ impl CancelWatcher {
                 };
                 continue;
             }
-            let (next_guard, _) = match self.cvar.wait_timeout(guard, CANCEL_POLL_INTERVAL) {
+            let (next_guard, wait_res) = match self.cvar.wait_timeout(guard, poll_interval) {
                 Ok(res) => res,
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard = next_guard;
+            poll_interval = if wait_res.timed_out() {
+                (poll_interval.saturating_mul(2)).min(CANCEL_POLL_MAX_INTERVAL)
+            } else {
+                CANCEL_POLL_INTERVAL
+            };
         }
     }
 
-    fn register(&'static self, agent: &Agent, cancel: &CancellationToken) -> Option<u64> {
+    fn register(
+        &'static self,
+        agent: &Agent,
+        cancel: &CancellationToken,
+        was_shutdown: &Arc<AtomicBool>,
+    ) -> Option<u64> {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -775,6 +946,7 @@ impl CancelWatcher {
             id,
             cancel: cancel.clone(),
             agent: agent.clone(),
+            was_shutdown: Arc::clone(was_shutdown),
         });
         if was_empty {
             self.cvar.notify_one();
@@ -796,13 +968,23 @@ impl CancelWatcher {
 struct CancelRegistration {
     watcher: &'static CancelWatcher,
     id: Option<u64>,
+    was_shutdown: Arc<AtomicBool>,
 }
 
 impl CancelRegistration {
     fn new(agent: &Agent, cancel: &CancellationToken) -> Self {
         let watcher = CancelWatcher::shared();
-        let id = watcher.register(agent, cancel);
-        Self { watcher, id }
+        let was_shutdown = Arc::new(AtomicBool::new(false));
+        let id = watcher.register(agent, cancel, &was_shutdown);
+        Self {
+            watcher,
+            id,
+            was_shutdown,
+        }
+    }
+
+    fn was_shutdown(&self) -> bool {
+        self.was_shutdown.load(Ordering::Acquire)
     }
 }
 
@@ -814,13 +996,12 @@ impl Drop for CancelRegistration {
     }
 }
 
-type BuiltHttpCall = (
-    Agent,
-    ureq::http::Request<Vec<u8>>,
-    Arc<Mutex<Option<ResolverRejection>>>,
-);
+type BuiltHttpCall = (PooledAgentLease, ureq::http::Request<Vec<u8>>);
 
-fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, HttpClientError> {
+fn build_agent_and_request_with_body(
+    opts: &HttpRequestOptions,
+    body: Vec<u8>,
+) -> Result<BuiltHttpCall, HttpClientError> {
     let uri = validate_request_url(&opts.url, opts.https_only)?;
     let timeout = if opts.timeout.is_zero() {
         Duration::from_millis(1)
@@ -833,34 +1014,11 @@ fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, H
         .min(timeout)
         .max(Duration::from_millis(1));
 
-    let tls_config = shared_tls_config().clone();
-
-    let mut cfg_builder = Config::builder()
-        .https_only(opts.https_only)
-        .http_status_as_error(false)
-        .max_redirects(opts.max_redirects)
-        .max_redirects_will_error(opts.max_redirects > 0)
-        .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .proxy(None)
-        .timeout_global(Some(timeout))
-        .timeout_resolve(Some(connect_timeout))
-        .timeout_connect(Some(connect_timeout))
-        .tls_config(tls_config);
-
-    let ua = opts
-        .user_agent
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_USER_AGENT);
-    cfg_builder = cfg_builder.user_agent(ua);
-
-    let rejection = Arc::new(Mutex::new(None));
-    let resolver = SsrfSafeResolver::new(
-        opts.ssrf_policy.clone(),
-        opts.allowed_redirect_hosts.clone(),
-        Arc::clone(&rejection),
-    );
-    let agent = Agent::with_parts(cfg_builder.build(), shared_connector(), resolver);
+    let pool_key = AgentPoolKey {
+        https_only: opts.https_only,
+        ssrf_policy: opts.ssrf_policy.clone(),
+    };
+    let lease = PooledAgentLease::acquire(pool_key);
 
     let mut req_builder = ureq::http::Request::builder()
         .method(opts.method.as_ureq_method())
@@ -873,15 +1031,37 @@ fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, H
         }
         req_builder = req_builder.header(key.as_str(), value.as_str());
     }
-    let body = opts.body.clone().unwrap_or_default();
-    let request = req_builder
+    let raw_request = req_builder
         .body(body)
         .map_err(|e| HttpClientError::InvalidHeader(format!("{e}")))?;
-    Ok((agent, request, rejection))
+
+    let ua = opts
+        .user_agent
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_USER_AGENT);
+    let request = lease
+        .agent()
+        .configure_request(raw_request)
+        .https_only(opts.https_only)
+        .http_status_as_error(false)
+        .max_redirects(opts.max_redirects)
+        .max_redirects_will_error(opts.max_redirects > 0)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .timeout_global(Some(timeout))
+        .timeout_resolve(Some(connect_timeout))
+        .timeout_connect(Some(connect_timeout))
+        .user_agent(ua)
+        .build();
+    Ok((lease, request))
+}
+
+fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, HttpClientError> {
+    build_agent_and_request_with_body(opts, opts.body.clone().unwrap_or_default())
 }
 
 fn with_cancellation_watcher<F, T>(
-    agent: &Agent,
+    lease: &mut PooledAgentLease,
     cancel: &CancellationToken,
     op: F,
 ) -> Result<T, HttpClientError>
@@ -892,11 +1072,13 @@ where
         return Err(HttpClientError::Cancelled);
     }
 
-    let registration = CancelRegistration::new(agent, cancel);
-    let result = op(agent);
+    let registration = CancelRegistration::new(lease.agent(), cancel);
+    let result = op(lease.agent());
+    let was_shutdown = registration.was_shutdown();
     drop(registration);
 
-    if cancel.is_cancelled() {
+    if was_shutdown || cancel.is_cancelled() {
+        lease.mark_poisoned();
         Err(HttpClientError::Cancelled)
     } else {
         result
@@ -933,15 +1115,13 @@ fn classify_resolver_error(err: ureq::Error) -> ureq::Error {
 
 fn map_ureq_error(
     err: ureq::Error,
-    rejection: &Arc<Mutex<Option<ResolverRejection>>>,
+    rejection: Option<ResolverRejection>,
     cancel: &CancellationToken,
 ) -> HttpClientError {
     if cancel.is_cancelled() {
         return HttpClientError::Cancelled;
     }
-    if let Ok(mut guard) = rejection.lock()
-        && let Some(rej) = guard.take()
-    {
+    if let Some(rej) = rejection {
         return match rej {
             ResolverRejection::Ssrf { host, ip, reason } => {
                 HttpClientError::SsrfBlocked { host, ip, reason }
@@ -1064,17 +1244,57 @@ pub fn execute(
     opts: &HttpRequestOptions,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse, HttpClientError> {
-    let (agent, request, rejection) = build_agent_and_request(opts)?;
-    with_cancellation_watcher(&agent, cancel, move |active_agent| {
+    let (mut lease, request) = build_agent_and_request(opts)?;
+    let allowed_redirect_hosts = opts.allowed_redirect_hosts.clone();
+    execute_prepared(
+        &mut lease,
+        request,
+        opts.method,
+        opts.max_response_bytes,
+        allowed_redirect_hosts,
+        cancel,
+    )
+}
+
+/// Ownership-taking variant of [`execute`] that moves the request body and redirect allowlist
+/// without cloning large payloads (e.g. LLM JSON requests).
+pub fn execute_owned(
+    mut opts: HttpRequestOptions,
+    cancel: &CancellationToken,
+) -> Result<HttpResponse, HttpClientError> {
+    let body = opts.body.take().unwrap_or_default();
+    let allowed_redirect_hosts = opts.allowed_redirect_hosts.take();
+    let (mut lease, request) = build_agent_and_request_with_body(&opts, body)?;
+    execute_prepared(
+        &mut lease,
+        request,
+        opts.method,
+        opts.max_response_bytes,
+        allowed_redirect_hosts,
+        cancel,
+    )
+}
+
+fn execute_prepared(
+    lease: &mut PooledAgentLease,
+    request: ureq::http::Request<Vec<u8>>,
+    method: HttpMethod,
+    max_response_bytes: u64,
+    allowed_redirect_hosts: Option<Vec<String>>,
+    cancel: &CancellationToken,
+) -> Result<HttpResponse, HttpClientError> {
+    with_cancellation_watcher(lease, cancel, move |active_agent| {
+        let resolver_guard = RequestResolverGuard::enter(allowed_redirect_hosts);
         let mut response = active_agent
             .run(request)
-            .map_err(|e| map_ureq_error(e, &rejection, cancel))?;
+            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
+        drop(resolver_guard);
         let status = response.status().as_u16();
         let headers = collect_headers(&response);
-        let body = if opts.method == HttpMethod::Head {
+        let body = if method == HttpMethod::Head {
             Vec::new()
         } else {
-            read_response_bounded(&mut response, opts.max_response_bytes, cancel)?
+            read_response_bounded(&mut response, max_response_bytes, cancel)?
         };
         Ok(HttpResponse {
             status,
@@ -1093,11 +1313,14 @@ pub fn stream_to_writer<W: Write>(
     writer: &mut W,
     cancel: &CancellationToken,
 ) -> Result<HttpStreamSummary, HttpClientError> {
-    let (agent, request, rejection) = build_agent_and_request(opts)?;
-    with_cancellation_watcher(&agent, cancel, move |active_agent| {
+    let (mut lease, request) = build_agent_and_request(opts)?;
+    let allowed_redirect_hosts = opts.allowed_redirect_hosts.clone();
+    with_cancellation_watcher(&mut lease, cancel, move |active_agent| {
+        let resolver_guard = RequestResolverGuard::enter(allowed_redirect_hosts);
         let mut response = active_agent
             .run(request)
-            .map_err(|e| map_ureq_error(e, &rejection, cancel))?;
+            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
+        drop(resolver_guard);
         let status = response.status().as_u16();
         let headers = collect_headers(&response);
         if !(200..300).contains(&status) {
@@ -1168,6 +1391,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     fn loopback_cidr_policy(port_ok_addr: SocketAddr) -> SsrfPolicy {
@@ -1185,14 +1409,13 @@ mod tests {
                 "failed to lookup address information: nodename nor servname provided, or not known",
             ))
         };
-        let rejection = Arc::new(Mutex::new(None));
         let cancel = CancellationToken::new();
-        let dns = map_ureq_error(classify_resolver_error(lookup_error()), &rejection, &cancel);
+        let dns = map_ureq_error(classify_resolver_error(lookup_error()), None, &cancel);
         assert!(
             matches!(dns, HttpClientError::DnsResolutionFailed(detail) if detail.contains("nodename"))
         );
         assert!(matches!(
-            map_ureq_error(lookup_error(), &rejection, &cancel),
+            map_ureq_error(lookup_error(), None, &cancel),
             HttpClientError::Io(_)
         ));
     }
@@ -1788,5 +2011,76 @@ mod tests {
             }
         ));
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn pooled_agents_isolate_concurrent_ssrf_and_redirect_rejections() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let ok_addr = listener.local_addr().expect("local addr");
+        let server_handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                drop(stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                ));
+            }
+        });
+
+        let policy = loopback_cidr_policy(ok_addr);
+        let pool_key = AgentPoolKey {
+            https_only: false,
+            ssrf_policy: policy.clone(),
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let ok_url = format!("http://{ok_addr}/ok");
+        let ok_policy = policy.clone();
+        let b1 = Arc::clone(&barrier);
+        let ok_thread = thread::spawn(move || {
+            let mut opts = HttpRequestOptions::get(ok_url);
+            opts.https_only = false;
+            opts.ssrf_policy = ok_policy;
+            opts.allowed_redirect_hosts = Some(vec![]);
+            b1.wait();
+            execute(&opts, &CancellationToken::new())
+        });
+
+        let blocked_policy = policy;
+        let b2 = Arc::clone(&barrier);
+        let blocked_thread = thread::spawn(move || {
+            let mut opts = HttpRequestOptions::get("http://[::1]:1/blocked");
+            opts.https_only = false;
+            opts.ssrf_policy = blocked_policy;
+            b2.wait();
+            execute(&opts, &CancellationToken::new())
+        });
+
+        let ok_res = ok_thread.join().expect("ok thread");
+        let blocked_res = blocked_thread.join().expect("blocked thread");
+        assert!(matches!(ok_res, Ok(ref r) if r.status == 200 && r.body == b"ok"));
+        assert!(matches!(
+            blocked_res,
+            Err(HttpClientError::SsrfBlocked { .. })
+        ));
+
+        // Non-cancelled requests must return their Agent to the idle pool.
+        assert!(AgentPool::shared().idle_count(&pool_key) >= 1);
+
+        // Second sequential request reuses the pooled Agent cleanly.
+        let mut second_opts = HttpRequestOptions::get(format!("http://{ok_addr}/ok2"));
+        second_opts.https_only = false;
+        second_opts.ssrf_policy = pool_key.ssrf_policy.clone();
+        let second_res = execute(&second_opts, &CancellationToken::new());
+        assert!(matches!(second_res, Ok(ref r) if r.status == 200 && r.body == b"ok"));
+
+        drop(server_handle.join());
     }
 }

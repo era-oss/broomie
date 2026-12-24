@@ -503,7 +503,7 @@ async fn server_client_e2e_warm_telemetry_multiclient_and_cancel() {
     let (cfg_tx, mut cfg_rx) = mpsc::channel(8);
     client1
         .execute(
-            CoreCommand::SaveConfig(updated_cfg),
+            CoreCommand::SaveConfig(Box::new(updated_cfg)),
             cfg_tx,
             CancellationToken::new(),
         )
@@ -3261,7 +3261,7 @@ async fn transient_drop_reconnects_transparently_and_preserves_mutation_safety()
     let (tx_mut, _rx_mut) = mpsc::channel(4);
     let mut_err = client
         .execute(
-            CoreCommand::SaveConfig(BroomieConfig::default()),
+            CoreCommand::SaveConfig(Box::default()),
             tx_mut,
             CancellationToken::new(),
         )
@@ -3298,7 +3298,7 @@ async fn transient_drop_reconnects_transparently_and_preserves_mutation_safety()
     let (tx_pre, mut rx_pre) = mpsc::channel(4);
     client
         .execute(
-            CoreCommand::SaveConfig(BroomieConfig::default()),
+            CoreCommand::SaveConfig(Box::default()),
             tx_pre,
             CancellationToken::new(),
         )

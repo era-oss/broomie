@@ -690,9 +690,9 @@ impl AppState {
             _ => return Vec::new(),
         }
         self.config_dirty = false;
-        vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+        vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
             self.config.clone(),
-        ))]
+        )))]
     }
 
     fn step_schedules_profile_row(
@@ -796,9 +796,9 @@ impl AppState {
             })]
         } else {
             self.config_dirty = false;
-            vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+            vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                 self.config.clone(),
-            ))]
+            )))]
         }
     }
 }

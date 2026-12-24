@@ -505,20 +505,21 @@ fn run_notification_command(
     };
 
     let deadline = Instant::now() + timeout;
+    let mut poll_step = Duration::from_millis(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
+                let now = Instant::now();
+                if now >= deadline {
+                    crate::cmd::kill_and_reap_bounded(child, Duration::from_millis(200));
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(deadline.saturating_duration_since(now).min(poll_step));
+                poll_step = (poll_step * 2).min(Duration::from_millis(20));
             }
             Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
+                crate::cmd::kill_and_reap_bounded(child, Duration::from_millis(200));
                 return false;
             }
         }

@@ -700,7 +700,7 @@ where
     bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
     bind_values.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
 
-    let mut stmt = match conn.prepare(&sql) {
+    let mut stmt = match conn.prepare_cached(&sql) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
         Err(err) => return Err(StorageError::Sqlite(err)),
@@ -728,7 +728,7 @@ pub(crate) fn count_audit_logs_filtered(
     let mut bind_values = Vec::new();
     append_audit_filter_clauses(&mut sql, &mut bind_values, filter);
 
-    let mut stmt = match conn.prepare(&sql) {
+    let mut stmt = match conn.prepare_cached(&sql) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_table_error(&err) => return Ok(0),
         Err(err) => return Err(StorageError::Sqlite(err)),

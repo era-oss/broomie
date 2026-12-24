@@ -4,7 +4,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -1762,34 +1761,51 @@ pub fn extract_unused_volumes_from_clean_items(
     (out, details_known)
 }
 
-fn build_tokio_command(program: &str) -> Command {
-    let mut cmd = match broomie_platform::find_executable_in_enriched_path(program) {
-        Some(exe) => Command::new(exe),
-        None => Command::new(program),
-    };
-    if let Some(path) = broomie_platform::enriched_path_os() {
-        cmd.env("PATH", path);
-    }
-    cmd.kill_on_drop(true);
-    cmd
-}
+const MAX_DOCKER_PROBE_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 async fn run_probe_stdout_args(
     program: &str,
     args: &[String],
     cancel: &CancellationToken,
 ) -> Result<Option<String>, CleanerError> {
-    let mut cmd = build_tokio_command(program);
-    cmd.args(args);
-    let fut = cmd.output();
-    tokio::select! {
-        () = cancel.cancelled() => Err(CleanerError::Cancelled),
-        res = tokio::time::timeout(Duration::from_secs(3), fut) => match res {
-            Ok(Ok(out)) if out.status.success() => {
-                Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
-            }
-            _ => Ok(None),
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let resolved = broomie_platform::find_executable_in_enriched_path(program)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string());
+    let owned_args = args.to_vec();
+    let cancel_bg = cancel.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let should_cancel = || cancel_bg.is_cancelled();
+        let path_env =
+            broomie_platform::enriched_path_os().map(|p| p.to_string_lossy().into_owned());
+        let env_pairs: Vec<(&str, &str)> = path_env
+            .as_deref()
+            .map(|p| vec![("PATH", p)])
+            .unwrap_or_default();
+        broomie_platform::run_command_bounded_in_dir_with_cancel(
+            &resolved,
+            &arg_refs,
+            &env_pairs,
+            None,
+            Duration::from_secs(3),
+            MAX_DOCKER_PROBE_STDOUT_BYTES,
+            Some(&should_cancel),
+        )
+    })
+    .await;
+
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    match res {
+        Ok(Ok(out)) if out.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
         }
+        Ok(Err(broomie_platform::BoundedCommandError::Cancelled)) => Err(CleanerError::Cancelled),
+        _ => Ok(None),
     }
 }
 
@@ -2044,10 +2060,15 @@ pub async fn probe_container_inventory(
         }
     }
 
-    if profile.has_toolchain(DevToolchain::Podman)
-        && let Some(df_out) =
+    let podman_fut = async {
+        if !profile.has_toolchain(DevToolchain::Podman) {
+            return Ok::<Option<ContainerInventory>, CleanerError>(None);
+        }
+        let Some(df_out) =
             run_probe_stdout("podman", &["system", "df", "--format", "json"], cancel).await?
-    {
+        else {
+            return Ok(None);
+        };
         let (images_res, volumes_res, ps_res) = tokio::join!(
             run_probe_stdout("podman", &["images", "--format", "json"], cancel),
             run_probe_stdout("podman", &["volume", "ls", "--format", "json"], cancel),
@@ -2062,16 +2083,25 @@ pub async fn probe_container_inventory(
             Some(&df_out),
             Some((volumes_res?.as_deref(), ps_res?.as_deref())),
         );
+        Ok(Some(inv))
+    };
+    let apple_fut = probe_apple_container_inventory(cancel);
+    let nerdctl_fut = probe_oci_cli_runtime_with_items(&NERDCTL_SPEC, cancel);
+    let finch_fut = probe_oci_cli_runtime_with_items(&FINCH_SPEC, cancel);
+
+    let (podman_res, apple_res, nerdctl_res, finch_res) =
+        tokio::join!(podman_fut, apple_fut, nerdctl_fut, finch_fut);
+    if let Some(inv) = podman_res? {
         inventories.push(inv);
     }
-
-    if let Some(apple_inv) = probe_apple_container_inventory(cancel).await? {
+    if let Some(apple_inv) = apple_res? {
         inventories.push(apple_inv);
     }
-    for spec in [NERDCTL_SPEC, FINCH_SPEC] {
-        if let Some((oci_inv, _, _, _)) = probe_oci_cli_runtime_with_items(&spec, cancel).await? {
-            inventories.push(oci_inv);
-        }
+    if let Some((oci_inv, _, _, _)) = nerdctl_res? {
+        inventories.push(oci_inv);
+    }
+    if let Some((oci_inv, _, _, _)) = finch_res? {
+        inventories.push(oci_inv);
     }
 
     Ok(merge_container_inventories(inventories))

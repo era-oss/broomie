@@ -222,9 +222,36 @@ fn decode_flight_payload(
     }
 }
 
-pub(crate) fn upsert_agent_flight_session(
+pub(crate) struct PreparedFlightPayloads {
+    checkpoint_text: String,
+    checkpoint_encoding: &'static str,
+    checkpoint_blob: Option<Vec<u8>>,
+    timeline_text: String,
+    timeline_encoding: &'static str,
+    timeline_blob: Option<Vec<u8>>,
+}
+
+pub(crate) fn prepare_flight_session_payloads(
+    rec: &AgentFlightSessionRecord,
+) -> Result<PreparedFlightPayloads, StorageError> {
+    let (checkpoint_text, checkpoint_encoding, checkpoint_blob) =
+        encode_flight_payload(&rec.checkpoint_json, MAX_FLIGHT_CHECKPOINT_JSON_BYTES)?;
+    let (timeline_text, timeline_encoding, timeline_blob) =
+        encode_flight_payload(&rec.timeline_json, MAX_FLIGHT_TIMELINE_JSON_BYTES)?;
+    Ok(PreparedFlightPayloads {
+        checkpoint_text,
+        checkpoint_encoding,
+        checkpoint_blob,
+        timeline_text,
+        timeline_encoding,
+        timeline_blob,
+    })
+}
+
+pub(crate) fn upsert_agent_flight_session_prepared(
     conn: &Connection,
     rec: &AgentFlightSessionRecord,
+    payloads: &PreparedFlightPayloads,
 ) -> Result<(), StorageError> {
     let pid_i64 = i64::from(rec.pid);
     let started_at_ms = rec.started_at.timestamp_millis();
@@ -233,10 +260,6 @@ pub(crate) fn upsert_agent_flight_session(
     let disk_written_i64 = i64::try_from(rec.disk_written_bytes).unwrap_or(i64::MAX);
     let outbound_sockets_i64 = i64::try_from(rec.outbound_sockets).unwrap_or(i64::MAX);
     let files_mutated_i64 = i64::try_from(rec.files_mutated).unwrap_or(i64::MAX);
-    let (checkpoint_text, checkpoint_encoding, checkpoint_blob) =
-        encode_flight_payload(&rec.checkpoint_json, MAX_FLIGHT_CHECKPOINT_JSON_BYTES)?;
-    let (timeline_text, timeline_encoding, timeline_blob) =
-        encode_flight_payload(&rec.timeline_json, MAX_FLIGHT_TIMELINE_JSON_BYTES)?;
 
     let mut stmt = conn.prepare_cached(UPSERT_AGENT_FLIGHT_SESSION_SQL)?;
     stmt.execute(params![
@@ -248,23 +271,23 @@ pub(crate) fn upsert_agent_flight_session(
         started_at_ms,
         ended_at_ms,
         rec.status,
-        checkpoint_text,
+        payloads.checkpoint_text,
         total_tokens_i64,
         rec.estimated_usd,
         disk_written_i64,
         outbound_sockets_i64,
         files_mutated_i64,
-        timeline_text,
-        checkpoint_encoding,
-        checkpoint_blob,
-        timeline_encoding,
-        timeline_blob,
+        payloads.timeline_text,
+        payloads.checkpoint_encoding,
+        payloads.checkpoint_blob,
+        payloads.timeline_encoding,
+        payloads.timeline_blob,
     ])?;
     Ok(())
 }
 
 /// Row as stored on disk, before transparent payload decoding.
-struct RawFlightRow {
+pub(crate) struct RawFlightRow {
     record: AgentFlightSessionRecord,
     checkpoint_encoding: String,
     checkpoint_blob: Option<Vec<u8>>,
@@ -273,7 +296,7 @@ struct RawFlightRow {
 }
 
 impl RawFlightRow {
-    fn decode(self) -> Result<AgentFlightSessionRecord, StorageError> {
+    pub(crate) fn decode(self) -> Result<AgentFlightSessionRecord, StorageError> {
         let mut record = self.record;
         record.checkpoint_json = decode_flight_payload(
             "checkpoint",
@@ -319,10 +342,10 @@ fn query_flight_rows<P: rusqlite::Params + Copy>(
     Ok(None)
 }
 
-pub(crate) fn select_agent_flight_session(
+pub(crate) fn select_agent_flight_session_raw(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<AgentFlightSessionRecord>, StorageError> {
+) -> Result<Option<RawFlightRow>, StorageError> {
     let rows = query_flight_rows(
         conn,
         "SELECT {COLUMNS}
@@ -330,15 +353,13 @@ pub(crate) fn select_agent_flight_session(
          WHERE session_id = ?1",
         params![session_id],
     )?;
-    rows.and_then(|rows| rows.into_iter().next())
-        .map(RawFlightRow::decode)
-        .transpose()
+    Ok(rows.and_then(|rows| rows.into_iter().next()))
 }
 
-pub(crate) fn list_agent_flight_sessions(
+pub(crate) fn list_agent_flight_sessions_raw(
     conn: &Connection,
     limit: usize,
-) -> Result<Vec<AgentFlightSessionRecord>, StorageError> {
+) -> Result<Vec<RawFlightRow>, StorageError> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -351,10 +372,7 @@ pub(crate) fn list_agent_flight_sessions(
          LIMIT ?1",
         params![limit_i64],
     )?;
-    rows.unwrap_or_default()
-        .into_iter()
-        .map(RawFlightRow::decode)
-        .collect()
+    Ok(rows.unwrap_or_default())
 }
 
 pub(crate) fn update_agent_flight_status(

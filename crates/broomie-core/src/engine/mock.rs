@@ -3201,7 +3201,8 @@ impl MockCoreBackend {
                 if let Ok(mut guard) = self.hygiene_timers.write() {
                     guard.insert(profile_name.clone(), status.clone());
                 }
-                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(updated_cfg)).await;
+                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(Box::new(updated_cfg)))
+                    .await;
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::HygieneTimerUpdated {
@@ -3234,7 +3235,8 @@ impl MockCoreBackend {
                     prof.categories = normalized;
                     guard.clone()
                 };
-                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(updated_cfg)).await;
+                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(Box::new(updated_cfg)))
+                    .await;
                 Ok(())
             }
             CoreCommand::ScanExternalVolume { root } => {
@@ -3447,7 +3449,7 @@ impl MockCoreBackend {
             }
             CoreCommand::SaveConfig(new_cfg) => {
                 if let Ok(mut guard) = self.config.write() {
-                    *guard = new_cfg.clone();
+                    *guard = (*new_cfg).clone();
                 }
                 RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
                 Ok(())
@@ -8494,9 +8496,13 @@ mod tests {
             app_token: "super-secret".to_string(),
             priority: None,
         }];
-        mock.execute(CoreCommand::SaveConfig(cfg), tx.clone(), cancel.clone())
-            .await
-            .expect("SaveConfig");
+        mock.execute(
+            CoreCommand::SaveConfig(Box::new(cfg)),
+            tx.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("SaveConfig");
         let _ = rx.recv().await;
 
         mock.execute(

@@ -3071,7 +3071,156 @@ impl GuiState {
         } else {
             self.widgets.clear_quick_look_pixels();
         }
+        self.quick_look_gen = self.quick_look_gen.wrapping_add(1);
         self.quick_look = Some(state);
+    }
+
+    /// Opens Quick Look immediately using ONLY already-in-memory metadata & cached thumbnails
+    /// (zero disk I/O and zero image decoding on the UI thread). Returns `(generation, needs_bg_io)`.
+    pub fn open_quick_look_immediate(&mut self, path: &Path) -> (u64, QuickLookBgRequest) {
+        self.quick_look_gen = self.quick_look_gen.wrapping_add(1);
+        let gen_id = self.quick_look_gen;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.display().to_string());
+        let node_meta = self
+            .disk_tree
+            .as_deref()
+            .and_then(|root| find_disk_tree_node_by_path(root, path));
+        let large_entry = self.large_files.iter().find(|e| e.path == path);
+        let media_item = self.media_duplicates.as_ref().and_then(|rep| {
+            rep.groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .find(|m| m.path == path)
+        });
+        let quality = self.media_quality_by_path.get(path);
+        let is_remote = node_meta.is_some() && self.disk_is_remote_readonly;
+        let is_cloud_placeholder = large_entry.is_some_and(|e| e.is_cloud_placeholder);
+        let is_dir = node_meta.is_some_and(|n| n.is_dir);
+        let size_bytes = node_meta
+            .map(|n| n.size_bytes)
+            .or_else(|| large_entry.map(|e| e.size_bytes))
+            .or_else(|| media_item.map(|m| m.size_bytes))
+            .unwrap_or(0);
+        let apparent_bytes = node_meta.map(|n| n.apparent_bytes).unwrap_or(size_bytes);
+        let modified_at = node_meta
+            .and_then(|n| n.modified_at)
+            .or_else(|| large_entry.map(|e| e.modified_at));
+        let dimensions = media_item.and_then(|m| match (m.width, m.height) {
+            (Some(w), Some(h)) => Some((w, h)),
+            _ => None,
+        });
+        let mut exif_parts = Vec::new();
+        if let Some(exif_ts) = media_item.and_then(|m| m.exif_taken_at) {
+            exif_parts.push(format!("EXIF: {}", exif_ts.format("%Y-%m-%d %H:%M:%S UTC")));
+        }
+        if let Some(q) = quality {
+            exif_parts.push(format!("Sharpness: {:.1}", q.sharpness_variance));
+            if q.is_blurry {
+                exif_parts.push("Blurry".to_string());
+            }
+            if q.is_overexposed {
+                exif_parts.push("Overexposed".to_string());
+            }
+            if q.is_underexposed {
+                exif_parts.push("Underexposed".to_string());
+            }
+        }
+        let is_image = is_image_extension_for_quick_look(path);
+        let has_image_preview = is_image && !is_cloud_placeholder && !is_remote;
+
+        #[cfg(feature = "rune-ui")]
+        let has_cached_pixels = if has_image_preview {
+            if let Some(cached_thumb) = self.widgets.media_thumbnail_pixels.get(path) {
+                self.widgets.quick_look_pixels = Some((path.to_path_buf(), cached_thumb.clone()));
+                true
+            } else {
+                self.widgets.clear_quick_look_pixels();
+                false
+            }
+        } else {
+            self.widgets.clear_quick_look_pixels();
+            false
+        };
+        #[cfg(not(feature = "rune-ui"))]
+        let has_cached_pixels = false;
+
+        let exif_summary = (!exif_parts.is_empty()).then(|| exif_parts.join(" · "));
+        self.quick_look = Some(QuickLookState {
+            path: path.to_path_buf(),
+            name,
+            is_dir,
+            is_cloud_placeholder,
+            is_remote_readonly: is_remote,
+            size_bytes,
+            apparent_bytes,
+            modified_at,
+            dimensions,
+            exif_summary,
+            text_excerpt: None,
+            has_image_preview,
+        });
+
+        let req = QuickLookBgRequest {
+            gen_id,
+            path: path.to_path_buf(),
+            skip: is_remote || is_cloud_placeholder || is_dir,
+            is_image,
+            need_decode_image: has_image_preview && !has_cached_pixels,
+            existing_dimensions: dimensions,
+            has_existing_exif: media_item.and_then(|m| m.exif_taken_at).is_some(),
+            has_existing_quality: quality.is_some(),
+        };
+        (gen_id, req)
+    }
+
+    /// Applies off-thread Quick Look metadata and decoded RGBA preview if `gen_id` still matches.
+    pub fn apply_quick_look_bg_result(&mut self, res: QuickLookBgResult) -> bool {
+        if self.quick_look_gen != res.gen_id {
+            return false;
+        }
+        let Some(ql) = &mut self.quick_look else {
+            return false;
+        };
+        if ql.path != res.path {
+            return false;
+        }
+        ql.is_dir = res.is_dir;
+        if res.is_cloud_placeholder {
+            ql.is_cloud_placeholder = true;
+            ql.has_image_preview = false;
+        }
+        if ql.size_bytes == 0 && res.size_bytes > 0 {
+            ql.size_bytes = res.size_bytes;
+            ql.apparent_bytes = res.size_bytes;
+        }
+        if ql.modified_at.is_none() {
+            ql.modified_at = res.modified_at;
+        }
+        if ql.dimensions.is_none() {
+            ql.dimensions = res.dimensions;
+        }
+        if let Some(exif) = res.exif_summary {
+            ql.exif_summary = Some(exif);
+        }
+        if ql.text_excerpt.is_none() {
+            ql.text_excerpt = res.text_excerpt;
+        }
+        if let Some(q) = res.quality_metrics {
+            self.media_quality_by_path.insert(res.path.clone(), q);
+        }
+        #[cfg(feature = "rune-ui")]
+        if let Some((w, h, rgba)) = res.decoded_rgba
+            && w > 0
+            && h > 0
+            && !rgba.is_empty()
+        {
+            self.widgets.quick_look_pixels = Some((res.path, rune::Pixels::from_rgba(w, h, rgba)));
+        }
+        true
     }
 
     /// Closes any active inline Quick Look preview.
@@ -3120,6 +3269,147 @@ impl GuiState {
             _ => None,
         }
     }
+}
+
+/// Request payload describing off-thread read-only Quick Look inspection work.
+#[derive(Debug, Clone)]
+pub struct QuickLookBgRequest {
+    pub gen_id: u64,
+    pub path: PathBuf,
+    pub skip: bool,
+    pub is_image: bool,
+    pub need_decode_image: bool,
+    pub existing_dimensions: Option<(u32, u32)>,
+    pub has_existing_exif: bool,
+    pub has_existing_quality: bool,
+}
+
+/// Result produced off the UI thread by [`load_quick_look_background_details`].
+#[derive(Debug)]
+pub struct QuickLookBgResult {
+    pub gen_id: u64,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_cloud_placeholder: bool,
+    pub size_bytes: u64,
+    pub modified_at: Option<DateTime<Utc>>,
+    pub dimensions: Option<(u32, u32)>,
+    pub exif_summary: Option<String>,
+    pub quality_metrics: Option<MediaQualityMetrics>,
+    pub text_excerpt: Option<String>,
+    pub decoded_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Executes read-only disk metadata, EXIF/quality analysis, text snippet read, and bounded
+/// (`<= 16 MiB`) image thumbnail decoding on a background worker thread.
+pub fn load_quick_look_background_details(req: QuickLookBgRequest) -> QuickLookBgResult {
+    use std::io::Read as _;
+    let mut out = QuickLookBgResult {
+        gen_id: req.gen_id,
+        path: req.path.clone(),
+        is_dir: false,
+        is_cloud_placeholder: false,
+        size_bytes: 0,
+        modified_at: None,
+        dimensions: req.existing_dimensions,
+        exif_summary: None,
+        quality_metrics: None,
+        text_excerpt: None,
+        decoded_rgba: None,
+    };
+    if req.skip {
+        return out;
+    }
+    let Ok(fs_meta) = std::fs::symlink_metadata(&req.path) else {
+        return out;
+    };
+    out.is_dir = fs_meta.is_dir();
+    out.is_cloud_placeholder = broomie_core::platform::is_cloud_placeholder_metadata(&fs_meta);
+    out.size_bytes = fs_meta.len();
+    out.modified_at = fs_meta.modified().ok().map(DateTime::<Utc>::from);
+    if out.is_dir || out.is_cloud_placeholder || !fs_meta.file_type().is_file() {
+        return out;
+    }
+
+    let Ok(file) = std::fs::File::open(&req.path) else {
+        return out;
+    };
+    if req.is_image {
+        let mut exif_parts = Vec::new();
+        if !req.has_existing_exif || req.existing_dimensions.is_none() {
+            let mut head = Vec::new();
+            if file
+                .take(MAX_QUICK_LOOK_EXIF_READ_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+                && !head.is_empty()
+            {
+                if out.dimensions.is_none() {
+                    out.dimensions = read_jpeg_sof_dimensions(&head);
+                }
+                if !req.has_existing_exif
+                    && let Some(ts) = parse_exif_taken_at(&head)
+                {
+                    exif_parts.push(format!("EXIF: {}", ts.format("%Y-%m-%d %H:%M:%S UTC")));
+                }
+            }
+        }
+        if !req.has_existing_quality
+            && let Some(q) = analyze_image_quality_from_path(&req.path)
+        {
+            exif_parts.push(format!("Sharpness: {:.1}", q.sharpness_variance));
+            if q.is_blurry {
+                exif_parts.push("Blurry".to_string());
+            }
+            if q.is_overexposed {
+                exif_parts.push("Overexposed".to_string());
+            }
+            if q.is_underexposed {
+                exif_parts.push("Underexposed".to_string());
+            }
+            out.quality_metrics = Some(q);
+        }
+        if !exif_parts.is_empty() {
+            out.exif_summary = Some(exif_parts.join(" · "));
+        }
+        #[cfg(feature = "rune-ui")]
+        if req.need_decode_image {
+            const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+            if let Ok(img_file) = std::fs::File::open(&req.path) {
+                let mut buf = Vec::new();
+                if img_file
+                    .take((MAX_PREVIEW_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && buf.len() <= MAX_PREVIEW_BYTES
+                    && !buf.is_empty()
+                    && let Ok(img) = image::load_from_memory(&buf)
+                {
+                    let thumb = img.thumbnail(480, 360);
+                    let rgba = thumb.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    if w > 0 && h > 0 {
+                        out.decoded_rgba = Some((w, h, rgba.into_raw()));
+                    }
+                }
+            }
+        }
+    } else {
+        let mut head = Vec::new();
+        if file
+            .take(MAX_QUICK_LOOK_TEXT_BYTES as u64)
+            .read_to_end(&mut head)
+            .is_ok()
+            && !head.is_empty()
+            && !head.contains(&0)
+        {
+            let snippet = String::from_utf8_lossy(&head).trim_end().to_string();
+            if !snippet.is_empty() {
+                out.text_excerpt = Some(snippet);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

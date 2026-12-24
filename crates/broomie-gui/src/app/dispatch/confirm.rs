@@ -1096,7 +1096,7 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
             s.spawn_commands(
                 TaskSlot::Mutation,
                 vec![
-                    CoreCommand::SaveConfig(cfg),
+                    CoreCommand::SaveConfig(Box::new(cfg)),
                     CoreCommand::RunCustomDiskHook {
                         hook_id: registered.id,
                         command_template: registered.command_template,

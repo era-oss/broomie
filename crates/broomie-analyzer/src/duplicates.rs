@@ -210,14 +210,7 @@ fn collect_dup_candidates_parallel(
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.file_type().is_symlink()
@@ -225,6 +218,7 @@ fn collect_dup_candidates_parallel(
             {
                 continue;
             }
+            let path = entry.path();
             if meta.is_dir() {
                 if is_virtual_pseudo_fs_root(&path)
                     || broomie_platform::is_cloud_placeholder_metadata(&meta)
@@ -293,14 +287,6 @@ fn hash_prefix(
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
-    if cfg!(any(target_os = "macos", target_os = "windows"))
-        && broomie_platform::is_cloud_placeholder(path)
-    {
-        return Err(AnalyzerError::Unsupported(format!(
-            "skipping cloud-only placeholder '{}'",
-            path.display()
-        )));
-    }
     let mut file = open_file_for_hashing(path)?;
     if let Ok(meta) = file.metadata()
         && (!meta.is_file() || meta.len() != expected_size)
@@ -326,14 +312,6 @@ fn hash_sample_3pt(
 ) -> Result<blake3::Hash, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
-    }
-    if cfg!(any(target_os = "macos", target_os = "windows"))
-        && broomie_platform::is_cloud_placeholder(path)
-    {
-        return Err(AnalyzerError::Unsupported(format!(
-            "skipping cloud-only placeholder '{}'",
-            path.display()
-        )));
     }
     let file = open_file_for_hashing(path)?;
     if let Ok(meta) = file.metadata()
@@ -381,14 +359,6 @@ fn hash_full(
 ) -> Result<blake3::Hash, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
-    }
-    if cfg!(any(target_os = "macos", target_os = "windows"))
-        && broomie_platform::is_cloud_placeholder(path)
-    {
-        return Err(AnalyzerError::Unsupported(format!(
-            "skipping cloud-only placeholder '{}'",
-            path.display()
-        )));
     }
     let file = open_file_for_hashing(path)?;
     if let Ok(meta) = file.metadata()
@@ -753,19 +723,10 @@ pub fn find_empty_and_broken(
                 let Ok(entry) = entry_res else {
                     continue;
                 };
-                let Ok(ft) = entry.file_type() else {
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
                 let path = entry.path();
-                if ft.is_symlink() {
-                    if !path.exists() {
-                        acc.broken_symlinks.push(path);
-                    }
-                    continue;
-                }
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
                 let meta_ft = meta.file_type();
                 if meta_ft.is_symlink()
                     || crate::disk_tree::is_windows_reparse_point_metadata(&meta)

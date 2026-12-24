@@ -554,9 +554,19 @@ pub(crate) mod helper_service_support {
 
     #[cfg(windows)]
     fn resolve_windows_current_user_sid() -> String {
-        let output = std::process::Command::new("whoami")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output();
+        let args = [
+            std::ffi::OsStr::new("/user"),
+            std::ffi::OsStr::new("/fo"),
+            std::ffi::OsStr::new("csv"),
+            std::ffi::OsStr::new("/nh"),
+        ];
+        let output = broomie_platform::run_command_bounded_os(
+            "whoami",
+            &args,
+            &[],
+            std::time::Duration::from_secs(10),
+            64 * 1024,
+        );
         if let Ok(out) = output
             && out.status.success()
         {

@@ -1220,7 +1220,7 @@ async fn start_recovery_scan_nsrl_bloom_filters_known_good_and_emits_report()
     let backend = RealCoreBackend::new_with_paths(paths)?;
     let mut cfg = backend.config();
     cfg.nsrl_bloom_path = Some(bloom_path);
-    dispatch(&backend, CoreCommand::SaveConfig(cfg)).await?;
+    dispatch(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     // 1. Default (`nsrl_skip_known_good: None`) activates NSRL filtering via BroomieConfig::nsrl_bloom_path.
     let evs = dispatch(
@@ -1308,7 +1308,7 @@ async fn ddrescue_create_image_wires_config_thermal_threshold_and_live_probe()
 
     let mut cfg = backend.config();
     cfg.ddrescue_thermal_pause_celsius = Some(41);
-    dispatch(&backend, CoreCommand::SaveConfig(cfg)).await?;
+    dispatch(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await?;
 
     let src_bytes = vec![0xA5u8; 64 * 1024];
     let src_sha = sha256_hex(&src_bytes);

@@ -239,9 +239,9 @@ impl AppState {
                 self.config.theme = self.theme_kind;
                 self.config.lang = self.language;
                 self.config.icon_set = self.icon_set;
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                     self.config.clone(),
-                )));
+                ))));
             }
             Action::InputEvent(key) => {
                 self.handle_text_input(key);
@@ -553,22 +553,49 @@ impl AppState {
                 }
                 eff
             }
-            TabId::Monitor => vec![
-                TuiEffect::DispatchCore(CoreCommand::SampleResources),
-                TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
-                TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
-                TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
-                TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
-                    enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
-                }),
-                TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
-                TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
-                TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
-                    mount: None,
-                    lookback_days: None,
-                }),
-                TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
-            ],
+            TabId::Monitor => {
+                const ONE_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+                let now = std::time::Instant::now();
+                let mut cmds = vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)];
+                match self.monitor_subview {
+                    crate::app::MonitorSubView::Overview => {
+                        cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth));
+                        if self
+                            .monitor_one_shot_forecast_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                        {
+                            self.monitor_one_shot_forecast_at = Some(now);
+                            cmds.push(TuiEffect::DispatchCore(
+                                CoreCommand::ForecastDiskExhaustion {
+                                    mount: None,
+                                    lookback_days: None,
+                                },
+                            ));
+                        }
+                    }
+                    crate::app::MonitorSubView::Processes => {
+                        cmds.extend(self.effects_for_monitor_subview());
+                    }
+                    crate::app::MonitorSubView::Hardware => {
+                        cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth));
+                        cmds.extend(self.effects_for_monitor_subview());
+                    }
+                    crate::app::MonitorSubView::Network => {
+                        cmds.extend(self.effects_for_monitor_subview());
+                    }
+                    crate::app::MonitorSubView::Automation => {
+                        if self
+                            .monitor_one_shot_boot_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= ONE_SHOT_TTL)
+                        {
+                            self.monitor_one_shot_boot_at = Some(now);
+                            cmds.push(TuiEffect::DispatchCore(CoreCommand::ProfileBootTime));
+                        }
+                        cmds.extend(self.effects_for_monitor_subview());
+                    }
+                }
+                cmds
+            }
             TabId::Cleaner => {
                 let mut eff = if !self.cleaner_scanned {
                     self.trigger_tab_scan_inner(false)
@@ -1185,22 +1212,29 @@ impl AppState {
                 ));
                 effects
             }
-            TabId::Monitor => vec![
-                TuiEffect::DispatchCore(CoreCommand::SampleResources),
-                TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
-                TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
-                TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
-                TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
-                    enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
-                }),
-                TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
-                TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
-                TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
-                    mount: None,
-                    lookback_days: None,
-                }),
-                TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
-            ],
+            TabId::Monitor => {
+                let now = std::time::Instant::now();
+                self.monitor_one_shot_smart_at = Some(now);
+                self.monitor_one_shot_boot_at = Some(now);
+                self.monitor_one_shot_forecast_at = Some(now);
+                self.monitor_one_shot_pools_at = Some(now);
+                vec![
+                    TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                    TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
+                    TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
+                    TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+                    TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
+                    }),
+                    TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
+                    TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
+                    TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
+                        mount: None,
+                        lookback_days: None,
+                    }),
+                    TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
+                ]
+            }
             TabId::Agents => {
                 if self.agents_catalog_open {
                     if self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {

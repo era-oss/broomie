@@ -995,7 +995,7 @@ fn render_gpu_npu_tab<S: GuiHost>(
             let len_p = procs_arc.clone();
             let id_p = procs_arc.clone();
             let cell_p = procs_arc.clone();
-            let theme_cell = theme.clone();
+            let theme_cell = crate::app::clone_theme_arc(theme);
 
             let table = Table::new(
                 |s: &S| &s.gui().widgets.gpu_procs_table,

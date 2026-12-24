@@ -796,9 +796,9 @@ impl AppState {
                         self.set_banner(StatusLevel::Success, msg);
                     }
                     self.config_dirty = true;
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(Box::new(
                         self.config.clone(),
-                    )));
+                    ))));
                     if !self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
                     {
                         effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {

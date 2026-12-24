@@ -1274,7 +1274,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             s.spawn_commands(
                 TaskSlot::Mutation,
                 vec![
-                    CoreCommand::SaveConfig(cfg),
+                    CoreCommand::SaveConfig(Box::new(cfg)),
                     CoreCommand::InspectBrowserDomainStorage,
                 ],
             );
@@ -1433,7 +1433,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         GuiAction::SaveSmartCareRulesNow => {
             s.spawn_command(
                 TaskSlot::Hygiene,
-                CoreCommand::SaveConfig(s.gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
             );
         }
         GuiAction::SetHygieneScheduleTiming {
@@ -1468,7 +1468,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             } else {
                 s.spawn_command(
                     TaskSlot::Hygiene,
-                    CoreCommand::SaveConfig(s.gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
                 );
             }
         }
@@ -1522,7 +1522,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 } else {
                     s.spawn_command(
                         TaskSlot::Hygiene,
-                        CoreCommand::SaveConfig(s.gui.config.clone()),
+                        CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
                     );
                 }
             }
@@ -1642,7 +1642,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::TogglePackagePin { .. } | GuiAction::SkipPackageVersion { .. } => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::TogglePackageReleaseNotes {
             manager,
@@ -2160,7 +2160,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ToggleExplainerAiOptIn | GuiAction::ToggleWinapp2TrimInstalled => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::PickWindowTarget => {
             s.spawn_command(TaskSlot::Startup, CoreCommand::PickWindowTarget);

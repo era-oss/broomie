@@ -70,7 +70,6 @@ pub struct RecoverySessionSummary {
 
 /// Recovery-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum RecoveryCommand {
     ScanTrashAndAuditUndo,
     RestoreTrashItems {
@@ -1099,7 +1098,6 @@ impl TryFrom<CoreCommand> for RecoveryCommand {
 
 /// Recovery-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum RecoveryEvent {
     TrashUndoReady {
         sessions: Vec<AuditUndoSession>,

@@ -698,8 +698,8 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
 }
 
 /// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy, detached daemon
-/// jobs, or toast/completion animations are active (unless `reduced_motion` suppresses spinner
-/// ticks), and relaxed (`750ms`) when completely idle or under reduced motion.
+/// jobs, or Docker confirm countdowns are active (unless `reduced_motion` suppresses spinner
+/// ticks), and relaxed (`750ms`) when idle or showing only static toasts/notices.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
     if state.docker_volume_confirm_active() {
         return FAST_UI_TICK;
@@ -707,17 +707,20 @@ pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
     if state.effective_reduced_motion() {
         return IDLE_UI_TICK;
     }
-    if state.is_busy
-        || !state.active_tasks.is_empty()
-        || state.has_running_daemon_jobs()
-        || !state.toasts.is_empty()
-        || state.active_undo_banner.is_some()
-        || state.last_completed_job.is_some()
-    {
+    if state.is_busy || !state.active_tasks.is_empty() || state.has_running_daemon_jobs() {
         FAST_UI_TICK
     } else {
         IDLE_UI_TICK
     }
+}
+
+/// Returns `true` when new diagnostic entries exist beyond `last_diag_id`, avoiding an
+/// unconditional lock + `Vec` allocation on idle ticks.
+pub(crate) fn has_new_diagnostics(
+    store: &broomie_core::DiagnosticLogStore,
+    last_diag_id: u64,
+) -> bool {
+    store.latest_id() > last_diag_id
 }
 
 const MIN_TUI_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -1455,7 +1458,6 @@ pub async fn run_tui_with_language(
             break;
         }
         if needs_redraw {
-            state.runtime_info = backend.runtime_info();
             terminal.draw(|frame| render_app(frame, &mut state))?;
             needs_redraw = false;
         }
@@ -1931,13 +1933,16 @@ pub async fn run_tui_with_language(
                 next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
             }
             _ = tokio::time::sleep_until(next_ui_tick) => {
-                let new_diags = global_diagnostics().entries_since(last_diag_id);
-                if !new_diags.is_empty() {
-                    for entry in new_diags {
-                        last_diag_id = last_diag_id.max(entry.id);
-                        state.push_diagnostic(entry, true);
+                let diag_store = global_diagnostics();
+                if has_new_diagnostics(diag_store, last_diag_id) {
+                    let new_diags = diag_store.entries_since(last_diag_id);
+                    if !new_diags.is_empty() {
+                        for entry in new_diags {
+                            last_diag_id = last_diag_id.max(entry.id);
+                            state.push_diagnostic(entry, true);
+                        }
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
                 let now = Instant::now();
                 if state.prune_expired_toasts(now) {
@@ -2282,5 +2287,31 @@ mod m3_runtime_tests {
             Duration::from_secs(5),
             t0 + Duration::from_secs(3)
         ));
+    }
+
+    #[test]
+    fn ui_tick_stays_idle_for_static_toasts_and_guards_diag_poll() {
+        let store = broomie_core::DiagnosticLogStore::new(16);
+        assert!(!super::has_new_diagnostics(&store, 0));
+        let recorded = store.record(
+            broomie_core::DiagnosticLevel::Warn,
+            "broomie_tui::test",
+            "new entry",
+            None,
+        );
+        assert!(super::has_new_diagnostics(&store, 0));
+        assert!(!super::has_new_diagnostics(&store, recorded.id));
+
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            backend.paths(),
+            Some(TabId::Dashboard),
+        );
+        state.push_toast(StatusLevel::Info, "Notice", "static toast");
+        assert_eq!(super::tui_ui_tick_interval(&state), super::IDLE_UI_TICK);
+        state.is_busy = true;
+        assert_eq!(super::tui_ui_tick_interval(&state), super::FAST_UI_TICK);
     }
 }

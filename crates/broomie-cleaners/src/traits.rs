@@ -5,7 +5,7 @@ use broomie_platform::{
     ElevationPlan, PlatformProfile, ProcessInspector, StandardPaths, SupportStatus,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -116,7 +116,7 @@ pub struct ScanContext<'a> {
     pub whitelist_domains: &'a [String],
     pub scan_home_projects: bool,
     pub include_recent_projects: bool,
-    pub progress_tx: Option<UnboundedSender<CleanerProgress>>,
+    pub progress_tx: Option<Sender<CleanerProgress>>,
 }
 
 impl ScanContext<'_> {

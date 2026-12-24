@@ -75,6 +75,7 @@ pub(crate) fn table_columns(
     Ok(cols)
 }
 
+#[cfg(test)]
 pub(crate) fn existing_master_names(
     conn: &Connection,
     object_type: &str,
@@ -88,6 +89,7 @@ pub(crate) fn existing_master_names(
     Ok(names)
 }
 
+#[cfg(test)]
 pub(crate) fn existing_index_names(conn: &Connection) -> Result<HashSet<String>, StorageError> {
     existing_master_names(conn, "index")
 }
@@ -129,20 +131,51 @@ pub(crate) fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageErr
         return Ok(false);
     }
 
-    let tables = existing_master_names(conn, "table")?;
+    // Load all sqlite_master entries once instead of issuing separate queries per object type/index.
+    let mut tables = HashSet::new();
+    let mut triggers = HashSet::new();
+    let mut indexes = HashSet::new();
+    let mut index_sqls = std::collections::HashMap::new();
+    let mut fts_sql: Option<String> = None;
+    {
+        let mut stmt = conn.prepare("SELECT type, name, sql FROM sqlite_master")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (obj_type, obj_name, obj_sql) = row?;
+            let name_lower = obj_name.to_ascii_lowercase();
+            match obj_type.as_str() {
+                "table" => {
+                    if name_lower == "recovery_candidates_fts" {
+                        fts_sql = obj_sql;
+                    }
+                    tables.insert(name_lower);
+                }
+                "trigger" => {
+                    triggers.insert(name_lower);
+                }
+                "index" => {
+                    if let Some(sql) = obj_sql {
+                        index_sqls.insert(name_lower.clone(), sql);
+                    }
+                    indexes.insert(name_lower);
+                }
+                _ => {}
+            }
+        }
+    }
+
     if !BASELINE_VIRTUAL_TABLES
         .iter()
         .all(|vt| tables.contains(*vt))
     {
         return Ok(false);
     }
-    let fts_sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_candidates_fts'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
     if !fts_sql
         .as_deref()
         .is_some_and(|sql| sql.to_ascii_lowercase().contains("trigram"))
@@ -150,12 +183,10 @@ pub(crate) fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageErr
         return Ok(false);
     }
 
-    let triggers = existing_master_names(conn, "trigger")?;
     if !BASELINE_TRIGGERS.iter().all(|trg| triggers.contains(*trg)) {
         return Ok(false);
     }
 
-    let indexes = existing_index_names(conn)?;
     if !BASELINE_INDEXES.iter().all(|idx| indexes.contains(*idx)) {
         return Ok(false);
     }
@@ -169,18 +200,10 @@ pub(crate) fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageErr
         ("idx_net_rollups_proc_ts", "nocase"),
         ("idx_net_rollups_country_asn", "nocase"),
         ("idx_audit_logs_timestamp_outcome", "(outcome,"),
+        ("idx_smart_samples_device_time", "id desc"),
     ] {
-        let idx_sql: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                [idx],
-                |row| row.get(0),
-            )
-            .ok();
-        if !idx_sql
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(required_substr))
-        {
+        let idx_sql = index_sqls.get(idx).map(String::as_str);
+        if !idx_sql.is_some_and(|s| s.to_ascii_lowercase().contains(required_substr)) {
             return Ok(false);
         }
     }
@@ -294,6 +317,7 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError
         ("idx_net_rollups_proc_ts", "nocase"),
         ("idx_net_rollups_country_asn", "nocase"),
         ("idx_audit_logs_timestamp_outcome", "(outcome,"),
+        ("idx_smart_samples_device_time", "id desc"),
     ] {
         let idx_sql: Option<String> = tx
             .query_row(

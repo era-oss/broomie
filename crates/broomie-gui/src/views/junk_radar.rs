@@ -1313,7 +1313,7 @@ fn render_audit<S: GuiHost>(
     let col_outcome = tr(lang, "gui.radar.audit_filter_outcome");
     let col_size = tr(lang, "radar.col_size");
 
-    let theme_cell = theme.clone();
+    let theme_cell = crate::app::clone_theme_arc(theme);
     let table = Table::new(
         |s: &S| &s.gui().widgets.audit_table,
         |s: &mut S| &mut s.gui_mut().widgets.audit_table,

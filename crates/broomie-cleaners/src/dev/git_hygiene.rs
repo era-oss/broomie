@@ -19,7 +19,6 @@ use broomie_platform::{
     is_container_or_vm_storage_path, is_read_only_filesystem, path_device_id, run_command_bounded,
     run_command_bounded_in_dir, try_cow_clone_file,
 };
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -574,6 +573,19 @@ pub fn scan_git_hygiene_with_processes(
     processes: &[ProcessInfo],
     cancel: &CancellationToken,
 ) -> GitHygieneReport {
+    scan_git_hygiene_with_processes_and_excludes(roots, home, processes, &[], None, cancel)
+}
+
+/// Scans `roots` for Git repositories and worktrees while pruning `excludes` during discovery
+/// (before spawning `git` subprocesses) and optionally reusing pre-discovered `pre_repos`.
+pub fn scan_git_hygiene_with_processes_and_excludes(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    processes: &[ProcessInfo],
+    excludes: &[String],
+    pre_repos: Option<Vec<PathBuf>>,
+    cancel: &CancellationToken,
+) -> GitHygieneReport {
     if cancel.is_cancelled() {
         return GitHygieneReport::default();
     }
@@ -581,30 +593,67 @@ pub fn scan_git_hygiene_with_processes(
     let mut repo_roots = Vec::new();
     let mut seen_repos = HashSet::new();
 
-    for root in roots {
-        if cancel.is_cancelled() {
-            return GitHygieneReport::default();
-        }
-        if !is_real_dir(root) {
-            continue;
-        }
-        for repo_root in discover_git_repos(root, home, cancel) {
-            if seen_repos.insert(repo_root.clone()) {
+    if let Some(discovered) = pre_repos {
+        for repo_root in discovered {
+            if !is_excluded(&repo_root, excludes) && seen_repos.insert(repo_root.clone()) {
                 repo_roots.push(repo_root);
+            }
+        }
+    } else {
+        for root in roots {
+            if cancel.is_cancelled() {
+                return GitHygieneReport::default();
+            }
+            if !is_real_dir(root) || is_excluded(root, excludes) {
+                continue;
+            }
+            for repo_root in discover_git_repos_with_excludes(root, home, excludes, cancel) {
+                if !is_excluded(&repo_root, excludes) && seen_repos.insert(repo_root.clone()) {
+                    repo_roots.push(repo_root);
+                }
             }
         }
     }
     repo_roots.sort();
 
-    let results: Vec<(GitRepoBloatInfo, Vec<GitWorktreeInfo>)> = repo_roots
-        .into_par_iter()
-        .filter_map(|repo_root| {
-            if cancel.is_cancelled() {
-                return None;
+    // Run blocking `git` subprocess inspections on a dedicated bounded worker pool instead of
+    // the global Rayon pool so CPU-bound Rayon work is never starved.
+    const MAX_GIT_INSPECT_WORKERS: usize = 4;
+    let results: Vec<(GitRepoBloatInfo, Vec<GitWorktreeInfo>)> = if repo_roots.is_empty() {
+        Vec::new()
+    } else {
+        let worker_count = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().clamp(1, MAX_GIT_INSPECT_WORKERS))
+            .min(repo_roots.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tx_w = tx.clone();
+                let roots_ref = &repo_roots;
+                let idx_ref = &next_idx;
+                scope.spawn(move || {
+                    loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(repo_root) = roots_ref.get(idx) else {
+                            break;
+                        };
+                        if let Some(item) =
+                            inspect_single_git_repo_with_worktrees(repo_root, processes, cancel)
+                            && tx_w.send(item).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
             }
-            inspect_single_git_repo_with_worktrees(&repo_root, processes, cancel)
-        })
-        .collect();
+        });
+        drop(tx);
+        rx.into_iter().collect()
+    };
     if cancel.is_cancelled() {
         return GitHygieneReport::default();
     }
@@ -833,14 +882,49 @@ pub(crate) fn find_enclosing_git_root(project_dir: &Path, scan_root: &Path) -> O
     None
 }
 
+pub(crate) fn validate_and_resolve_git_entry(
+    dot_git_path: &Path,
+    is_dir: bool,
+    child_mounts: &HashSet<PathBuf>,
+    home: Option<&Path>,
+    root_dev: Option<u64>,
+) -> Option<PathBuf> {
+    let parent = dot_git_path.parent()?;
+    if is_dir {
+        if is_safe_discovered_repo_root(parent, dot_git_path, child_mounts, home, root_dev) {
+            return Some(parent.to_path_buf());
+        }
+    } else if let Some(main_repo) = resolve_linked_git_repo_root(dot_git_path) {
+        let main_git = main_repo.join(".git");
+        if is_real_dir(&main_git)
+            && is_safe_discovered_repo_root(&main_repo, &main_git, child_mounts, home, root_dev)
+        {
+            return Some(main_repo);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn discover_git_repos(
     root: &Path,
     home: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Vec<PathBuf> {
+    discover_git_repos_with_excludes(root, home, &[], cancel)
+}
+
+fn discover_git_repos_with_excludes(
+    root: &Path,
+    home: Option<&Path>,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Vec<PathBuf> {
     if !is_real_dir(root)
         || is_read_only_filesystem(root)
         || is_container_or_vm_storage_path(root, home)
+        || is_excluded(root, excludes)
     {
         return Vec::new();
     }
@@ -853,13 +937,15 @@ fn discover_git_repos(
         let child_mounts_cb = Arc::clone(&child_mounts);
         let root_owned = root.to_path_buf();
         let home_owned = home.map(Path::to_path_buf);
+        let excludes_owned = excludes.to_vec();
 
         let walker = walker.process_read_dir(move |depth, dir_path, _state, children| {
             if depth.is_none() {
                 return;
             }
             if dir_path != root_owned
-                && (is_protected_cleaner_target(dir_path)
+                && (is_excluded(dir_path, &excludes_owned)
+                    || is_protected_cleaner_target(dir_path)
                     || is_container_or_vm_storage_path(dir_path, home_owned.as_deref()))
             {
                 for child in children.iter_mut().flatten() {
@@ -900,7 +986,8 @@ fn discover_git_repos(
                 }
 
                 let child_path = child.path();
-                if child_mounts_cb.contains(&child_path)
+                if is_excluded(&child_path, &excludes_owned)
+                    || child_mounts_cb.contains(&child_path)
                     || is_protected_cleaner_target(&child_path)
                     || is_container_or_vm_storage_path(&child_path, home_owned.as_deref())
                 {
@@ -1841,7 +1928,7 @@ pub fn discover_worktree_shared_dependency_clusters_with_home(
         if !is_real_dir(root) {
             continue;
         }
-        for repo_root in discover_git_repos(root, home, cancel) {
+        for repo_root in discover_git_repos_with_excludes(root, home, &[], cancel) {
             let key = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
             if seen_repos.insert(key) {
                 repo_roots.push(repo_root);
@@ -2617,13 +2704,16 @@ impl CleanerModule for GitHygieneCleaner {
 
         let processes = list_processes_blocking_safe(ctx.inspector)?;
         let excludes = ctx.excludes.to_vec();
+        let pre_repos = crate::registry::take_discovered_git_repos(&scan_root);
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let report = scan_git_hygiene_with_processes(
+            let report = scan_git_hygiene_with_processes_and_excludes(
                 std::slice::from_ref(&scan_root),
                 Some(&scan_root),
                 &processes,
+                &excludes,
+                pre_repos,
                 &cancel_bg,
             );
             if cancel_bg.is_cancelled() {
@@ -2958,5 +3048,25 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].cleaner_id, "dev.git_hygiene");
         assert_eq!(items[0].path, admin_dir);
+    }
+
+    #[test]
+    fn discover_git_repos_with_excludes_prunes_excluded_subtrees() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let kept_repo = root.join("kept");
+        let skipped_parent = root.join("archive");
+        let skipped_repo = skipped_parent.join("old_repo");
+        std::fs::create_dir_all(kept_repo.join(".git")).expect("mkdir kept .git");
+        std::fs::create_dir_all(skipped_repo.join(".git")).expect("mkdir skipped .git");
+
+        let excludes = vec![skipped_parent.to_string_lossy().into_owned()];
+        let found = discover_git_repos_with_excludes(
+            root,
+            Some(root),
+            &excludes,
+            &CancellationToken::new(),
+        );
+        assert_eq!(found, vec![kept_repo]);
     }
 }

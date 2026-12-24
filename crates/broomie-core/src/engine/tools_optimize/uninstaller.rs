@@ -562,13 +562,19 @@ fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
     {
         return true;
     }
-    std::process::Command::new("brew")
-        .args(["list", "--cask", identifier])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let args = [
+        std::ffi::OsStr::new("list"),
+        std::ffi::OsStr::new("--cask"),
+        std::ffi::OsStr::new(identifier),
+    ];
+    broomie_platform::run_command_bounded_os(
+        "brew",
+        &args,
+        &[],
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    )
+    .is_ok_and(|out| out.status.success())
 }
 
 /// Builds the [`CleanItem`] preview for uninstalling `app` (including `requires_elevation`),

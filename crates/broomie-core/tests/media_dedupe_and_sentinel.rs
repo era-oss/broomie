@@ -160,6 +160,8 @@ fn storage_media_hash_cache_respects_read_only_flag() {
         bitrate: None,
         duration_ms: Some(5000),
         is_lossless: true,
+        exif_taken_at: chrono::DateTime::from_timestamp_millis(1_700_000_123_000),
+        exif_checked: true,
     };
 
     // Read-only cache must strictly ignore put_batch.
@@ -178,6 +180,8 @@ fn storage_media_hash_cache_respects_read_only_flag() {
         .expect("cached record should exist");
     assert_eq!(loaded, sample);
     assert!(loaded.is_lossless);
+    assert!(loaded.exif_checked);
+    assert_eq!(loaded.exif_taken_at, sample.exif_taken_at);
 
     let lossy = CachedMediaHash {
         path: PathBuf::from("/tmp/lossy.m4a"),
@@ -191,6 +195,8 @@ fn storage_media_hash_cache_respects_read_only_flag() {
         bitrate: Some(256),
         duration_ms: Some(3000),
         is_lossless: false,
+        exif_taken_at: None,
+        exif_checked: true,
     };
     rw_cache.put_batch(std::slice::from_ref(&lossy));
     let loaded_lossy = rw_cache

@@ -13,7 +13,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use broomie_core::platform::crypto_sign::{encode_hex, generate_keypair};
 use broomie_core::{CoreBackend, constant_time_eq_bytes};
@@ -28,9 +28,9 @@ use crate::error::McpError;
 use crate::protocol::{JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
 use crate::resources::read_resource;
 use crate::server::{
-    McpServerOptions, ParsedRequest, RequestIdKey, TokenBucketRateLimiter,
-    parse_error_parsed_request, rate_limit_error_line, resource_outcome_to_json_line,
-    route_parsed_value_with_profile, tool_outcome_to_json_line,
+    MAX_CONCURRENT_TOOL_CALLS, McpServerOptions, ParsedRequest, RequestIdKey,
+    TokenBucketRateLimiter, parse_error_parsed_request, rate_limit_error_line,
+    resource_outcome_to_json_line, route_parsed_value_with_profile, tool_outcome_to_json_line,
 };
 use crate::tools::{McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress};
 
@@ -53,6 +53,9 @@ pub const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
 
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const EARLY_REJECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+const EARLY_REJECT_DRAIN_MAX_BYTES: usize = 64 * 1024;
+const TOOL_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_CHANNEL_CAPACITY: usize = 128;
 
@@ -152,13 +155,14 @@ struct SessionState {
     in_flight: Mutex<HashMap<RequestIdKey, Vec<(u64, CancellationToken)>>>,
     sse_tx: broadcast::Sender<String>,
     cancel: CancellationToken,
-    last_seen: Mutex<Instant>,
+    last_seen_seq: AtomicU64,
 }
 
 struct SessionStore {
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     max_active_sessions: usize,
     next_inv_id: AtomicU64,
+    access_seq: AtomicU64,
 }
 
 impl SessionStore {
@@ -171,6 +175,7 @@ impl SessionStore {
             sessions: Mutex::new(HashMap::new()),
             max_active_sessions,
             next_inv_id: AtomicU64::new(1),
+            access_seq: AtomicU64::new(1),
         }
     }
 
@@ -185,12 +190,13 @@ impl SessionStore {
         })?;
         let session_id = encode_hex(&**keypair.seed_bytes());
         let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+        let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(SessionState {
             rate_limiter: Mutex::new(TokenBucketRateLimiter::new(options.rate_limit)),
             in_flight: Mutex::new(HashMap::new()),
             sse_tx,
             cancel: CancellationToken::new(),
-            last_seen: Mutex::new(Instant::now()),
+            last_seen_seq: AtomicU64::new(seq),
         });
 
         if let Ok(mut map) = self.sessions.lock() {
@@ -210,10 +216,9 @@ impl SessionStore {
     fn get(&self, session_id: &str) -> Option<Arc<SessionState>> {
         let guard = self.sessions.lock().ok()?;
         let sess = guard.get(session_id).cloned();
-        if let Some(ref s) = sess
-            && let Ok(mut ts) = s.last_seen.lock()
-        {
-            *ts = Instant::now();
+        if let Some(ref s) = sess {
+            let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+            s.last_seen_seq.store(seq, Ordering::Relaxed);
         }
         sess
     }
@@ -237,17 +242,11 @@ impl SessionStore {
     }
 }
 
-/// Picks the session with the oldest `last_seen` timestamp (mutex poisoning is treated as
-/// "most recently used", so the caller keeps looking rather than evicting an untrusted entry).
+/// Picks the session with the oldest monotonic `last_seen_seq` without per-session locks.
 fn least_recently_seen_session_id(sessions: &HashMap<String, Arc<SessionState>>) -> Option<String> {
     sessions
         .iter()
-        .min_by_key(|(_, state)| {
-            state
-                .last_seen
-                .lock()
-                .map_or_else(|_| Instant::now(), |seen| *seen)
-        })
+        .min_by_key(|(_, state)| state.last_seen_seq.load(Ordering::Relaxed))
         .map(|(session_id, _)| session_id.clone())
 }
 
@@ -289,6 +288,7 @@ pub async fn serve_streamable_http_on_listener(
 ) -> Result<(), McpError> {
     let sessions = Arc::new(SessionStore::new());
     let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let tool_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
     let config = Arc::new(config);
     let mut active = tokio::task::JoinSet::new();
 
@@ -320,6 +320,7 @@ pub async fn serve_streamable_http_on_listener(
                         let backend = Arc::clone(&backend);
                         let config = Arc::clone(&config);
                         let sessions = Arc::clone(&sessions);
+                        let tool_sem = Arc::clone(&tool_sem);
                         let conn_shutdown = shutdown.child_token();
                         active.spawn(async move {
                             let _permit = permit;
@@ -328,6 +329,7 @@ pub async fn serve_streamable_http_on_listener(
                                 backend,
                                 config,
                                 sessions,
+                                tool_sem,
                                 conn_shutdown,
                             ).await;
                         });
@@ -748,6 +750,27 @@ async fn write_simple_response(
     extra_headers: &str,
     body: &[u8],
 ) -> Result<(), std::io::Error> {
+    write_simple_response_inner(stream, status, content_type, extra_headers, body, false).await
+}
+
+async fn write_early_reject_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    write_simple_response_inner(stream, status, content_type, extra_headers, body, true).await
+}
+
+async fn write_simple_response_inner(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+    drain_after_close: bool,
+) -> Result<(), std::io::Error> {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra_headers}\r\n",
         body.len()
@@ -764,24 +787,26 @@ async fn write_simple_response(
         std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout")
     })??;
 
-    // Half-close and drain what the peer still had in flight. Dropping the socket with unread
-    // input makes the stack send RST, which on Windows can discard the response we just wrote
-    // (the body-cap path replies `413` before reading the oversized body).
-    drop(
-        tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
-            if stream.shutdown().await.is_err() {
-                return;
-            }
-            let mut sink = [0u8; 4096];
-            loop {
-                match stream.read(&mut sink).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
+    if drain_after_close {
+        // Half-close and briefly drain unread payload on early-rejection paths (such as `413`
+        // before reading an oversized body) so stacks like Windows deliver the response before RST.
+        drop(
+            tokio::time::timeout(EARLY_REJECT_DRAIN_TIMEOUT, async {
+                if stream.shutdown().await.is_err() {
+                    return;
                 }
-            }
-        })
-        .await,
-    );
+                let mut sink = [0u8; 4096];
+                let mut drained = 0usize;
+                while drained < EARLY_REJECT_DRAIN_MAX_BYTES {
+                    match stream.read(&mut sink).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained = drained.saturating_add(n),
+                    }
+                }
+            })
+            .await,
+        );
+    }
     Ok(())
 }
 
@@ -820,6 +845,7 @@ async fn handle_http_connection(
     backend: Arc<dyn CoreBackend>,
     config: Arc<StreamableHttpConfig>,
     sessions: Arc<SessionStore>,
+    tool_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) {
     let head = match read_http_head(&mut stream).await {
@@ -950,7 +976,7 @@ async fn handle_http_connection(
 
     match head.method.as_str() {
         "POST" => {
-            handle_post_mcp(stream, head, backend, config, sessions, shutdown).await;
+            handle_post_mcp(stream, head, backend, config, sessions, tool_sem, shutdown).await;
         }
         "GET" => {
             handle_get_mcp(stream, head, sessions, shutdown).await;
@@ -1136,6 +1162,7 @@ async fn handle_post_mcp(
     backend: Arc<dyn CoreBackend>,
     config: Arc<StreamableHttpConfig>,
     sessions: Arc<SessionStore>,
+    tool_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) {
     let body_bytes = match read_request_body(
@@ -1149,7 +1176,7 @@ async fn handle_post_mcp(
         BodyReadOutcome::Bytes(b) => b,
         BodyReadOutcome::TooLarge => {
             drop(
-                write_simple_response(
+                write_early_reject_response(
                     &mut stream,
                     "413 Payload Too Large",
                     "application/json",
@@ -1372,6 +1399,30 @@ async fn handle_post_mcp(
                 return;
             }
 
+            let tool_permit = match tokio::time::timeout(
+                TOOL_QUEUE_WAIT_TIMEOUT,
+                Arc::clone(&tool_sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    let resp_line = rate_limit_error_line(id, 500).unwrap_or_default();
+                    drop(
+                        write_simple_response(
+                            &mut stream,
+                            "429 Too Many Requests",
+                            "application/json",
+                            &session_headers,
+                            resp_line.as_bytes(),
+                        )
+                        .await,
+                    );
+                    return;
+                }
+            };
+            let _tool_permit = tool_permit;
+
             let inv_id = sessions.next_invocation_id();
             let combined_cancel = CancellationToken::new();
 
@@ -1383,8 +1434,12 @@ async fn handle_post_mcp(
             }
 
             let use_sse_stream = sse_requested && (!json_accepted || progress_token.is_some());
-            let (prog_tx, mut prog_rx) = mpsc::channel::<String>(32);
-            let progress = progress_token.map(|tok| McpProgressSink::new(prog_tx, tok));
+            let (progress, mut prog_rx) = if let Some(tok) = progress_token {
+                let (tx, rx) = mpsc::channel::<String>(32);
+                (Some(McpProgressSink::new(tx, tok)), Some(rx))
+            } else {
+                (None, None)
+            };
             let exec_opts = config.server_options.execution.clone();
 
             if use_sse_stream {
@@ -1424,7 +1479,7 @@ async fn handle_post_mcp(
                         _ = session.cancel.cancelled(), if !combined_cancel.is_cancelled() => {
                             combined_cancel.cancel();
                         }
-                        maybe_prog = prog_rx.recv() => {
+                        maybe_prog = recv_opt_prog(prog_rx.as_mut()), if prog_rx.is_some() => {
                             if let Some(prog_line) = maybe_prog {
                                 let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
                                 if !write_sse_frame_with_timeout(
@@ -1439,6 +1494,8 @@ async fn handle_post_mcp(
                                     remove_session_in_flight(&session, &id_key, inv_id);
                                     return;
                                 }
+                            } else {
+                                prog_rx = None;
                             }
                         }
                         outcome = &mut tool_fut => {
@@ -1448,19 +1505,21 @@ async fn handle_post_mcp(
                         }
                     }
                 }
-                while let Ok(prog_line) = prog_rx.try_recv() {
-                    let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
-                    if !write_sse_frame_with_timeout(
-                        &mut stream,
-                        sse_evt.as_bytes(),
-                        false,
-                        CONNECTION_WRITE_TIMEOUT,
-                    )
-                    .await
-                    {
-                        combined_cancel.cancel();
-                        remove_session_in_flight(&session, &id_key, inv_id);
-                        return;
+                if let Some(mut rx) = prog_rx {
+                    while let Ok(prog_line) = rx.try_recv() {
+                        let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
+                        if !write_sse_frame_with_timeout(
+                            &mut stream,
+                            sse_evt.as_bytes(),
+                            false,
+                            CONNECTION_WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            combined_cancel.cancel();
+                            remove_session_in_flight(&session, &id_key, inv_id);
+                            return;
+                        }
                     }
                 }
                 let final_evt = format!("event: message\ndata: {final_line}\n\n");
@@ -1472,11 +1531,13 @@ async fn handle_post_mcp(
                 )
                 .await;
             } else {
-                let sse_tx = session.sse_tx.clone();
-                let fwd = tokio::spawn(async move {
-                    while let Some(prog_line) = prog_rx.recv().await {
-                        drop(sse_tx.send(prog_line));
-                    }
+                let fwd = prog_rx.map(|mut rx| {
+                    let sse_tx = session.sse_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(prog_line) = rx.recv().await {
+                            drop(sse_tx.send(prog_line));
+                        }
+                    })
                 });
                 let mut tool_fut = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
                     &name,
@@ -1497,7 +1558,9 @@ async fn handle_post_mcp(
                         tool_fut.await
                     }
                 };
-                fwd.abort();
+                if let Some(handle) = fwd {
+                    handle.abort();
+                }
                 let resp_line = tool_outcome_to_json_line(id, outcome).unwrap_or_default();
                 drop(
                     write_simple_response(
@@ -1534,6 +1597,30 @@ async fn handle_post_mcp(
                 );
                 return;
             }
+
+            let tool_permit = match tokio::time::timeout(
+                TOOL_QUEUE_WAIT_TIMEOUT,
+                Arc::clone(&tool_sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    let resp_line = rate_limit_error_line(id, 500).unwrap_or_default();
+                    drop(
+                        write_simple_response(
+                            &mut stream,
+                            "429 Too Many Requests",
+                            "application/json",
+                            &session_headers,
+                            resp_line.as_bytes(),
+                        )
+                        .await,
+                    );
+                    return;
+                }
+            };
+            let _tool_permit = tool_permit;
 
             let inv_id = sessions.next_invocation_id();
             let combined_cancel = CancellationToken::new();
@@ -1594,6 +1681,13 @@ async fn handle_post_mcp(
     }
 }
 
+async fn recv_opt_prog(rx: Option<&mut mpsc::Receiver<String>>) -> Option<String> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn remove_session_in_flight(session: &SessionState, id_key: &RequestIdKey, inv_id: u64) {
     if let Ok(mut guard) = session.in_flight.lock()
         && let Some(entries) = guard.get_mut(id_key)
@@ -1607,18 +1701,17 @@ fn remove_session_in_flight(session: &SessionState, id_key: &RequestIdKey, inv_i
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use super::{McpServerOptions, SessionStore};
 
-    fn backdate_session(store: &SessionStore, session_id: &str, age: Duration) {
+    fn set_session_seq(store: &SessionStore, session_id: &str, seq: u64) {
         let state = {
             let guard = store.sessions.lock().expect("sessions mutex");
             guard.get(session_id).cloned().expect("session present")
         };
-        *state.last_seen.lock().expect("last_seen mutex") = Instant::now()
-            .checked_sub(age)
-            .expect("instant within representable range");
+        state.last_seen_seq.store(seq, Ordering::Relaxed);
     }
 
     #[test]
@@ -1631,8 +1724,10 @@ mod tests {
             store.create_session(&options).expect("create session");
         let (newest_id, newest_state) = store.create_session(&options).expect("create session");
 
-        backdate_session(&store, &oldest_id, Duration::from_secs(3 * 3600));
-        backdate_session(&store, &second_oldest_id, Duration::from_secs(2 * 3600));
+        set_session_seq(&store, &oldest_id, 1);
+        set_session_seq(&store, &second_oldest_id, 2);
+        set_session_seq(&store, &newest_id, 3);
+        store.access_seq.store(10, Ordering::Relaxed);
 
         // Touching the oldest-created session makes it the most recently seen.
         assert!(store.get(&oldest_id).is_some());
@@ -1655,6 +1750,66 @@ mod tests {
         assert!(!newest_state.cancel.is_cancelled());
         assert!(!fresh_state.cancel.is_cancelled());
         assert_eq!(store.sessions.lock().expect("sessions mutex").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn early_reject_413_drains_bounded_and_normal_response_skips_drain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = accept_res.expect("accept");
+
+        // Keep client write half open (no unread payload); normal response must return immediately
+        // without blocking on peer EOF or draining.
+        super::write_simple_response(
+            &mut server,
+            "401 Unauthorized",
+            "application/json",
+            "",
+            b"{}",
+        )
+        .await
+        .expect("401 write");
+        drop(server);
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .expect("401 read must not time out")
+            .expect("read 401");
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 401"));
+
+        // Early reject (`413`) performs bounded half-close + drain and still delivers full response.
+        let (client2_res, accept2_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client2 = client2_res.expect("connect2");
+        let (mut server2, _) = accept2_res.expect("accept2");
+        let (mut c2_read, mut c2_write) = client2.into_split();
+        let writer_task = tokio::spawn(async move {
+            // Write oversized body concurrently so send-buffer pressure never blocks server drain.
+            let payload = vec![b'x'; 128 * 1024];
+            drop(c2_write.write_all(&payload).await);
+            drop(c2_write.shutdown().await);
+        });
+        super::write_early_reject_response(
+            &mut server2,
+            "413 Payload Too Large",
+            "application/json",
+            "",
+            br#"{"error":"too large"}"#,
+        )
+        .await
+        .expect("413 write");
+        drop(server2);
+        let mut buf2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c2_read.read_to_end(&mut buf2))
+            .await
+            .expect("413 read must not time out")
+            .expect("read 413");
+        assert!(String::from_utf8_lossy(&buf2).starts_with("HTTP/1.1 413"));
+        drop(writer_task.await);
     }
 
     #[tokio::test]

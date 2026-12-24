@@ -110,20 +110,38 @@ fn parse_hex_major_minor(raw: &str) -> Option<(u32, u32)> {
 fn parse_proc_locks_full(content: &str) -> Vec<FullProcLockEntry> {
     let mut entries = Vec::new();
     for line in content.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        let offset = usize::from(cols.get(1) == Some(&"->"));
-        if cols.len() < 6 + offset {
-            continue;
-        }
-        let kind_raw = cols[1 + offset];
-        let access_raw = cols[3 + offset];
-        let Ok(pid) = cols[4 + offset].parse::<u32>() else {
+        let mut cols = line.split_whitespace();
+        let Some(_seq) = cols.next() else {
             continue;
         };
-        let mut dev_parts = cols[5 + offset].split(':');
+        let second = match cols.next() {
+            Some(tok) => tok,
+            None => continue,
+        };
+        let kind_raw = if second == "->" {
+            match cols.next() {
+                Some(tok) => tok,
+                None => continue,
+            }
+        } else {
+            second
+        };
+        let Some(_lock_type) = cols.next() else {
+            continue;
+        };
+        let Some(access_raw) = cols.next() else {
+            continue;
+        };
+        let Some(pid_raw) = cols.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+        let Some(dev_inode_raw) = cols.next() else {
+            continue;
+        };
+        let mut dev_parts = dev_inode_raw.split(':');
         let (Some(maj), Some(min), Some(inode_str)) =
             (dev_parts.next(), dev_parts.next(), dev_parts.next())
         else {
@@ -141,17 +159,23 @@ fn parse_proc_locks_full(content: &str) -> Vec<FullProcLockEntry> {
         if pid == 0 || inode == 0 {
             continue;
         }
-        let mode = match access_raw.to_ascii_uppercase().as_str() {
-            "READ" => "read".to_string(),
-            "WRITE" => "write".to_string(),
-            _ => "advisory-lock".to_string(),
+        let mode = if access_raw.eq_ignore_ascii_case("READ") {
+            "read".to_string()
+        } else if access_raw.eq_ignore_ascii_case("WRITE") {
+            "write".to_string()
+        } else {
+            "advisory-lock".to_string()
         };
-        let kind = match kind_raw.to_ascii_uppercase().as_str() {
-            "POSIX" => "posix".to_string(),
-            "FLOCK" => "flock".to_string(),
-            "OFDLCK" => "ofd".to_string(),
-            "LEASE" => "lease".to_string(),
-            _ => "lock".to_string(),
+        let kind = if kind_raw.eq_ignore_ascii_case("POSIX") {
+            "posix".to_string()
+        } else if kind_raw.eq_ignore_ascii_case("FLOCK") {
+            "flock".to_string()
+        } else if kind_raw.eq_ignore_ascii_case("OFDLCK") {
+            "ofd".to_string()
+        } else if kind_raw.eq_ignore_ascii_case("LEASE") {
+            "lease".to_string()
+        } else {
+            "lock".to_string()
         };
         entries.push(FullProcLockEntry {
             pid,
@@ -296,9 +320,9 @@ pub fn parse_proc_locks_and_fds(
             }
         }
 
-        for ((lock_pid, lock_dev, lock_inode), entries) in &locks_by_pid_dev_inode {
-            if *lock_pid == proc_input.pid
-                && let Some(matched_path) = matched_inodes_for_pid.get(&(*lock_dev, *lock_inode))
+        for (&(lock_dev, lock_inode), matched_path) in &matched_inodes_for_pid {
+            if let Some(entries) =
+                locks_by_pid_dev_inode.get(&(proc_input.pid, lock_dev, lock_inode))
             {
                 for lock_entry in entries {
                     let handle = format!("lock:{}", lock_entry.kind);
@@ -590,6 +614,7 @@ fn inspect_linux_userspace(
     let mut skipped_permission = 0usize;
     let mut holders = Vec::new();
     let mut seen: HashSet<(u32, PathBuf, String)> = HashSet::new();
+    let mut maps_line_buf = String::with_capacity(256);
 
     let entries = match std::fs::read_dir("/proc") {
         Ok(e) => e,
@@ -613,14 +638,17 @@ fn inspect_linux_userspace(
         let is_elevated_target = proc_uid.is_some_and(|uid| uid != self_uid);
 
         let info = proc_by_pid.get(&pid);
-        let process_name = info
-            .map(|p| p.name.clone())
-            .or_else(|| {
-                std::fs::read_to_string(proc_dir.join("comm"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            })
-            .unwrap_or_else(|| format!("pid-{pid}"));
+        let mut lazy_process_name: Option<String> = info.map(|p| p.name.clone());
+        let get_process_name = |cache: &mut Option<String>| -> String {
+            cache
+                .get_or_insert_with(|| {
+                    std::fs::read_to_string(proc_dir.join("comm"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| format!("pid-{pid}"))
+                })
+                .clone()
+        };
         let exe = info.and_then(|p| p.exe.clone());
 
         let mut matched_inodes_for_pid: HashMap<(Option<DevPair>, u64), PathBuf> = HashMap::new();
@@ -647,7 +675,11 @@ fn inspect_linux_userspace(
                     let mut canon_checked = false;
 
                     if !matches_raw {
-                        if !target_inodes.is_empty() {
+                        let is_memfd = clean_link
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(b"/memfd:");
+                        if !target_inodes.is_empty() && !is_memfd {
                             // Stat `/proc/<pid>/fd/<n>` directly so open unlinked ("(deleted)") files
                             // resolve to their real live `(dev, inode)` (PLAT-17).
                             fd_meta = std::fs::metadata(&fd_path).ok();
@@ -721,7 +753,7 @@ fn inspect_linux_userspace(
                     if seen.insert((pid, matched_path.clone(), fd_label.clone())) {
                         holders.push(FileLockHolder {
                             pid,
-                            process_name: process_name.clone(),
+                            process_name: get_process_name(&mut lazy_process_name),
                             exe: exe.clone(),
                             matched_path,
                             fd_or_handle: fd_label,
@@ -737,8 +769,16 @@ fn inspect_linux_userspace(
             Err(_) => {}
         }
 
-        if let Ok(maps_raw) = std::fs::read_to_string(proc_dir.join("maps")) {
-            for line in maps_raw.lines() {
+        if let Ok(maps_file) = std::fs::File::open(proc_dir.join("maps")) {
+            use std::io::BufRead as _;
+            let mut maps_reader = std::io::BufReader::new(maps_file);
+            loop {
+                maps_line_buf.clear();
+                match maps_reader.read_line(&mut maps_line_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = maps_line_buf.trim_end_matches(['\r', '\n']);
                 let Some(ParsedMapsEntry {
                     perms,
                     dev: dev_opt,
@@ -791,7 +831,7 @@ fn inspect_linux_userspace(
                 if seen.insert((pid, matched_path.clone(), "mmap".to_string())) {
                     holders.push(FileLockHolder {
                         pid,
-                        process_name: process_name.clone(),
+                        process_name: get_process_name(&mut lazy_process_name),
                         exe: exe.clone(),
                         matched_path,
                         fd_or_handle: "mmap".to_string(),
@@ -802,16 +842,14 @@ fn inspect_linux_userspace(
             }
         }
 
-        for ((lock_pid, lock_dev, lock_inode), entries) in &locks_by_pid_dev_inode {
-            if *lock_pid == pid
-                && let Some(matched_path) = matched_inodes_for_pid.get(&(*lock_dev, *lock_inode))
-            {
+        for (&(lock_dev, lock_inode), matched_path) in &matched_inodes_for_pid {
+            if let Some(entries) = locks_by_pid_dev_inode.get(&(pid, lock_dev, lock_inode)) {
                 for lock_entry in entries {
                     let handle = format!("lock:{}", lock_entry.kind);
                     if seen.insert((pid, matched_path.clone(), handle.clone())) {
                         holders.push(FileLockHolder {
                             pid,
-                            process_name: process_name.clone(),
+                            process_name: get_process_name(&mut lazy_process_name),
                             exe: exe.clone(),
                             matched_path: matched_path.clone(),
                             fd_or_handle: handle,
@@ -1741,5 +1779,47 @@ n/Users/alice/workspace/bundle.js
             "expected deleted open fd to match real_dir, got: {:?}",
             report.holders
         );
+    }
+
+    #[test]
+    fn parse_proc_locks_and_fds_matches_multiple_pids_via_indexed_lookup() {
+        let locks_txt = "\
+1: POSIX  ADVISORY  WRITE 100 08:01:42 0 EOF
+2: -> POSIX  ADVISORY  READ 200 08:01:42 0 EOF
+3: FLOCK  ADVISORY  WRITE 300 08:01:99 0 EOF
+";
+        let target = PathBuf::from("/tmp/shared.db");
+        let entries = vec![
+            ProcFdInput {
+                pid: 100,
+                process_name: "writer".to_string(),
+                exe: None,
+                fds: vec![],
+                maps_content: Some("7f00-7f01 rw-p 00000000 08:01 42 /tmp/shared.db\n".to_string()),
+            },
+            ProcFdInput {
+                pid: 200,
+                process_name: "waiter".to_string(),
+                exe: None,
+                fds: vec![],
+                maps_content: Some("7f00-7f01 r--p 00000000 08:01 42 /tmp/shared.db\n".to_string()),
+            },
+            ProcFdInput {
+                pid: 300,
+                process_name: "unrelated".to_string(),
+                exe: None,
+                fds: vec![],
+                maps_content: Some("7f00-7f01 rw-p 00000000 08:01 99 /tmp/other.db\n".to_string()),
+            },
+        ];
+
+        let holders = parse_proc_locks_and_fds(locks_txt, &entries, &[target]);
+        assert!(holders.iter().any(|h| h.pid == 100
+            && h.fd_or_handle == "lock:posix"
+            && h.access_mode == "advisory-write"));
+        assert!(holders.iter().any(|h| h.pid == 200
+            && h.fd_or_handle == "lock:posix"
+            && h.access_mode == "advisory-read"));
+        assert!(!holders.iter().any(|h| h.pid == 300));
     }
 }

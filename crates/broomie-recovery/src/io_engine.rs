@@ -1654,16 +1654,20 @@ pub fn read_extents_with_cap(
 }
 
 /// Streams multi-extent file payload directly into `writer` (bounded to `total_size`).
-pub fn stream_extents_to_writer(
+/// Streams `total_size` bytes from `extents` in `source` into `writer` using a caller-owned
+/// scratch buffer (`buf`) to avoid repeated per-file heap allocations.
+pub fn stream_extents_to_writer_with_buf(
     source: &dyn ReadAt,
     extents: &[Extent],
     total_size: u64,
     writer: &mut dyn Write,
+    buf: &mut [u8],
 ) -> Result<u64, RecoveryError> {
     let mut remaining = total_size;
     let mut written = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
     static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    let mut fallback = [0u8; 4096];
+    let work_buf: &mut [u8] = if buf.is_empty() { &mut fallback } else { buf };
 
     for ext in extents {
         if remaining == 0 {
@@ -1684,12 +1688,13 @@ pub fn stream_extents_to_writer(
         let mut off = ext.offset;
         let mut ext_rem = ext.length.min(remaining);
         while ext_rem > 0 {
-            let step = usize::try_from(ext_rem.min(buf.len() as u64)).unwrap_or(buf.len());
-            let got = source.read_exact_or_eof(off, &mut buf[..step])?;
+            let step =
+                usize::try_from(ext_rem.min(work_buf.len() as u64)).unwrap_or(work_buf.len());
+            let got = source.read_exact_or_eof(off, &mut work_buf[..step])?;
             if got == 0 {
                 break;
             }
-            writer.write_all(&buf[..got])?;
+            writer.write_all(&work_buf[..got])?;
             off = off.saturating_add(got as u64);
             ext_rem = ext_rem.saturating_sub(got as u64);
             remaining = remaining.saturating_sub(got as u64);
@@ -1701,6 +1706,16 @@ pub fn stream_extents_to_writer(
     }
 
     Ok(written)
+}
+
+pub fn stream_extents_to_writer(
+    source: &dyn ReadAt,
+    extents: &[Extent],
+    total_size: u64,
+    writer: &mut dyn Write,
+) -> Result<u64, RecoveryError> {
+    let mut buf = vec![0u8; 64 * 1024];
+    stream_extents_to_writer_with_buf(source, extents, total_size, writer, &mut buf)
 }
 
 #[allow(dead_code)]

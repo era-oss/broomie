@@ -203,23 +203,14 @@ fn list_processes_inner(
     };
 
     let mut out = Vec::with_capacity(sys.processes().len());
-    let mut stat_path = String::with_capacity(32);
-    let mut stat_buf = String::with_capacity(512);
     for (sys_pid, proc_entry) in sys.processes() {
         let pid = sys_pid.as_u32();
-        let stat_fields = if read_proc_stat_into(pid, &mut stat_path, &mut stat_buf) {
-            parse_proc_stat_fields(&stat_buf)
-        } else {
-            None
-        };
-
-        let ppid = stat_fields
-            .map(|(_, ppid, _)| ppid)
-            .or_else(|| proc_entry.parent().map(|p| p.as_u32()));
-        let pgid = stat_fields.map(|(_, _, pgid)| pgid);
-        let status = stat_fields
-            .map(|(state, _, _)| proc_stat_state_to_status(state))
-            .unwrap_or_else(|| map_sysinfo_status(proc_entry.status()));
+        let ppid = proc_entry.parent().map(|p| p.as_u32());
+        let pgid = i32::try_from(pid)
+            .ok()
+            .and_then(|raw| nix::unistd::getpgid(Some(Pid::from_raw(raw))).ok())
+            .map(|g| g.as_raw().cast_unsigned());
+        let status = map_sysinfo_status(proc_entry.status());
 
         let cwd = proc_entry
             .cwd()

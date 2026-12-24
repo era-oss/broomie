@@ -1,4 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+use std::collections::HashMap;
+
+use rusqlite::{Connection, Row, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -358,22 +360,66 @@ fn downsample_tier(
     )?;
     conn.execute("DELETE FROM _broomie_rollup_src", [])?;
 
-    let mut find_existing_stmt = conn.prepare_cached(
-        "SELECT id, pid, rx_bytes, tx_bytes
-         FROM network_flow_rollups
-         WHERE bucket_start_ms = ?1
-           AND bucket_secs = ?2
-           AND process_name = ?3
-           AND app_group = ?4
-           AND remote_ip = ?5
-           AND remote_port = ?6
-           AND protocol = ?7
-           AND asn IS ?8
-           AND country_code IS ?9
-           AND service_name IS ?10
-         ORDER BY id ASC
-         LIMIT 1",
-    )?;
+    let mut min_aligned_ms = i64::MAX;
+    let mut max_aligned_ms = i64::MIN;
+    for agg in &agg_rows {
+        min_aligned_ms = min_aligned_ms.min(agg.bucket_start_ms);
+        max_aligned_ms = max_aligned_ms.max(agg.bucket_start_ms);
+    }
+
+    // Preload existing target-tier buckets across the affected time window into a HashMap
+    // to eliminate the O(B^2) per-row SELECT loop while preserving exact SQL `=` / `IS` matching.
+    #[derive(Hash, PartialEq, Eq)]
+    struct RollupMergeKey {
+        bucket_start_ms: i64,
+        process_name: String,
+        app_group: String,
+        remote_ip: String,
+        remote_port: i64,
+        protocol: String,
+        asn: Option<i64>,
+        country_code: Option<String>,
+        service_name: Option<String>,
+    }
+
+    let mut existing_map: HashMap<RollupMergeKey, (i64, i64, i64, i64)> = HashMap::new();
+    if !agg_rows.is_empty() {
+        let mut preload_stmt = conn.prepare_cached(
+            "SELECT id, bucket_start_ms, pid, process_name, app_group,
+                    remote_ip, remote_port, protocol, asn, country_code,
+                    service_name, rx_bytes, tx_bytes
+             FROM network_flow_rollups
+             WHERE bucket_secs = ?1
+               AND bucket_start_ms >= ?2
+               AND bucket_start_ms <= ?3
+             ORDER BY id ASC",
+        )?;
+        let rows = preload_stmt.query_map(
+            params![target_bucket_secs, min_aligned_ms, max_aligned_ms],
+            |row| {
+                Ok((
+                    RollupMergeKey {
+                        bucket_start_ms: row.get(1)?,
+                        process_name: row.get(3)?,
+                        app_group: row.get(4)?,
+                        remote_ip: row.get(5)?,
+                        remote_port: row.get(6)?,
+                        protocol: row.get(7)?,
+                        asn: row.get(8)?,
+                        country_code: row.get(9)?,
+                        service_name: row.get(10)?,
+                    },
+                    (row.get(0)?, row.get(2)?, row.get(11)?, row.get(12)?),
+                ))
+            },
+        )?;
+        for row in rows {
+            let (key, val) = row?;
+            // Preserve `ORDER BY id ASC LIMIT 1` semantics if duplicate target rows already exist.
+            existing_map.entry(key).or_insert(val);
+        }
+    }
+
     let mut update_existing_stmt = conn.prepare_cached(
         "UPDATE network_flow_rollups
          SET pid = ?1,
@@ -385,56 +431,57 @@ fn downsample_tier(
     let mut insert_stmt = conn.prepare_cached(INSERT_NETWORK_FLOW_ROLLUP_SQL)?;
 
     for agg in agg_rows {
-        let existing: Option<(i64, i64, i64, i64)> = find_existing_stmt
-            .query_row(
-                params![
-                    agg.bucket_start_ms,
-                    target_bucket_secs,
-                    agg.process_name,
-                    agg.app_group,
-                    agg.remote_ip,
-                    agg.remote_port,
-                    agg.protocol,
-                    agg.asn,
-                    agg.country_code,
-                    agg.service_name,
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
+        let key = RollupMergeKey {
+            bucket_start_ms: agg.bucket_start_ms,
+            process_name: agg.process_name,
+            app_group: agg.app_group,
+            remote_ip: agg.remote_ip,
+            remote_port: agg.remote_port,
+            protocol: agg.protocol,
+            asn: agg.asn,
+            country_code: agg.country_code,
+            service_name: agg.service_name,
+        };
 
-        if let Some((existing_id, existing_pid, existing_rx, existing_tx)) = existing {
-            let merged_pid = if existing_pid == agg.pid {
-                existing_pid
+        if let Some((existing_id, existing_pid, existing_rx, existing_tx)) =
+            existing_map.get_mut(&key)
+        {
+            let merged_pid = if *existing_pid == agg.pid {
+                *existing_pid
             } else {
                 0
             };
-            let merged_rx = existing_rx.max(0).saturating_add(agg.rx_bytes);
-            let merged_tx = existing_tx.max(0).saturating_add(agg.tx_bytes);
+            let merged_rx = (*existing_rx).max(0).saturating_add(agg.rx_bytes);
+            let merged_tx = (*existing_tx).max(0).saturating_add(agg.tx_bytes);
             update_existing_stmt.execute(params![
                 merged_pid,
                 agg.asn_org,
                 merged_rx,
                 merged_tx,
-                existing_id,
+                *existing_id,
             ])?;
+            *existing_pid = merged_pid;
+            *existing_rx = merged_rx;
+            *existing_tx = merged_tx;
         } else {
             insert_stmt.execute(params![
-                agg.bucket_start_ms,
+                key.bucket_start_ms,
                 target_bucket_secs,
                 agg.pid,
-                agg.process_name,
-                agg.app_group,
-                agg.remote_ip,
-                agg.remote_port,
-                agg.protocol,
-                agg.asn,
+                key.process_name,
+                key.app_group,
+                key.remote_ip,
+                key.remote_port,
+                key.protocol,
+                key.asn,
                 agg.asn_org,
-                agg.country_code,
-                agg.service_name,
+                key.country_code,
+                key.service_name,
                 agg.rx_bytes,
                 agg.tx_bytes,
             ])?;
+            let new_id = conn.last_insert_rowid();
+            existing_map.insert(key, (new_id, agg.pid, agg.rx_bytes, agg.tx_bytes));
         }
     }
 
@@ -489,4 +536,86 @@ fn map_network_flow_rollup_row(row: &Row<'_>) -> rusqlite::Result<NetworkFlowRol
         rx_bytes: u64::try_from(rx_i64).unwrap_or(0),
         tx_bytes: u64::try_from(tx_i64).unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StorageDb;
+
+    #[test]
+    fn downsample_tier_merges_existing_buckets_and_handles_nulls() {
+        let db = StorageDb::open_in_memory().expect("open in-memory db");
+        let hour_ms = 3_600_000_i64 * 1_000;
+        let pre_existing = NetworkFlowRollupRecord {
+            id: 0,
+            bucket_start_ms: hour_ms,
+            bucket_secs: 3600,
+            pid: 100,
+            process_name: "curl".to_string(),
+            app_group: "net".to_string(),
+            remote_ip: "93.184.216.34".to_string(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            asn: None,
+            asn_org: None,
+            country_code: None,
+            service_name: None,
+            rx_bytes: 500,
+            tx_bytes: 200,
+        };
+        let raw_same_pid = NetworkFlowRollupRecord {
+            id: 0,
+            bucket_start_ms: hour_ms + 60_000,
+            bucket_secs: 60,
+            pid: 100,
+            process_name: "curl".to_string(),
+            app_group: "net".to_string(),
+            remote_ip: "93.184.216.34".to_string(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            asn: None,
+            asn_org: Some("Example".to_string()),
+            country_code: None,
+            service_name: None,
+            rx_bytes: 300,
+            tx_bytes: 100,
+        };
+        let raw_diff_pid = NetworkFlowRollupRecord {
+            id: 0,
+            bucket_start_ms: hour_ms + 120_000,
+            bucket_secs: 60,
+            pid: 202,
+            process_name: "curl".to_string(),
+            app_group: "net".to_string(),
+            remote_ip: "93.184.216.34".to_string(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            asn: None,
+            asn_org: None,
+            country_code: None,
+            service_name: None,
+            rx_bytes: 50,
+            tx_bytes: 25,
+        };
+        db.insert_network_flow_rollups_batch(&[pre_existing, raw_same_pid, raw_diff_pid])
+            .expect("insert rollups");
+
+        let counts = db
+            .with_writer_mut(|conn| {
+                downsample_and_prune_network_rollups(conn, hour_ms + 3_600_000, 0, 0)
+            })
+            .expect("downsample");
+        assert_eq!(counts.downsampled_3600s, 2);
+
+        let rows = db
+            .query_network_flow_rollups(hour_ms, hour_ms + 3_600_000, None, None, 10)
+            .expect("query rollups");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bucket_secs, 3600);
+        assert_eq!(rows[0].rx_bytes, 850);
+        assert_eq!(rows[0].tx_bytes, 325);
+        assert_eq!(rows[0].pid, 0);
+        assert_eq!(rows[0].asn_org.as_deref(), Some("Example"));
+    }
 }

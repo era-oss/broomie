@@ -421,7 +421,7 @@ async fn mock_core_backend_executes_all_commands() {
 
     let mut cfg = mock.config();
     cfg.lang = Language::Vi;
-    let cfg_evs = dispatch(&mock, CoreCommand::SaveConfig(cfg)).await;
+    let cfg_evs = dispatch(&mock, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(matches!(
         cfg_evs.as_slice(),
         [CoreEvent::ConfigUpdated(c)] if c.lang == Language::Vi
@@ -527,7 +527,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
 
     let mut cfg = backend.config();
     cfg.idle_days = 10;
-    let cfg_evs = dispatch(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let cfg_evs = dispatch(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(matches!(cfg_evs.as_slice(), [CoreEvent::ConfigUpdated(_)]));
     assert!(paths.broomie_config_path().is_file());
 
@@ -1018,10 +1018,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
                 scheduled: false,
             },
         ),
-        (
-            "SaveConfig",
-            CoreCommand::SaveConfig(BroomieConfig::default()),
-        ),
+        ("SaveConfig", CoreCommand::SaveConfig(Box::default())),
     ];
 
     for (label, cmd) in mutating_cmds {
@@ -1086,7 +1083,7 @@ async fn hygiene_profile_refuses_non_dry_run_when_disabled() {
         .find(|p| p.name == "daily-safe")
         .expect("daily-safe")
         .enabled = true;
-    let _ = dispatch(&mock, CoreCommand::SaveConfig(cfg)).await;
+    let _ = dispatch(&mock, CoreCommand::SaveConfig(Box::new(cfg))).await;
     let evs = dispatch(
         &mock,
         CoreCommand::RunHygieneProfile {

@@ -466,7 +466,7 @@ pub(super) fn render_large_old<S: GuiHost>(
             empty_cta,
         )
     } else {
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
         let accent = k.c.text_accent;
         let col_name_path = tr(lang, "gui.disk.col_name_path");
         let col_type = tr(lang, "gui.disk.type");
@@ -736,107 +736,116 @@ pub(super) fn render_large_old<S: GuiHost>(
     let large_inspector = if state.widgets.inspector_pane.is_open() {
         None
     } else {
-        state
+        let inspected = state
             .large_inspect_path
             .as_ref()
-            .and_then(|p| state.large_files.iter().find(|e| &e.path == p))
-            .or_else(|| {
-                state.widgets.large_files_table.cursor().and_then(|cur| {
-                    (0..filtered_large_len)
-                        .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
+            .and_then(|p| state.large_files.iter().find(|e| &e.path == p));
+        let resolved = if inspected.is_some() {
+            inspected
+        } else {
+            let filtered_large = state.filtered_large_files_with_bucket();
+            state
+                .widgets
+                .large_files_table
+                .cursor()
+                .and_then(|cur| {
+                    filtered_large
+                        .iter()
+                        .copied()
                         .find(|f| f.path.to_string_lossy() == cur)
                 })
-            })
-            .or_else(|| {
-                (0..filtered_large_len)
-                    .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
-                    .find(|f| state.is_large_file_selected(&f.path))
-            })
-            .or_else(|| state.filtered_large_file_with_bucket_at(0))
-            .map(|entry| {
-                let p_rev = entry.path.clone();
-                let p_prev = entry.path.clone();
-                let p_clean = entry.path.clone();
-                let protected = is_likely_protected_large_path(&entry.path);
-                let is_cloud = entry.is_cloud_placeholder;
-                let reveal_btn = Button::new(tr(lang, "gui.charts.reveal_in_file_manager"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .icon(&glyphs::FOLDER)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::RevealPath(p_rev.clone()));
-                    })
-                    .build(k);
-                let preview_btn = Button::new(tr(lang, "gui.disk.quick_look"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .disabled(is_cloud)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
-                    })
-                    .build(k);
-                let trash_btn = Button::new(tr(lang, "gui.disk.clean_single_file"))
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Mini)
-                    .disabled(protected)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RequestCleanSingleLargeFile(p_clean.clone()),
-                        );
-                    })
-                    .build(k);
+                .or_else(|| {
+                    filtered_large
+                        .iter()
+                        .copied()
+                        .find(|f| state.is_large_file_selected(&f.path))
+                })
+                .or_else(|| filtered_large.first().copied())
+        };
+        resolved.map(|entry| {
+            let p_rev = entry.path.clone();
+            let p_prev = entry.path.clone();
+            let p_clean = entry.path.clone();
+            let protected = is_likely_protected_large_path(&entry.path);
+            let is_cloud = entry.is_cloud_placeholder;
+            let reveal_btn = Button::new(tr(lang, "gui.charts.reveal_in_file_manager"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .icon(&glyphs::FOLDER)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RevealPath(p_rev.clone()));
+                })
+                .build(k);
+            let preview_btn = Button::new(tr(lang, "gui.disk.quick_look"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(is_cloud)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
+                })
+                .build(k);
+            let trash_btn = Button::new(tr(lang, "gui.disk.clean_single_file"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Mini)
+                .disabled(protected)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestCleanSingleLargeFile(p_clean.clone()),
+                    );
+                })
+                .build(k);
 
-                bento_card(
-                    theme,
-                    "disk-large-inspector",
-                    entry
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_else(|| tr(lang, "gui.disk.large_file")),
-                    None,
-                    Some(k.c.warning.fg),
-                    None,
-                    vec![
-                        large_file_category_badge(theme, lang, entry),
-                        reveal_btn,
-                        preview_btn,
-                        trash_btn,
-                    ],
-                    col()
-                        .gap(6.0)
-                        .child(kv_row(
-                            theme,
-                            tr(lang, "cleaner.path"),
-                            entry.path.display().to_string(),
-                            true,
-                        ))
-                        .child(kv_row(
-                            theme,
-                            tr(lang, "gui.sort.size"),
-                            if is_cloud {
-                                tr(lang, "gui.disk.cloud_only_local_zero").to_string()
-                            } else {
-                                format_bytes_localized(lang, entry.local_bytes())
-                            },
-                            true,
-                        ))
-                        .child(kv_row(
-                            theme,
-                            tr(lang, "gui.disk.age_field"),
-                            tr_plural_fmt(lang, "gui_p.disk.days", entry.age_days as usize, &[]),
-                            true,
-                        ))
-                        .child(kv_row(
-                            theme,
-                            tr(lang, "delete_mode.label"),
-                            localized_deletion_mode(lang, state.deletion_mode),
-                            false,
-                        )),
-                )
-            })
+            bento_card(
+                theme,
+                "disk-large-inspector",
+                entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_else(|| tr(lang, "gui.disk.large_file")),
+                None,
+                Some(k.c.warning.fg),
+                None,
+                vec![
+                    large_file_category_badge(theme, lang, entry),
+                    reveal_btn,
+                    preview_btn,
+                    trash_btn,
+                ],
+                col()
+                    .gap(6.0)
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "cleaner.path"),
+                        entry.path.display().to_string(),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "gui.sort.size"),
+                        if is_cloud {
+                            tr(lang, "gui.disk.cloud_only_local_zero").to_string()
+                        } else {
+                            format_bytes_localized(lang, entry.local_bytes())
+                        },
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "gui.disk.age_field"),
+                        tr_plural_fmt(lang, "gui_p.disk.days", entry.age_days as usize, &[]),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "delete_mode.label"),
+                        localized_deletion_mode(lang, state.deletion_mode),
+                        false,
+                    )),
+            )
+        })
     };
 
     let mut out = col()

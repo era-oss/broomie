@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use broomie_core::monitor::{
     AlertSeverity, BootPhaseKind, BootProfileReport, BootServiceDelta, TriggerActionKind,
@@ -574,18 +573,23 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
                     .color(k.c.text_muted),
             );
         } else {
-            let holders_rc = Rc::new(report.holders.iter().take(40).cloned().collect::<Vec<_>>());
-            let len_h = Rc::clone(&holders_rc);
-            let id_h = Rc::clone(&holders_rc);
-            let cell_h = Rc::clone(&holders_rc);
-            let theme_cell = theme.clone();
+            let holder_count = report.holders.len().min(40);
+            let theme_cell = crate::app::clone_theme_arc(theme);
 
             let table = Table::new(
                 |s: &S| &s.gui().widgets.file_locksmith_table,
                 |s: &mut S| &mut s.gui_mut().widgets.file_locksmith_table,
-                move |_| len_h.len(),
-                move |_, i| {
-                    id_h.get(i)
+                |s: &S| {
+                    s.gui()
+                        .file_lock_report
+                        .as_deref()
+                        .map_or(0, |r| r.holders.len().min(40))
+                },
+                |s: &S, i| {
+                    s.gui()
+                        .file_lock_report
+                        .as_deref()
+                        .and_then(|r| r.holders.get(i))
                         .map(|h| Cow::Owned(h.pid.to_string()))
                         .unwrap_or(Cow::Borrowed(""))
                 },
@@ -622,8 +626,13 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
             })
             .scroll_wide(true)
             .scroll_bar(true)
-            .cell(move |_s: &S, i, col_id| {
-                let Some(h) = cell_h.get(i) else {
+            .cell(move |s: &S, i, col_id| {
+                let Some(h) = s
+                    .gui()
+                    .file_lock_report
+                    .as_deref()
+                    .and_then(|r| r.holders.get(i))
+                else {
                     return Cell::text("");
                 };
                 match col_id {
@@ -654,7 +663,7 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
             })
             .build(host, k);
 
-            let table_h = (holders_rc.len() as f32 * 34.0 + 38.0).clamp(140.0, 320.0);
+            let table_h = (holder_count as f32 * 34.0 + 38.0).clamp(140.0, 320.0);
             body = body.child(
                 el().w_full()
                     .min_w(0.0)

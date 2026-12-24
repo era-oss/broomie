@@ -937,11 +937,7 @@ fn render_cleaner_items_card<S: GuiHost>(
         summary_text,
         dispatch,
     );
-    let max_bytes = (0..total_items)
-        .filter_map(|i| state.filtered_cleaner_item_at(i).map(|it| it.size_bytes))
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let max_bytes = state.cached_cleaner_max_bytes.max(1);
     let (start, end, pager) = pagination_bar_with_page_size(
         theme,
         "cleaner",
@@ -981,10 +977,24 @@ fn render_cleaner_items_card<S: GuiHost>(
         .gap(3.0)
         .child(col_header);
 
-    for idx in start..end {
-        let Some(item) = state.filtered_cleaner_item_at(idx) else {
-            continue;
-        };
+    let filtered_items = state.filtered_cleaner_items();
+    let max_bytes = if state.cached_cleaner_max_bytes > 1 || filtered_items.is_empty() {
+        max_bytes
+    } else {
+        filtered_items
+            .iter()
+            .map(|it| it.size_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    };
+    for (idx, item) in filtered_items
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
         let checked = state.is_item_selected(&item.id);
         let inspected = state.selected_cleaner_item_id.as_deref() == Some(item.id.as_str());
         let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);

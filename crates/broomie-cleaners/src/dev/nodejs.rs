@@ -298,16 +298,22 @@ impl CleanerModule for NodeDevCleaner {
                                 }
                                 total_files = total_files.saturating_add(df);
                                 total_bytes = total_bytes.saturating_add(db);
-                                if let Some(tx) = &progress_tx
-                                    && tx
-                                        .send(CleanerProgress {
-                                            module_id: "dev.nodejs".to_string(),
-                                            scanned_files: total_files,
-                                            found_bytes: total_bytes,
-                                        })
-                                        .is_err()
-                                {
-                                    tracing::trace!("progress receiver dropped");
+                                if let Some(tx) = &progress_tx {
+                                    match tx.try_send(CleanerProgress {
+                                        module_id: "dev.nodejs".to_string(),
+                                        scanned_files: total_files,
+                                        found_bytes: total_bytes,
+                                    }) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                            tracing::trace!(
+                                                "dropped dev.nodejs progress: queue full"
+                                            );
+                                        }
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                            tracing::trace!("progress receiver dropped");
+                                        }
+                                    }
                                 }
                             },
                         )?

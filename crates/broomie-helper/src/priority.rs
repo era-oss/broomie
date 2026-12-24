@@ -515,7 +515,8 @@ pub fn adjust_priority_safe_for_peer(
         ));
     }
 
-    let backend = SysProcessBackend::new();
+    static PROC_BACKEND: std::sync::OnceLock<SysProcessBackend> = std::sync::OnceLock::new();
+    let backend = PROC_BACKEND.get_or_init(SysProcessBackend::new);
     let protected_ancestors = backend.try_protected_ancestor_pids().map_err(|err| {
         (
             HelperRejectCode::InternalError,

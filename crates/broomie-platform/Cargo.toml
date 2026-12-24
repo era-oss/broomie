@@ -20,7 +20,7 @@ directories = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["system"] }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }

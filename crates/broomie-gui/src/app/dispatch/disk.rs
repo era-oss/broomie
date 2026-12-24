@@ -853,16 +853,49 @@ pub(super) fn try_dispatch_live(
                 .iter()
                 .any(|e| e.path == path && e.is_cloud_placeholder)
             {
-                s.gui.open_quick_look_for_path(&path);
+                let (_, req) = s.gui.open_quick_look_immediate(&path);
+                if !req.skip {
+                    let handle = s.app_handle.clone();
+                    s.rt_handle.spawn_blocking(move || {
+                        let res = crate::state::load_quick_look_background_details(req);
+                        handle.update_if(move |app: &mut RuneAppState, _tx: &mut Tx| {
+                            app.gui.apply_quick_look_bg_result(res)
+                        });
+                    });
+                }
             }
         }
         GuiAction::OpenQuickLook(path) => {
-            s.gui.open_quick_look_for_path(&path);
+            let (_, req) = s.gui.open_quick_look_immediate(&path);
+            if !req.skip {
+                let handle = s.app_handle.clone();
+                s.rt_handle.spawn_blocking(move || {
+                    let res = crate::state::load_quick_look_background_details(req);
+                    handle.update_if(move |app: &mut RuneAppState, _tx: &mut Tx| {
+                        app.gui.apply_quick_look_bg_result(res)
+                    });
+                });
+            }
         }
         GuiAction::CloseQuickLook => {
             s.gui.close_quick_look();
         }
-        GuiAction::ToggleSpacebarQuickLook => {}
+        GuiAction::ToggleSpacebarQuickLook => {
+            if s.gui.quick_look.is_some() {
+                s.gui.close_quick_look();
+            } else if let Some(target) = s.gui.quick_look_target_for_current_view() {
+                let (_, req) = s.gui.open_quick_look_immediate(&target);
+                if !req.skip {
+                    let handle = s.app_handle.clone();
+                    s.rt_handle.spawn_blocking(move || {
+                        let res = crate::state::load_quick_look_background_details(req);
+                        handle.update_if(move |app: &mut RuneAppState, _tx: &mut Tx| {
+                            app.gui.apply_quick_look_bg_result(res)
+                        });
+                    });
+                }
+            }
+        }
         GuiAction::SetSpaceLensQuery(_)
         | GuiAction::ClearSpaceLensQuery
         | GuiAction::SetRcloneTargetInput(_) => {}
@@ -1260,11 +1293,11 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::SaveCustomDiskHook | GuiAction::DeleteCustomDiskHook(_) => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::ApplyMediaLearningPreference(accept) if accept => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::LoadVisibleMediaThumbnails | GuiAction::RetryVisibleMediaThumbnails => {
             let force_retry = matches!(action, GuiAction::RetryVisibleMediaThumbnails);

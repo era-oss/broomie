@@ -747,7 +747,7 @@ fn render_uninstaller<S: GuiHost>(
             ),
         )
     } else {
-        let theme_cell = theme.clone();
+        let theme_cell = crate::app::clone_theme_arc(theme);
         let accent = k.c.text_accent;
         let table = Table::new(
             |s: &S| &s.gui().widgets.apps_table,
@@ -2476,23 +2476,23 @@ fn toggle_upgrade_item_checked(gui: &mut GuiState, manager: &str, name: &str) {
     recompute_upgrade_plan_counts(plan);
 }
 
-struct UnifiedUpgradeRow {
-    manager: String,
-    name: String,
-    current_version: String,
-    latest_version: String,
-    update_command: String,
-    release_notes_url: Option<String>,
-    release_notes: Option<String>,
-    decision: Option<UpgradeDecision>,
+struct UnifiedUpgradeRow<'a> {
+    manager: &'a str,
+    name: &'a str,
+    current_version: &'a str,
+    latest_version: &'a str,
+    update_command: &'a str,
+    release_notes_url: Option<&'a str>,
+    release_notes: Option<&'a str>,
+    decision: Option<&'a UpgradeDecision>,
     plan_idx: Option<usize>,
     outdated_idx: Option<usize>,
 }
 
-fn collect_unified_upgrade_rows(
-    state: &GuiState,
-    filtered_plan: Option<&broomie_core::analyzer::UpgradePlan>,
-) -> Vec<UnifiedUpgradeRow> {
+fn collect_unified_upgrade_rows<'a>(
+    state: &'a GuiState,
+    filtered_plan: Option<&'a broomie_core::analyzer::UpgradePlan>,
+) -> Vec<UnifiedUpgradeRow<'a>> {
     let outdated = state.filtered_outdated_packages();
     let mut outdated_lookup: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (idx, pkg) in outdated.iter().enumerate() {
@@ -2516,14 +2516,14 @@ fn collect_unified_upgrade_rows(
             );
             seen.insert(key.clone());
             rows.push(UnifiedUpgradeRow {
-                manager: item.candidate.manager.clone(),
-                name: item.candidate.name.clone(),
-                current_version: item.candidate.current_version.clone(),
-                latest_version: item.candidate.latest_version.clone(),
-                update_command: item.candidate.update_command.clone(),
-                release_notes_url: item.candidate.release_notes_url.clone(),
-                release_notes: item.candidate.release_notes.clone(),
-                decision: Some(item.decision.clone()),
+                manager: &item.candidate.manager,
+                name: &item.candidate.name,
+                current_version: &item.candidate.current_version,
+                latest_version: &item.candidate.latest_version,
+                update_command: &item.candidate.update_command,
+                release_notes_url: item.candidate.release_notes_url.as_deref(),
+                release_notes: item.candidate.release_notes.as_deref(),
+                decision: Some(&item.decision),
                 plan_idx: Some(plan_idx),
                 outdated_idx: outdated_lookup.get(&key).copied(),
             });
@@ -2537,11 +2537,11 @@ fn collect_unified_upgrade_rows(
         );
         if seen.insert(key) {
             rows.push(UnifiedUpgradeRow {
-                manager: pkg.manager.clone(),
-                name: pkg.name.clone(),
-                current_version: pkg.current_version.clone(),
-                latest_version: pkg.latest_version.clone(),
-                update_command: pkg.update_command.clone(),
+                manager: &pkg.manager,
+                name: &pkg.name,
+                current_version: &pkg.current_version,
+                latest_version: &pkg.latest_version,
+                update_command: &pkg.update_command,
                 release_notes_url: None,
                 release_notes: None,
                 decision: None,
@@ -2802,7 +2802,7 @@ fn render_outdated<S: GuiHost>(
         .build(theme);
     let all_cmds: String = unified_rows
         .iter()
-        .map(|r| r.update_command.as_str())
+        .map(|r| r.update_command)
         .collect::<Vec<_>>()
         .join(" && ");
 
@@ -2988,7 +2988,7 @@ fn render_outdated<S: GuiHost>(
             .iter()
             .filter(|r| {
                 matches!(
-                    classify_semver_diff(&r.current_version, &r.latest_version),
+                    classify_semver_diff(r.current_version, r.latest_version),
                     SemVerDiffKind::Patch | SemVerDiffKind::Minor
                 )
             })
@@ -2996,7 +2996,7 @@ fn render_outdated<S: GuiHost>(
         let major_n = unified_rows
             .iter()
             .filter(|r| {
-                classify_semver_diff(&r.current_version, &r.latest_version) == SemVerDiffKind::Major
+                classify_semver_diff(r.current_version, r.latest_version) == SemVerDiffKind::Major
             })
             .count();
         let unknown_n = unified_rows.len().saturating_sub(patch_minor_n + major_n);
@@ -3051,8 +3051,8 @@ fn render_outdated<S: GuiHost>(
 
         for (offset, item) in unified_rows[start..end].iter().enumerate() {
             let idx = start + offset;
-            let (mgr_label, mgr_cat) = manager_display_info(&item.manager);
-            let eco_tint = theme.ecosystem_color_by_key(&item.manager);
+            let (mgr_label, mgr_cat) = manager_display_info(item.manager);
+            let eco_tint = theme.ecosystem_color_by_key(item.manager);
             let mgr_pill = status_pill(
                 theme,
                 format!("[{mgr_cat}] {mgr_label}"),
@@ -3073,16 +3073,16 @@ fn render_outdated<S: GuiHost>(
                 },
             );
 
-            let semver_kind = classify_semver_diff(&item.current_version, &item.latest_version);
+            let semver_kind = classify_semver_diff(item.current_version, item.latest_version);
             let is_pinned =
-                is_package_pinned(&state.config.pinned_packages, &item.manager, &item.name)
+                is_package_pinned(&state.config.pinned_packages, item.manager, item.name)
                     || is_package_pinned(
                         &state.settings_draft.pinned_packages,
-                        &item.manager,
-                        &item.name,
+                        item.manager,
+                        item.name,
                     );
 
-            let (dec_label, dec_role) = match &item.decision {
+            let (dec_label, dec_role) = match item.decision {
                 Some(UpgradeDecision::Ready) => {
                     (tr(lang, "upgrade.status_ready").to_string(), k.c.success)
                 }
@@ -3128,8 +3128,8 @@ fn render_outdated<S: GuiHost>(
                 item.decision,
                 Some(UpgradeDecision::Ready | UpgradeDecision::SkippedFiltered)
             );
-            let mgr_chk = item.manager.clone();
-            let name_chk = item.name.clone();
+            let mgr_chk = item.manager.to_string();
+            let name_chk = item.name.to_string();
             let checkbox = Checkbox::new(checked)
                 .label(format!("{} {}", item.manager, item.name))
                 .hide_label()
@@ -3140,8 +3140,8 @@ fn render_outdated<S: GuiHost>(
                 .build(k)
                 .key(format!("upgrade-item-check-{idx}"));
 
-            let mgr_pin = item.manager.clone();
-            let name_pin = item.name.clone();
+            let mgr_pin = item.manager.to_string();
+            let name_pin = item.name.to_string();
             let pin_btn = Button::new(if is_pinned {
                 tr(lang, "gui.apps.unpin")
             } else {
@@ -3166,15 +3166,15 @@ fn render_outdated<S: GuiHost>(
             .build(k)
             .key(format!("upgrade-pin-btn-{idx}"));
 
-            let mgr_skip = item.manager.clone();
-            let name_skip = item.name.clone();
-            let ver_skip = item.latest_version.clone();
+            let mgr_skip = item.manager.to_string();
+            let name_skip = item.name.to_string();
+            let ver_skip = item.latest_version.to_string();
             let is_ver_skipped =
                 matches!(item.decision, Some(UpgradeDecision::SkippedVersion { .. }))
                     || state.config.is_package_version_skipped(
-                        &item.manager,
-                        &item.name,
-                        &item.latest_version,
+                        item.manager,
+                        item.name,
+                        item.latest_version,
                     );
             let skip_btn = Button::new(tr(lang, "gui.apps.skip_this_version"))
                 .variant(ButtonVariant::Outline)
@@ -3203,14 +3203,14 @@ fn render_outdated<S: GuiHost>(
                 .package_release_notes
                 .get(&notes_key)
                 .cloned()
-                .or_else(|| item.release_notes.clone());
+                .or_else(|| item.release_notes.map(str::to_string));
             let notes_error = state.package_release_notes_errors.get(&notes_key).cloned();
             let notes_loading = state.package_release_notes_loading.contains(&notes_key);
             let has_notes_source = cached_notes.is_some() || item.release_notes_url.is_some();
-            let mgr_notes = item.manager.clone();
-            let name_notes = item.name.clone();
-            let url_notes = item.release_notes_url.clone();
-            let inline_notes = item.release_notes.clone();
+            let mgr_notes = item.manager.to_string();
+            let name_notes = item.name.to_string();
+            let url_notes = item.release_notes_url.map(str::to_string);
+            let inline_notes = item.release_notes.map(str::to_string);
             let notes_btn = has_notes_source.then(|| {
                 Button::new(tr(lang, "gui.apps.release_notes_btn"))
                     .variant(if notes_expanded {
@@ -3235,7 +3235,7 @@ fn render_outdated<S: GuiHost>(
                     .key(format!("upgrade-notes-btn-{idx}"))
             });
 
-            let cmd_copy = item.update_command.clone();
+            let cmd_copy = item.update_command.to_string();
             let copy_toast = tr(lang, "gui.apps.update_command_copied");
             let copy_btn = Button::new(tr(lang, "key.copy"))
                 .variant(ButtonVariant::Ghost)
@@ -3262,7 +3262,7 @@ fn render_outdated<S: GuiHost>(
                 .flex_wrap()
                 .child(mgr_pill)
                 .child(
-                    text(&item.name)
+                    text(item.name)
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .truncate(),
@@ -3312,7 +3312,7 @@ fn render_outdated<S: GuiHost>(
                 .gap(4.0)
                 .child(top_line)
                 .child(
-                    text(&item.update_command)
+                    text(item.update_command)
                         .font(theme.ty_mono_path)
                         .color(k.c.text_muted)
                         .truncate(),

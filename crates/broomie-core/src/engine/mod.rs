@@ -181,7 +181,7 @@ pub struct RealCoreBackend {
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
     pub(super) last_disk_scan_metrics: Mutex<Option<CachedDiskScanMetrics>>,
-    pub(super) last_disk_tree: Mutex<Option<broomie_analyzer::DiskTreeNode>>,
+    pub(super) last_disk_tree: Mutex<Option<Arc<broomie_analyzer::DiskTreeNode>>>,
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
     pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
@@ -668,6 +668,10 @@ impl CoreBackend for RealCoreBackend {
             vec!["daemon".to_string(), "job".to_string()],
             true,
         );
+    }
+
+    fn storage_arc(&self) -> Option<Arc<StorageDb>> {
+        RealCoreBackend::storage_arc(self)
     }
 }
 
@@ -1260,7 +1264,7 @@ impl RealCoreBackend {
                 tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
                     .await
                     .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
-                self.write_config(new_cfg.clone());
+                self.write_config((*new_cfg).clone());
                 Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
                 Ok(())
             }

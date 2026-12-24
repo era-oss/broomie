@@ -127,7 +127,6 @@ pub struct AutomationEvent {
 
 /// Monitor-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum MonitorCommand {
     SampleResources,
     SampleResourcesLite,
@@ -485,7 +484,6 @@ impl TryFrom<CoreCommand> for MonitorCommand {
 
 /// Monitor-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum MonitorEvent {
     ResourceTick(Box<ResourceSnapshot>),
     SentinelEventsReady(Vec<SentinelEventRecord>),

@@ -856,7 +856,7 @@ impl GuiAdapter {
     ) -> Result<(), GuiError> {
         self.dispatch_command_cancellable(
             state,
-            CoreCommand::SaveConfig(config),
+            CoreCommand::SaveConfig(Box::new(config)),
             CancellationToken::new(),
         )
         .await

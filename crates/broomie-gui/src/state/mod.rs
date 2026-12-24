@@ -108,8 +108,10 @@ pub use disk::{
     AgeThresholdFilter, BasketPathStatus, CustomDiskHookResultState, DEFAULT_MEDIA_MAX_DISTANCE,
     DiskSessionCacheEntry, DiskSortBy, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
     LargeFileCategory, LargeFileSortBy, LargeFilesCacheKey, LargeSelectionStats,
-    PendingIrreversibleCountdown, QuickLookState, SpaceLensAnalyticsCache, SpaceLensViewMode,
-    format_compact_parent_path, inspect_quick_look_readonly, is_likely_protected_large_path,
+    PendingIrreversibleCountdown, QuickLookBgRequest, QuickLookBgResult, QuickLookState,
+    SpaceLensAnalyticsCache, SpaceLensViewMode, format_compact_parent_path,
+    inspect_quick_look_readonly, is_likely_protected_large_path,
+    load_quick_look_background_details,
 };
 pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
@@ -290,6 +292,7 @@ pub struct GuiState {
     pub cleaner_explainer_cache: CleanerExplainerCache,
     pub cached_cleaner_item_indices: Vec<usize>,
     pub cached_filtered_cleaner_indices: Vec<usize>,
+    pub cached_cleaner_max_bytes: u64,
     pub cached_user_cache_count: usize,
     pub cached_cleaner_filter_key: (
         usize,
@@ -429,6 +432,8 @@ pub struct GuiState {
     pub cpu_temp_history: VecDeque<f32>,
     pub gpu_temp_history: VecDeque<f32>,
     pub monitor_live: bool,
+    pub monitor_one_shot_smart_at: Option<std::time::Instant>,
+    pub monitor_one_shot_boot_at: Option<std::time::Instant>,
     pub monitor_window: MonitorTimeWindow,
     pub monitor_cadence: MonitorRefreshCadence,
     pub process_view_mode: ProcessViewMode,
@@ -443,6 +448,7 @@ pub struct GuiState {
     pub last_monitor_snapshot_export: Option<(PathBuf, MonitorExportFormat, u64)>,
     pub active_monitor_preset: Option<MonitorPreset>,
     pub cached_sorted_process_indices: Vec<usize>,
+    pub process_tree_cache: monitor::ProcessTreeCache,
     pub cached_process_filter_key: (
         usize,
         String,
@@ -599,7 +605,9 @@ pub struct GuiState {
     pub disk_is_remote_readonly: bool,
     pub disk_rclone_report: Option<Box<RcloneScanReport>>,
     pub quick_look: Option<QuickLookState>,
+    pub quick_look_gen: u64,
     pub media_quality_by_path: HashMap<PathBuf, MediaQualityMetrics>,
+    pub media_quality_gen: u64,
     pub disk_hook_label_draft: String,
     pub disk_hook_template_draft: String,
     pub disk_hook_running: bool,
@@ -1023,6 +1031,7 @@ impl GuiState {
             cleaner_explainer_cache: CleanerExplainerCache::default(),
             cached_cleaner_item_indices: Vec::new(),
             cached_filtered_cleaner_indices: Vec::new(),
+            cached_cleaner_max_bytes: 1,
             cached_user_cache_count: 0,
             cached_cleaner_filter_key: (
                 0,
@@ -1156,6 +1165,8 @@ impl GuiState {
             cpu_temp_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             gpu_temp_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             monitor_live: true,
+            monitor_one_shot_smart_at: None,
+            monitor_one_shot_boot_at: None,
             monitor_window: MonitorTimeWindow::OneMin,
             monitor_cadence: MonitorRefreshCadence::Sec1,
             process_view_mode: ProcessViewMode::Flat,
@@ -1170,6 +1181,7 @@ impl GuiState {
             last_monitor_snapshot_export: None,
             active_monitor_preset: None,
             cached_sorted_process_indices: Vec::new(),
+            process_tree_cache: monitor::ProcessTreeCache::default(),
             cached_process_filter_key: (
                 0,
                 String::new(),
@@ -1323,7 +1335,9 @@ impl GuiState {
             disk_is_remote_readonly: false,
             disk_rclone_report: None,
             quick_look: None,
+            quick_look_gen: 0,
             media_quality_by_path: HashMap::new(),
+            media_quality_gen: 0,
             disk_hook_label_draft: String::new(),
             disk_hook_template_draft: String::new(),
             disk_hook_running: false,

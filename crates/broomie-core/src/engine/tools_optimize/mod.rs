@@ -553,7 +553,15 @@ impl RealCoreBackend {
                         }
                     } else {
                         let outcome = execute_bundle_slim_with_runner(&plan, |prog, args| {
-                            match std::process::Command::new(prog).args(args).output() {
+                            let os_args: Vec<&std::ffi::OsStr> =
+                                args.iter().map(|s| std::ffi::OsStr::new(s.as_str())).collect();
+                            match broomie_platform::run_command_bounded_os(
+                                prog,
+                                &os_args,
+                                &[],
+                                std::time::Duration::from_secs(120),
+                                256 * 1024,
+                            ) {
                                 Ok(out) if out.status.success() => Ok(()),
                                 Ok(out) => {
                                     let stderr =

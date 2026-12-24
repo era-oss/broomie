@@ -307,3 +307,22 @@ pub use upgrade::{
     parse_sparkle_appcast_xml, plan_universal_upgrade_with_meta, plan_universal_upgrades,
     sanitize_release_notes_text, validate_safe_package_name, verify_machine_bundle_live,
 };
+
+static SHARED_WALK_POOL: std::sync::OnceLock<Option<std::sync::Arc<rayon::ThreadPool>>> =
+    std::sync::OnceLock::new();
+
+/// Returns a lazily initialized, bounded (2–4 thread) Rayon pool shared across analyzer
+/// filesystem walkers and media workers so scans avoid spawning/destroying OS threads per call.
+pub(crate) fn shared_walk_pool() -> Option<&'static std::sync::Arc<rayon::ThreadPool>> {
+    SHARED_WALK_POOL
+        .get_or_init(|| {
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|idx| format!("broomie-analyze-{idx}"))
+                .build()
+                .map(std::sync::Arc::new)
+                .ok()
+        })
+        .as_ref()
+}

@@ -433,8 +433,8 @@ pub(crate) struct AppIconLoader {
     rt: tokio::runtime::Handle,
     image_cache: Arc<ImageCache>,
     io_semaphore: Arc<Semaphore>,
-    result_tx: mpsc::UnboundedSender<(AppIconSource, Option<Image>)>,
-    result_rx: mpsc::UnboundedReceiver<(AppIconSource, Option<Image>)>,
+    result_tx: mpsc::Sender<(AppIconSource, Option<Image>)>,
+    result_rx: mpsc::Receiver<(AppIconSource, Option<Image>)>,
     wake_gen: Arc<AtomicU64>,
     last_seen_wake_gen: u64,
     wake_fn: Arc<dyn Fn() + Send + Sync>,
@@ -449,7 +449,7 @@ impl AppIconLoader {
             waker_gen.fetch_add(1, Ordering::Release);
             waker_cb();
         })));
-        let (result_tx, result_rx) = mpsc::unbounded_channel();
+        let (result_tx, result_rx) = mpsc::channel(MAX_CACHED_APP_ICONS.max(64));
         Self {
             rt,
             image_cache,
@@ -488,7 +488,7 @@ impl AppIconLoader {
             .ok()
             .flatten();
 
-            if tx.send((source, img)).is_ok() {
+            if tx.send((source, img)).await.is_ok() {
                 wake_gen.fetch_add(1, Ordering::Release);
                 wake_fn();
             }

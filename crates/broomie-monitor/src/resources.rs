@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1569,7 +1568,7 @@ mod linux_nvml {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_nvml_max_usage() -> Option<f32> {
+pub(crate) fn linux_nvml_max_usage() -> Option<f32> {
     linux_nvml::query_max_usage()
 }
 
@@ -2791,11 +2790,24 @@ pub fn inspect_process_detail(
                 disk_read_bytes_per_sec = io.read_bytes as f64 / dt;
                 disk_write_bytes_per_sec = io.written_bytes as f64 / dt;
 
-                if let Some(uid) = live.user_id()
-                    && let Ok(users) = Users::new_with_refreshed_list()
-                    && let Some(found) = users.iter().find(|u| u.id() == uid)
-                {
-                    user = Some(found.name().to_string());
+                if let Some(uid) = live.user_id() {
+                    static CACHED_USERS: OnceLock<Mutex<Option<Users>>> = OnceLock::new();
+                    let cell = CACHED_USERS.get_or_init(|| Mutex::new(None));
+                    if let Ok(mut guard) = cell.lock() {
+                        let cached_name = guard
+                            .as_ref()
+                            .and_then(|u| u.iter().find(|usr| usr.id() == uid))
+                            .map(|usr| usr.name().to_string());
+                        if let Some(name) = cached_name {
+                            user = Some(name);
+                        } else if let Ok(refreshed) = Users::new_with_refreshed_list() {
+                            user = refreshed
+                                .iter()
+                                .find(|usr| usr.id() == uid)
+                                .map(|usr| usr.name().to_string());
+                            *guard = Some(refreshed);
+                        }
+                    }
                 }
             }
         }

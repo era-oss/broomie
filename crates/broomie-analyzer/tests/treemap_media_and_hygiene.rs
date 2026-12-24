@@ -826,6 +826,8 @@ fn media_dedupe_preserves_is_lossless_from_cache_without_reopening_m4a() {
         bitrate: Some(900),
         duration_ms: Some(2_089),
         is_lossless: true,
+        exif_taken_at: None,
+        exif_checked: true,
     }]);
 
     let cancel = CancellationToken::new();

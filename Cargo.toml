@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "2.5.0"
+version = "2.6.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -57,7 +57,7 @@ aho-corasick = "1.1.5"
 regex = "1.13.2"
 
 # System, platform & storage
-sysinfo = "0.40.5"
+sysinfo = { version = "0.40.5", default-features = false }
 libc = "0.2.191"
 nix = { version = "0.32.0", features = [
   "signal",
@@ -175,7 +175,9 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.release]
+lto = "thin"
 strip = "symbols"
+codegen-units = 1
 
 # The profile that 'dist' will build with
 [profile.dist]

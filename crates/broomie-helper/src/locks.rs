@@ -146,6 +146,7 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
 
     let mut results = Vec::new();
     let mut seen: HashSet<(u32, PathBuf)> = HashSet::new();
+    let mut maps_line_buf = String::with_capacity(256);
     let Ok(proc_entries) = std::fs::read_dir("/proc") else {
         return results;
     };
@@ -160,9 +161,16 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
             continue;
         };
         let proc_dir = entry.path();
-        let process_name = std::fs::read_to_string(proc_dir.join("comm"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| format!("pid-{pid}"));
+        let mut lazy_process_name: Option<String> = None;
+        let get_process_name = |cache: &mut Option<String>| -> String {
+            cache
+                .get_or_insert_with(|| {
+                    std::fs::read_to_string(proc_dir.join("comm"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| format!("pid-{pid}"))
+                })
+                .clone()
+        };
 
         let fd_dir = proc_dir.join("fd");
         if let Ok(fds) = std::fs::read_dir(&fd_dir) {
@@ -182,7 +190,11 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 let mut canon_checked = false;
 
                 if !matches_raw {
-                    if !target_inodes.is_empty() {
+                    let is_memfd = clean_link
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(b"/memfd:");
+                    if !target_inodes.is_empty() && !is_memfd {
                         // Stat `/proc/<pid>/fd/<n>` directly so unlinked/replaced files report live open inode state.
                         fd_meta = std::fs::metadata(fd_entry.path()).ok();
                         matches_inode = fd_meta
@@ -224,7 +236,7 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 if seen.insert((pid, resolved_path.clone())) {
                     results.push(SystemFileLock {
                         pid,
-                        process_name: process_name.clone(),
+                        process_name: get_process_name(&mut lazy_process_name),
                         path: resolved_path,
                         mode,
                     });
@@ -235,8 +247,16 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
             }
         }
 
-        if let Ok(maps_raw) = std::fs::read_to_string(proc_dir.join("maps")) {
-            for line in maps_raw.lines() {
+        if let Ok(maps_file) = std::fs::File::open(proc_dir.join("maps")) {
+            use std::io::BufRead as _;
+            let mut maps_reader = std::io::BufReader::new(maps_file);
+            loop {
+                maps_line_buf.clear();
+                match maps_reader.read_line(&mut maps_line_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = maps_line_buf.trim_end_matches(['\r', '\n']);
                 let Some((perms, maps_dev, inode, mapped_path)) = parse_proc_maps_line(line) else {
                     continue;
                 };
@@ -280,7 +300,7 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 if seen.insert((pid, resolved_path.clone())) {
                     results.push(SystemFileLock {
                         pid,
-                        process_name: process_name.clone(),
+                        process_name: get_process_name(&mut lazy_process_name),
                         path: resolved_path,
                         mode,
                     });
@@ -476,9 +496,11 @@ fn inspect_macos_locks(
 fn inspect_windows_locks(
     targets: &[PathBuf],
 ) -> Result<Vec<SystemFileLock>, (HelperRejectCode, String)> {
-    let backend = broomie_platform::SysProcessBackend::new();
+    static PROC_BACKEND: std::sync::OnceLock<broomie_platform::SysProcessBackend> =
+        std::sync::OnceLock::new();
+    let backend = PROC_BACKEND.get_or_init(broomie_platform::SysProcessBackend::new);
     let report =
-        broomie_platform::inspect_file_locks_userspace(targets, &backend).map_err(|err| {
+        broomie_platform::inspect_file_locks_userspace(targets, backend).map_err(|err| {
             (
                 HelperRejectCode::InternalError,
                 format!("windows lock inspection failed: {err}"),

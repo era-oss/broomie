@@ -17,6 +17,37 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CleanerError;
 use crate::traits::{CleanerProgress, ScanContext};
 
+/// O(depth) path-overlap deduplication set tracking exact paths and all strict ancestor prefixes.
+///
+/// Callers must normalize paths consistently (e.g. via `normalize_dedup_path` for case-insensitive
+/// Windows/macOS semantics and `\\?\` stripping) before inserting or querying.
+#[derive(Default)]
+pub(crate) struct PathDedupSet {
+    paths: HashSet<PathBuf>,
+    strict_ancestors: HashSet<PathBuf>,
+}
+
+impl PathDedupSet {
+    pub(crate) fn overlaps(&self, path: &Path) -> bool {
+        if self.strict_ancestors.contains(path) {
+            return true;
+        }
+        path.ancestors()
+            .any(|ancestor| self.paths.contains(ancestor))
+    }
+
+    pub(crate) fn insert(&mut self, path: PathBuf) {
+        let mut cur = path.parent();
+        while let Some(parent) = cur {
+            if !self.strict_ancestors.insert(parent.to_path_buf()) {
+                break;
+            }
+            cur = parent.parent();
+        }
+        self.paths.insert(path);
+    }
+}
+
 pub(crate) const MIN_TEMP_ENTRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const VAR_TMP_MIN_ENTRY_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -711,14 +742,11 @@ pub(crate) fn expand_glob_path_with_cancel_and_cache(
                             if !matcher.is_match(name.to_string_lossy().as_ref()) {
                                 continue;
                             }
-                            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                            let Ok(meta) = entry.metadata() else {
                                 continue;
-                            }
-                            let entry_path = entry.path();
-                            if std::fs::symlink_metadata(&entry_path)
-                                .is_ok_and(|m| !is_symlink_or_reparse_point(&m))
-                            {
-                                next_roots.push(entry_path);
+                            };
+                            if !is_symlink_or_reparse_point(&meta) {
+                                next_roots.push(entry.path());
                             }
                         }
                     }
@@ -781,7 +809,7 @@ fn expand_recursive_glob(
     } else {
         stripped_text
     };
-    let matcher = Glob::new(normalized.as_ref())?.compile_matcher();
+    let matcher = cached_recursive_glob_matcher(normalized.as_ref())?;
     let results = run_walk_with_serial_fallback(&prefix, |walker| {
         let mut results = BTreeSet::new();
 
@@ -3988,6 +4016,30 @@ struct CompiledExcludes {
     segment_globs: GlobSet,
     has_segment_globs: bool,
     plain: Vec<PlainExclude>,
+    has_unanchored_plain: bool,
+}
+
+const MAX_RECURSIVE_GLOB_CACHE_ENTRIES: usize = 256;
+
+static RECURSIVE_GLOB_CACHE: OnceLock<RwLock<HashMap<String, GlobMatcher>>> = OnceLock::new();
+
+fn cached_recursive_glob_matcher(pattern: &str) -> Result<GlobMatcher, CleanerError> {
+    let cache = RECURSIVE_GLOB_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let compiled = Glob::new(pattern)?.compile_matcher();
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_RECURSIVE_GLOB_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(pattern.to_string(), compiled.clone());
+    Ok(compiled)
 }
 
 impl CompiledExcludes {
@@ -4097,12 +4149,14 @@ impl CompiledExcludes {
             GlobSet::empty()
         };
 
+        let has_unanchored_plain = plain.iter().any(|e| !e.is_anchored && !e.segs.is_empty());
         Self {
             all_globs,
             has_all_globs,
             segment_globs,
             has_segment_globs,
             plain,
+            has_unanchored_plain,
         }
     }
 }
@@ -4110,7 +4164,24 @@ impl CompiledExcludes {
 static EXCLUDE_CACHE: OnceLock<RwLock<HashMap<Vec<String>, Arc<CompiledExcludes>>>> =
     OnceLock::new();
 
+thread_local! {
+    static TLS_EXCLUDE_CACHE: std::cell::RefCell<Option<(Vec<String>, Arc<CompiledExcludes>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn compiled_excludes_for(excludes: &[String]) -> Arc<CompiledExcludes> {
+    if let Some(hit) = TLS_EXCLUDE_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((cached_key, compiled)) = borrow.as_ref()
+            && cached_key.as_slice() == excludes
+        {
+            return Some(Arc::clone(compiled));
+        }
+        None
+    }) {
+        return hit;
+    }
+
     let cache = EXCLUDE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(hit) = cache
         .read()
@@ -4118,18 +4189,29 @@ fn compiled_excludes_for(excludes: &[String]) -> Arc<CompiledExcludes> {
         .get(excludes)
         .cloned()
     {
+        TLS_EXCLUDE_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((excludes.to_vec(), Arc::clone(&hit)));
+        });
         return hit;
     }
 
     let compiled = Arc::new(CompiledExcludes::compile(excludes));
     let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = guard.get(excludes).cloned() {
+        drop(guard);
+        TLS_EXCLUDE_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((excludes.to_vec(), Arc::clone(&hit)));
+        });
         return hit;
     }
     if guard.len() >= MAX_EXCLUDE_CACHE_ENTRIES {
         guard.clear();
     }
     guard.insert(excludes.to_vec(), Arc::clone(&compiled));
+    drop(guard);
+    TLS_EXCLUDE_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((excludes.to_vec(), Arc::clone(&compiled)));
+    });
     compiled
 }
 
@@ -4185,7 +4267,11 @@ pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
         } else {
             path_cmp.as_ref()
         };
-        let path_segs: Vec<&str> = path_trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let path_segs: Vec<&str> = if compiled.has_unanchored_plain {
+            path_trimmed.split('/').filter(|s| !s.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
 
         for ex in &compiled.plain {
             if path == ex.raw_path || path.starts_with(&ex.raw_path) {
@@ -4273,17 +4359,24 @@ pub fn normalize_proc_token(raw: &str) -> String {
 }
 
 /// Sends an incremental progress update if a channel sender was provided.
+///
+/// Uses non-blocking `try_send` against a bounded channel so scanners never deadlock on a slow
+/// consumer or accumulate unbounded progress messages in RAM.
 pub fn emit_progress(ctx: &ScanContext<'_>, module_id: &str, scanned_files: u64, found_bytes: u64) {
-    if let Some(tx) = &ctx.progress_tx
-        && tx
-            .send(CleanerProgress {
-                module_id: module_id.to_string(),
-                scanned_files,
-                found_bytes,
-            })
-            .is_err()
-    {
-        tracing::trace!(module_id, "progress receiver dropped");
+    if let Some(tx) = &ctx.progress_tx {
+        match tx.try_send(CleanerProgress {
+            module_id: module_id.to_string(),
+            scanned_files,
+            found_bytes,
+        }) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::trace!(module_id, "dropped cleaner progress update: queue full");
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::trace!(module_id, "progress receiver dropped");
+            }
+        }
     }
 }
 

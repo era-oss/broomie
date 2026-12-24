@@ -208,7 +208,7 @@ async fn adapter_dispatches_explicit_core_commands() {
         ..state.config.clone()
     };
     adapter
-        .dispatch_command(&mut state, CoreCommand::SaveConfig(updated_cfg))
+        .dispatch_command(&mut state, CoreCommand::SaveConfig(Box::new(updated_cfg)))
         .await
         .expect("save config");
     assert_eq!(state.config.idle_days, 21);

@@ -124,7 +124,6 @@ pub struct DatasetStatusEntry {
 
 /// System-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum SystemCommand {
     DetectPlatform,
     ProbeSystemPermissions,
@@ -209,7 +208,7 @@ pub enum SystemCommand {
         #[serde(skip)]
         credential: ElevationCredential,
     },
-    SaveConfig(BroomieConfig),
+    SaveConfig(Box<BroomieConfig>),
     ScanAppFactoryReset {
         app: Box<InstalledApp>,
     },
@@ -671,7 +670,6 @@ impl TryFrom<CoreCommand> for SystemCommand {
 
 /// System-scoped subset of [`CoreEvent`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum SystemEvent {
     PlatformDetected(Box<PlatformProfile>),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
@@ -711,7 +709,7 @@ pub enum SystemEvent {
     },
     SlimCandidatesReady(Vec<SlimCandidate>),
     SlimApplied(Vec<SlimExecutionOutcome>),
-    ConfigUpdated(BroomieConfig),
+    ConfigUpdated(Box<BroomieConfig>),
     AppFactoryResetReady {
         app: Box<InstalledApp>,
         remnants: Vec<AppRemnant>,

@@ -1121,7 +1121,7 @@ pub(super) fn try_dispatch_live(
         GuiAction::NavigateContext { section, context } => {
             if s.gui.ui_mode != pre.ui_mode {
                 let cfg = s.gui.config.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             if section == GuiSection::Disk
                 && let Some(path) = context.path.clone()
@@ -1155,7 +1155,7 @@ pub(super) fn try_dispatch_live(
         GuiAction::RunGuidedRecipe(recipe) => {
             if s.gui.ui_mode != pre.ui_mode {
                 let cfg = s.gui.config.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             match recipe {
                 crate::state::GuiGuidedRecipe::ReclaimDevDockerAiSpace => {
@@ -1224,7 +1224,7 @@ pub(super) fn try_dispatch_live(
         | GuiAction::OpenRecoveryPowerDeepScan => {
             if s.gui.ui_mode != pre.ui_mode {
                 let cfg = s.gui.config.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
             }
         }
         GuiAction::SetSettingsTab(tab) => {
@@ -1259,7 +1259,7 @@ pub(super) fn try_dispatch_live(
                     let sec = apply_command_palette_deep_link(&mut s.gui, link);
                     if s.gui.ui_mode != pre.ui_mode {
                         let cfg = s.gui.config.clone();
-                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                     }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
@@ -1274,7 +1274,7 @@ pub(super) fn try_dispatch_live(
                     let sec = apply_command_palette_v12_deep_link(&mut s.gui, link);
                     if s.gui.ui_mode != pre.ui_mode {
                         let cfg = s.gui.config.clone();
-                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                     }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
@@ -1286,7 +1286,7 @@ pub(super) fn try_dispatch_live(
                     let sec = apply_command_palette_v13_deep_link(&mut s.gui, link);
                     if s.gui.ui_mode != pre.ui_mode {
                         let cfg = s.gui.config.clone();
-                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                     }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
@@ -1322,7 +1322,7 @@ pub(super) fn try_dispatch_live(
                     s.gui.settings_draft.theme = tk;
                     tx.set_color_scheme(theme_color_scheme(tk));
                     let cfg = s.gui.config.clone();
-                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                 }
                 CommandPaletteAction::RefreshCurrentSection => {
                     dispatch_live(s, tx, GuiAction::RefreshActiveSection)
@@ -1363,14 +1363,14 @@ pub(super) fn try_dispatch_live(
                     s.gui.settings_draft.theme = next;
                     tx.set_color_scheme(theme_color_scheme(next));
                     let cfg = s.gui.config.clone();
-                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                 }
                 CommandPaletteAction::ToggleLanguage => {
                     let next = next_language(s.gui.active_lang());
                     s.gui.config.lang = next;
                     s.gui.settings_draft.lang = next;
                     let cfg = s.gui.config.clone();
-                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
                 }
                 CommandPaletteAction::SampleProcessBandwidth => {
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));

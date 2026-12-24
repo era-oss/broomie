@@ -653,19 +653,13 @@ pub(crate) fn configure_walk(
     let _ = &firmlink_policy;
     let parallelism = if rayon::current_thread_index().is_some() {
         jwalk::Parallelism::Serial
-    } else {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|idx| format!("broomie-diskwalk-{idx}"))
-            .build()
-        {
-            Ok(pool) => jwalk::Parallelism::RayonExistingPool {
-                pool: std::sync::Arc::new(pool),
-                busy_timeout: None,
-            },
-            Err(_) => jwalk::Parallelism::Serial,
+    } else if let Some(pool) = crate::shared_walk_pool() {
+        jwalk::Parallelism::RayonExistingPool {
+            pool: std::sync::Arc::clone(pool),
+            busy_timeout: None,
         }
+    } else {
+        jwalk::Parallelism::Serial
     };
     WalkDir::new(root)
         .parallelism(parallelism)

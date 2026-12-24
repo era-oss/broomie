@@ -16,6 +16,7 @@ default = ["http-client"]
 http-client = ["broomie-platform/http-client"]
 
 [dependencies]
+aho-corasick = { workspace = true }
 broomie-platform = { workspace = true, default-features = false }
 broomie-storage = { workspace = true }
 chrono = { workspace = true }
@@ -24,7 +25,14 @@ notify = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = [
+  "component",
+  "disk",
+  "gpu",
+  "network",
+  "system",
+  "user",
+] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
   "net",

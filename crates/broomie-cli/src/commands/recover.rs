@@ -3316,8 +3316,10 @@ fn read_unlock_secret_file(path: &Path) -> miette::Result<SecretRecoveryKey> {
         .into());
     }
 
-    let bytes = Zeroizing::new(std::fs::read(&resolved).into_diagnostic()?);
-    let text = Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| {
+    let mut bytes = Zeroizing::new(std::fs::read(&resolved).into_diagnostic()?);
+    let raw_bytes = std::mem::take(&mut *bytes);
+    let text = Zeroizing::new(String::from_utf8(raw_bytes).map_err(|err| {
+        drop(Zeroizing::new(err.into_bytes()));
         miette!(
             "{}",
             cli_tr_fmt(

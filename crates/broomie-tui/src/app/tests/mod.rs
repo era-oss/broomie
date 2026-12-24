@@ -591,7 +591,7 @@ async fn v0_4_0_all_14_core_event_handlers_populate_state_and_clear_busy() {
     let (cfg_tx, mut cfg_rx) = mpsc::channel(4);
     backend
         .execute(
-            CoreCommand::SaveConfig(cfg),
+            CoreCommand::SaveConfig(Box::new(cfg)),
             cfg_tx,
             CancellationToken::new(),
         )

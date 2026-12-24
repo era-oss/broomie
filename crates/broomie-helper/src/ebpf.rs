@@ -3112,7 +3112,8 @@ fn collect_userspace_runtime_events(
         return Vec::new();
     }
 
-    let backend = SysProcessBackend::new();
+    static PROC_BACKEND: std::sync::OnceLock<SysProcessBackend> = std::sync::OnceLock::new();
+    let backend = PROC_BACKEND.get_or_init(SysProcessBackend::new);
     let procs = if !pid_filter.is_empty() && pid_filter.len() <= 32 {
         let mut matched = Vec::with_capacity(pid_filter.len());
         for &pid in &pid_filter {
@@ -3351,23 +3352,36 @@ fn load_linux_proc_net_sockets() -> HashMap<u64, String> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_proc_net_tcp_sockets_into(raw: &str, is_v6: bool, out: &mut HashMap<u64, String>) {
     for line in raw.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else {
             continue;
-        }
-        let state = cols[3];
+        };
+        let Some(local_raw) = cols.next() else {
+            continue;
+        };
+        let Some(remote_raw) = cols.next() else {
+            continue;
+        };
+        let Some(state) = cols.next() else {
+            continue;
+        };
         // Active TCP states: 01=ESTABLISHED, 02=SYN_SENT, 03=SYN_RECV, 0A=LISTEN
         if !matches!(state, "01" | "02" | "03" | "0A") {
             continue;
         }
-        let Ok(inode) = cols[9].parse::<u64>() else {
+        // Skip cols 4..=8 (`tx_queue:rx_queue`, `tr:tm->when`, `retrnsmt`, `uid`, `timeout`).
+        let Some(inode_raw) = cols.nth(5) else {
+            continue;
+        };
+        let Ok(inode) = inode_raw.parse::<u64>() else {
             continue;
         };
         if inode == 0 {
             continue;
         }
-        let local = decode_proc_net_addr(cols[1], is_v6).unwrap_or_else(|| cols[1].to_string());
-        let remote = decode_proc_net_addr(cols[2], is_v6).unwrap_or_else(|| cols[2].to_string());
+        let local = decode_proc_net_addr(local_raw, is_v6).unwrap_or_else(|| local_raw.to_string());
+        let remote =
+            decode_proc_net_addr(remote_raw, is_v6).unwrap_or_else(|| remote_raw.to_string());
         let state_label = match state {
             "01" => "ESTABLISHED",
             "02" => "SYN_SENT",

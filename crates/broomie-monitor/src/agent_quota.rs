@@ -571,18 +571,27 @@ fn inspect_worktree_git_guard(wt_dir: &Path) -> Option<(GuardExclusionReason, St
         }
     }
 
-    // Read-only `git status --porcelain=v1` with `GIT_OPTIONAL_LOCKS=0`.
-    match run_git_readonly(
+    // Single read-only `git status --porcelain=v1 -b` call checks both dirty state and upstream
+    // ahead count in one subprocess spawn instead of invoking `rev-list @{u}..HEAD` separately.
+    let branch_line = match run_git_readonly(
         wt_dir,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
+        &["status", "--porcelain=v1", "-b", "--untracked-files=normal"],
     ) {
         Some(stdout) => {
-            if stdout.lines().any(|l| !l.trim().is_empty()) {
-                return Some((
-                    GuardExclusionReason::DirtyGitWorktree,
-                    "uncommitted or untracked changes present".to_string(),
-                ));
+            let mut branch_hdr: Option<&str> = None;
+            for line in stdout.lines() {
+                if let Some(hdr) = line.strip_prefix("## ") {
+                    branch_hdr = Some(hdr);
+                    continue;
+                }
+                if !line.trim().is_empty() {
+                    return Some((
+                        GuardExclusionReason::DirtyGitWorktree,
+                        "uncommitted or untracked changes present".to_string(),
+                    ));
+                }
             }
+            branch_hdr.map(str::to_string)
         }
         None => {
             // Fail closed on real or unreadable git repositories.
@@ -591,13 +600,23 @@ fn inspect_worktree_git_guard(wt_dir: &Path) -> Option<(GuardExclusionReason, St
                 "unable to verify clean git status (failing closed)".to_string(),
             ));
         }
-    }
+    };
 
-    // Check unpushed commits against upstream `@{u}`.
-    if let Some(ahead_raw) = run_git_readonly(wt_dir, &["rev-list", "--count", "@{u}..HEAD"])
-        && let Ok(ahead) = ahead_raw.trim().parse::<u64>()
+    if let Some(ref hdr) = branch_line
+        && hdr.contains("...")
+        && !hdr.contains("[gone]")
     {
-        if ahead > 0 {
+        if let Some(ahead_str) = hdr
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']').map(|(inner, _)| inner))
+            .and_then(|bracket| {
+                bracket
+                    .split(',')
+                    .find_map(|tok| tok.trim().strip_prefix("ahead "))
+            })
+            && let Ok(ahead) = ahead_str.trim().parse::<u64>()
+            && ahead > 0
+        {
             return Some((
                 GuardExclusionReason::UnpushedGitWorktree,
                 format!("{ahead} unpushed commit(s) ahead of upstream"),

@@ -1755,23 +1755,47 @@ fn collect_smartctl_disks(
         return smart_disks;
     };
 
-    for (dev_name, dev_type) in parse_smartctl_scan_devices(&scan_raw, max_devices) {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let args = smartctl_device_args(&dev_name, dev_type.as_deref());
-        if let Some(out) = run_command_bounded(
-            "smartctl",
-            &args,
-            rem.min(HARDWARE_CMD_TIMEOUT),
-            MAX_CMD_OUTPUT_BYTES,
-        ) && let Some(disk) = parse_smartctl_json(&dev_name, &out)
-        {
-            smart_disks.push(disk);
-        }
+    let devices = parse_smartctl_scan_devices(&scan_raw, max_devices);
+    if devices.is_empty() {
+        return smart_disks;
     }
-
+    let workers = devices.len().min(4);
+    let slots: Vec<std::sync::Mutex<Option<DiskSmartHealth>>> = (0..devices.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((dev_name, dev_type)) = devices.get(idx) else {
+                        break;
+                    };
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let args = smartctl_device_args(dev_name, dev_type.as_deref());
+                    if let Some(out) = run_command_bounded(
+                        "smartctl",
+                        &args,
+                        rem.min(HARDWARE_CMD_TIMEOUT),
+                        MAX_CMD_OUTPUT_BYTES,
+                    ) && let Some(disk) = parse_smartctl_json(dev_name, &out)
+                        && let Ok(mut slot) = slots[idx].lock()
+                    {
+                        *slot = Some(disk);
+                    }
+                }
+            });
+        }
+    });
+    smart_disks.extend(
+        slots
+            .into_iter()
+            .filter_map(|s| s.into_inner().ok().flatten()),
+    );
     smart_disks
 }
 
@@ -2019,23 +2043,47 @@ fn collect_smartctl_predictive_reports(
         return reports;
     };
 
-    for (dev_name, dev_type) in parse_smartctl_scan_devices(&scan_json, max_devices) {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let args = smartctl_device_args(&dev_name, dev_type.as_deref());
-        if let Some(out) = run_command_bounded(
-            "smartctl",
-            &args,
-            rem.min(HARDWARE_CMD_TIMEOUT),
-            MAX_CMD_OUTPUT_BYTES,
-        ) && let Some(report) = parse_smartctl_predictive_json(&dev_name, &out)
-        {
-            reports.push(report);
-        }
+    let devices = parse_smartctl_scan_devices(&scan_json, max_devices);
+    if devices.is_empty() {
+        return reports;
     }
-
+    let workers = devices.len().min(4);
+    let slots: Vec<std::sync::Mutex<Option<SmartPredictiveReport>>> = (0..devices.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((dev_name, dev_type)) = devices.get(idx) else {
+                        break;
+                    };
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let args = smartctl_device_args(dev_name, dev_type.as_deref());
+                    if let Some(out) = run_command_bounded(
+                        "smartctl",
+                        &args,
+                        rem.min(HARDWARE_CMD_TIMEOUT),
+                        MAX_CMD_OUTPUT_BYTES,
+                    ) && let Some(report) = parse_smartctl_predictive_json(dev_name, &out)
+                        && let Ok(mut slot) = slots[idx].lock()
+                    {
+                        *slot = Some(report);
+                    }
+                }
+            });
+        }
+    });
+    reports.extend(
+        slots
+            .into_iter()
+            .filter_map(|s| s.into_inner().ok().flatten()),
+    );
     reports
 }
 
