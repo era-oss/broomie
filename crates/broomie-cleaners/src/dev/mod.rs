@@ -33,13 +33,14 @@ use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanCont
 
 pub use agent_storage::{
     ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT, ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS,
-    ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS, ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner,
-    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
-    CODEX_LOGS_SQLITE_ADVISORY_BYTES, CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES,
-    OPENCODE_GIANT_SNAPSHOT_BYTES, agent_storage_to_clean_items,
-    agent_storage_to_clean_items_with_inspector, antigravity_conversations_clean_args,
-    is_valid_sqlite_file, scan_agent_storage, scan_agent_storage_with_inspector,
-    scan_agent_storage_with_root,
+    ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS, ANTIGRAVITY_RECORDING_STALE_DAYS, AgentCleanupMode,
+    AgentStorageCleaner, AgentStorageEntry, AgentStorageKind, AgentStorageReport,
+    CLAUDE_TRANSCRIPT_STALE_DAYS, CODEX_LOGS_SQLITE_ADVISORY_BYTES,
+    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, OPENCODE_GIANT_SNAPSHOT_BYTES,
+    agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
+    antigravity_conversations_clean_args, antigravity_conversations_compact_args,
+    is_valid_sqlite_file, parse_agy_dry_run_summary, scan_agent_storage,
+    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
 };
 pub use ai_dev::AiDevCleaner;
 pub use ai_models::{

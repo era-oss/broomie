@@ -519,6 +519,9 @@ pub struct BroomieConfig {
     /// Enable the optional floating mini telemetry widget.
     #[serde(default)]
     pub tray_floating_widget_enabled: bool,
+    /// Modular menu bar / system tray telemetry configuration inspired by `exelban/stats`.
+    #[serde(default)]
+    pub menubar_stats: crate::menubar_stats::MenuBarStatsConfig,
     /// Suppress non-critical network anomaly notifications during silent/focus mode.
     #[serde(default)]
     pub network_silent_mode: bool,
@@ -841,6 +844,7 @@ impl std::fmt::Debug for BroomieConfig {
                 "tray_floating_widget_enabled",
                 &self.tray_floating_widget_enabled,
             )
+            .field("menubar_stats", &self.menubar_stats)
             .field("network_silent_mode", &self.network_silent_mode)
             .field(
                 "network_time_machine_enabled",
@@ -919,6 +923,7 @@ impl Default for BroomieConfig {
             keep_latest_sdk_count: default_keep_latest_sdk_count(),
             tray_popover_enabled: true,
             tray_floating_widget_enabled: false,
+            menubar_stats: crate::menubar_stats::MenuBarStatsConfig::default(),
             network_silent_mode: false,
             network_time_machine_enabled: true,
             geoip_mmdb_path: None,

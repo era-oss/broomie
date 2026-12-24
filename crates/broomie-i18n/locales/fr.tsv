@@ -7345,3 +7345,78 @@ hygiene.weekday_thu	Jeu
 hygiene.weekday_fri	Ven
 hygiene.weekday_sat	Sam
 hygiene.weekday_sun	Dim
+menubar.tab.overview	Aperçu
+menubar.tab.power	Énergie
+menubar.mod.cpu	CPU
+menubar.mod.gpu	GPU
+menubar.mod.ram	RAM
+menubar.mod.disk	Disque
+menubar.mod.network	Réseau
+menubar.mod.battery	Batterie
+menubar.mod.sensors	Capteurs
+menubar.mod.bluetooth	Bluetooth
+menubar.mod.clock	Horloge
+menubar.style.title	Style de barre de menus
+menubar.style.desc	Choisissez comment les mesures en direct s'affichent dans la barre de menus.
+menubar.style.bars	Barres
+menubar.style.rings	Anneaux
+menubar.style.sparkline	Graphique
+menubar.style.dial	Cadran
+menubar.style.compact_text	Point + Texte
+menubar.style.icon_only	Icône
+menubar.modules.title	Modules actifs
+menubar.modules.desc	Activez les métriques affichées dans la barre de menus.
+menubar.settings.title	Moniteur de barre de menus
+menubar.settings.show_title	Afficher le texte en direct
+menubar.settings.show_title_desc	Affiche des valeurs compactes à côté de l'icône (macOS et Linux).
+menubar.settings.separators	Afficher les séparateurs
+menubar.settings.interval	Intervalle d'actualisation
+menubar.settings.temp_unit	Unité de température
+menubar.settings.speed_unit	Unité de débit réseau
+menubar.settings.week_numbers	Afficher les semaines ISO
+menubar.settings.alerts	Alertes de seuil
+menubar.settings.alerts_desc	Alerte en cas de CPU/RAM/Temp élevée ou Disque/Batterie/Bluetooth faible.
+menubar.action.pause	Pause
+menubar.action.resume	Reprendre
+menubar.action.pause_live	Suspendre le suivi en direct
+menubar.action.settings	Réglages
+menubar.cpu.load_avg	Charge moy. (1/5/15m)
+menubar.cpu.cores	Cœurs
+menubar.cpu.uptime	Disponibilité
+menubar.cpu.per_core	Charge par cœur
+menubar.gpu.none	Aucune télémétrie GPU sur cet hôte.
+menubar.gpu.clocks	Horloge cœur / mémoire
+menubar.ram.active	Active
+menubar.ram.wired	Résidente
+menubar.ram.compressed	Compressée
+menubar.ram.cached	Cache
+menubar.ram.swap	Swap
+menubar.ram.pressure	Pression mémoire
+menubar.ram.paging	Pagination
+menubar.disk.none	Aucun volume analysé pour l'instant.
+menubar.disk.io	Lecture / Écriture
+menubar.net.download	Réception
+menubar.net.upload	Envoi
+menubar.net.totals	Total session
+menubar.net.security	Sécurité / Canal
+menubar.net.gateway	Passerelle
+menubar.net.link_speed	Débit du lien
+menubar.bat.charging	En charge
+menubar.bat.discharging	Décharge
+menubar.bat.health	Santé
+menubar.bat.cycles	Cycles
+menubar.bat.time_left	Temps restant
+menubar.bat.adapter	Adaptateur
+menubar.power.draw	Puissance
+menubar.sensors.throttle	État thermique
+menubar.ble.none	Aucun périphérique Bluetooth avec batterie détecté.
+menubar.clock.local	Heure locale
+agents.hint.kimi	Suivi des processus Moonshot Kimi Code CLI
+agents.hint.codebuddy	Suivi des processus et ressources Tencent CodeBuddy CLI
+agents.hint.rovodev	Suivi des processus Atlassian Rovo Dev CLI
+agents.hint.hermes	Suivi des processus et ressources Nous Hermes Agent
+agents.hint.qoder	Suivi des processus Qoder AI IDE
+agents.hint.iflow	Suivi des processus iFlow CLI
+agents.hint.lingma	Suivi des processus Alibaba Tongyi Lingma
+agents.hint.tabby	Suivi du serveur et de l'agent auto-hébergé Tabby
+agents.hint.grok	Suivi des processus Grok CLI

@@ -1935,19 +1935,26 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         .map(|e| {
             let is_sel = state.selected_agent_storage_ids.contains(&e.id);
             let check = checkbox_span_with(is_sel, false, state.icon_set, &palette);
-            let action_lbl = if e.can_vacuum {
-                tr(state.language, "agent_storage.vacuum_db")
-            } else {
-                tr(state.language, "agent_storage.clean_stale")
-            };
-            let badge_style = if e.can_vacuum {
-                Style::default()
-                    .fg(palette.info)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(palette.warning)
-                    .add_modifier(Modifier::BOLD)
+            let cleanup_mode = e.cleanup_mode();
+            let (action_lbl, badge_style) = match cleanup_mode {
+                broomie_core::cleaners::AgentCleanupMode::NativeCli { .. } => (
+                    cleanup_mode.badge_label(),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                broomie_core::cleaners::AgentCleanupMode::SqliteVacuum => (
+                    tr(state.language, "agent_storage.vacuum_db"),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                broomie_core::cleaners::AgentCleanupMode::TrashFiles => (
+                    tr(state.language, "agent_storage.clean_stale"),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
             };
             ListItem::new(Line::from(vec![
                 check,

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0](https://github.com/era-oss/broomie/releases/tag/v2.7.0) - 2026-12-25
+
+### Added
+
+- **Menu Bar System Monitor (`broomie-core::menubar_stats`, `broomie-gui`, `broomie-i18n`)**: Brought `exelban/stats`-inspired live telemetry to the menu bar and system tray with 9 configurable modules (`CPU`, `GPU`, `RAM`, `Disk`, `Network`, `Battery`, `Sensors`, `Bluetooth`, `Clock`), live RGBA menu bar rendering (`Bars`, `Rings`, `Sparkline`, `Dial`, `CompactText`, `IconOnly`) with `Tray::set_title` readouts (2× Retina wide strip on macOS, crisp `44×44` icon on Linux/Windows), an 8-tab interactive popover (`Overview`, `CPU`, `GPU`, `RAM`, `Disk`, `Network`, `Power`, `Clock` with pinned world clocks & ISO month calendar), quick tray submenus, Pause/Resume & refresh interval controls, `°C`/`°F` and `B/s`/`bit/s` unit toggles, cooldown-deduplicated threshold alerts via `TrayNotificationTracker`, Settings controls, and 7-language translations (`en`, `vi`, `de`, `es`, `fr`, `ja`, `zh-CN`).
+- **Expanded Coding Agent Catalog (50 agents)**: Added 9 coding agents (`kimi`, `codebuddy`, `rovodev`, `hermes`, `qoder`, `iflow`, `lingma`, `tabby`, `grok`) across `rules/agents/signatures.toml`, `agents_catalog.rs`, and 7-language i18n tables.
+- **Native Antigravity CLI Compaction & Expanded Agent Storage Coverage (`broomie-cleaners`, `broomie-core`)**: Added allowlisted `agy conversations compact --yes` (and `--delete-backups --yes`, strictly rejecting `--undo` and arbitrary IDs), accurate `agy ... --dry-run` sizing (returning empty cleanly when `agy` reports zero matches instead of falling back to raw mtime), `conversation_summaries.db` and Codex `goals_*.sqlite`/`memories_*.sqlite`/`queue_*.sqlite` SQLite `VACUUM` coverage, disposable Antigravity CLI `crashes/`, `log/`, `jetbox_summaries_proto.pb.*.tmp`, and Copilot CLI `logs/` entries, read-only advisories for large `~/.gemini/antigravity-cli/worktrees` and per-session CLI commands (`codex delete`, `opencode session delete`, `claude rm`/`purge`, `goose session remove`, `cline history delete`), and clear `[CLI: agy]` / `[VACUUM]` / `[Trash]` badges in both GUI and TUI `Agent Data` views.
+
+### Fixed
+
+- **Antigravity CLI scratch directories blocked by unrelated open `agy` sessions (`broomie-cleaners`)**: `scan_antigravity_cli_scratch` and `convert_entries_to_clean_items` now verify per-conversation `presence/<id>.lock` flock state when `presence/` exists, so stale (>24h) unheld scratch directories are no longer skipped merely because another `agy` tab is open (while still failing closed when `presence/` is absent or the lock is held).
+- **Menu Bar Clock idle tick & immediate pause/interval wake resync (`broomie-gui`)**: Included `(hour, minute)` in `MenuBarLiveSample::visual_fingerprint` when `MenuBarModule::Clock` is enabled, and re-synced wake timers immediately on Pause/Resume or refresh interval changes.
+
 ## [2.6.0](https://github.com/era-oss/broomie/releases/tag/v2.6.0) - 2026-12-24
 
 ### Performance

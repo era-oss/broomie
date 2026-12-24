@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use broomie_core::{
     BackendMode, BroomieError, CoreBackend, CoreCommand, DaemonEvent, DaemonPushEvent, DaemonTopic,
-    DiagnosticLevel, DiagnosticLogStore, Language, RealCoreBackend, ScanProfile,
-    global_diagnostics, write_clean_report_ledger,
+    DiagnosticLevel, DiagnosticLogStore, Language, MenuBarModule, MenuBarWidgetStyle,
+    RealCoreBackend, ScanProfile, global_diagnostics, write_clean_report_ledger,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
@@ -263,13 +263,17 @@ pub(crate) fn overlay_poll_plan_with_pubsub(
     gui: &GuiState,
     daemon_pubsub_active: bool,
 ) -> Option<(Duration, CoreCommand)> {
-    if daemon_pubsub_active {
+    if daemon_pubsub_active || gui.config.menubar_stats.paused {
         return None;
     }
+    let interval = gui.config.menubar_stats.update_interval();
     if gui.tray_popover_open {
-        Some((LIVE_POLL_INTERVAL, CoreCommand::SampleResources))
+        Some((interval, CoreCommand::SampleResources))
     } else if gui.config.tray_floating_widget_enabled && gui.monitor_live {
-        Some((DASHBOARD_POLL_INTERVAL, CoreCommand::SampleResourcesLite))
+        Some((
+            interval.max(DASHBOARD_POLL_INTERVAL),
+            CoreCommand::SampleResourcesLite,
+        ))
     } else {
         None
     }
@@ -386,6 +390,11 @@ pub(crate) struct TrayFingerprint {
     pub update_latest_version: Option<String>,
     pub reclaimed_30d_bytes: Option<u64>,
     pub low_disk_alert_count: usize,
+    pub menubar_paused: bool,
+    pub menubar_style: MenuBarWidgetStyle,
+    pub menubar_modules: Vec<MenuBarModule>,
+    pub cpu_bucket: u8,
+    pub ram_bucket: u8,
 }
 
 impl TrayFingerprint {
@@ -424,6 +433,22 @@ impl TrayFingerprint {
                 .smart_care_context
                 .as_ref()
                 .map_or(0, |ctx| ctx.low_disk_alerts.len()),
+            menubar_paused: gui.config.menubar_stats.paused,
+            menubar_style: gui.config.menubar_stats.widget_style,
+            menubar_modules: gui.config.menubar_stats.enabled_modules.clone(),
+            cpu_bucket: gui
+                .resources
+                .as_ref()
+                .map_or(0, |r| r.cpu_total_percent.round().clamp(0.0, 100.0) as u8),
+            ram_bucket: gui.resources.as_ref().map_or(0, |r| {
+                if r.mem_total_bytes > 0 {
+                    ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                } else {
+                    0
+                }
+            }),
         }
     }
 }
@@ -877,7 +902,18 @@ impl RuneAppState {
             return;
         }
 
-        let icon = load_tray_icon();
+        let mut icon = load_tray_icon();
+        let live_sample = build_menubar_live_sample(&self.gui, true);
+        let wide_strip = cfg!(target_os = "macos");
+        let mut custom = false;
+        if let Some(live_icon) = super::menubar_icon::render_menubar_tray_icon(
+            &self.gui.config.menubar_stats,
+            &live_sample,
+            wide_strip,
+        ) {
+            icon = live_icon;
+            custom = true;
+        }
         let menu = build_tray_menu(&self.gui);
         let tooltip = build_tray_tooltip(&self.gui);
         let spec = TraySpec::new("dev.broomie.app", "Broomie", icon)
@@ -894,6 +930,17 @@ impl RuneAppState {
             wake_handle.wake();
         }) {
             Ok(tray) => {
+                let title = super::menubar_icon::format_menubar_title(
+                    &self.gui.config.menubar_stats,
+                    &live_sample,
+                );
+                if !title.is_empty() {
+                    tray.set_title(title);
+                }
+                self.tray_overlays.menubar_icon_is_custom = custom;
+                self.tray_overlays.last_menubar_icon_fp = Some(
+                    live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip),
+                );
                 self.tray = Some(tray);
                 self.tray_rx = Some(rx);
                 self.last_tray_fingerprint =
@@ -909,11 +956,49 @@ impl RuneAppState {
         let overlay_changed = self.tray_overlays.sync_from_gui(&self.gui);
         let Some(tray) = &self.tray else {
             self.last_tray_fingerprint = None;
+            self.tray_overlays.last_menubar_icon_fp = None;
             return overlay_changed;
         };
+
+        // 1. Update live menu bar icon & title (fingerprint-gated for <1% idle CPU).
+        let wide_strip = cfg!(target_os = "macos");
+        let live_sample = build_menubar_live_sample(&self.gui, true);
+        let icon_fp = live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip);
+        let mut updated = overlay_changed;
+        if self.tray_overlays.last_menubar_icon_fp != Some(icon_fp) {
+            self.tray_overlays.last_menubar_icon_fp = Some(icon_fp);
+            match super::menubar_icon::render_menubar_tray_icon(
+                &self.gui.config.menubar_stats,
+                &live_sample,
+                wide_strip,
+            ) {
+                Some(live_icon) => {
+                    if let Err(err) = tray.set_icon(live_icon) {
+                        tracing::trace!(%err, "live menu bar tray icon update failed");
+                    }
+                    self.tray_overlays.menubar_icon_is_custom = true;
+                }
+                None if self.tray_overlays.menubar_icon_is_custom => {
+                    if let Err(err) = tray.set_icon(load_tray_icon()) {
+                        tracing::trace!(%err, "restore static tray icon failed");
+                    }
+                    self.tray_overlays.menubar_icon_is_custom = false;
+                }
+                None => {}
+            }
+            let title = super::menubar_icon::format_menubar_title(
+                &self.gui.config.menubar_stats,
+                &live_sample,
+            );
+            tray.set_title(title);
+            updated = true;
+        }
+        tray.set_highlighted(self.gui.tray_popover_open);
+
+        // 2. Update context menu & tooltip only when TrayFingerprint changes.
         let next = TrayFingerprint::from_gui(&self.gui, self.window_visible);
         if !should_sync_tray(&mut self.last_tray_fingerprint, next) {
-            return overlay_changed;
+            return updated;
         }
         tray.set_menu(build_tray_menu(&self.gui));
         tray.set_tooltip(build_tray_tooltip(&self.gui));
@@ -935,13 +1020,7 @@ impl RuneAppState {
                             .ensure_prewarmed(&self.app_handle, &self.gui);
                         self.tray_overlays.toggle_popover(&mut self.gui);
                         if self.gui.tray_popover_open {
-                            let _ = self.tasks.try_spawn_commands(
-                                TaskSlot::MonitorTick,
-                                vec![CoreCommand::SampleResources],
-                                SpawnPolicy::IgnoreIfRunning,
-                                &[],
-                            );
-                            self.sync_task_state();
+                            self.spawn_popover_refresh_commands();
                         }
                     } else {
                         self.app_handle.open();
@@ -955,13 +1034,22 @@ impl RuneAppState {
                             .ensure_prewarmed(&self.app_handle, &self.gui);
                         self.tray_overlays.toggle_popover(&mut self.gui);
                         if self.gui.tray_popover_open {
-                            let _ = self.tasks.try_spawn_commands(
-                                TaskSlot::MonitorTick,
-                                vec![CoreCommand::SampleResources],
-                                SpawnPolicy::IgnoreIfRunning,
-                                &[],
-                            );
-                            self.sync_task_state();
+                            self.spawn_popover_refresh_commands();
+                        }
+                    }
+                    "menubar_pause" => {
+                        dispatch_live(self, tx, GuiAction::ToggleMenuBarPaused);
+                    }
+                    other if other.starts_with("mb_style:") => {
+                        if let Some(style) =
+                            MenuBarWidgetStyle::from_id(&other["mb_style:".len()..])
+                        {
+                            dispatch_live(self, tx, GuiAction::SetMenuBarWidgetStyle(style));
+                        }
+                    }
+                    other if other.starts_with("mb_mod:") => {
+                        if let Some(module) = MenuBarModule::from_id(&other["mb_mod:".len()..]) {
+                            dispatch_live(self, tx, GuiAction::ToggleMenuBarModule(module));
                         }
                     }
                     "screen_clean" => {
@@ -1088,6 +1176,102 @@ fn load_tray_icon() -> TrayIcon {
     }
 }
 
+pub(super) fn build_menubar_live_sample(
+    gui: &GuiState,
+    dark_bar: bool,
+) -> super::menubar_icon::MenuBarLiveSample {
+    let res = gui.resources.as_ref();
+    let cpu_percent = res.map_or(0.0, |r| r.cpu_total_percent);
+    let gpu_percent = res.and_then(|r| r.gpu_usage_percent).or_else(|| {
+        gui.deep_sensors
+            .as_ref()
+            .and_then(|d| d.gpus.iter().find_map(|g| g.busy_percent))
+    });
+    let mem_percent = res.map_or(0.0, |r| {
+        if r.mem_total_bytes > 0 {
+            ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        }
+    });
+    let disk_used_percent = res.and_then(|r| {
+        r.disks.first().and_then(|d| {
+            (d.total_bytes > 0).then(|| {
+                let used = d.total_bytes.saturating_sub(d.available_bytes);
+                ((used as f64 / d.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+            })
+        })
+    });
+    let (battery_percent, battery_charging) = gui
+        .hardware_health
+        .as_ref()
+        .and_then(|h| h.battery.as_ref())
+        .filter(|b| b.present)
+        .map_or((None, false), |b| (b.percent, b.charging));
+    let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
+        gui.deep_sensors
+            .as_ref()
+            .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
+    });
+    let bluetooth_avg_percent = gui.hardware_health.as_ref().and_then(|hw| {
+        let mut sum = 0u32;
+        let mut count = 0u32;
+        for b in &hw.bluetooth_batteries {
+            if let Some(p) = b.battery_percent {
+                sum += u32::from(p);
+                count += 1;
+            }
+        }
+        (count > 0).then(|| (sum / count).min(100) as u8)
+    });
+
+    let tail = |src: &std::collections::VecDeque<f32>| -> Vec<f32> {
+        let skip = src.len().saturating_sub(16);
+        src.iter().skip(skip).copied().collect()
+    };
+
+    super::menubar_icon::MenuBarLiveSample {
+        cpu_percent,
+        gpu_percent,
+        mem_percent,
+        disk_used_percent,
+        net_rx_bps: res.map_or(0.0, |r| r.net_rx_bytes_per_sec),
+        net_tx_bps: res.map_or(0.0, |r| r.net_tx_bytes_per_sec),
+        battery_percent,
+        battery_charging,
+        cpu_temp_c,
+        bluetooth_avg_percent,
+        cpu_history: tail(&gui.cpu_history),
+        mem_history: tail(&gui.mem_history),
+        net_history: tail(&gui.net_rx_history),
+        dark_bar,
+    }
+}
+
+impl RuneAppState {
+    fn spawn_popover_refresh_commands(&mut self) {
+        let now = Instant::now();
+        let mut cmds = vec![CoreCommand::SampleResources];
+        let need_extra = self
+            .tray_overlays
+            .last_menubar_extra_poll
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
+        if need_extra {
+            self.tray_overlays.last_menubar_extra_poll = Some(now);
+            cmds.push(CoreCommand::SampleHardwareHealth);
+            cmds.push(CoreCommand::SampleDeepSensors);
+            cmds.push(CoreCommand::SampleNetworkContext);
+        }
+        let _ = self.tasks.try_spawn_commands(
+            TaskSlot::MonitorTick,
+            cmds,
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        );
+        self.sync_task_state();
+    }
+}
+
 fn build_tray_tooltip(gui: &GuiState) -> String {
     format_tray_tooltip(gui)
 }
@@ -1095,6 +1279,7 @@ fn build_tray_tooltip(gui: &GuiState) -> String {
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
     let summary = format_tray_menu_summary(gui);
     let lang = gui.active_lang();
+    let mb = &gui.config.menubar_stats;
     let mut items = Vec::new();
     if let Some(applied) = &gui.last_update_apply {
         items.push(TrayItem::action(
@@ -1120,7 +1305,38 @@ fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
         ));
         items.push(TrayItem::Separator);
     }
+
+    let sample = build_menubar_live_sample(gui, true);
+    let live_line = format!(
+        "CPU {:.0}% · RAM {:.0}% · ↓{} ↑{}",
+        sample.cpu_percent,
+        sample.mem_percent,
+        mb.network_speed_unit.format_compact(sample.net_rx_bps),
+        mb.network_speed_unit.format_compact(sample.net_tx_bps),
+    );
+    let style_items: Vec<TrayItem> = MenuBarWidgetStyle::ALL
+        .iter()
+        .map(|s| {
+            TrayItem::check(
+                format!("mb_style:{}", s.id()),
+                tr(lang, s.i18n_key()),
+                mb.widget_style == *s,
+            )
+        })
+        .collect();
+    let mod_items: Vec<TrayItem> = MenuBarModule::ALL
+        .iter()
+        .map(|m| {
+            TrayItem::check(
+                format!("mb_mod:{}", m.id()),
+                tr(lang, m.i18n_key()),
+                mb.is_module_enabled(*m),
+            )
+        })
+        .collect();
+
     items.extend([
+        TrayItem::action("status_live_stats", live_line).enabled(false),
         TrayItem::action("status_health", summary.health_text).enabled(false),
         TrayItem::action("status_reclaimed_30d", summary.reclaimed_30d_text).enabled(false),
     ]);
@@ -1130,6 +1346,14 @@ fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
     items.extend([
         TrayItem::action("status_daemon", summary.daemon_text).enabled(false),
         TrayItem::action("status_sentinel", summary.sentinel_text).enabled(false),
+        TrayItem::Separator,
+        TrayItem::check(
+            "menubar_pause",
+            tr(lang, "menubar.action.pause_live"),
+            mb.paused,
+        ),
+        TrayItem::submenu(tr(lang, "menubar.style.title"), style_items),
+        TrayItem::submenu(tr(lang, "menubar.modules.title"), mod_items),
         TrayItem::Separator,
         TrayItem::action("popover", tr(lang, "tray.popover.title")),
         TrayItem::action("screen_clean", tr(lang, "tray.popover.screen_clean_btn")),

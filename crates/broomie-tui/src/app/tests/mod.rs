@@ -1617,7 +1617,7 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
     )));
     state.apply_action(Action::ToggleAgentsCatalog);
     assert!(state.agents_catalog_open);
-    assert_eq!(state.filtered_agent_catalog().len(), 41);
+    assert_eq!(state.filtered_agent_catalog().len(), 50);
 
     // Monitor Net TX sparkline history & JunkRadar RadarTimerStatus
     state.apply_event(CoreEvent::ResourceTick(Box::new(

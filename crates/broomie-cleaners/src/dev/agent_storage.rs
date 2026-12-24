@@ -111,6 +111,33 @@ pub enum AgentStorageKind {
     Other,
 }
 
+/// How an [`AgentStorageEntry`] is safely cleaned without corrupting live agent state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentCleanupMode {
+    /// Delegated strictly to the agent's own native CLI binary (never unlinks files directly).
+    NativeCli {
+        program: &'static str,
+        command_preview: &'static str,
+    },
+    /// Non-destructive SQLite `VACUUM` reclaiming free pages while preserving all rows.
+    SqliteVacuum,
+    /// Safe OS Trash-backed deletion of disposable logs, scratch, crashes, or stale backups.
+    TrashFiles,
+}
+
+impl AgentCleanupMode {
+    /// Short badge label for GUI/TUI list rows.
+    #[must_use]
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            Self::NativeCli { program: "agy", .. } => "CLI: agy",
+            Self::NativeCli { program, .. } => program,
+            Self::SqliteVacuum => "VACUUM",
+            Self::TrashFiles => "Trash",
+        }
+    }
+}
+
 /// Discovered storage entry for an AI coding agent or AI IDE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStorageEntry {
@@ -128,6 +155,29 @@ pub struct AgentStorageEntry {
     pub active_pids: Vec<u32>,
     #[serde(default)]
     pub guard_process_names: Vec<String>,
+}
+
+impl AgentStorageEntry {
+    /// Returns the safe cleanup strategy used for this entry (CLI delegation, SQLite VACUUM, or
+    /// Trash-backed file removal).
+    #[must_use]
+    pub fn cleanup_mode(&self) -> AgentCleanupMode {
+        if self.agent_name == "Antigravity CLI Conversations (Compact)" && !self.can_vacuum {
+            AgentCleanupMode::NativeCli {
+                program: "agy",
+                command_preview: "agy conversations compact --yes",
+            }
+        } else if self.agent_name == "Antigravity CLI Conversations" && !self.can_vacuum {
+            AgentCleanupMode::NativeCli {
+                program: "agy",
+                command_preview: "agy conversations clean --older-than 7d --keep-recent 10 --yes",
+            }
+        } else if self.can_vacuum {
+            AgentCleanupMode::SqliteVacuum
+        } else {
+            AgentCleanupMode::TrashFiles
+        }
+    }
 }
 
 /// Aggregated report of AI coding agent storage bloat and configuration advisories.
@@ -316,6 +366,11 @@ fn scan_agent_storage_inner(
     }
 
     for entry in &mut entries {
+        if is_antigravity_cli_scratch_unheld_by_presence(entry) {
+            entry.active_pids.clear();
+            entry.guard_process_names.clear();
+            continue;
+        }
         if entry.guard_process_names.is_empty() {
             entry.guard_process_names = process_names_for_entry(entry)
                 .iter()
@@ -723,9 +778,28 @@ fn scan_agent_sqlite_dbs(
         AgentSqliteSpec {
             agent_name: "Codex SQLite DB",
             process_names: &["codex", "codex-cli"],
-            templates: &["~/.codex/state_*.sqlite", "~/.codex/logs_*.sqlite"],
+            templates: &[
+                "~/.codex/state_*.sqlite",
+                "~/.codex/logs_*.sqlite",
+                "~/.codex/goals_*.sqlite",
+                "~/.codex/memories_*.sqlite",
+                "~/.codex/queue_*.sqlite",
+            ],
             vacuum_only_label: true,
             check_codex_trace_bloat: true,
+        },
+        AgentSqliteSpec {
+            agent_name: "Antigravity CLI Summary DB",
+            process_names: &[
+                "antigravity",
+                "Antigravity",
+                "Antigravity.exe",
+                "antigravity-cli",
+                "agy",
+            ],
+            templates: &["~/.gemini/antigravity-cli/conversation_summaries.db"],
+            vacuum_only_label: true,
+            check_codex_trace_bloat: false,
         },
         AgentSqliteSpec {
             agent_name: "OpenCode DB",
@@ -1632,6 +1706,16 @@ fn scan_antigravity_cli_scratch(
         }
         let age_days = age_secs / 86_400;
         let age_hours = age_secs / 3_600;
+        let store_root = paths.home.join(".gemini/antigravity-cli");
+        let presence_exists = is_real_dir(&store_root.join("presence"));
+        let conv_id = conv_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let locked_by_presence = is_running
+            && (!presence_exists
+                || conv_id.is_empty()
+                || antigravity_cli_active_conversation_ids(&store_root).contains(conv_id));
 
         entries.push(AgentStorageEntry {
             id: make_item_id("agent.storage", &scratch_dir.to_string_lossy()),
@@ -1645,11 +1729,38 @@ fn scan_antigravity_cli_scratch(
                 "Stale Antigravity CLI scratch directory ({age_hours}h > {ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS}h); preserves brain artifacts and conversation DBs"
             ),
             can_vacuum: false,
-            is_selected_by_default: !is_running,
+            is_selected_by_default: !locked_by_presence,
             active_pids: Vec::new(),
             guard_process_names: Vec::new(),
         });
     }
+}
+
+/// Returns `true` when `entry` is a stale `brain/<conv>/scratch` dir whose owning conversation is
+/// verified NOT held by a live `presence/<conv>.lock` flock (and `presence/` exists).
+fn is_antigravity_cli_scratch_unheld_by_presence(entry: &AgentStorageEntry) -> bool {
+    if entry.agent_name != "Antigravity CLI Scratch" || entry.can_vacuum {
+        return false;
+    }
+    let Some(conv_dir) = entry.path.parent() else {
+        return false;
+    };
+    let Some(brain_dir) = conv_dir.parent() else {
+        return false;
+    };
+    let Some(store_root) = brain_dir.parent() else {
+        return false;
+    };
+    if !is_real_dir(&store_root.join("presence")) {
+        return false;
+    }
+    let Some(conv_id) = conv_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if conv_id.is_empty() {
+        return false;
+    }
+    !antigravity_cli_active_conversation_ids(store_root).contains(conv_id)
 }
 
 /// Surfaces the Antigravity CLI conversation store as a native-CLI cleanup target.
@@ -1757,22 +1868,59 @@ fn scan_antigravity_cli_conversations(
         return;
     }
     let age_days = oldest_mtime.map_or(0, |m| modified_age_days(now, Some(m)));
-    let reclaimable_bytes = stale_bytes.saturating_sub(open_bytes.min(stale_bytes));
-    let hint = format!(
-        "Runs `agy conversations clean --older-than {}d --keep-recent {} --yes` (Broomie never deletes conversation files directly); {} stale of {} conversation(s), open sessions are skipped by Antigravity",
-        ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS,
-        ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT,
-        stale_count,
-        item_count
-    );
+    let fallback_reclaimable = stale_bytes.saturating_sub(open_bytes.min(stale_bytes));
+
+    // When scanning the real user home with `agy` available, query `agy ... --dry-run` so the
+    // preview size & matched count reflect Antigravity's exact main+subagent pruning rules.
+    let probe_real_agy = processes.is_some() && broomie_platform::is_real_home_dir(&paths.home);
+    let clean_dry_run = if probe_real_agy {
+        probe_agy_dry_run(&[
+            "conversations",
+            "clean",
+            "--older-than",
+            &format!("{ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS}d"),
+            "--keep-recent",
+            &ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT.to_string(),
+            "--yes",
+            "--dry-run",
+        ])
+    } else {
+        None
+    };
+
+    let (display_bytes, display_count, hint) = match clean_dry_run {
+        Some((0, 0)) => {
+            // `agy` explicitly reported zero matching conversations; do not fall back to raw mtime.
+            return;
+        }
+        Some((matched_count, matched_bytes)) if matched_bytes > 0 => (
+            matched_bytes,
+            matched_count.max(1),
+            format!(
+                "CLI ONLY: runs `agy conversations clean --older-than {}d --keep-recent {} --yes` ({matched_count} conversation(s) matched via --dry-run; skips open sessions)",
+                ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS, ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT,
+            ),
+        ),
+        _ => (
+            fallback_reclaimable,
+            item_count,
+            format!(
+                "CLI ONLY: runs `agy conversations clean --older-than {}d --keep-recent {} --yes` (Broomie never deletes conversation files directly); {} stale of {} conversation(s), open sessions are skipped by Antigravity",
+                ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS,
+                ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT,
+                stale_count,
+                item_count
+            ),
+        ),
+    };
 
     entries.push(AgentStorageEntry {
         id: make_item_id("agent.storage", &conversations_dir.to_string_lossy()),
         agent_name: "Antigravity CLI Conversations".to_string(),
         kind: AgentStorageKind::Other,
-        path: conversations_dir,
-        size_bytes: reclaimable_bytes,
-        item_count,
+        path: conversations_dir.clone(),
+        size_bytes: display_bytes,
+        item_count: display_count,
         age_days,
         safe_action_hint: hint,
         can_vacuum: false,
@@ -1780,6 +1928,210 @@ fn scan_antigravity_cli_conversations(
         active_pids: Vec::new(),
         guard_process_names: Vec::new(),
     });
+
+    // Also surface idle conversation compaction (`agy conversations compact --yes`), which shrinks
+    // bloated SQLite conversation DBs while preserving pre-compact backups (`--undo` restores).
+    if probe_real_agy
+        && let Some((compact_count, compact_bytes)) =
+            probe_agy_dry_run(&["conversations", "compact", "--dry-run"])
+        && compact_bytes > 0
+        && compact_count > 0
+    {
+        let compact_key = format!("{}#compact", conversations_dir.to_string_lossy());
+        entries.push(AgentStorageEntry {
+            id: make_item_id("agent.storage", &compact_key),
+            agent_name: "Antigravity CLI Conversations (Compact)".to_string(),
+            kind: AgentStorageKind::Other,
+            path: conversations_dir,
+            size_bytes: compact_bytes,
+            item_count: compact_count,
+            age_days,
+            safe_action_hint: format!(
+                "CLI ONLY: runs `agy conversations compact --yes` ({compact_count} idle conversation(s); keeps pre-compact backups reversible with --undo)"
+            ),
+            can_vacuum: false,
+            is_selected_by_default: false,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
+        });
+    }
+
+    // Read-only advisory for large Antigravity CLI git worktree pools (never auto-delete!).
+    let worktrees_dir = store_root.join("worktrees");
+    if is_real_dir(&worktrees_dir)
+        && let Ok((wt_bytes, _)) = measure_path(&worktrees_dir, cancel)
+        && wt_bytes >= 1024 * 1024 * 1024
+    {
+        advisories.push(format!(
+            "Antigravity CLI worktrees (~/.gemini/antigravity-cli/worktrees) uses {:.1} GiB; review merged/orphaned worktrees with `broomie dev git` or `worktree-prune` (never auto-deleted).",
+            wt_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+    }
+
+    // Surface disposable Antigravity CLI crash dumps, logs, and leftover *.tmp files.
+    for (sub_rel, label, min_days) in [
+        ("crashes", "Antigravity CLI Crashes", 3u64),
+        ("log", "Antigravity CLI Logs", 7u64),
+    ] {
+        let p = store_root.join(sub_rel);
+        if is_real_dir(&p)
+            && !seen_paths.contains(&p)
+            && !is_protected_cleaner_target(&p)
+            && let Ok((bytes, count)) = measure_path(&p, cancel)
+            && bytes > 0
+        {
+            let age = latest_dir_age_days(&p, now);
+            if age >= min_days || sub_rel == "crashes" {
+                seen_paths.insert(p.clone());
+                entries.push(AgentStorageEntry {
+                    id: make_item_id("agent.storage", &p.to_string_lossy()),
+                    agent_name: label.to_string(),
+                    kind: AgentStorageKind::Other,
+                    path: p,
+                    size_bytes: bytes,
+                    item_count: count,
+                    age_days: age,
+                    safe_action_hint: format!(
+                        "Disposable {label} ({sub_rel}/); safe to move to Trash"
+                    ),
+                    can_vacuum: false,
+                    is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if let Ok(store_entries) = std::fs::read_dir(&store_root) {
+        for e in store_entries.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("jetbox_summaries_proto.pb.")
+                && name.ends_with(".tmp")
+                && let Ok(m) = std::fs::symlink_metadata(&p)
+                && !m.file_type().is_symlink()
+                && m.is_file()
+                && m.len() > 0
+                && seen_paths.insert(p.clone())
+            {
+                let age = modified_age_days(now, m.modified().ok());
+                entries.push(AgentStorageEntry {
+                    id: make_item_id("agent.storage", &p.to_string_lossy()),
+                    agent_name: "Antigravity CLI Temp Snapshot".to_string(),
+                    kind: AgentStorageKind::Other,
+                    path: p,
+                    size_bytes: m.len(),
+                    item_count: 1,
+                    age_days: age,
+                    safe_action_hint:
+                        "Interrupted temporary summary snapshot (*.pb.*.tmp); safe to move to Trash"
+                            .to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Read-only CLI guidance for other installed agents whose session DBs must never be unlinked.
+    if is_real_dir(&paths.home.join(".codex")) {
+        advisories.push(
+            "Codex CLI stores sessions in SQLite (VACUUM only); delete individual sessions with `codex delete <session>` or `codex archive <session>`."
+                .to_string(),
+        );
+    }
+    if is_real_dir(&paths.home.join(".local/share/opencode")) {
+        advisories.push(
+            "OpenCode stores sessions in opencode.db (VACUUM only); manage individual sessions with `opencode session list` and `opencode session delete <id>`."
+                .to_string(),
+        );
+    }
+    let copilot_logs = paths.home.join(".copilot/logs");
+    if is_real_dir(&copilot_logs)
+        && !seen_paths.contains(&copilot_logs)
+        && !is_protected_cleaner_target(&copilot_logs)
+        && let Ok((bytes, count)) = measure_path(&copilot_logs, cancel)
+        && bytes > 0
+    {
+        let age = latest_dir_age_days(&copilot_logs, now);
+        if age >= 7 {
+            seen_paths.insert(copilot_logs.clone());
+            entries.push(AgentStorageEntry {
+                id: make_item_id("agent.storage", &copilot_logs.to_string_lossy()),
+                agent_name: "Copilot CLI Logs".to_string(),
+                kind: AgentStorageKind::Other,
+                path: copilot_logs,
+                size_bytes: bytes,
+                item_count: count,
+                age_days: age,
+                safe_action_hint:
+                    "Disposable GitHub Copilot CLI logs (~/.copilot/logs); safe to move to Trash"
+                        .to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            });
+        }
+    }
+}
+
+fn probe_agy_dry_run(args: &[&str]) -> Option<(u64, u64)> {
+    let exe = broomie_platform::find_executable_in_enriched_path("agy")?;
+    let exe_str = exe.to_str()?;
+    let out = broomie_platform::run_command_bounded(
+        exe_str,
+        args,
+        &[],
+        Duration::from_secs(15),
+        512 * 1024,
+    )
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_agy_dry_run_summary(&stdout)
+}
+
+/// Parses `agy conversations {clean,compact} --dry-run` summary lines such as:
+/// - `Matched 5 main conversation(s) and 123 subagent(s) to delete (713.6 MB on disk):`
+/// - `Matched 91 conversation(s) to compact (1.36 GB on disk):`
+#[must_use]
+pub fn parse_agy_dry_run_summary(stdout: &str) -> Option<(u64, u64)> {
+    let first = match stdout.lines().find(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("matched ") && lower.contains("on disk")
+    }) {
+        Some(line) => line,
+        None => {
+            let lower = stdout.to_ascii_lowercase();
+            if lower.contains("no conversations matched") || lower.contains("nothing to compact") {
+                return Some((0, 0));
+            }
+            return None;
+        }
+    };
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    let mut count = 0u64;
+    for pair in tokens.windows(2) {
+        if let Ok(n) = pair[0].parse::<u64>() {
+            let next_lower = pair[1].to_ascii_lowercase();
+            if next_lower.starts_with("main")
+                || next_lower.starts_with("subagent")
+                || next_lower.starts_with("conversation")
+            {
+                count = count.saturating_add(n);
+            }
+        }
+    }
+    let open = first.rfind('(')?;
+    let close = first[open + 1..].find("on disk")?;
+    let size_part = first[open + 1..open + 1 + close].trim();
+    let bytes = crate::dev::docker::parse_human_size(size_part);
+    Some((count, bytes))
 }
 
 fn inspect_stale_scratch_dir(
@@ -2459,6 +2811,12 @@ fn is_antigravity_cli_conversations_entry(entry: &AgentStorageEntry) -> bool {
         && is_antigravity_cli_conversations_dir(&entry.path)
 }
 
+fn is_antigravity_cli_conversations_compact_entry(entry: &AgentStorageEntry) -> bool {
+    entry.agent_name == "Antigravity CLI Conversations (Compact)"
+        && !entry.can_vacuum
+        && is_antigravity_cli_conversations_dir(&entry.path)
+}
+
 fn is_targeted_claude_plugin_cache_entry(entry: &AgentStorageEntry) -> bool {
     entry.agent_name == "Claude Code Plugin Cache"
         && !entry.can_vacuum
@@ -2484,13 +2842,38 @@ fn convert_entries_to_clean_items(
     let mut items = Vec::new();
 
     for entry in &report.entries {
+        if is_antigravity_cli_conversations_compact_entry(entry) {
+            items.push(CleanItem {
+                id: entry.id.clone(),
+                cleaner_id: "ai.agent_storage".to_string(),
+                label: format!("{} (CLI: agy)", entry.agent_name),
+                path: entry.path.clone(),
+                allowed_root: entry.path.parent().map(Path::to_path_buf),
+                size_bytes: entry.size_bytes,
+                file_count: entry.item_count,
+                category: CleanerCategory::AiAgent,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::CliCommand {
+                    program: "agy".to_string(),
+                    args: antigravity_conversations_compact_args(),
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: Some(entry.agent_name.clone()),
+                notes: Some(entry.safe_action_hint.clone()),
+            });
+            continue;
+        }
         if is_antigravity_cli_conversations_entry(entry) {
             // Deliberately unguarded: the CLI refuses open conversations itself (presence locks),
             // so requiring a stopped `agy` would make this item unusable while the agent runs.
             items.push(CleanItem {
                 id: entry.id.clone(),
                 cleaner_id: "ai.agent_storage".to_string(),
-                label: format!("{} ({})", entry.agent_name, kind_label(entry.kind)),
+                label: format!("{} (CLI: agy)", entry.agent_name),
                 path: entry.path.clone(),
                 allowed_root: entry.path.parent().map(Path::to_path_buf),
                 size_bytes: entry.size_bytes,
@@ -2543,14 +2926,17 @@ fn convert_entries_to_clean_items(
             continue;
         }
 
-        let guard_process_names: Vec<String> = if !entry.guard_process_names.is_empty() {
-            entry.guard_process_names.clone()
-        } else {
-            process_names_for_entry(entry)
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        };
+        let guard_process_names: Vec<String> =
+            if is_antigravity_cli_scratch_unheld_by_presence(entry) {
+                Vec::new()
+            } else if !entry.guard_process_names.is_empty() {
+                entry.guard_process_names.clone()
+            } else {
+                process_names_for_entry(entry)
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            };
         let active_pids = if let Some(procs) = processes {
             matching_process_pids(procs, &guard_process_names)
         } else {
@@ -2720,6 +3106,16 @@ pub fn antigravity_conversations_clean_args() -> Vec<String> {
     ]
 }
 
+/// Argument vector for the native Antigravity CLI idle conversation compactor.
+#[must_use]
+pub fn antigravity_conversations_compact_args() -> Vec<String> {
+    vec![
+        "conversations".to_string(),
+        "compact".to_string(),
+        "--yes".to_string(),
+    ]
+}
+
 fn kind_label(kind: AgentStorageKind) -> &'static str {
     match kind {
         AgentStorageKind::CursorStateDb => "state.vscdb",
@@ -2843,6 +3239,68 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_agy_dry_run_summary_handles_clean_and_compact() {
+        let clean_out =
+            "Matched 5 main conversation(s) and 123 subagent(s) to delete (713.6 MB on disk):\n";
+        let (cnt, bytes) = parse_agy_dry_run_summary(clean_out).expect("parse clean");
+        assert_eq!(cnt, 128);
+        assert!(bytes > 700 * 1000 * 1000 && bytes < 760 * 1024 * 1024);
+
+        let compact_out = "Matched 91 conversation(s) to compact (1.36 GB on disk):\n";
+        let (c_cnt, c_bytes) = parse_agy_dry_run_summary(compact_out).expect("parse compact");
+        assert_eq!(c_cnt, 91);
+        assert!(c_bytes > 1_300_000_000 && c_bytes < 1_500_000_000);
+
+        assert!(parse_agy_dry_run_summary("No matching conversations.").is_none());
+        assert_eq!(
+            parse_agy_dry_run_summary("No conversations matched.\n"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            parse_agy_dry_run_summary("Nothing to compact.\n"),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn agent_cleanup_mode_reports_native_cli_vacuum_and_trash() {
+        let make = |name: &str, can_vacuum: bool| AgentStorageEntry {
+            id: "id".to_string(),
+            agent_name: name.to_string(),
+            kind: AgentStorageKind::Other,
+            path: PathBuf::from("/tmp/x"),
+            size_bytes: 100,
+            item_count: 1,
+            age_days: 10,
+            safe_action_hint: String::new(),
+            can_vacuum,
+            is_selected_by_default: false,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
+        };
+        assert_eq!(
+            make("Antigravity CLI Conversations", false)
+                .cleanup_mode()
+                .badge_label(),
+            "CLI: agy"
+        );
+        assert_eq!(
+            make("Antigravity CLI Conversations (Compact)", false)
+                .cleanup_mode()
+                .badge_label(),
+            "CLI: agy"
+        );
+        assert_eq!(
+            make("Codex SQLite DB", true).cleanup_mode().badge_label(),
+            "VACUUM"
+        );
+        assert_eq!(
+            make("Claude Code", false).cleanup_mode().badge_label(),
+            "Trash"
+        );
+    }
 
     #[test]
     fn has_active_codex_arg0_lock_distinguishes_unlocked_locked_missing_and_unreadable() {

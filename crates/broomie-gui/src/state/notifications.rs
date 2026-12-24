@@ -292,6 +292,40 @@ impl TrayNotificationTracker {
 
         out
     }
+
+    /// Evaluates menu bar metric thresholds against the latest sample using cooldown deduplication.
+    pub fn collect_for_menubar_alerts(
+        &mut self,
+        alerts: &[broomie_core::MenuBarThresholdAlert],
+        ctx: NotificationPolicyContext<'_>,
+        now_secs: u64,
+    ) -> Vec<DesktopNotification> {
+        let mut out = Vec::new();
+        for alert in alerts {
+            let urgency = if alert.is_critical {
+                NotificationUrgency::Critical
+            } else {
+                NotificationUrgency::Normal
+            };
+            if !ctx.permits(urgency, false) {
+                continue;
+            }
+            if !self.check_and_mark_cooldown(&alert.dedup_key, now_secs) {
+                continue;
+            }
+            out.push(
+                DesktopNotification::new(
+                    format!("Broomie · {}", alert.label),
+                    format!(
+                        "{} (threshold {})",
+                        alert.current_value, alert.threshold_value
+                    ),
+                )
+                .with_urgency(urgency),
+            );
+        }
+        out
+    }
 }
 
 fn classify_trigger_alert(alert: &TriggerAlertEvent) -> Option<(NotificationUrgency, bool)> {

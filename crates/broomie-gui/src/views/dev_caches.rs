@@ -2488,33 +2488,48 @@ fn render_agent_storage_tab<S: GuiHost>(
                     .shrink()
                     .min_w(0.0),
             );
-        if entry.can_vacuum {
-            top = top.child(
-                status_pill(
-                    theme,
-                    tr(lang, "agent_storage.vacuum_db"),
-                    k.c.info.fg,
-                    k.c.info.bg,
-                    k.c.info.border,
-                )
-                .key(format!("agent-storage-kind-badge-{idx}")),
-            );
-        } else {
-            let role = if matches!(entry.kind, AgentStorageKind::CursorStateDb) {
-                k.c.info
-            } else {
-                k.c.warning
-            };
-            top = top.child(
-                status_pill(
-                    theme,
-                    agent_storage_kind_badge_label(lang, entry.kind),
-                    role.fg,
-                    role.bg,
-                    role.border,
-                )
-                .key(format!("agent-storage-kind-badge-{idx}")),
-            );
+        match entry.cleanup_mode() {
+            broomie_core::cleaners::AgentCleanupMode::NativeCli { .. } => {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        entry.cleanup_mode().badge_label(),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    )
+                    .key(format!("agent-storage-kind-badge-{idx}")),
+                );
+            }
+            broomie_core::cleaners::AgentCleanupMode::SqliteVacuum => {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        tr(lang, "agent_storage.vacuum_db"),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    )
+                    .key(format!("agent-storage-kind-badge-{idx}")),
+                );
+            }
+            broomie_core::cleaners::AgentCleanupMode::TrashFiles => {
+                let role = if matches!(entry.kind, AgentStorageKind::CursorStateDb) {
+                    k.c.info
+                } else {
+                    k.c.warning
+                };
+                top = top.child(
+                    status_pill(
+                        theme,
+                        agent_storage_kind_badge_label(lang, entry.kind),
+                        role.fg,
+                        role.bg,
+                        role.border,
+                    )
+                    .key(format!("agent-storage-kind-badge-{idx}")),
+                );
+            }
         }
         top = top
             .child(neutral_badge(
