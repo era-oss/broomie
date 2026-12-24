@@ -416,15 +416,29 @@ impl CleanerRegistry {
     }
 }
 
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn normalize_dedup_key(raw: &str, case_insensitive: bool) -> String {
+    let stripped = crate::fs_util::strip_windows_verbatim_prefix(raw);
+    let mut norm = stripped.replace('\\', "/");
+    if case_insensitive {
+        norm.make_ascii_lowercase();
+    }
+    while norm.len() > 1 && norm.ends_with('/') {
+        let bytes = norm.as_bytes();
+        // Preserve drive root like `c:/` on Windows.
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        norm.pop();
+    }
+    norm
+}
+
 pub(crate) fn normalize_dedup_path(path: &Path) -> PathBuf {
     let lex = crate::fs_util::normalize_lexical_path(path);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        PathBuf::from(
-            lex.to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase(),
-        )
+        PathBuf::from(normalize_dedup_key(&lex.to_string_lossy(), true))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -629,6 +643,33 @@ mod tests {
         assert!(set.overlaps(&b));
         assert!(!set.overlaps(&sibling));
 
+        // Unconditional cross-platform check of Windows verbatim/UNC and case-folding logic.
+        assert_eq!(
+            normalize_dedup_key(r"\\?\C:\Users\Dev\Cache", true),
+            "c:/users/dev/cache"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\?\C:\Users\Dev\Cache\", true),
+            "c:/users/dev/cache"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"c:\users\dev\cache\Sub\a.tmp", true),
+            "c:/users/dev/cache/sub/a.tmp"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\?\UNC\Server\Share\Dir", true),
+            "//server/share/dir"
+        );
+        assert_eq!(
+            normalize_dedup_key(r"\\server\share\dir\sub\a.tmp", true),
+            "//server/share/dir/sub/a.tmp"
+        );
+        assert_eq!(normalize_dedup_key(r"C:\", true), "c:/");
+        assert_eq!(
+            normalize_dedup_key("/tmp/Broomie/Cache", false),
+            "/tmp/Broomie/Cache"
+        );
+
         #[cfg(target_os = "windows")]
         {
             let win_parent = normalize_dedup_path(Path::new(r"\\?\C:\Users\Dev\Cache"));
@@ -636,6 +677,12 @@ mod tests {
             let mut win_set = crate::fs_util::PathDedupSet::default();
             win_set.insert(win_parent);
             assert!(win_set.overlaps(&win_child));
+
+            let unc_parent = normalize_dedup_path(Path::new(r"\\?\UNC\Server\Share\Cache"));
+            let unc_child = normalize_dedup_path(Path::new(r"\\server\share\cache\Sub\b.tmp"));
+            let mut unc_set = crate::fs_util::PathDedupSet::default();
+            unc_set.insert(unc_parent);
+            assert!(unc_set.overlaps(&unc_child));
         }
     }
 }
