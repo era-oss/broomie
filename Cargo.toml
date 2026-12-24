@@ -175,9 +175,7 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.release]
-lto = "thin"
 strip = "symbols"
-codegen-units = 1
 
 # The profile that 'dist' will build with
 [profile.dist]
