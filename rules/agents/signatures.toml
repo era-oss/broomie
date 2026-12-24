@@ -306,6 +306,69 @@ process_names = ["openclaw", "nanoclaw", "zeroclaw"]
 cmd_patterns = ["openclaw", "nanoclaw", "zeroclaw"]
 path_markers = ["/.openclaw/", "/.nanoclaw/", "/.zeroclaw/"]
 
+[[harnesses]]
+id = "kimi"
+name = "Kimi Code CLI"
+process_names = ["kimi", "kimi-cli", "kimi-code"]
+cmd_patterns = ["kimi-cli", "kimi-code", "moonshotai/kimi"]
+path_markers = ["/.kimi/", "/.kimi-cli/"]
+
+[[harnesses]]
+id = "codebuddy"
+name = "Tencent CodeBuddy"
+process_names = ["codebuddy", "codebuddy-code"]
+cmd_patterns = ["codebuddy", "@tencent-ai/codebuddy-code"]
+path_markers = ["/.codebuddy/"]
+
+[[harnesses]]
+id = "rovodev"
+name = "Atlassian Rovo Dev"
+process_names = ["rovodev"]
+cmd_patterns = ["acli rovodev", "rovodev"]
+path_markers = ["/.rovodev/", "/.config/atlassian/"]
+
+[[harnesses]]
+id = "hermes"
+name = "Nous Hermes Agent"
+process_names = ["hermes", "hermes-agent"]
+cmd_patterns = ["hermes-agent", "nousresearch/hermes"]
+path_markers = ["/.hermes/"]
+
+[[harnesses]]
+id = "qoder"
+name = "Qoder"
+process_names = ["qoder", "Qoder"]
+cmd_patterns = ["qoder"]
+path_markers = ["/.qoder/", "/Qoder/"]
+
+[[harnesses]]
+id = "iflow"
+name = "iFlow CLI"
+process_names = ["iflow"]
+cmd_patterns = ["iflow-cli", "@iflow-ai/iflow-cli"]
+path_markers = ["/.iflow/"]
+
+[[harnesses]]
+id = "lingma"
+name = "Alibaba Tongyi Lingma"
+process_names = ["lingma", "Lingma"]
+cmd_patterns = ["lingma", "tongyi-lingma"]
+path_markers = ["/.lingma/", "/Lingma/"]
+
+[[harnesses]]
+id = "tabby"
+name = "Tabby (Self-Hosted)"
+process_names = ["tabby", "tabby-agent"]
+cmd_patterns = ["tabby-agent", "tabby serve"]
+path_markers = ["/.tabby/"]
+
+[[harnesses]]
+id = "grok"
+name = "Grok CLI"
+process_names = ["grok", "grok-cli"]
+cmd_patterns = ["grok-cli", "xai-grok"]
+path_markers = ["/.grok/"]
+
 # --- Helper Roles ---
 
 [[helpers]]

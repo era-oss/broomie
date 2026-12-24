@@ -2,6 +2,8 @@
 //! dispatcher, system tray integration, and headless test runtime.
 
 mod dispatch;
+pub mod menubar_icon;
+pub mod menubar_popover_tabs;
 mod notifications;
 mod tasks;
 #[cfg(test)]

@@ -24,6 +24,11 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
 use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
+use super::menubar_popover_tabs::{
+    PopoverBatteryDetails, PopoverDiskVolume, PopoverFanEntry, PopoverGpuCard,
+    PopoverNetworkDetails, PopoverPowerRails, PopoverRamDetails, PopoverSmartDisk,
+    PopoverStatsDetails, PopoverThermalEntry, TrayPopoverTab, render_module_tab, render_tab_bar,
+};
 use super::tray_poll::{RuneAppState, sync_live_or_tray_wakes};
 use crate::state::{
     AppsSubView, GuiAction, GuiSection, GuiState, TrayPendingUpdates, TraySentinelPrompt,
@@ -52,6 +57,8 @@ pub enum TrayOverlayAction {
     InspectSentinelRemnants(String),
     DismissSentinelPrompt,
     OpenAppsUpdates,
+    ToggleMenuBarPaused,
+    OpenMenuBarSettings,
 }
 
 /// Thread-safe command bridge connecting isolated overlay state types back to [`RuneAppState`].
@@ -188,6 +195,18 @@ pub fn handle_tray_overlay_action(
             state.sync_tray_menu();
             sync_live_or_tray_wakes(state, tx, Instant::now());
         }
+        TrayOverlayAction::ToggleMenuBarPaused => {
+            dispatch_live(state, tx, GuiAction::ToggleMenuBarPaused);
+        }
+        TrayOverlayAction::OpenMenuBarSettings => {
+            state.tray_overlays.hide_popover(&mut state.gui);
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(state, tx, GuiAction::Navigate(GuiSection::Settings));
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
+        }
     }
 }
 
@@ -236,6 +255,7 @@ pub struct TrayPopoverSnapshot {
     pub top_hogs: Vec<TrayHogEntry>,
     pub bluetooth_batteries: Vec<TrayBluetoothBattery>,
     pub top_energy_hog: Option<(String, u32, f32)>,
+    pub details: PopoverStatsDetails,
 }
 
 impl Default for TrayPopoverSnapshot {
@@ -272,6 +292,7 @@ impl Default for TrayPopoverSnapshot {
             top_hogs: Vec::new(),
             bluetooth_batteries: Vec::new(),
             top_energy_hog: None,
+            details: PopoverStatsDetails::default(),
         }
     }
 }
@@ -506,6 +527,8 @@ impl TrayPopoverSnapshot {
             .rev()
             .collect();
 
+        let details = build_popover_stats_details(gui, &tail);
+
         Self {
             lang: gui.active_lang(),
             theme_kind: gui.active_theme(),
@@ -531,7 +554,253 @@ impl TrayPopoverSnapshot {
             top_hogs,
             bluetooth_batteries,
             top_energy_hog,
+            details,
         }
+    }
+}
+
+fn build_popover_stats_details(
+    gui: &GuiState,
+    tail: &impl Fn(&std::collections::VecDeque<f32>) -> Vec<f32>,
+) -> PopoverStatsDetails {
+    let mb = &gui.config.menubar_stats;
+    let res = gui.resources.as_ref();
+    let ds = gui.deep_sensors.as_ref();
+    let hw = gui.hardware_health.as_ref();
+
+    let (cpu_brand, logical_cores, p_cores, e_cores, uptime_secs) = res
+        .and_then(|r| r.hardware_spec.as_ref())
+        .map(|s| {
+            (
+                s.cpu_brand.clone(),
+                s.logical_cores,
+                s.p_cores,
+                s.e_cores,
+                s.uptime_secs,
+            )
+        })
+        .unwrap_or_default();
+    let load_avg = res.map_or([0.0; 3], |r| r.load_avg);
+    let cores = res
+        .map(|r| PopoverStatsDetails::build_cores(&r.cpu_per_core, &r.cpu_core_clusters))
+        .unwrap_or_default();
+
+    let gpus = ds
+        .map(|d| {
+            d.gpus
+                .iter()
+                .take(3)
+                .map(|g| PopoverGpuCard {
+                    name: g.card.clone(),
+                    vendor: g.vendor.clone(),
+                    busy_percent: g.busy_percent,
+                    vram_used_bytes: g.vram_used_bytes,
+                    vram_total_bytes: g.vram_total_bytes,
+                    temp_c: g.temp_celsius,
+                    fan_percent: g.fan_percent,
+                    fan_rpm: g.fan_rpm,
+                    core_clock_mhz: g.core_clock_mhz,
+                    mem_clock_mhz: g.mem_clock_mhz,
+                    power_watts: g.power_watts,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (npu_label, npu_util_pct, npu_watts) = ds
+        .and_then(|d| d.npu.as_ref())
+        .filter(|n| n.available)
+        .map(|n| {
+            let lbl = n
+                .model
+                .clone()
+                .or_else(|| n.vendor.clone())
+                .or_else(|| n.driver.clone())
+                .unwrap_or_else(|| "NPU".to_string());
+            (Some(lbl), n.utilization_percent, n.power_watts)
+        })
+        .unwrap_or((None, None, None));
+
+    let pressure_level = ds
+        .and_then(|d| d.apple_silicon.as_ref())
+        .and_then(|a| a.memory_pressure_level.clone());
+    let ram = res.and_then(|r| {
+        r.memory_composition.map(|mc| PopoverRamDetails {
+            active_bytes: mc.active_bytes,
+            wired_bytes: mc.wired_bytes,
+            compressed_bytes: mc.compressed_bytes,
+            cached_bytes: mc.cached_reclaimable_bytes,
+            free_bytes: mc.free_bytes,
+            swap_used_bytes: mc.swap_used_bytes,
+            swap_total_bytes: mc.swap_total_bytes,
+            pressure_level: pressure_level.clone(),
+            page_ins_per_sec: mc.page_ins_per_sec,
+            page_outs_per_sec: mc.page_outs_per_sec,
+        })
+    });
+
+    let disks = res
+        .map(|r| {
+            r.disks
+                .iter()
+                .take(4)
+                .map(|d| PopoverDiskVolume {
+                    name: d.name.clone(),
+                    mount_point: d.mount_point.display().to_string(),
+                    total_bytes: d.total_bytes,
+                    available_bytes: d.available_bytes,
+                    read_bps: d.read_bytes_per_sec,
+                    write_bps: d.write_bytes_per_sec,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let smart_disks = hw
+        .map(|h| {
+            h.smart_disks
+                .iter()
+                .take(4)
+                .map(|sd| PopoverSmartDisk {
+                    device: sd.device.clone(),
+                    model: sd.model.clone(),
+                    temp_c: sd.temperature_celsius,
+                    wear_pct: sd.wear_percent_used,
+                    power_on_hours: sd.power_on_hours,
+                    tbw: sd.data_units_written_tb,
+                    healthy: sd.healthy,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let network = res.map(|r| {
+        let ctx = gui.network_context.as_deref();
+        let wifi = ctx.and_then(|c| c.wifi.iter().find(|w| w.is_connected).or(c.wifi.first()));
+        let iface = ctx.and_then(|c| {
+            c.interfaces
+                .iter()
+                .find(|i| i.is_up)
+                .or(c.interfaces.first())
+        });
+        let dns_encrypted_label = ctx.and_then(|c| {
+            c.dns_posture.as_ref().map(|dp| {
+                if dp.overall_encrypted {
+                    format!("Encrypted ({})", dp.encrypted_count)
+                } else if dp.plaintext_count > 0 {
+                    format!("Plaintext ({})", dp.plaintext_count)
+                } else {
+                    dp.summary.clone()
+                }
+            })
+        });
+        let top_net_procs = r
+            .top_processes
+            .iter()
+            .filter_map(|p| {
+                p.network_bytes_per_sec
+                    .filter(|&b| b > 0.0)
+                    .map(|b| (p.name.clone(), p.pid, b))
+            })
+            .take(4)
+            .collect();
+        PopoverNetworkDetails {
+            total_rx_bytes: r.net_total_rx_bytes,
+            total_tx_bytes: r.net_total_tx_bytes,
+            wifi_ssid: wifi.map(|w| w.ssid.clone()),
+            wifi_rssi_dbm: wifi.and_then(|w| w.signal_dbm),
+            wifi_security: wifi.and_then(|w| w.security.clone()),
+            wifi_channel: wifi.and_then(|w| w.channel.map(|c| c.to_string())),
+            iface_name: iface.map(|i| i.name.clone()),
+            ipv4: iface.and_then(|i| i.ipv4.clone()),
+            ipv6: iface.and_then(|i| i.ipv6.clone()),
+            gateway: iface.and_then(|i| i.gateway.clone()),
+            link_speed_mbps: iface.and_then(|i| i.link_speed_mbps),
+            dns_encrypted_label,
+            top_net_procs,
+        }
+    });
+
+    let battery = hw.and_then(|h| {
+        h.battery.as_ref().map(|b| PopoverBatteryDetails {
+            present: b.present,
+            percent: b.percent,
+            charging: b.charging,
+            cycle_count: b.cycle_count,
+            max_capacity_percent: b.max_capacity_percent,
+            power_watts: b.power_watts,
+            adapter_watts: b.adapter_watts,
+            time_remaining_mins: b.time_remaining_mins,
+            temp_c: b.temp_celsius,
+        })
+    });
+
+    let fans = ds
+        .map(|d| {
+            d.fans
+                .iter()
+                .take(4)
+                .map(|f| PopoverFanEntry {
+                    label: f.label.clone(),
+                    rpm: f.rpm,
+                    percent: f.percent,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let thermals = ds
+        .and_then(|d| d.apple_silicon.as_ref())
+        .map(|a| {
+            a.thermal_zones
+                .iter()
+                .take(5)
+                .map(|t| PopoverThermalEntry {
+                    label: t.label.clone(),
+                    temp_c: t.celsius,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let power_rails = ds
+        .map(|d| PopoverPowerRails {
+            soc_model: d.apple_silicon.as_ref().and_then(|a| a.soc_model.clone()),
+            cpu_watts: d.apple_silicon.as_ref().and_then(|a| a.cpu_power_watts),
+            gpu_watts: d.apple_silicon.as_ref().and_then(|a| a.gpu_power_watts),
+            ane_watts: d.apple_silicon.as_ref().and_then(|a| a.ane_power_watts),
+            pkg_watts: d.apple_silicon.as_ref().and_then(|a| a.package_power_watts),
+            throttle_state: d.thermal_throttle,
+        })
+        .unwrap_or_default();
+
+    PopoverStatsDetails {
+        cpu_brand,
+        logical_cores,
+        p_cores,
+        e_cores,
+        uptime_secs,
+        load_avg,
+        cores,
+        gpus,
+        npu_label,
+        npu_util_pct,
+        npu_watts,
+        ram,
+        disks,
+        smart_disks,
+        network,
+        battery,
+        fans,
+        thermals,
+        power_rails,
+        net_rx_history: tail(&gui.net_rx_history),
+        net_tx_history: tail(&gui.net_tx_history),
+        temp_unit: mb.temperature_unit,
+        speed_unit: mb.network_speed_unit,
+        show_week_numbers: mb.show_week_numbers,
+        paused: mb.paused,
+        world_clocks: mb.world_clocks.clone(),
     }
 }
 
@@ -601,6 +870,11 @@ impl TrayOverlayFingerprint {
         sentinel_prompt.hash(&mut h);
         pending_updates.hash(&mut h);
         gui.config.tray_floating_widget_enabled.hash(&mut h);
+        gui.config.menubar_stats.paused.hash(&mut h);
+        gui.config.menubar_stats.temperature_unit.hash(&mut h);
+        gui.config.menubar_stats.network_speed_unit.hash(&mut h);
+        gui.config.menubar_stats.show_week_numbers.hash(&mut h);
+        gui.config.menubar_stats.world_clocks.hash(&mut h);
         gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
 
         if gui.tray_popover_open || !gui.config.tray_floating_widget_enabled {
@@ -669,6 +943,9 @@ pub struct TrayPopoverState {
     pub snapshot: TrayPopoverSnapshot,
     pub bridge: Option<OverlayCommandBridge>,
     pub visible: bool,
+    pub active_tab: TrayPopoverTab,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
 }
 
 impl TrayPopoverState {
@@ -677,6 +954,9 @@ impl TrayPopoverState {
             snapshot: TrayPopoverSnapshot::from_gui(gui),
             bridge: None,
             visible: gui.tray_popover_open,
+            active_tab: TrayPopoverTab::Overview,
+            calendar_year: 0,
+            calendar_month: 0,
         }
     }
 
@@ -801,14 +1081,50 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
     let header = row()
         .key("tray-popover-header")
         .w_full()
-        .gap(8.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
+        .gap(6.0)
         .center_y()
         .child(
             text(tr(lang, "tray.popover.title"))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate()
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            Button::new(if snap.details.paused {
+                tr(lang, "menubar.action.resume")
+            } else {
+                tr(lang, "menubar.action.pause")
+            })
+            .variant(if snap.details.paused {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                if let Some(b) = &s.bridge {
+                    b.send(TrayOverlayAction::ToggleMenuBarPaused);
+                }
+            })
+            .build(k)
+            .key("tray-popover-pause-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.action.settings"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::OpenMenuBarSettings);
+                    }
+                })
+                .build(k)
+                .key("tray-popover-settings-btn"),
         )
         .child(
             el().px(7.0)
@@ -822,6 +1138,45 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         .color(k.c.success.fg),
                 ),
         );
+
+    let tab_bar = render_tab_bar(state.active_tab, lang, &theme);
+    if state.active_tab != TrayPopoverTab::Overview {
+        return col()
+            .key("tray-popover-card")
+            .role("dialog")
+            .label(tr(lang, "tray.popover.title"))
+            .w_full()
+            .padding(14.0)
+            .gap(10.0)
+            .radius(k.radius.lg)
+            .continuous_corners()
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .child(header)
+            .child(tab_bar)
+            .child(render_module_tab(state, &theme))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .flex_wrap()
+                    .shrink()
+                    .gap(6.0)
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "tray.popover.open_main_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                if let Some(b) = &s.bridge {
+                                    b.send(TrayOverlayAction::OpenMainWindow);
+                                }
+                            })
+                            .build(k)
+                            .key("tray-popover-open-main-btn"),
+                    ),
+            );
+    }
 
     let net_total_bps = snap.net_rx_bps + snap.net_tx_bps;
     let net_peak = snap.net_history.iter().copied().fold(128.0_f32, f32::max);
@@ -911,7 +1266,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         )
                         .child(spacer())
                         .child(
-                            text(format_rate_localized(lang, net_total_bps))
+                            text(snap.details.speed_unit.format_rate(net_total_bps))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.success.fg)
                                 .truncate(),
@@ -925,10 +1280,15 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 )),
         );
 
+    let temp_unit = snap.details.temp_unit;
     let temp_str = match (snap.cpu_temp_c, snap.nvme_temp_c) {
-        (Some(c), Some(n)) => format!("CPU {c:.0}°C · NVMe {n:.0}°C"),
-        (Some(c), None) => format!("CPU {c:.0}°C"),
-        (None, Some(n)) => format!("NVMe {n:.0}°C"),
+        (Some(c), Some(n)) => format!(
+            "CPU {} · NVMe {}",
+            temp_unit.format_celsius(c),
+            temp_unit.format_celsius(n)
+        ),
+        (Some(c), None) => format!("CPU {}", temp_unit.format_celsius(c)),
+        (None, Some(n)) => format!("NVMe {}", temp_unit.format_celsius(n)),
         (None, None) => "—".to_string(),
     };
     let fan_str = snap
@@ -1237,6 +1597,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(header)
+        .child(tab_bar)
         .child(spark_row)
         .child(sensors_strip)
         .child(ai_burn_card);
@@ -1881,6 +2242,9 @@ pub struct TrayOverlays {
     pub floating: Option<OverlayHandle<FloatingMiniWidgetState>>,
     pub screen_clean: Option<OverlayHandle<ScreenCleanState>>,
     pub last_overlay_fingerprint: Option<TrayOverlayFingerprint>,
+    pub last_menubar_icon_fp: Option<u64>,
+    pub last_menubar_extra_poll: Option<Instant>,
+    pub menubar_icon_is_custom: bool,
     pub daemon_pubsub_active: bool,
     pub daemon_pubsub_cancel: Option<tokio_util::sync::CancellationToken>,
 }

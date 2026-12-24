@@ -42,6 +42,62 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
         GuiAction::ToggleTrayNotifications => {
             gui.tray_notifications_enabled = !gui.tray_notifications_enabled;
         }
+        GuiAction::ToggleMenuBarModule(module) => {
+            gui.config.menubar_stats.toggle_module(*module);
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::MoveMenuBarModule { module, delta } => {
+            gui.config.menubar_stats.move_module(*module, *delta);
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarWidgetStyle(style) => {
+            gui.config.menubar_stats.widget_style = *style;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarTitleText => {
+            gui.config.menubar_stats.show_title_text = !gui.config.menubar_stats.show_title_text;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarSeparators => {
+            gui.config.menubar_stats.show_separators = !gui.config.menubar_stats.show_separators;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarTempUnit(unit) => {
+            gui.config.menubar_stats.temperature_unit = *unit;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarSpeedUnit(unit) => {
+            gui.config.menubar_stats.network_speed_unit = *unit;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarUpdateInterval(secs) => {
+            gui.config.menubar_stats.update_interval_secs = (*secs).clamp(
+                broomie_core::MIN_MENUBAR_UPDATE_INTERVAL_SECS,
+                broomie_core::MAX_MENUBAR_UPDATE_INTERVAL_SECS,
+            );
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarPaused => {
+            gui.config.menubar_stats.paused = !gui.config.menubar_stats.paused;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarWeekNumbers => {
+            gui.config.menubar_stats.show_week_numbers =
+                !gui.config.menubar_stats.show_week_numbers;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::AddWorldClock(entry) => {
+            gui.config.menubar_stats.add_world_clock(entry.clone());
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::RemoveWorldClock(idx) => {
+            gui.config.menubar_stats.remove_world_clock(*idx);
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarAlerts => {
+            gui.config.menubar_stats.alerts.enabled = !gui.config.menubar_stats.alerts.enabled;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
         GuiAction::StartScreenCleanMode => {
             gui.tray_popover_open = false;
             gui.screen_clean_active = true;

@@ -2207,6 +2207,253 @@ fn render_daemon_startup_tab<S: GuiHost>(
         daemon_tray_rows,
     );
 
+    // Menu Bar Stats (exelban/stats-inspired modules, widget styles, units & alerts)
+    let mb = &state.config.menubar_stats;
+    let mut style_pills = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for style in broomie_core::MenuBarWidgetStyle::ALL {
+        let target = *style;
+        style_pills = style_pills.child(
+            Button::new(tr(lang, target.i18n_key()))
+                .variant(if mb.widget_style == target {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetMenuBarWidgetStyle(target));
+                })
+                .build(k)
+                .key(format!("settings-mb-style-{}", target.id())),
+        );
+    }
+
+    let mut module_pills = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for module in broomie_core::MenuBarModule::ALL {
+        let target = *module;
+        let on = mb.is_module_enabled(target);
+        module_pills = module_pills.child(
+            Button::new(tr(lang, target.i18n_key()))
+                .variant(if on {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarModule(target));
+                })
+                .build(k)
+                .key(format!("settings-mb-mod-{}", target.id())),
+        );
+    }
+
+    let mut interval_pills = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for &secs in broomie_core::MENUBAR_UPDATE_INTERVAL_OPTIONS_SECS {
+        interval_pills = interval_pills.child(
+            Button::new(format!("{secs}s"))
+                .variant(if mb.update_interval_secs == secs {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetMenuBarUpdateInterval(secs));
+                })
+                .build(k)
+                .key(format!("settings-mb-interval-{secs}")),
+        );
+    }
+
+    let unit_temp_btns = row()
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new("°C")
+                .variant(
+                    if mb.temperature_unit == broomie_core::TemperatureUnit::Celsius {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarTempUnit(broomie_core::TemperatureUnit::Celsius),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-temp-c"),
+        )
+        .child(
+            Button::new("°F")
+                .variant(
+                    if mb.temperature_unit == broomie_core::TemperatureUnit::Fahrenheit {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarTempUnit(broomie_core::TemperatureUnit::Fahrenheit),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-temp-f"),
+        );
+
+    let unit_speed_btns = row()
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new("B/s")
+                .variant(
+                    if mb.network_speed_unit == broomie_core::NetworkSpeedUnit::BytesPerSec {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarSpeedUnit(broomie_core::NetworkSpeedUnit::BytesPerSec),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-speed-bytes"),
+        )
+        .child(
+            Button::new("bit/s")
+                .variant(
+                    if mb.network_speed_unit == broomie_core::NetworkSpeedUnit::BitsPerSec {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarSpeedUnit(broomie_core::NetworkSpeedUnit::BitsPerSec),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-speed-bits"),
+        );
+
+    let menubar_stats_rows = vec![
+        setting_row(
+            theme,
+            "settings-row-mb-style",
+            tr(lang, "menubar.style.title"),
+            Some(tr(lang, "menubar.style.desc").to_string()),
+            style_pills,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-modules",
+            tr(lang, "menubar.modules.title"),
+            Some(tr(lang, "menubar.modules.desc").to_string()),
+            module_pills,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-title",
+            tr(lang, "menubar.settings.show_title"),
+            Some(tr(lang, "menubar.settings.show_title_desc").to_string()),
+            Switch::new(mb.show_title_text)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarTitleText);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.show_title"))
+                .key("settings-mb-title-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-sep",
+            tr(lang, "menubar.settings.separators"),
+            None,
+            Switch::new(mb.show_separators)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarSeparators);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.separators"))
+                .key("settings-mb-sep-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-interval",
+            tr(lang, "menubar.settings.interval"),
+            None,
+            interval_pills,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-temp-unit",
+            tr(lang, "menubar.settings.temp_unit"),
+            None,
+            unit_temp_btns,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-speed-unit",
+            tr(lang, "menubar.settings.speed_unit"),
+            None,
+            unit_speed_btns,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-week-nums",
+            tr(lang, "menubar.settings.week_numbers"),
+            None,
+            Switch::new(mb.show_week_numbers)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarWeekNumbers);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.week_numbers"))
+                .key("settings-mb-weeks-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-alerts",
+            tr(lang, "menubar.settings.alerts"),
+            Some(tr(lang, "menubar.settings.alerts_desc").to_string()),
+            Switch::new(mb.alerts.enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarAlerts);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.alerts"))
+                .key("settings-mb-alerts-switch"),
+        ),
+    ];
+    let menubar_stats_group = grouped_section(
+        theme,
+        "settings-menubar-stats",
+        tr(lang, "menubar.settings.title"),
+        menubar_stats_rows,
+    );
+
     // Live Daemon Control
     let is_daemon = matches!(state.runtime_info.mode, BackendMode::Daemon { .. });
     let mut daemon_ctrl_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
@@ -2327,6 +2574,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .child(autostart_group)
         .child(context_menus_group)
         .child(daemon_tray_group)
+        .child(menubar_stats_group)
         .child(crate::views::settings_llm::render_llm_byok_section(
             state, theme, dispatch,
         ));

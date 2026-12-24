@@ -2153,6 +2153,8 @@ fn antigravity_cli_conversation_pruner_allowlist_is_strict() {
         .is_ok()
     );
     assert!(ok(&["conversations", "clean", "--min-size", "1.5GB", "-y"]).is_ok());
+    assert!(ok(&["conversations", "compact", "--yes"]).is_ok());
+    assert!(ok(&["conversations", "compact", "--delete-backups", "--yes"]).is_ok());
 
     // Shell metacharacters, arbitrary ids, missing flag values and unbounded digits are rejected.
     for bad in [
@@ -2164,6 +2166,8 @@ fn antigravity_cli_conversation_pruner_allowlist_is_strict() {
         vec!["clean"],
         vec!["conversations", "list"],
         vec!["conversations", "compact"],
+        vec!["conversations", "compact", "--undo"],
+        vec!["conversations", "compact", "arbitrary-id", "--yes"],
         vec!["../../bin/sh", "clean", "--yes"],
     ] {
         assert!(

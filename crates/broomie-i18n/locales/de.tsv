@@ -7344,3 +7344,78 @@ hygiene.weekday_thu	Do
 hygiene.weekday_fri	Fr
 hygiene.weekday_sat	Sa
 hygiene.weekday_sun	So
+menubar.tab.overview	Übersicht
+menubar.tab.power	Energie
+menubar.mod.cpu	CPU
+menubar.mod.gpu	GPU
+menubar.mod.ram	RAM
+menubar.mod.disk	Laufwerk
+menubar.mod.network	Netz
+menubar.mod.battery	Akku
+menubar.mod.sensors	Sensoren
+menubar.mod.bluetooth	Bluetooth
+menubar.mod.clock	Uhr
+menubar.style.title	Menüleisten-Stil
+menubar.style.desc	Wählen Sie, wie Live-Messwerte in der Menüleiste angezeigt werden.
+menubar.style.bars	Balken
+menubar.style.rings	Ringe
+menubar.style.sparkline	Diagramm
+menubar.style.dial	Tacho
+menubar.style.compact_text	Punkt + Text
+menubar.style.icon_only	Symbol
+menubar.modules.title	Aktive Module
+menubar.modules.desc	Legen Sie fest, welche Messwerte in der Menüleiste erscheinen.
+menubar.settings.title	Menüleisten-Systemmonitor
+menubar.settings.show_title	Live-Text anzeigen
+menubar.settings.show_title_desc	Kompakte Werte neben dem Symbol anzeigen (macOS und Linux).
+menubar.settings.separators	Trennlinien anzeigen
+menubar.settings.interval	Aktualisierungsintervall
+menubar.settings.temp_unit	Temperatureinheit
+menubar.settings.speed_unit	Netzwerkgeschwindigkeit
+menubar.settings.week_numbers	Kalenderwochen anzeigen
+menubar.settings.alerts	Schwellenwert-Warnungen
+menubar.settings.alerts_desc	Benachrichtigungen bei hoher Auslastung oder niedrigem Akku/Speicher senden.
+menubar.action.pause	Pause
+menubar.action.resume	Fortsetzen
+menubar.action.pause_live	Live-Überwachung pausieren
+menubar.action.settings	Einstellungen
+menubar.cpu.load_avg	Last (1/5/15 Min.)
+menubar.cpu.cores	Kerne
+menubar.cpu.uptime	Laufzeit
+menubar.cpu.per_core	Auslastung pro Kern
+menubar.gpu.none	Keine GPU-Telemetrie auf diesem Host.
+menubar.gpu.clocks	Kern- / Speichertakt
+menubar.ram.active	Aktiv
+menubar.ram.wired	Reserviert
+menubar.ram.compressed	Komprimiert
+menubar.ram.cached	Cache
+menubar.ram.swap	Swap
+menubar.ram.pressure	Speicherdruck
+menubar.ram.paging	Paging-Rate
+menubar.disk.none	Noch keine Laufwerke erfasst.
+menubar.disk.io	Lesen / Schreiben
+menubar.net.download	Download
+menubar.net.upload	Upload
+menubar.net.totals	Sitzung gesamt
+menubar.net.security	Sicherheit / Kanal
+menubar.net.gateway	Gateway
+menubar.net.link_speed	Verbindungsrate
+menubar.bat.charging	Lädt
+menubar.bat.discharging	Entlädt
+menubar.bat.health	Zustand
+menubar.bat.cycles	Zyklen
+menubar.bat.time_left	Verbleibend
+menubar.bat.adapter	Netzteil
+menubar.power.draw	Leistung
+menubar.sensors.throttle	Temperaturstatus
+menubar.ble.none	Keine Bluetooth-Akkugeräte erkannt.
+menubar.clock.local	Ortszeit
+agents.hint.kimi	Moonshot Kimi Code CLI Prozessüberwachung
+agents.hint.codebuddy	Tencent CodeBuddy CLI Prozess- und Ressourcenmonitor
+agents.hint.rovodev	Atlassian Rovo Dev CLI Prozessüberwachung
+agents.hint.hermes	Nous Hermes Agent Prozess- und Ressourcenmonitor
+agents.hint.qoder	Qoder AI IDE Prozessmonitor
+agents.hint.iflow	iFlow CLI Prozessüberwachung
+agents.hint.lingma	Alibaba Tongyi Lingma Prozessmonitor
+agents.hint.tabby	Selbst gehosteter Tabby Server- und Agent-Monitor
+agents.hint.grok	Grok CLI Prozessüberwachung

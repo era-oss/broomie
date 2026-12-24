@@ -90,6 +90,92 @@ pub(super) fn notify_core_event_if_minimized(s: &mut RuneAppState, event: &CoreE
         .tray_notification_tracker
         .collect_for_event(event, ctx, now_epoch_secs());
     spawn_live_desktop_notifications(&s.rt_handle, &s.home_dir, notifs);
+
+    if matches!(
+        event,
+        CoreEvent::ResourceTick(_)
+            | CoreEvent::HardwareHealthReady(_)
+            | CoreEvent::DeepSensorsReady(_)
+    ) {
+        let mb = &s.gui.config.menubar_stats;
+        if mb.alerts.enabled && !mb.paused {
+            let res = s.gui.resources.as_ref();
+            let cpu_percent = res.map(|r| r.cpu_total_percent);
+            let ram_percent = res.and_then(|r| {
+                (r.mem_total_bytes > 0).then(|| {
+                    ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                        as f32
+                })
+            });
+            let min_disk_free_percent = res.and_then(|r| {
+                r.disks
+                    .iter()
+                    .filter(|d| d.total_bytes > 0)
+                    .map(|d| {
+                        (
+                            d.mount_point.display().to_string(),
+                            ((d.available_bytes as f64 / d.total_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0) as f32,
+                        )
+                    })
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let max_temp_celsius = res
+                .and_then(|r| r.cpu_temp_celsius.map(|t| ("CPU".to_string(), t)))
+                .or_else(|| {
+                    s.gui.deep_sensors.as_ref().and_then(|d| {
+                        d.apple_silicon
+                            .as_ref()
+                            .and_then(|a| a.cpu_temp_celsius.map(|t| ("CPU".to_string(), t)))
+                    })
+                });
+            let battery = s
+                .gui
+                .hardware_health
+                .as_ref()
+                .and_then(|h| h.battery.as_ref())
+                .filter(|b| b.present)
+                .and_then(|b| b.percent.map(|p| (p, b.charging)));
+            let bt_vec: Vec<(String, u8, bool)> = s
+                .gui
+                .hardware_health
+                .as_ref()
+                .map(|h| {
+                    h.bluetooth_batteries
+                        .iter()
+                        .filter_map(|b| {
+                            b.battery_percent
+                                .map(|p| (b.name.clone(), p, b.charging == Some(true)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sample = broomie_core::MenuBarAlertSample {
+                cpu_percent,
+                ram_percent,
+                min_disk_free_percent,
+                max_temp_celsius,
+                battery,
+                bluetooth_batteries: &bt_vec,
+            };
+            let evaluated =
+                broomie_core::evaluate_menubar_alerts(&mb.alerts, mb.temperature_unit, &sample);
+            if !evaluated.is_empty() {
+                let alert_ctx = NotificationPolicyContext {
+                    window_visible: s.window_visible,
+                    tray_notifications_enabled: s.gui.tray_notifications_enabled,
+                    config: &s.gui.config,
+                    lang: s.gui.active_lang(),
+                };
+                let alert_notifs = s.gui.tray_notification_tracker.collect_for_menubar_alerts(
+                    &evaluated,
+                    alert_ctx,
+                    now_epoch_secs(),
+                );
+                spawn_live_desktop_notifications(&s.rt_handle, &s.home_dir, alert_notifs);
+            }
+        }
+    }
 }
 
 /// Evaluates daemon job transitions in live runtime and spawns OS notification delivery.

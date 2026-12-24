@@ -141,23 +141,53 @@ fn is_valid_msi_guid_arg(arg: &str) -> bool {
 ///
 /// Broomie never unlinks Antigravity conversation stores itself; the CLI owns the lifecycle and
 /// skips conversations whose cross-process presence lock is held.
-fn validate_agy_conversations_clean_args(
-    item: &CleanItem,
-    arg_refs: &[&str],
-) -> Result<(), SafetyError> {
+fn validate_agy_conversations_args(item: &CleanItem, arg_refs: &[&str]) -> Result<(), SafetyError> {
     if item.cleaner_id != "ai.agent_storage" {
         return Err(SafetyError::InvalidPath {
             path: item.path.clone(),
-            reason: "`agy conversations clean` is only allowed for the agent storage cleaner"
+            reason: "`agy conversations` cleanup is only allowed for the agent storage cleaner"
                 .to_string(),
         });
     }
-    if arg_refs.len() < 3 || arg_refs[0] != "conversations" || arg_refs[1] != "clean" {
+    if arg_refs.len() < 3 || arg_refs[0] != "conversations" {
         return Err(SafetyError::InvalidPath {
             path: item.path.clone(),
             reason: format!("unsupported agy args: {}", arg_refs.join(" ")),
         });
     }
+    match arg_refs[1] {
+        "clean" => validate_agy_clean_flags(item, arg_refs),
+        "compact" => validate_agy_compact_flags(item, arg_refs),
+        _ => Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: format!("unsupported agy args: {}", arg_refs.join(" ")),
+        }),
+    }
+}
+
+fn validate_agy_compact_flags(item: &CleanItem, arg_refs: &[&str]) -> Result<(), SafetyError> {
+    let mut idx = 2;
+    let mut ok = true;
+    while idx < arg_refs.len() {
+        match arg_refs[idx] {
+            "--yes" | "-y" | "--delete-backups" => idx += 1,
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: format!("unsupported agy args: {}", arg_refs.join(" ")),
+        })
+    }
+}
+
+fn validate_agy_clean_flags(item: &CleanItem, arg_refs: &[&str]) -> Result<(), SafetyError> {
     let mut idx = 2;
     let mut seen_flags = 0usize;
     let mut ok = true;
@@ -777,7 +807,7 @@ pub(super) fn validate_allowlisted_cli_command(
                 })
             }
         }
-        "agy" => validate_agy_conversations_clean_args(item, &arg_refs),
+        "agy" => validate_agy_conversations_args(item, &arg_refs),
         "container" => {
             if matches!(
                 arg_refs.as_slice(),
@@ -1199,7 +1229,9 @@ pub(super) fn parse_reclaimed_bytes_from_cli_stdout(stdout: &str) -> Option<u64>
         let lower = line.to_ascii_lowercase();
         // `agy conversations clean` reports:
         // `Deleted 4701 conversation(s), reclaimed 30.89 GB.`
-        if lower.contains("conversation")
+        // `agy conversations compact` reports:
+        // `Compacted 12 conversation(s), reclaimed 1.25 GB.`
+        if (lower.contains("conversation") || lower.contains("compacted"))
             && let Some(pos) = lower.find("reclaimed")
         {
             let tail = line[pos + "reclaimed".len()..].trim_start_matches([':', ' ']);

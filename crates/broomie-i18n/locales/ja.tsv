@@ -7344,3 +7344,78 @@ hygiene.weekday_thu	木
 hygiene.weekday_fri	金
 hygiene.weekday_sat	土
 hygiene.weekday_sun	日
+menubar.tab.overview	概要
+menubar.tab.power	電源
+menubar.mod.cpu	CPU
+menubar.mod.gpu	GPU
+menubar.mod.ram	RAM
+menubar.mod.disk	ディスク
+menubar.mod.network	通信
+menubar.mod.battery	バッテリー
+menubar.mod.sensors	センサー
+menubar.mod.bluetooth	Bluetooth
+menubar.mod.clock	時計
+menubar.style.title	メニューバー表示形式
+menubar.style.desc	メニューバーやトレイアイコンでのリアルタイム表示形式を選びます。
+menubar.style.bars	バー
+menubar.style.rings	リング
+menubar.style.sparkline	チャート
+menubar.style.dial	ダイヤル
+menubar.style.compact_text	ドット+文字
+menubar.style.icon_only	アイコン
+menubar.modules.title	有効モジュール
+menubar.modules.desc	メニューバーに表示する項目を切り替えます。
+menubar.settings.title	メニューバーシステムモニター
+menubar.settings.show_title	ライブ数値テキストを表示
+menubar.settings.show_title_desc	アイコンの横に簡潔な値を表示します（macOS / Linux）。
+menubar.settings.separators	区切り線を表示
+menubar.settings.interval	更新間隔
+menubar.settings.temp_unit	温度単位
+menubar.settings.speed_unit	通信速度単位
+menubar.settings.week_numbers	ISO週番号を表示
+menubar.settings.alerts	しきい値アラート
+menubar.settings.alerts_desc	CPU/RAM/温度の上昇やディスク/バッテリー低下時に通知します。
+menubar.action.pause	一時停止
+menubar.action.resume	再開
+menubar.action.pause_live	監視を一時停止
+menubar.action.settings	設定
+menubar.cpu.load_avg	平均負荷 (1/5/15分)
+menubar.cpu.cores	コア数
+menubar.cpu.uptime	稼働時間
+menubar.cpu.per_core	コア別使用率
+menubar.gpu.none	このホストのGPU情報はありません。
+menubar.gpu.clocks	コア / メモリクロック
+menubar.ram.active	アクティブ
+menubar.ram.wired	確保済み
+menubar.ram.compressed	圧縮
+menubar.ram.cached	キャッシュ
+menubar.ram.swap	スワップ
+menubar.ram.pressure	メモリプレッシャー
+menubar.ram.paging	ページング
+menubar.disk.none	ボリューム情報がまだありません。
+menubar.disk.io	読込 / 書込
+menubar.net.download	ダウンロード
+menubar.net.upload	アップロード
+menubar.net.totals	セッション合計
+menubar.net.security	セキュリティ / ch
+menubar.net.gateway	ゲートウェイ
+menubar.net.link_speed	リンク速度
+menubar.bat.charging	充電中
+menubar.bat.discharging	放電中
+menubar.bat.health	バッテリー状態
+menubar.bat.cycles	充放電回数
+menubar.bat.time_left	残り時間
+menubar.bat.adapter	電源アダプター
+menubar.power.draw	消費電力
+menubar.sensors.throttle	熱状態
+menubar.ble.none	バッテリー対応Bluetooth機器がありません。
+menubar.clock.local	ローカル時刻
+agents.hint.kimi	Moonshot Kimi Code CLI プロセス監視
+agents.hint.codebuddy	Tencent CodeBuddy CLI プロセス・リソース監視
+agents.hint.rovodev	Atlassian Rovo Dev CLI プロセス監視
+agents.hint.hermes	Nous Hermes Agent プロセス・リソース監視
+agents.hint.qoder	Qoder AI IDE プロセス監視
+agents.hint.iflow	iFlow CLI プロセス監視
+agents.hint.lingma	Alibaba Tongyi Lingma プロセス監視
+agents.hint.tabby	セルフホスト Tabby サーバー・エージェント監視
+agents.hint.grok	Grok CLI プロセス監視

@@ -21,6 +21,7 @@ pub mod macos_signing;
 pub mod mcp_guard;
 pub mod mcp_install;
 pub mod media_cache;
+pub mod menubar_stats;
 pub mod optimizer;
 pub mod plan;
 pub mod policy_code;
@@ -205,6 +206,14 @@ pub use mcp_install::{
     resolve_mcp_command_path,
 };
 pub use media_cache::StorageMediaHashCache;
+pub use menubar_stats::{
+    CalendarDay, CalendarMonth, CalendarWeek, MAX_MENUBAR_MODULE_SPACING,
+    MAX_MENUBAR_UPDATE_INTERVAL_SECS, MAX_WORLD_CLOCKS, MENUBAR_UPDATE_INTERVAL_OPTIONS_SECS,
+    MIN_MENUBAR_UPDATE_INTERVAL_SECS, MenuBarAlertKind, MenuBarAlertSample, MenuBarAlertThresholds,
+    MenuBarModule, MenuBarStatsConfig, MenuBarThresholdAlert, MenuBarWidgetStyle, NetworkSpeedUnit,
+    TemperatureUnit, WorldClockEntry, build_calendar_month, evaluate_menubar_alerts,
+    shift_year_month,
+};
 pub use optimizer::{
     BTRFS_RESIZE_SLACK_THRESHOLD_BYTES, BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding,
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,

@@ -7345,3 +7345,78 @@ hygiene.weekday_thu	Jue
 hygiene.weekday_fri	Vie
 hygiene.weekday_sat	Sáb
 hygiene.weekday_sun	Dom
+menubar.tab.overview	Resumen
+menubar.tab.power	Energía
+menubar.mod.cpu	CPU
+menubar.mod.gpu	GPU
+menubar.mod.ram	RAM
+menubar.mod.disk	Disco
+menubar.mod.network	Red
+menubar.mod.battery	Batería
+menubar.mod.sensors	Sensores
+menubar.mod.bluetooth	Bluetooth
+menubar.mod.clock	Reloj
+menubar.style.title	Estilo de barra de menú
+menubar.style.desc	Elige cómo se muestran las métricas en la barra de menú o bandeja.
+menubar.style.bars	Barras
+menubar.style.rings	Anillos
+menubar.style.sparkline	Gráfico
+menubar.style.dial	Indicador
+menubar.style.compact_text	Punto + Texto
+menubar.style.icon_only	Icono
+menubar.modules.title	Módulos activos
+menubar.modules.desc	Activa o desactiva las métricas visibles en la barra de menú.
+menubar.settings.title	Monitor en barra de menú
+menubar.settings.show_title	Mostrar texto en vivo
+menubar.settings.show_title_desc	Muestra valores compactos junto al icono (macOS y Linux).
+menubar.settings.separators	Mostrar separadores
+menubar.settings.interval	Intervalo de actualización
+menubar.settings.temp_unit	Unidad de temperatura
+menubar.settings.speed_unit	Unidad de velocidad
+menubar.settings.week_numbers	Mostrar semanas ISO
+menubar.settings.alerts	Alertas por umbral
+menubar.settings.alerts_desc	Notifica sobre CPU/RAM/Temp altas o disco/batería/Bluetooth bajos.
+menubar.action.pause	Pausar
+menubar.action.resume	Reanudar
+menubar.action.pause_live	Pausar monitoreo en vivo
+menubar.action.settings	Ajustes
+menubar.cpu.load_avg	Carga media (1/5/15m)
+menubar.cpu.cores	Núcleos
+menubar.cpu.uptime	Tiempo activo
+menubar.cpu.per_core	Uso por núcleo
+menubar.gpu.none	No hay telemetría de GPU en este equipo.
+menubar.gpu.clocks	Reloj núcleo / memoria
+menubar.ram.active	Activa
+menubar.ram.wired	Fija
+menubar.ram.compressed	Comprimida
+menubar.ram.cached	Caché
+menubar.ram.swap	Swap
+menubar.ram.pressure	Presión de memoria
+menubar.ram.paging	Tasa de paginación
+menubar.disk.none	Aún no hay volúmenes analizados.
+menubar.disk.io	Lectura / Escritura
+menubar.net.download	Descarga
+menubar.net.upload	Subida
+menubar.net.totals	Total sesión
+menubar.net.security	Seguridad / Canal
+menubar.net.gateway	Puerta de enlace
+menubar.net.link_speed	Velocidad de enlace
+menubar.bat.charging	Cargando
+menubar.bat.discharging	Descargando
+menubar.bat.health	Salud
+menubar.bat.cycles	Ciclos
+menubar.bat.time_left	Tiempo restante
+menubar.bat.adapter	Adaptador
+menubar.power.draw	Consumo
+menubar.sensors.throttle	Estado térmico
+menubar.ble.none	No se detectaron dispositivos Bluetooth con batería.
+menubar.clock.local	Hora local
+agents.hint.kimi	Monitor de procesos de Moonshot Kimi Code CLI
+agents.hint.codebuddy	Monitor de procesos y recursos de Tencent CodeBuddy CLI
+agents.hint.rovodev	Monitor de procesos de Atlassian Rovo Dev CLI
+agents.hint.hermes	Monitor de procesos y recursos de Nous Hermes Agent
+agents.hint.qoder	Monitor de procesos de Qoder AI IDE
+agents.hint.iflow	Monitor de procesos de iFlow CLI
+agents.hint.lingma	Monitor de procesos de Alibaba Tongyi Lingma
+agents.hint.tabby	Monitor del servidor y agente autohospedado Tabby
+agents.hint.grok	Monitor de procesos de Grok CLI

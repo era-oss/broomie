@@ -914,6 +914,23 @@ pub enum GuiAction {
     ToggleTrayPopoverEnabled,
     ToggleTrayFloatingWidget,
     ToggleTrayNotifications,
+    // Menu bar / system tray Stats modules (inspired by exelban/stats)
+    ToggleMenuBarModule(broomie_core::MenuBarModule),
+    MoveMenuBarModule {
+        module: broomie_core::MenuBarModule,
+        delta: isize,
+    },
+    SetMenuBarWidgetStyle(broomie_core::MenuBarWidgetStyle),
+    ToggleMenuBarTitleText,
+    ToggleMenuBarSeparators,
+    SetMenuBarTempUnit(broomie_core::TemperatureUnit),
+    SetMenuBarSpeedUnit(broomie_core::NetworkSpeedUnit),
+    SetMenuBarUpdateInterval(u64),
+    ToggleMenuBarPaused,
+    ToggleMenuBarWeekNumbers,
+    AddWorldClock(broomie_core::WorldClockEntry),
+    RemoveWorldClock(usize),
+    ToggleMenuBarAlerts,
     StartScreenCleanMode,
     StopScreenCleanMode {
         cancelled: bool,

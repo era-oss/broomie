@@ -390,3 +390,54 @@ fn tray_popover_actionable_cards_render_all_7_languages_and_handle_pubsub_push()
         ]
     );
 }
+
+#[test]
+fn tray_popover_stats_tabs_render_all_7_languages_no_overflow() {
+    use broomie_gui::app::menubar_popover_tabs::TrayPopoverTab;
+
+    let all_langs = [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::ZhCn,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+    ];
+
+    for lang in all_langs {
+        let mut gui = rich_gui_state(lang);
+        gui.ui_font_scale = 1.15;
+        for tab in TrayPopoverTab::ALL {
+            let mut pop = TrayPopoverState::from_gui(&gui);
+            pop.active_tab = *tab;
+            let mut rt = Runtime::new(pop, view_tray_popover, (400.0, 680.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let els = rt.elements();
+            assert!(
+                els.iter()
+                    .any(|el| el.key.as_deref() == Some("tray-popover-tab-bar")),
+                "[{lang:?} {tab:?}] missing tray-popover-tab-bar"
+            );
+            for el in els {
+                if el.exiting || el.opacity <= 0.01 {
+                    continue;
+                }
+                let right = el.rect[0] + el.rect[2];
+                assert!(
+                    el.rect[0] >= -1.0 && right <= 402.0,
+                    "[{lang:?} {tab:?}] horizontal overflow at scale=1.15 for key={:?} text={:?}: rect={:?}",
+                    el.key,
+                    el.text,
+                    el.rect
+                );
+                if let Some(txt) = &el.text {
+                    assert!(
+                        !txt.contains('{') && !txt.contains('}'),
+                        "[{lang:?} {tab:?}] unresolved template placeholder in text: {txt}"
+                    );
+                }
+            }
+        }
+    }
+}

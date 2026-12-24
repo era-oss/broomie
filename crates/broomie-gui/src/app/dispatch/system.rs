@@ -2156,6 +2156,25 @@ pub(super) fn try_dispatch_live(
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.sync_from_gui(&s.gui);
         }
+        GuiAction::ToggleMenuBarModule(_)
+        | GuiAction::MoveMenuBarModule { .. }
+        | GuiAction::SetMenuBarWidgetStyle(_)
+        | GuiAction::ToggleMenuBarTitleText
+        | GuiAction::ToggleMenuBarSeparators
+        | GuiAction::SetMenuBarTempUnit(_)
+        | GuiAction::SetMenuBarSpeedUnit(_)
+        | GuiAction::SetMenuBarUpdateInterval(_)
+        | GuiAction::ToggleMenuBarPaused
+        | GuiAction::ToggleMenuBarWeekNumbers
+        | GuiAction::AddWorldClock(_)
+        | GuiAction::RemoveWorldClock(_)
+        | GuiAction::ToggleMenuBarAlerts => {
+            let cfg = s.gui.config.clone();
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.tray_overlays.sync_from_gui(&s.gui);
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
+        }
         GuiAction::StartScreenCleanMode => {
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.start_screen_clean(&mut s.gui);

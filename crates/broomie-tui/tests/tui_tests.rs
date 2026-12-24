@@ -8520,10 +8520,10 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
     assert!(txt_rec_en.contains("Trash & Undo") && txt_rec_en.contains("Vault"));
     assert!(txt_rec_en.contains("/dev/disk0"));
 
-    // 5. Agents Supported Coding Agents (41) summary & Monitor LIVE badge + VI spot check
+    // 5. Agents Supported Coding Agents (50) summary & Monitor LIVE badge + VI spot check
     state.active_tab = TabId::Agents;
     let (_b_ag, txt_ag) = draw_to_string(&mut state, 145, 36);
-    assert!(txt_ag.contains("41 supported"));
+    assert!(txt_ag.contains("50 supported"));
 
     state.active_tab = TabId::Monitor;
     let (_b_mon, txt_mon) = draw_to_string(&mut state, 145, 36);
@@ -8542,7 +8542,7 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
     );
     state.active_tab = TabId::Agents;
     let (_b_ag_vi, txt_ag_vi) = draw_to_string(&mut state, 80, 24);
-    assert!(txt_ag_vi.contains("41 hỗ trợ"));
+    assert!(txt_ag_vi.contains("50 hỗ trợ"));
     state.active_tab = TabId::Monitor;
     let (_b_mon_vi, txt_mon_vi) = draw_to_string(&mut state, 80, 24);
     assert!(txt_mon_vi.contains("TRỰC TIẾP"));

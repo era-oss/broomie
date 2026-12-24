@@ -7345,3 +7345,78 @@ hygiene.weekday_thu	周四
 hygiene.weekday_fri	周五
 hygiene.weekday_sat	周六
 hygiene.weekday_sun	周日
+menubar.tab.overview	总览
+menubar.tab.power	电源
+menubar.mod.cpu	CPU
+menubar.mod.gpu	GPU
+menubar.mod.ram	内存
+menubar.mod.disk	磁盘
+menubar.mod.network	网络
+menubar.mod.battery	电池
+menubar.mod.sensors	传感器
+menubar.mod.bluetooth	蓝牙
+menubar.mod.clock	时钟
+menubar.style.title	菜单栏样式
+menubar.style.desc	选择菜单栏或系统托盘图标中实时指标的呈现方式。
+menubar.style.bars	柱状图
+menubar.style.rings	圆环
+menubar.style.sparkline	折线图
+menubar.style.dial	表盘
+menubar.style.compact_text	圆点+文字
+menubar.style.icon_only	仅图标
+menubar.modules.title	启用模块
+menubar.modules.desc	选择在菜单栏中显示的硬件监控模块。
+menubar.settings.title	菜单栏系统监控
+menubar.settings.show_title	显示实时数值文字
+menubar.settings.show_title_desc	在图标旁显示精简数值（支持 macOS 与 Linux 状态栏）。
+menubar.settings.separators	显示模块分隔线
+menubar.settings.interval	刷新间隔
+menubar.settings.temp_unit	温度单位
+menubar.settings.speed_unit	网速单位
+menubar.settings.week_numbers	显示 ISO 周数
+menubar.settings.alerts	阈值告警
+menubar.settings.alerts_desc	当 CPU/内存/温度过高或磁盘/电池/蓝牙电量过低时发送通知。
+menubar.action.pause	暂停
+menubar.action.resume	继续
+menubar.action.pause_live	暂停实时监控
+menubar.action.settings	设置
+menubar.cpu.load_avg	平均负载 (1/5/15分)
+menubar.cpu.cores	核心数
+menubar.cpu.uptime	运行时间
+menubar.cpu.per_core	单核占用
+menubar.gpu.none	此主机未上报 GPU 遥测信息。
+menubar.gpu.clocks	核心 / 显存频率
+menubar.ram.active	活跃
+menubar.ram.wired	联动
+menubar.ram.compressed	压缩
+menubar.ram.cached	缓存
+menubar.ram.swap	交换空间
+menubar.ram.pressure	内存压力
+menubar.ram.paging	换页速率
+menubar.disk.none	暂未采集到挂载卷信息。
+menubar.disk.io	读取 / 写入
+menubar.net.download	下载
+menubar.net.upload	上传
+menubar.net.totals	会话总计
+menubar.net.security	安全 / 信道
+menubar.net.gateway	网关
+menubar.net.link_speed	链路速率
+menubar.bat.charging	充电中
+menubar.bat.discharging	放电中
+menubar.bat.health	电池健康
+menubar.bat.cycles	循环次数
+menubar.bat.time_left	剩余时间
+menubar.bat.adapter	电源适配器
+menubar.power.draw	功耗
+menubar.sensors.throttle	热状态
+menubar.ble.none	未检测到带电量上报的蓝牙设备。
+menubar.clock.local	本地时间
+agents.hint.kimi	Moonshot Kimi Code CLI 进程与异常监控
+agents.hint.codebuddy	Tencent CodeBuddy CLI 进程与资源监控
+agents.hint.rovodev	Atlassian Rovo Dev CLI 进程监控
+agents.hint.hermes	Nous Hermes Agent 进程与资源监控
+agents.hint.qoder	Qoder AI IDE 进程监控
+agents.hint.iflow	iFlow CLI 进程监控
+agents.hint.lingma	Alibaba Tongyi Lingma 进程监控
+agents.hint.tabby	自托管 Tabby 服务与代理进程监控
+agents.hint.grok	Grok CLI 进程监控
