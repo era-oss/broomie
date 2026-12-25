@@ -19,7 +19,8 @@ use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{
-    Color, Cx, El, Icon, LineCap, Shape, Tx, canvas_with, col, el, icon, row, spacer, text,
+    Color, Cx, El, Icon, LineCap, Shape, TextStyle, Tx, canvas_with, col, el, icon, row, spacer,
+    text,
 };
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, RollingText, State, glyphs};
 
@@ -578,7 +579,9 @@ fn storage_footprint_donut(
     size: f32,
 ) -> El {
     let k = &theme.kit;
-    let stroke = (size * 0.115).clamp(6.0, 11.0);
+    let stroke = (size * 0.10).clamp(5.0, 10.0);
+    let radius = (size * 0.5 - stroke * 0.55).max(16.0);
+    let inner_diam = (radius - stroke * 0.5).max(0.0) * 2.0;
     let track = if theme.is_high_contrast() {
         k.c.bg_deep
     } else {
@@ -587,18 +590,18 @@ fn storage_footprint_donut(
     let ring = canvas_with(move |canvas_size: [f32; 2], _scale: f32| {
         let cx = canvas_size[0] * 0.5;
         let cy = canvas_size[1] * 0.5;
-        let radius = (canvas_size[0].min(canvas_size[1]) * 0.5 - stroke * 0.8).max(16.0);
+        let r = (canvas_size[0].min(canvas_size[1]) * 0.5 - stroke * 0.55).max(16.0);
         let mut bg_pts = Vec::with_capacity(65);
         for i in 0..=64 {
             let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 64.0) * std::f32::consts::TAU;
-            bg_pts.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+            bg_pts.push([cx + r * a.cos(), cy + r * a.sin()]);
         }
         let mut shape = Shape::new().stroke_with(bg_pts, true, stroke, LineCap::Round, track);
         let mut cursor = 0.0_f32;
         for (frac, color) in &segments {
             if *frac > 0.004 && cursor < 0.998 {
                 let clamped = (*frac).min(1.0 - cursor);
-                shape = push_arc_segment(shape, cx, cy, radius, cursor, clamped, stroke, *color);
+                shape = push_arc_segment(shape, cx, cy, r, cursor, clamped, stroke, *color);
                 cursor += clamped;
             }
         }
@@ -606,25 +609,55 @@ fn storage_footprint_donut(
     })
     .size(size, size);
 
+    let safe_pct = if free_pct.is_finite() {
+        free_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    // Compact tile rings (< 84pt) only have room for a single centered percentage;
+    // stacking `ty_kpi` (20px) + caption overflows the hole and collides with the arc.
+    let center_label = if size >= 84.0 {
+        col()
+            .absolute(0.0, 0.0)
+            .size(size, size)
+            .center()
+            .gap(1.0)
+            .a11y_hidden()
+            .child(
+                text(format!("{safe_pct:.0}%"))
+                    .font(theme.ty_kpi)
+                    .color(k.c.text_base),
+            )
+            .child(text(free_label).font(k.ty.small).color(k.c.text_muted))
+    } else {
+        let pct_size = (inner_diam * 0.255).clamp(9.5, 11.5);
+        let pct_style = TextStyle {
+            size: pct_size,
+            weight: 600.0,
+            line_height: (pct_size * 1.15).round(),
+            tracking: -0.2,
+            variations: "",
+            features: "'tnum' 1",
+            ..k.ty.small_medium
+        };
+        col()
+            .absolute(0.0, 0.0)
+            .size(size, size)
+            .center()
+            .a11y_hidden()
+            .child(
+                text(format!("{safe_pct:.0}%"))
+                    .font(pct_style)
+                    .color(k.c.text_base),
+            )
+    };
+
     el().size(size, size)
         .shrink_by(0.0)
         .role("img")
         .label(a11y_label)
         .child(ring)
-        .child(
-            col()
-                .absolute(0.0, 0.0)
-                .size(size, size)
-                .center()
-                .gap(1.0)
-                .a11y_hidden()
-                .child(
-                    text(format!("{free_pct:.0}%"))
-                        .font(theme.ty_kpi)
-                        .color(k.c.text_base),
-                )
-                .child(text(free_label).font(k.ty.small).color(k.c.text_muted)),
-        )
+        .child(center_label)
 }
 
 fn render_smart_care_card<S: GuiHost>(
@@ -1247,7 +1280,7 @@ fn render_metrics_grid<S: GuiHost>(
             .map(|d| {
                 let used = d.total_bytes.saturating_sub(d.available_bytes);
                 let used_frac = if d.total_bytes == 0 {
-                    0.0
+                    1.0
                 } else {
                     (used as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
                 };
@@ -1303,21 +1336,27 @@ fn render_metrics_grid<S: GuiHost>(
                 )
             });
 
-        // Ring: free (success) · reclaimable junk (accent) · other used (muted).
-        let junk_other = junk_frac.clamp(0.0, free_frac.max(0.0));
-        let other_used = (1.0 - free_frac - junk_other).clamp(0.0, 1.0);
-        let segments = vec![
-            (free_frac, disk_accent),
-            (junk_other, k.c.text_accent),
-            (other_used, k.c.text_faint.alpha(0.55)),
-        ];
+        // Ring: free (success) · reclaimable junk (accent, subset of used) · other used (muted).
+        // When no volume is loaded (`badge_opt.is_none()`), leave segments empty so only the track draws.
+        let segments = if badge_opt.is_some() {
+            let used_frac_total = (1.0 - free_frac).clamp(0.0, 1.0);
+            let junk_other = junk_frac.clamp(0.0, used_frac_total);
+            let other_used = (used_frac_total - junk_other).clamp(0.0, 1.0);
+            vec![
+                (free_frac, disk_accent),
+                (junk_other, k.c.text_accent),
+                (other_used, k.c.text_faint.alpha(0.55)),
+            ]
+        } else {
+            Vec::new()
+        };
         let ring = storage_footprint_donut(
             theme,
             free_frac * 100.0,
             tr(lang, "gui.dash.free_short"),
             segments,
             format!("{disk_free_title}: {disk_val}"),
-            44.0,
+            54.0,
         );
 
         let mut header_row = row()
