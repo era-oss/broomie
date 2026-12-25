@@ -1211,8 +1211,10 @@ fn render_sparkline_bars(points: &[f32], max_val: f32, bar_color: Color, track_c
 pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>) -> El {
     let snap = &state.snapshot;
     let lang = snap.lang;
+    let system_dark = cx.system_dark();
+    super::tray_poll::record_system_dark(system_dark);
     let theme =
-        super::resolve_cached_theme_scaled(snap.theme_kind, cx.system_dark(), snap.ui_font_scale);
+        super::resolve_cached_theme_scaled(snap.theme_kind, system_dark, snap.ui_font_scale);
     let k = &theme.kit;
 
     let health_label = snap
@@ -2025,8 +2027,10 @@ pub fn view_floating_mini_widget(
 ) -> El {
     let snap = &state.snapshot;
     let lang = snap.lang;
+    let system_dark = cx.system_dark();
+    super::tray_poll::record_system_dark(system_dark);
     let theme =
-        super::resolve_cached_theme_scaled(snap.theme_kind, cx.system_dark(), snap.ui_font_scale);
+        super::resolve_cached_theme_scaled(snap.theme_kind, system_dark, snap.ui_font_scale);
     let k = &theme.kit;
 
     let rx_str = snap.details.speed_unit.format_rate(snap.net_rx_bps);
@@ -2281,7 +2285,9 @@ pub fn poll_screen_clean(s: &mut ScreenCleanState, elapsed_secs: f64, tx: &mut T
 /// Pure Rune view function for [`ScreenCleanState`].
 pub fn view_screen_clean(state: &ScreenCleanState, cx: &mut Cx<ScreenCleanState>) -> El {
     let lang = state.lang;
-    let theme = super::resolve_cached_theme(state.theme_kind, cx.system_dark());
+    let system_dark = cx.system_dark();
+    super::tray_poll::record_system_dark(system_dark);
+    let theme = super::resolve_cached_theme(state.theme_kind, system_dark);
     let k = &theme.kit;
 
     let secs_left = state.remaining_secs.ceil().max(0.0) as u64;
@@ -2396,6 +2402,7 @@ pub struct TrayOverlays {
     pub screen_clean: Option<OverlayHandle<ScreenCleanState>>,
     pub last_overlay_fingerprint: Option<TrayOverlayFingerprint>,
     pub last_menubar_icon_fp: Option<u64>,
+    pub last_menubar_dark_bar: Option<bool>,
     pub last_menubar_extra_poll: Option<Instant>,
     pub menubar_icon_is_custom: bool,
     pub daemon_pubsub_active: bool,

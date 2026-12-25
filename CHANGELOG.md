@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1](https://github.com/era-oss/broomie/releases/tag/v2.8.1) - 2026-12-25
+
+### Changed
+
+- **Unified 2× Retina macOS Menu Bar Monitor (`broomie-gui`)**: Replaced disconnected unlabeled bars and wide `set_title` text with a self-contained, notch-safe frosted glass capsule strip (`20 pt` logical height, `40 px @ 2×` + premultiplied `1×` multi-scale `TrayIcon`), powered by a zero-dependency pixel-hinted geometric sans SDF micro-font (`menubar_font.rs`) with tabular fixed-width columns, dual-mode collision-free Dark/Light semantic palettes, 1 px framed tracks & hairlines, smooth rounded-cap SDF arcs (`Rings`/`Dial`), vertical gradient area-filled sparklines, alert-red spike tinting, adaptive battery charging bolts, single `|| PAUSED` badge, and live VoiceOver accessibility labels (`set_accessibility_label`). Upgraded the `44×44` square fallback and clearly labeled `format_menubar_title` for Linux/Windows.
+
+### Fixed
+
+- **Overview `Disk Free` donut chart overlapping its percentage label (`broomie-gui`)**: Enlarged compact tile rings (`44 pt` → `54 pt`, `stroke = 5.4`, `inner_diam ≈ 42.6 pt`), switched compact `< 84 pt` rings to a single centered tabular percentage (`9.5–11.5 px`) instead of stacking `20 px` `ty_kpi` + caption, fixed `junk_other` clamping against `used_frac_total` (matching `capacity_bar`), handled `total_bytes == 0` as `0%` free, and kept empty-volume fallback rings on the neutral track only.
+- **Menu bar theme & cache-invalidation edge cases (`broomie-gui`)**: Updated `LAST_SYSTEM_DARK` from all overlay views, handled Windows `TrayEvent::ThemeChanged`, synced menu bar appearance in `poll_app_state` even when paused, fixed `visual_fingerprint` alert threshold boundaries / Fahrenheit rounding / 16-point sparkline window / `Some(NaN)` collision, preserved lowercase `'b'` (`bit/s` vs `B/s`) and aligned `'D'`/`'5'`/`'6'`/`'9'` glyph geometry, clamped extreme sensor temperatures (`-99..=999°`) and normalized `-0`, used `"CHG"` consistently in `Dial`, replaced angle loops with `rem_euclid` + finiteness guards, clipped sparkline area fill to `clip_rect`, and zeroed RGB when downsampled alpha rounds to `0`.
+
 ## [2.8.0](https://github.com/era-oss/broomie/releases/tag/v2.8.0) - 2026-12-25
 
 ### Added

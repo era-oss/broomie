@@ -942,14 +942,21 @@ impl RuneAppState {
             wake_handle.wake();
         }) {
             Ok(tray) => {
-                let title = super::menubar_icon::format_menubar_title(
+                let title = super::menubar_icon::format_menubar_title_for_platform(
                     &self.gui.config.menubar_stats,
                     &live_sample,
+                    wide_strip,
                 );
                 if !title.is_empty() {
                     tray.set_title(title);
                 }
+                let a11y = super::menubar_icon::format_menubar_accessibility_label(
+                    &self.gui.config.menubar_stats,
+                    &live_sample,
+                );
+                tray.set_accessibility_label(a11y);
                 self.tray_overlays.menubar_icon_is_custom = custom;
+                self.tray_overlays.last_menubar_dark_bar = Some(live_sample.dark_bar);
                 self.tray_overlays.last_menubar_icon_fp = Some(
                     live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip),
                 );
@@ -969,6 +976,7 @@ impl RuneAppState {
         let Some(tray) = &self.tray else {
             self.last_tray_fingerprint = None;
             self.tray_overlays.last_menubar_icon_fp = None;
+            self.tray_overlays.last_menubar_dark_bar = None;
             return overlay_changed;
         };
 
@@ -979,6 +987,7 @@ impl RuneAppState {
         let mut updated = overlay_changed;
         if self.tray_overlays.last_menubar_icon_fp != Some(icon_fp) {
             self.tray_overlays.last_menubar_icon_fp = Some(icon_fp);
+            self.tray_overlays.last_menubar_dark_bar = Some(live_sample.dark_bar);
             match super::menubar_icon::render_menubar_tray_icon(
                 &self.gui.config.menubar_stats,
                 &live_sample,
@@ -998,11 +1007,17 @@ impl RuneAppState {
                 }
                 None => {}
             }
-            let title = super::menubar_icon::format_menubar_title(
+            let title = super::menubar_icon::format_menubar_title_for_platform(
+                &self.gui.config.menubar_stats,
+                &live_sample,
+                wide_strip,
+            );
+            tray.set_title(title);
+            let a11y = super::menubar_icon::format_menubar_accessibility_label(
                 &self.gui.config.menubar_stats,
                 &live_sample,
             );
-            tray.set_title(title);
+            tray.set_accessibility_label(a11y);
             updated = true;
         }
         tray.set_highlighted(self.gui.tray_popover_open);
@@ -1099,6 +1114,10 @@ impl RuneAppState {
                     }
                     _ => {}
                 },
+                TrayEvent::ThemeChanged(dark) => {
+                    record_system_dark(dark);
+                    self.sync_tray_menu();
+                }
                 _ => {}
             }
         }
@@ -1761,6 +1780,12 @@ pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx:
 pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     s.drain_tray_events(tx);
+    if s.tray.is_some()
+        && s.tray_overlays.last_menubar_dark_bar != Some(menubar_dark_bar(&s.gui))
+        && s.sync_tray_menu()
+    {
+        changed = true;
+    }
 
     if s.window_visible
         && s.gui.section == GuiSection::AppsStartup

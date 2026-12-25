@@ -2,6 +2,7 @@
 //! dispatcher, system tray integration, and headless test runtime.
 
 mod dispatch;
+mod menubar_font;
 pub mod menubar_icon;
 pub mod menubar_popover_tabs;
 mod notifications;
