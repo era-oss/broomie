@@ -547,7 +547,7 @@ fn render_rules<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshActiveSection);
             })
             .build(k)
@@ -606,7 +606,7 @@ fn render_rules<S: GuiHost>(
                     },
                 )
                 .hover_fill(k.c.layer_02)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectOptimization(id.clone()));
                 });
             if selected {
@@ -654,7 +654,7 @@ fn render_rules<S: GuiHost>(
                     Button::new(tr(lang, "explainer.explain_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -750,7 +750,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                     ))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RunProBalancePass { dry_run: true });
                     })
                     .build(k)
@@ -761,7 +761,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunProBalancePass { dry_run: false });
                         })
                         .build(k)
@@ -788,7 +788,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_pct <= 5.0)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -806,7 +806,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_pct >= 100.0)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -828,7 +828,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_secs <= 1)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -846,7 +846,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_secs >= 3600)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -868,7 +868,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_nice <= 1)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -886,7 +886,7 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(cur_nice >= 19)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1122,7 +1122,7 @@ fn render_utilities<S: GuiHost>(
             Button::new(tr(lang, "doctor.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshDoctor);
                 })
                 .build(k)
@@ -1173,7 +1173,7 @@ fn render_utilities<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.wsl_compacting || state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1189,7 +1189,7 @@ fn render_utilities<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(state.wsl_compacting || state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1256,14 +1256,14 @@ fn render_utilities<S: GuiHost>(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshTouchIdStatus);
                     })
                     .build(k),
                 Button::new(tr(lang, "macos.touchid_dry_run"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1281,7 +1281,7 @@ fn render_utilities<S: GuiHost>(
                 })
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1400,14 +1400,14 @@ fn render_utilities<S: GuiHost>(
                 Button::new(tr(lang, "macos.slimmer_pick_app"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::SlimRoot));
                     })
                     .build(k),
                 Button::new(tr(lang, "macos.slimmer_scan"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanUniversalApps);
                     })
                     .build(k),
@@ -1415,7 +1415,7 @@ fn render_utilities<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(state.selected_slim_paths.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DryRunSlimSelected);
                     })
                     .build(k),
@@ -1423,7 +1423,7 @@ fn render_utilities<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.selected_slim_paths.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestApplySlimSelected);
                     })
                     .build(k),

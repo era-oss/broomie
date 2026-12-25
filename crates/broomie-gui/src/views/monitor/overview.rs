@@ -201,7 +201,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::MonitorJumpProcessesByRam);
                         })
                         .build(k)
@@ -270,7 +270,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
                         })
                         .build(k)
@@ -319,7 +319,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -368,7 +368,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -600,7 +600,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
             if has_replay && let Some(idx) = fallback_idx {
                 el().w_full()
                     .min_w(0.0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let hovered = match chart_kind {
                             "CPU" => s.gui().monitor_cpu_chart_hover,
                             "RAM" => s.gui().monitor_mem_chart_hover,
@@ -633,7 +633,7 @@ pub(super) fn render_charts_row<S: GuiHost>(
                 Button::new(tr(lang, "monitor.spike.inspect_btn"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -899,7 +899,7 @@ pub(super) fn render_spike_replay_card<S: GuiHost>(
     let jump_btn = Button::new(tr(lang, "monitor.spike.jump_forensics"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::JumpSpikeToCausalForensics);
         })
         .build(k)
@@ -907,7 +907,7 @@ pub(super) fn render_spike_replay_card<S: GuiHost>(
     let clear_btn = Button::new(tr(lang, "monitor.spike.clear_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ClearTelemetrySpike);
         })
         .build(k)
@@ -1435,7 +1435,7 @@ pub(super) fn render_hot_processes_card<S: GuiHost>(
     let view_all_btn = Button::new(tr(lang, "monitor.hot_view_all"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1458,7 +1458,7 @@ pub(super) fn render_hot_processes_card<S: GuiHost>(
             let btn = Button::new(tr(lang, "monitor.inspect_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

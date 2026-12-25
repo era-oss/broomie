@@ -41,7 +41,7 @@ pub(super) fn render_insights_and_snapshots<S: GuiHost>(
         let scan_btn = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshActiveSection);
             })
             .build(k);
@@ -197,7 +197,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
             Button::new(tr(lang, "gui.modal.btn_close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::DismissHiddenSpaceInsightResult);
                 })
                 .build(k)
@@ -282,7 +282,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(any_running)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestCleanHiddenSpaceInsight(idx));
                     })
                     .build(k)
@@ -292,7 +292,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                 Button::new(tr(lang, "disk.hidden_insight_review_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ReviewHiddenSpaceInsight(idx));
                     })
                     .build(k)
@@ -413,7 +413,7 @@ fn render_package_lens_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectPackageDiskOwnership);
         })
         .build(k)
@@ -579,7 +579,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectVolumeSpaceBreakdown);
         })
         .build(k)
@@ -588,7 +588,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
     let compsize_btn = Button::new(tr(lang, "btrfs.inspect_compsize"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectBtrfsCompsize(None));
         })
         .build(k)
@@ -1063,7 +1063,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
     let save_btn = Button::new(tr(lang, "snapshot.save"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1081,7 +1081,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(bid.is_none())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(before_id) = bid.clone() {
                     dispatch(s, tx, GuiAction::DiffDiskSnapshotVsLive { before_id });
                 }
@@ -1095,7 +1095,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
         Button::new(tr(lang, "snapshot.export_ncdu"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1112,7 +1112,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
     let export_ncdu2_btn = Button::new(tr(lang, "snapshot.export_ncdu2"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1128,7 +1128,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshDiskSnapshots);
         })
         .build(k)
@@ -1165,7 +1165,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     update_disk_local(s.gui(), |entry| {
                         entry.snapshot_label_preset = idx;
                     });
@@ -1258,7 +1258,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     Button::new(tr(lang, "snapshot.diff"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1274,7 +1274,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     Button::new(tr(lang, "snapshot.export_ncdu"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1291,7 +1291,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     Button::new(tr(lang, "settings.remove_item"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestDeleteDiskSnapshot(sid_del.clone()));
                         })
                         .build(k)
@@ -1492,7 +1492,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let mut next_after: Option<String> = None;
                     let valid_ids: Vec<String> = s
                         .gui()
@@ -1551,7 +1551,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 update_disk_local(s.gui(), |entry| {
                     entry.pair_after_id = None;
                 });
@@ -1583,7 +1583,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                 })
                 .control_size(ControlSize::Mini)
                 .disabled(same_as_before)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if sid == before_for_pair {
                         return;
                     }
@@ -1613,7 +1613,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Mini)
             .disabled(diff_pair_disabled)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,

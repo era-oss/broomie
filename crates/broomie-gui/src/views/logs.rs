@@ -37,7 +37,12 @@ use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
-const GITHUB_NEW_ISSUE_BASE: &str = "https://github.com/era-oss/broomie/issues/new";
+fn github_new_issue_base() -> String {
+    format!(
+        "https://github.com/{}/issues/new",
+        broomie_core::DEFAULT_UPDATE_REPO
+    )
+}
 
 pub fn render<S: GuiHost>(
     _host: &S,
@@ -153,7 +158,7 @@ pub fn render<S: GuiHost>(
             .control_size(ControlSize::Small)
             .icon(&glyphs::COPY)
             .disabled(entries.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::CopyAllBugReports);
             })
             .build(k)
@@ -164,7 +169,7 @@ pub fn render<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(entries.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SaveDiagnosticReport);
                 })
                 .build(k)
@@ -174,7 +179,7 @@ pub fn render<S: GuiHost>(
             Button::new(tr(lang, "gui.logs.reload"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ReloadFileLogs);
                 })
                 .build(k)
@@ -184,7 +189,7 @@ pub fn render<S: GuiHost>(
             Button::new(tr(lang, "gui.logs.clear"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearLogs);
                 })
                 .build(k)
@@ -252,7 +257,7 @@ pub fn render<S: GuiHost>(
                         k.c.border_muted
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectLog(id));
                 })
                 .child(status_pill(
@@ -535,7 +540,7 @@ fn mount_log_detail_modal<S: GuiHost>(
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .icon(&glyphs::COPY)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -626,7 +631,7 @@ fn mount_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "gui.logs.open_github_issue_prefilled"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     open_github_issue_url(&issue_url);
                     s.gui_mut().status_message = issue_toast.to_string();
                     let _ = tx;
@@ -639,7 +644,7 @@ fn mount_log_detail_modal<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::COPY)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyBugReport);
                 })
                 .build(k)
@@ -649,7 +654,7 @@ fn mount_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "gui.modal.btn_close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseLogDetailModal);
                 })
                 .build(k)
@@ -788,10 +793,11 @@ fn build_prefilled_github_issue_url_with_budget(
 ) -> String {
     let clean_msg = redact_diagnostic_text(&entry.message, true);
     let title = format!("[{}]: {}", entry.source, clean_msg.trim());
-    let base_overhead = format!("{GITHUB_NEW_ISSUE_BASE}?title=&body=").len();
+    let base_url = github_new_issue_base();
+    let base_overhead = format!("{base_url}?title=&body=").len();
     let title_budget = max_url_len.saturating_sub(base_overhead);
     let title_enc = fit_encoded_chars(&title, 72, title_budget);
-    let prefix = format!("{GITHUB_NEW_ISSUE_BASE}?title={title_enc}&body=");
+    let prefix = format!("{base_url}?title={title_enc}&body=");
     let body_budget = max_url_len.saturating_sub(prefix.len());
     let clean_body = redact_diagnostic_text(report_md, true);
     let body_enc = fit_encoded_chars(&clean_body, 2800, body_budget);
@@ -803,7 +809,7 @@ fn build_prefilled_github_issue_url(entry: &DiagnosticEntry, report_md: &str) ->
 }
 
 fn open_github_issue_url(url: &str) {
-    if !url.starts_with(GITHUB_NEW_ISSUE_BASE) {
+    if !url.starts_with(&github_new_issue_base()) {
         return;
     }
     let url_owned = url.to_string();

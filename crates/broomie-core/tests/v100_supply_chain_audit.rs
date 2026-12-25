@@ -5,7 +5,7 @@
 //!    and `Cargo.lock` parsing: 13 workspace crates at `version = "1.0.0"` and
 //!    `license = "GPL-3.0-only"`, only the approved pure-Rust `ureq` + `rustls` HTTP/TLS stack
 //!    (no `reqwest`, `hyper`, `native-tls`, `tokio-rustls`, or `curl`), 0 unapproved git deps (only `https://github.com/anomalyco/rune` pinned to
-//!    `rev = "18266e2165cdf532dfdec35de9068624e33abec4"`), and 0 unexpected path deps.
+//!    `rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"`), and 0 unexpected path deps.
 //! 2. `rules/` and `rules/data/` size bounds (`< 2 * 1024 * 1024` bytes each), parsing every
 //!    `.toml` under `rules/`, validating `rules/data/services_ports.tsv` (`>= 6000` rows),
 //!    and validating `rules/data/carving_rules.toml` (`header_offset <= 32_768`, `>= 2` non-zero
@@ -36,7 +36,7 @@ type AuditResult<T = ()> = Result<T, Box<dyn Error>>;
 const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXPECTED_LICENSE: &str = "GPL-3.0-only";
 const APPROVED_RUNE_REPO: &str = "https://github.com/anomalyco/rune";
-const APPROVED_RUNE_REV: &str = "18266e2165cdf532dfdec35de9068624e33abec4";
+const APPROVED_RUNE_REV: &str = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75";
 const MAX_RULES_BYTES: u64 = 2 * 1024 * 1024;
 
 const EXPECTED_WORKSPACE_CRATES: [&str; 13] = [

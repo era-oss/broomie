@@ -282,24 +282,123 @@ pub fn parse_loopback_bind_spec(
     validate_loopback_bind(loopback)
 }
 
-/// Normalizes coding-agent harness names across Claude Code, Codex, Copilot, and OpenCode.
+/// Normalizes coding-agent harness names across Claude Desktop, Claude Code, Codex, Copilot,
+/// OpenCode, Cursor, Windsurf, Antigravity, Gemini, Aider, Cline, Roo, Kilo, Goose, and other
+/// supported harnesses without collapsing `claude-desktop` or `claude-squad` into `claude`.
 #[must_use]
 pub fn normalize_harness_id(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return "unknown".to_string();
     }
-    if lower.contains("claude") || lower.contains("anthropic") {
-        "claude".to_string()
-    } else if lower.contains("codex") {
-        "codex".to_string()
-    } else if lower.contains("copilot") {
-        "copilot".to_string()
-    } else if lower.contains("opencode")
-        || lower.contains("open-code")
-        || lower.contains("open_code")
+    let slug = lower.replace(['_', ' '], "-");
+
+    // Match compound Claude variants before generic `claude` so they never collapse.
+    if slug.contains("claude-desktop")
+        || slug.contains("claudefordesktop")
+        || slug.contains("claude-cowork")
+        || slug == "cowork"
     {
+        return "claude-desktop".to_string();
+    }
+    if slug.contains("claude-squad") {
+        return "claude-squad".to_string();
+    }
+    if slug.contains("vibe-kanban") {
+        return "vibe-kanban".to_string();
+    }
+    if slug.contains("claude") || slug.contains("anthropic") {
+        "claude".to_string()
+    } else if slug.contains("codex") {
+        "codex".to_string()
+    } else if slug.contains("copilot") {
+        "copilot".to_string()
+    } else if slug.contains("opencode") || slug.contains("open-code") {
         "opencode".to_string()
+    } else if slug.contains("antigravity") || slug == "agy" {
+        "antigravity".to_string()
+    } else if slug.contains("cursor") {
+        "cursor".to_string()
+    } else if slug.contains("windsurf") || slug.contains("codeium") {
+        "windsurf".to_string()
+    } else if slug.contains("gemini") {
+        "gemini".to_string()
+    } else if slug.contains("aider") {
+        "aider".to_string()
+    } else if slug.contains("cline") && !slug.contains("roo") {
+        "cline".to_string()
+    } else if slug == "roo" || slug.contains("roo-code") || slug.contains("roo-cline") {
+        "roo".to_string()
+    } else if slug.contains("kilocode") || slug.contains("kilo-code") || slug == "kilo" {
+        "kilo".to_string()
+    } else if slug.contains("goose") {
+        "goose".to_string()
+    } else if slug == "continue" || slug.contains("continue-cli") || slug.contains("continuedev") {
+        "continue".to_string()
+    } else if slug == "amp" || slug.contains("sourcegraph-amp") || slug.contains("ampcode") {
+        "amp".to_string()
+    } else if slug.contains("devin") {
+        "devin".to_string()
+    } else if slug.contains("augment") || slug.contains("auggie") {
+        "auggie".to_string()
+    } else if slug == "zed" || slug.contains("zed-editor") || slug.contains("dev.zed.zed") {
+        "zed".to_string()
+    } else if slug.contains("qoder") {
+        "qoder".to_string()
+    } else if slug.contains("kimi") {
+        "kimi".to_string()
+    } else if slug.contains("iflow") {
+        "iflow".to_string()
+    } else if slug.contains("lingma") {
+        "lingma".to_string()
+    } else if slug.contains("tabby") {
+        "tabby".to_string()
+    } else if slug.contains("grok") {
+        "grok".to_string()
+    } else if slug.contains("hermes") {
+        "hermes".to_string()
+    } else if slug.contains("rovodev") || slug.contains("rovo-dev") {
+        "rovodev".to_string()
+    } else if slug.contains("codebuddy") {
+        "codebuddy".to_string()
+    } else if slug.contains("kiro") || slug.contains("amazonq") || slug.contains("amazon-q") {
+        "kiro".to_string()
+    } else if slug.contains("trae") {
+        "trae".to_string()
+    } else if slug.contains("void-editor") || slug == "void" || slug.contains("pearai") {
+        "void".to_string()
+    } else if slug.contains("junie") {
+        "junie".to_string()
+    } else if slug.contains("warp") {
+        "warp".to_string()
+    } else if slug.contains("droid") || slug.contains("factory-droid") {
+        "droid".to_string()
+    } else if slug.contains("crush") {
+        "crush".to_string()
+    } else if slug == "pi" || slug.contains("pi-coding-agent") {
+        "pi".to_string()
+    } else if slug == "vibe" || slug.contains("mistral-vibe") {
+        "vibe".to_string()
+    } else if slug.contains("qwen") {
+        "qwen".to_string()
+    } else if slug.contains("forgecode") {
+        "forgecode".to_string()
+    } else if slug.contains("letta") {
+        "letta".to_string()
+    } else if slug.contains("plandex") {
+        "plandex".to_string()
+    } else if slug.contains("conductor") {
+        "conductor".to_string()
+    } else if slug.contains("superset") {
+        "superset".to_string()
+    } else if slug.contains("gastown") {
+        "gastown".to_string()
+    } else if slug.contains("openhands") {
+        "openhands".to_string()
+    } else if slug.contains("openclaw") || slug.contains("nanoclaw") || slug.contains("zeroclaw") {
+        "openclaw".to_string()
+    } else if slug.contains("orca") {
+        "orca".to_string()
     } else {
         lower
     }
@@ -315,6 +414,9 @@ fn current_epoch_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
+/// Returns `(usd, context_window_tokens, pricing_unknown)`.
+/// `pricing_unknown` is `true` when token usage is non-zero and the model is absent or not found
+/// in `PricingCatalog` (so unknown models are flagged instead of silently counting as `$0.00`).
 fn compute_usd(
     pricing: &PricingCatalog,
     model: Option<&str>,
@@ -322,12 +424,14 @@ fn compute_usd(
     tokens_out: u64,
     cache_create_tokens: u64,
     cache_read_tokens: u64,
-) -> (f64, u64) {
+) -> (f64, u64, bool) {
+    let has_tokens =
+        tokens_in > 0 || tokens_out > 0 || cache_create_tokens > 0 || cache_read_tokens > 0;
     let Some(model_name) = model.map(str::trim).filter(|m| !m.is_empty()) else {
-        return (0.0, DEFAULT_CONTEXT_WINDOW_TOKENS);
+        return (0.0, DEFAULT_CONTEXT_WINDOW_TOKENS, has_tokens);
     };
     let Some(entry) = pricing.lookup(model_name) else {
-        return (0.0, DEFAULT_CONTEXT_WINDOW_TOKENS);
+        return (0.0, DEFAULT_CONTEXT_WINDOW_TOKENS, has_tokens);
     };
     let usd = (tokens_in as f64 * entry.input_per_1m_usd
         + tokens_out as f64 * entry.output_per_1m_usd
@@ -339,7 +443,21 @@ fn compute_usd(
     } else {
         DEFAULT_CONTEXT_WINDOW_TOKENS
     };
-    (usd, ctx)
+    (usd, ctx, false)
+}
+
+/// Counts spans in `spans` whose token cost could not be priced from `PricingCatalog` and had
+/// no explicit USD cost reported. Returns `(unpriced_span_count, pricing_unknown)`.
+#[must_use]
+pub fn count_unpriced_spans(spans: &[AgentIngestSpanRecord]) -> (u64, bool) {
+    let mut unpriced = 0u64;
+    for sp in spans {
+        let attrs: SpanAttrs = serde_json::from_str(&sp.attrs_json).unwrap_or_default();
+        if attrs.pricing_unknown {
+            unpriced = unpriced.saturating_add(1);
+        }
+    }
+    (unpriced, unpriced > 0)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -368,6 +486,8 @@ struct SpanAttrs {
     context_window: u64,
     #[serde(default)]
     compacted: bool,
+    #[serde(default)]
+    pricing_unknown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_name: Option<String>,
 }
@@ -676,7 +796,7 @@ pub fn ingest_otlp_traces_json(
                 .unwrap_or(0);
 
                 let model = attr_str(&s_attrs, &["gen_ai.request.model", "model"]);
-                let (computed_usd, default_ctx) = compute_usd(
+                let (computed_usd, default_ctx, unknown_model_pricing) = compute_usd(
                     pricing,
                     model.as_deref(),
                     tokens_in,
@@ -686,6 +806,7 @@ pub fn ingest_otlp_traces_json(
                 );
                 let explicit_usd = attr_f64(&s_attrs, &["gen_ai.cost_usd", "cost_usd", "usd"])
                     .filter(|v| v.is_finite() && *v > 0.0);
+                let pricing_unknown = explicit_usd.is_none() && unknown_model_pricing;
                 let usd = explicit_usd.unwrap_or(computed_usd);
 
                 let context_tokens =
@@ -740,6 +861,7 @@ pub fn ingest_otlp_traces_json(
                         context_tokens,
                         context_window,
                         compacted,
+                        pricing_unknown,
                         event_name: None,
                     },
                 });
@@ -823,7 +945,7 @@ fn parse_hook_item(
     let cache_create_tokens = json_u64_field(item, &["cache_create_tokens"]).unwrap_or(0);
     let model = json_str_field(item, &["model"]).map(ToString::to_string);
 
-    let (computed_usd, default_ctx) = compute_usd(
+    let (computed_usd, default_ctx, unknown_model_pricing) = compute_usd(
         pricing,
         model.as_deref(),
         tokens_in,
@@ -831,9 +953,10 @@ fn parse_hook_item(
         cache_create_tokens,
         cache_read_tokens,
     );
-    let usd = json_f64_field(item, &["usd", "cost_usd"])
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(computed_usd);
+    let explicit_usd =
+        json_f64_field(item, &["usd", "cost_usd"]).filter(|v| v.is_finite() && *v > 0.0);
+    let pricing_unknown = explicit_usd.is_none() && unknown_model_pricing;
+    let usd = explicit_usd.unwrap_or(computed_usd);
 
     let context_tokens = json_u64_field(item, &["context_tokens"])
         .unwrap_or_else(|| tokens_in.saturating_add(cache_read_tokens));
@@ -896,6 +1019,7 @@ fn parse_hook_item(
             context_tokens,
             context_window,
             compacted,
+            pricing_unknown,
             event_name: Some(event_name.to_string()),
         },
     })
@@ -2047,5 +2171,76 @@ mod tests {
             .expect("shutdown join")
             .expect("task join");
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn normalize_harness_id_recognizes_common_harnesses_without_collapsing_claude_desktop() {
+        assert_eq!(normalize_harness_id("claude-desktop"), "claude-desktop");
+        assert_eq!(normalize_harness_id("Claude Desktop"), "claude-desktop");
+        assert_eq!(normalize_harness_id("claudefordesktop"), "claude-desktop");
+        assert_eq!(normalize_harness_id("claude-squad"), "claude-squad");
+        assert_eq!(normalize_harness_id("claude-code"), "claude");
+        assert_eq!(normalize_harness_id("Cursor"), "cursor");
+        assert_eq!(normalize_harness_id("Windsurf / Codeium"), "windsurf");
+        assert_eq!(normalize_harness_id("antigravity-cli"), "antigravity");
+        assert_eq!(normalize_harness_id("gemini-cli"), "gemini");
+        assert_eq!(normalize_harness_id("aider"), "aider");
+        assert_eq!(normalize_harness_id("cline"), "cline");
+        assert_eq!(normalize_harness_id("roo-code"), "roo");
+        assert_eq!(normalize_harness_id("kilo-code"), "kilo");
+        assert_eq!(normalize_harness_id("goose"), "goose");
+        assert_eq!(normalize_harness_id("continue"), "continue");
+        assert_eq!(normalize_harness_id("amp"), "amp");
+        assert_eq!(normalize_harness_id("devin-cli"), "devin");
+        assert_eq!(normalize_harness_id("augment"), "auggie");
+        assert_eq!(normalize_harness_id("zed"), "zed");
+        assert_eq!(normalize_harness_id("qoder"), "qoder");
+        assert_eq!(normalize_harness_id("kimi-cli"), "kimi");
+        assert_eq!(normalize_harness_id("iflow"), "iflow");
+        assert_eq!(normalize_harness_id("lingma"), "lingma");
+        assert_eq!(normalize_harness_id("tabby"), "tabby");
+        assert_eq!(normalize_harness_id("grok-cli"), "grok");
+        assert_eq!(normalize_harness_id("hermes"), "hermes");
+        assert_eq!(normalize_harness_id("rovodev"), "rovodev");
+        assert_eq!(normalize_harness_id("codebuddy"), "codebuddy");
+    }
+
+    #[test]
+    fn unknown_model_spans_are_flagged_as_pricing_unknown() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDb::open(&dir.path().join("telemetry.db")).expect("open db");
+        let pricing = PricingCatalog::default();
+        let hook = serde_json::json!([
+            {
+                "harness": "cursor",
+                "session_id": "sess-unpriced",
+                "event": "llm_call",
+                "model": "mystery-private-model-999",
+                "tokens_in": 1000,
+                "tokens_out": 500
+            },
+            {
+                "harness": "cursor",
+                "session_id": "sess-unpriced",
+                "event": "llm_call",
+                "model": "mystery-private-model-999",
+                "tokens_in": 1000,
+                "tokens_out": 500,
+                "usd": 0.25
+            }
+        ]);
+        let body = serde_json::to_vec(&hook).expect("json");
+        ingest_hook_event_json(
+            &db,
+            &pricing,
+            &body,
+            1_000,
+            &StuckLoopDetectorConfig::default(),
+        )
+        .expect("ingest ok");
+        let spans = db
+            .list_agent_ingest_spans("sess-unpriced", 20)
+            .expect("list spans");
+        assert_eq!(count_unpriced_spans(&spans), (1, true));
     }
 }

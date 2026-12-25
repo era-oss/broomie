@@ -22,26 +22,10 @@ use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-const MESSENGER_PROCESS_NAMES: &[&str] = &[
-    "Telegram",
-    "telegram-desktop",
-    "Telegram.exe",
-    "slack",
-    "Slack",
-    "slack.exe",
-    "Discord",
-    "discord",
-    "Discord.exe",
-    "DiscordPTB",
-    "DiscordCanary",
-    "WeChat",
-    "WeChat.exe",
-    "wechat",
-    "xwechat",
-];
-
 struct MessengerRootSpec {
     app_label: &'static str,
+    guard_app_label: &'static str,
+    process_names: &'static [&'static str],
     templates: &'static [&'static str],
     notes: &'static str,
 }
@@ -49,6 +33,8 @@ struct MessengerRootSpec {
 const MESSENGER_CACHE_SPECS: &[MessengerRootSpec] = &[
     MessengerRootSpec {
         app_label: "Telegram Desktop Media Cache",
+        guard_app_label: "Telegram Desktop",
+        process_names: &["Telegram", "telegram-desktop", "Telegram.exe"],
         templates: &[
             "~/.local/share/TelegramDesktop/tdata/user_data/cache",
             "~/.local/share/TelegramDesktop/tdata/user_data/media_cache",
@@ -69,6 +55,8 @@ const MESSENGER_CACHE_SPECS: &[MessengerRootSpec] = &[
     },
     MessengerRootSpec {
         app_label: "Slack Temp & Electron Cache",
+        guard_app_label: "Slack",
+        process_names: &["slack", "Slack", "slack.exe"],
         templates: &[
             "$XDG_CONFIG_HOME/Slack/Cache",
             "$XDG_CONFIG_HOME/Slack/Code Cache",
@@ -102,6 +90,14 @@ const MESSENGER_CACHE_SPECS: &[MessengerRootSpec] = &[
     },
     MessengerRootSpec {
         app_label: "Discord Temp & Electron Cache",
+        guard_app_label: "Discord",
+        process_names: &[
+            "Discord",
+            "discord",
+            "Discord.exe",
+            "DiscordPTB",
+            "DiscordCanary",
+        ],
         templates: &[
             "$XDG_CONFIG_HOME/discord/Cache",
             "$XDG_CONFIG_HOME/discord/Code Cache",
@@ -140,6 +136,8 @@ const MESSENGER_CACHE_SPECS: &[MessengerRootSpec] = &[
     },
     MessengerRootSpec {
         app_label: "WeChat Temp & Mini-Program Cache",
+        guard_app_label: "WeChat",
+        process_names: &["WeChat", "WeChat.exe", "wechat", "xwechat"],
         templates: &[
             "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches",
             "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/*/*/Message/MessageTemp",
@@ -296,11 +294,6 @@ impl CleanerModule for MessengerCacheCleaner {
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
         let running = list_processes_blocking_safe(ctx.inspector)?;
-        let proc_names: Vec<String> = MESSENGER_PROCESS_NAMES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let active_pids = matching_process_pids(&running, &proc_names);
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
@@ -310,6 +303,13 @@ impl CleanerModule for MessengerCacheCleaner {
             let mut total_bytes = 0u64;
 
             for spec in MESSENGER_CACHE_SPECS {
+                let proc_names: Vec<String> = spec
+                    .process_names
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let active_pids = matching_process_pids(&running, &proc_names);
+
                 for tmpl in spec.templates {
                     if cancel_bg.is_cancelled() {
                         return Err(CleanerError::Cancelled);
@@ -369,7 +369,7 @@ impl CleanerModule for MessengerCacheCleaner {
                                 active_pids: active_pids.clone(),
                                 activity: None,
                                 guard_process_names: proc_names.clone(),
-                                guard_app_label: Some("Messenger".to_string()),
+                                guard_app_label: Some(spec.guard_app_label.to_string()),
                                 notes: Some(spec.notes.to_string()),
                             });
                         } else {
@@ -404,7 +404,7 @@ impl CleanerModule for MessengerCacheCleaner {
                                     active_pids: active_pids.clone(),
                                     activity: None,
                                     guard_process_names: proc_names.clone(),
-                                    guard_app_label: Some("Messenger".to_string()),
+                                    guard_app_label: Some(spec.guard_app_label.to_string()),
                                     notes: Some(spec.notes.to_string()),
                                 });
                             }
@@ -549,5 +549,82 @@ mod tests {
         assert!(items.iter().any(|i| i.path.ends_with("sticker.webp")));
         assert!(items.iter().any(|i| i.path.ends_with("Slack/Cache")));
         assert!(items.iter().any(|i| i.path.ends_with("FileStorage/Cache")));
+    }
+
+    #[tokio::test]
+    async fn messenger_cleaner_scopes_active_pids_per_app() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Ubuntu),
+            arch: "x86_64".into(),
+            hostname: "test".into(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+
+        let slack_cache = home.join(".config/Slack/Cache");
+        let discord_cache = home.join(".config/discord/Cache");
+        std::fs::create_dir_all(&slack_cache).unwrap();
+        std::fs::create_dir_all(&discord_cache).unwrap();
+        std::fs::write(slack_cache.join("f1"), vec![1u8; 1024]).unwrap();
+        std::fs::write(discord_cache.join("f2"), vec![2u8; 1024]).unwrap();
+
+        let inspector = MockProcessBackend::new(
+            vec![broomie_platform::ProcessInfo {
+                pid: 4242,
+                ppid: Some(1),
+                pgid: Some(4242),
+                name: "slack".to_string(),
+                cmd: vec!["slack".to_string()],
+                exe: None,
+                cwd: None,
+                status: broomie_platform::ProcessStatus::Running,
+                cpu_percent: 0.0,
+                memory_bytes: 0,
+                written_bytes: 0,
+                start_time_secs: 0,
+                run_time_secs: 0,
+                listening_ports: Vec::new(),
+            }],
+            9999,
+        );
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let items = MessengerCacheCleaner
+            .scan(&ctx, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let slack = items
+            .iter()
+            .find(|i| i.path.ends_with("Slack/Cache"))
+            .unwrap();
+        let discord = items
+            .iter()
+            .find(|i| i.path.ends_with("discord/Cache"))
+            .unwrap();
+        assert_eq!(slack.active_pids, vec![4242]);
+        assert!(!slack.selected_by_default);
+        assert!(
+            discord.active_pids.is_empty(),
+            "running Slack must not lock Discord"
+        );
+        assert!(discord.selected_by_default);
     }
 }

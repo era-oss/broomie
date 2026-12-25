@@ -35,7 +35,7 @@ fn render_loop_alert_card<S: GuiHost>(
             Button::new(tr(lang, "agent_ingest.pause_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -59,7 +59,7 @@ fn render_loop_alert_card<S: GuiHost>(
             Button::new(tr(lang, "agent_ingest.rewind_btn"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -78,7 +78,7 @@ fn render_loop_alert_card<S: GuiHost>(
             Button::new(tr(lang, "agent_ingest.inspect_flight_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -389,7 +389,7 @@ pub(crate) fn render_agent_ingest_panel<S: GuiHost>(
             Button::new(tr(lang, "agent_ingest.refresh_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshAgentIngestSessions);
                 })
                 .build(k)

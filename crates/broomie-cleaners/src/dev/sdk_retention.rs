@@ -919,6 +919,9 @@ impl CleanerModule for SdkRetentionCleaner {
         let mut roots = Vec::new();
         for tmpl in [
             "~/Library/Developer/Xcode/iOS DeviceSupport",
+            "~/Library/Developer/Xcode/watchOS DeviceSupport",
+            "~/Library/Developer/Xcode/tvOS DeviceSupport",
+            "~/Library/Developer/Xcode/visionOS DeviceSupport",
             "~/.gradle/wrapper/dists",
             "~/Library/Android/sdk/ndk",
             "~/Android/Sdk/ndk",
@@ -1026,5 +1029,56 @@ impl CleanerModule for SdkRetentionCleaner {
         }
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{LinuxDistro, MockProcessBackend, OsKind, PrivilegeLevel};
+    use tempfile::TempDir;
+
+    #[test]
+    fn governed_roots_includes_all_xcode_devicesupport_platforms() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Ubuntu),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let roots = SdkRetentionCleaner.governed_roots(&ctx);
+        for platform in [
+            "iOS DeviceSupport",
+            "watchOS DeviceSupport",
+            "tvOS DeviceSupport",
+            "visionOS DeviceSupport",
+        ] {
+            let expected = tmp.path().join("Library/Developer/Xcode").join(platform);
+            assert!(
+                roots.contains(&expected),
+                "missing governed root for {platform}: {roots:?}"
+            );
+        }
     }
 }

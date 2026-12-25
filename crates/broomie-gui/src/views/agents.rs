@@ -141,7 +141,7 @@ pub fn render<S: GuiHost>(
     let catalog_btn = Button::new(tr(lang, "agents.supported_catalog_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::OpenSupportedAgentsCatalog);
         })
         .build(k)
@@ -299,7 +299,7 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
             Button::new(tr(lang, "gui.agents.reap_orphans"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -343,7 +343,7 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
                 Button::new(tr(lang, "gui.agents.inspect"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectAgentPid(Some(first_pid)));
                     })
                     .build(k)
@@ -358,7 +358,7 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
                     ))
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -537,7 +537,7 @@ fn render_summary_toolbar<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(orphans == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -555,7 +555,7 @@ fn render_summary_toolbar<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(orphans == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -648,7 +648,7 @@ fn render_agent_tree_list<S: GuiHost>(
         let cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshActiveSection);
             })
             .build(k);
@@ -867,7 +867,7 @@ fn render_agent_row<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1160,7 +1160,7 @@ pub(crate) fn render_supported_agents_catalog_card<S: GuiHost>(
                     Button::new(tr(lang, "gui.agents.reset_filter"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetAgentsCatalogFilter(String::new()));
                         })
                         .build(k),
@@ -1211,7 +1211,7 @@ fn render_usage_cost_subview<S: GuiHost>(
     let scan_btn = Button::new(tr(lang, "agent_usage.scan_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1653,7 +1653,7 @@ fn render_mcp_security_subview<S: GuiHost>(
     let audit_btn = Button::new(tr(lang, "mcp_sec.audit_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1723,7 +1723,7 @@ fn render_mcp_security_subview<S: GuiHost>(
             Button::new(tr(lang, "mcp_sec.pin_approve_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1748,7 +1748,7 @@ fn render_mcp_security_subview<S: GuiHost>(
                 ))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2033,7 +2033,7 @@ fn render_mcp_security_subview<S: GuiHost>(
     let run_cel_btn = Button::new(tr(lang, "mcp_sec.audit_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::AuditSecretHygieneAdvanced);
         })
         .build(k)
@@ -2060,7 +2060,7 @@ fn render_mcp_security_subview<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetSecretCelFilter(None));
                     })
                     .build(k),
@@ -2075,7 +2075,7 @@ fn render_mcp_security_subview<S: GuiHost>(
                         },
                     )
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -2121,7 +2121,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshAgentFlightSessions);
         })
         .build(k)
@@ -2197,7 +2197,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
                                 Button::new(tr(lang, "delete_mode.dry_run"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -2213,7 +2213,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
                                 Button::new(tr(lang, "flight.rewind_btn"))
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -2292,7 +2292,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
     let sample_fw_btn = Button::new(tr(lang, "firewall.sample_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SampleMcpFirewall);
         })
         .build(k)
@@ -2349,7 +2349,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
                         Button::new(tr(lang, "firewall.isolate_reap_btn"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -2409,7 +2409,7 @@ fn render_proposals_subview<S: GuiHost>(
     let create_btn = Button::new(tr(lang, "proposal.create_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -2426,7 +2426,7 @@ fn render_proposals_subview<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.proposal_uri_draft.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             let draft = s.gui().proposal_uri_draft.clone();
             dispatch(
                 s,
@@ -2499,7 +2499,7 @@ fn render_proposals_subview<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetProposalUriDraft(uri.clone()));
                         dispatch(
                             s,
@@ -2562,7 +2562,7 @@ fn render_proposals_subview<S: GuiHost>(
                             Button::new(tr(lang, "proposal.dry_run_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -2579,7 +2579,7 @@ fn render_proposals_subview<S: GuiHost>(
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Mini)
                                 .disabled(!can_apply)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::RequestApplySignedProposal);
                                 })
                                 .build(k)

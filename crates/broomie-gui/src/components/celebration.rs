@@ -148,7 +148,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .label(tr(lang, "impact.btn_dismiss"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, dismiss_top_action.clone());
                 })
                 .build(k)
@@ -286,7 +286,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .icon(&ICON_UNDO)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -306,7 +306,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
             Button::new(tr(lang, "recovery.trash.empty_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestEmptyTrash);
                 })
                 .build(k)
@@ -320,7 +320,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::FILE_TEXT)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::PickExportReportPath);
                 })
                 .build(k)
@@ -331,7 +331,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
             Button::new(tr(lang, "impact.btn_dismiss"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, on_dismiss.clone());
                 })
                 .build(k)

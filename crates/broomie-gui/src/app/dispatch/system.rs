@@ -2156,6 +2156,14 @@ pub(super) fn try_dispatch_live(
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.sync_from_gui(&s.gui);
         }
+        GuiAction::ToggleMenuBarVisible => {
+            let cfg = s.gui.config.clone();
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.ensure_tray();
+            s.tray_overlays.sync_from_gui(&s.gui);
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
+        }
         GuiAction::ToggleMenuBarModule(_)
         | GuiAction::MoveMenuBarModule { .. }
         | GuiAction::SetMenuBarWidgetStyle(_)

@@ -160,7 +160,7 @@ fn render_top_bar<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .icon(&glyphs::SPARKLE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::TakeJunkSnapshot);
                         })
                         .build(k)
@@ -193,7 +193,7 @@ fn render_top_bar<S: GuiHost>(
                 Button::new(tr(lang, "gui.monitor.refresh_now"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshAuditLogs);
                     })
                     .build(k)
@@ -206,7 +206,7 @@ fn render_top_bar<S: GuiHost>(
                 Button::new(tr(lang, "forensics.build_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::BuildCausalForensicsGraph { since_hours });
                     })
                     .build(k)
@@ -232,7 +232,7 @@ fn render_writers_growth<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::TakeJunkSnapshot);
             })
             .build(k);
@@ -525,7 +525,7 @@ fn render_writers_growth<S: GuiHost>(
             let lens_btn = Button::new(tr(lang, "gui.deeplink.open_space_lens"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -540,7 +540,7 @@ fn render_writers_growth<S: GuiHost>(
             let clean_btn = Button::new(tr(lang, "gui.deeplink.filter_in_cleaner"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -555,14 +555,14 @@ fn render_writers_growth<S: GuiHost>(
             let copy_btn = Button::new(tr(lang, "gui.common.copy"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyPathToClipboard(p_copy.clone()));
                 })
                 .build(k);
             let reveal_btn = Button::new(tr(lang, "gui.cleaner_storage.reveal"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
                 })
                 .build(k);
@@ -727,7 +727,7 @@ fn render_timer_card<S: GuiHost>(
         ButtonVariant::Submit
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         if timer_installed {
             dispatch(s, tx, GuiAction::UninstallRadarTimer);
         } else {
@@ -892,7 +892,7 @@ fn render_sentinel<S: GuiHost>(
         ButtonVariant::Submit
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleSentinelService);
     })
     .build(k)
@@ -1048,7 +1048,7 @@ fn render_sentinel_event_row<S: GuiHost>(
             Button::new(tr(lang, "gui.radar.sentinel_ack"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AcknowledgeSentinelEvent(id));
                 })
                 .build(k)
@@ -1063,7 +1063,7 @@ fn render_sentinel_event_row<S: GuiHost>(
             Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::BuildSentinelLeftoverItems(id));
                 })
                 .build(k)
@@ -1075,7 +1075,7 @@ fn render_sentinel_event_row<S: GuiHost>(
         Button::new(tr(lang, "gui.radar.sentinel_open_apps"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1280,7 +1280,7 @@ fn render_audit<S: GuiHost>(
         let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshAuditLogs);
             })
             .build(k);
@@ -1529,7 +1529,7 @@ fn render_causal_forensics<S: GuiHost>(
     let build_btn = Button::new(tr(lang, "forensics.build_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::BuildCausalForensicsGraph { since_hours });
         })
         .build(k)
@@ -1687,7 +1687,7 @@ fn render_causal_forensics<S: GuiHost>(
                     Button::new(btn_label)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,

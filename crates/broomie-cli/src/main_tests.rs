@@ -12179,6 +12179,10 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
             telemetry_db: backend.paths().broomie_telemetry_db(),
             log_file: backend.paths().broomie_log_file(),
             macos_code_signing: Some(doc_sig),
+            runtime_mode: None,
+            config_valid: None,
+            config_error: None,
+            tools: None,
         };
         let mut doc_buf = Vec::new();
         write_human(&mut doc_buf, &report).expect("render doctor human");
@@ -12187,6 +12191,81 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
         assert!(doc_text.contains(expected_mode));
         assert!(doc_text.contains("tcc_persists_across_updates:"));
     }
+}
+
+#[tokio::test]
+async fn history_supports_cleaner_outcome_mode_and_session_filters() {
+    let backend = mock_backend();
+    let cli_opt = Cli::try_parse_from([
+        "broomie",
+        "optimize",
+        "apply",
+        "opt.linux.journal_vacuum",
+        "--dry-run",
+    ])
+    .expect("parse optimize");
+    let mut dummy = Vec::new();
+    if let Err(err) = execute_cli(cli_opt, backend.clone(), &mut dummy).await {
+        let _ = err;
+    }
+
+    let cli_all = Cli::try_parse_from(["broomie", "history", "--limit", "20", "--json"])
+        .expect("parse history all");
+    let mut out_all = Vec::new();
+    execute_cli(cli_all, backend.clone(), &mut out_all)
+        .await
+        .expect("history all");
+    let all_rows: Vec<serde_json::Value> = serde_json::from_slice(&out_all).expect("json");
+    assert!(!all_rows.is_empty());
+
+    let sample = &all_rows[0];
+    let cleaner = sample["cleaner_id"].as_str().expect("cleaner_id");
+    let outcome = sample["outcome"].as_str().expect("outcome");
+    let mode = sample["deletion_mode"].as_str().expect("deletion_mode");
+    let session = sample["session_id"].as_str().expect("session_id");
+
+    let cli_filtered = Cli::try_parse_from([
+        "broomie",
+        "history",
+        "--cleaner",
+        cleaner,
+        "--outcome",
+        outcome,
+        "--mode",
+        mode,
+        "--session",
+        session,
+        "--json",
+    ])
+    .expect("parse history filtered");
+    let mut out_filtered = Vec::new();
+    execute_cli(cli_filtered, backend.clone(), &mut out_filtered)
+        .await
+        .expect("history filtered");
+    let filtered_rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&out_filtered).expect("json");
+    assert!(!filtered_rows.is_empty());
+    assert!(filtered_rows.iter().all(|r| {
+        r["cleaner_id"] == cleaner
+            && r["outcome"] == outcome
+            && r["deletion_mode"] == mode
+            && r["session_id"] == session
+    }));
+
+    let cli_empty = Cli::try_parse_from([
+        "broomie",
+        "history",
+        "--cleaner",
+        "nonexistent.cleaner.xyz",
+        "--json",
+    ])
+    .expect("parse history empty");
+    let mut out_empty = Vec::new();
+    execute_cli(cli_empty, backend, &mut out_empty)
+        .await
+        .expect("history empty");
+    let empty_rows: Vec<serde_json::Value> = serde_json::from_slice(&out_empty).expect("json");
+    assert!(empty_rows.is_empty());
 }
 
 #[tokio::test]

@@ -52,6 +52,27 @@ pub struct BatteryHealth {
     /// Battery pack temperature in degrees Celsius, if reported.
     #[serde(default)]
     pub temp_celsius: Option<f32>,
+    /// Full-charge capacity in mAh, if reported directly by firmware.
+    #[serde(default)]
+    pub full_charge_mah: Option<u64>,
+    /// Design capacity in mAh, if reported directly by firmware.
+    #[serde(default)]
+    pub design_capacity_mah: Option<u64>,
+    /// Pack voltage in millivolts (mV), if reported.
+    #[serde(default)]
+    pub voltage_mv: Option<u64>,
+    /// Signed pack current in milliamps (mA; positive charging, negative discharging), if reported.
+    #[serde(default)]
+    pub amperage_ma: Option<i64>,
+    /// Whether an external AC/USB power source is connected, if reported.
+    #[serde(default)]
+    pub external_connected: Option<bool>,
+    /// Whether the battery reports fully charged state, if reported.
+    #[serde(default)]
+    pub fully_charged: Option<bool>,
+    /// Connected power adapter name/description, if reported by OS firmware.
+    #[serde(default)]
+    pub adapter_name: Option<String>,
 }
 
 /// Active OS sleep-prevention / wake assertion holding the host awake.
@@ -92,7 +113,7 @@ pub struct DiskSmartHealth {
 }
 
 /// Connected Bluetooth peripheral battery telemetry (keyboards, mice, headsets, etc.).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BluetoothBatteryDevice {
     /// Human-readable device name or model.
     pub name: String,
@@ -106,6 +127,21 @@ pub struct BluetoothBatteryDevice {
     pub charging: Option<bool>,
     /// Telemetry source identifier (`upower`, `sysfs`, `system_profiler`, `ioreg`, `windows_pnp`).
     pub source: String,
+    /// Left earbud/channel battery charge percentage (`0..=100`), if reported.
+    #[serde(default)]
+    pub battery_left: Option<u8>,
+    /// Right earbud/channel battery charge percentage (`0..=100`), if reported.
+    #[serde(default)]
+    pub battery_right: Option<u8>,
+    /// Charging case battery charge percentage (`0..=100`), if reported.
+    #[serde(default)]
+    pub battery_case: Option<u8>,
+    /// Bluetooth signal strength (RSSI) in dBm, if reported.
+    #[serde(default)]
+    pub rssi_dbm: Option<i32>,
+    /// Whether the peripheral is currently connected, if reported.
+    #[serde(default)]
+    pub connected: Option<bool>,
 }
 
 /// Aggregated read-only hardware health snapshot (battery + S.M.A.R.T. disks + Bluetooth devices).
@@ -370,6 +406,26 @@ pub fn enrich_linux_battery_metrics(
         }
     }
 
+    if let Some(uv) = parse_trimmed_f64(voltage_uv).filter(|&v| v > 0.0) {
+        bat.voltage_mv = Some((uv / 1000.0).round() as u64);
+    }
+    if let Some(ua) = parse_trimmed_f64(current_now_ua).filter(|&v| v >= 0.0) {
+        let ma = (ua / 1000.0).round() as i64;
+        let signed = if discharging || (!bat.charging && status_lower.as_deref() != Some("full")) {
+            -ma
+        } else {
+            ma
+        };
+        bat.amperage_ma = Some(signed);
+    }
+    if let Some(st) = status_lower.as_deref() {
+        if st == "full" {
+            bat.fully_charged = Some(true);
+        } else if st == "charging" || st == "discharging" {
+            bat.fully_charged = Some(false);
+        }
+    }
+
     if let Some(raw_temp) = parse_trimmed_f64(temp_tenths_c) {
         let c = if raw_temp > 200.0 {
             raw_temp / 10.0
@@ -398,6 +454,9 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
     let mut avg_time_to_full: Option<u32> = None;
     let mut raw_temperature: Option<f64> = None;
     let mut adapter_watts: Option<u32> = None;
+    let mut external_connected: Option<bool> = None;
+    let mut fully_charged: Option<bool> = None;
+    let mut adapter_name: Option<String> = None;
 
     for line in raw.lines() {
         let Some((lhs, rhs)) = line.split_once('=') else {
@@ -412,6 +471,12 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
             }
             "IsCharging" if is_charging.is_none() => {
                 is_charging = parse_ioreg_bool(val);
+            }
+            "ExternalConnected" if external_connected.is_none() => {
+                external_connected = parse_ioreg_bool(val);
+            }
+            "FullyCharged" if fully_charged.is_none() => {
+                fully_charged = parse_ioreg_bool(val);
             }
             "CurrentCapacity" if current_capacity.is_none() => {
                 current_capacity = val.parse::<f64>().ok().filter(|v| v.is_finite());
@@ -455,11 +520,16 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
             "Watts" if adapter_watts.is_none() => {
                 adapter_watts = val.parse::<u32>().ok().filter(|&w| w > 0);
             }
-            "AdapterDetails" if adapter_watts.is_none() => {
-                if let Some(pos) = val.find("\"Watts\"=") {
+            "AdapterDetails" => {
+                if adapter_watts.is_none()
+                    && let Some(pos) = val.find("\"Watts\"=")
+                {
                     let after = &val[pos + "\"Watts\"=".len()..];
                     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
                     adapter_watts = digits.parse::<u32>().ok().filter(|&w| w > 0);
+                }
+                if adapter_name.is_none() {
+                    adapter_name = parse_ioreg_adapter_name(val);
                 }
             }
             _ => {}
@@ -550,7 +620,38 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
         time_remaining_mins,
         adapter_watts,
         temp_celsius,
+        full_charge_mah: full_mah.filter(|&v| v > 0.0).map(|v| v.round() as u64),
+        design_capacity_mah: design_capacity
+            .filter(|&v| v > 0.0)
+            .map(|v| v.round() as u64),
+        voltage_mv: voltage_mv.map(|v| v.round() as u64),
+        amperage_ma: instant_amperage_ma,
+        external_connected,
+        fully_charged,
+        adapter_name,
     })
+}
+
+fn parse_ioreg_adapter_name(val: &str) -> Option<String> {
+    for key in ["\"Name\"", "\"Description\""] {
+        let Some(pos) = val.find(key) else {
+            continue;
+        };
+        let rest = val[pos + key.len()..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        if let Some(inner) = after_eq.strip_prefix('"')
+            && let Some(end) = inner.find('"')
+        {
+            let name = inner[..end].trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn parse_ioreg_bool(val: &str) -> Option<bool> {
@@ -4501,6 +4602,7 @@ pub fn parse_linux_upower_bluetooth_batteries(raw: &str) -> Vec<BluetoothBattery
             battery_percent: block.percent,
             charging: block.charging,
             source: "upower".to_string(),
+            ..Default::default()
         });
     };
 
@@ -4625,6 +4727,7 @@ pub fn parse_linux_sysfs_bluetooth_batteries(
             battery_percent: Some(battery_percent),
             charging,
             source: "sysfs".to_string(),
+            ..Default::default()
         });
     }
 
@@ -4643,22 +4746,39 @@ pub fn parse_macos_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBatteryDe
 
     let mut out = Vec::new();
 
+    fn parse_bt_pct(val: &Value) -> Option<u8> {
+        val.as_str()
+            .and_then(parse_pct_u8)
+            .or_else(|| json_u64(val).map(|u| u.min(100) as u8))
+    }
+
+    fn parse_bt_rssi(val: &Value) -> Option<i32> {
+        if let Some(n) = val.as_i64() {
+            return i32::try_from(n).ok();
+        }
+        let s = val.as_str()?.trim();
+        s.split_whitespace().next()?.parse::<i32>().ok()
+    }
+
     fn inspect_device_obj(
         name: &str,
         obj: &serde_json::Map<String, Value>,
+        connected: Option<bool>,
         out: &mut Vec<BluetoothBatteryDevice>,
     ) {
-        let battery_val = obj
+        let battery_main = obj
             .get("device_batteryLevelMain")
             .or_else(|| obj.get("device_batteryPercent"))
-            .or_else(|| obj.get("device_batteryLevelLeft"))
-            .or_else(|| obj.get("device_batteryLevelRight"))
-            .or_else(|| obj.get("device_batteryLevelCase"));
-        let battery_percent = battery_val.and_then(|v| {
-            v.as_str()
-                .and_then(parse_pct_u8)
-                .or_else(|| json_u64(v).map(|u| u.min(100) as u8))
-        });
+            .and_then(parse_bt_pct);
+        let battery_left = obj.get("device_batteryLevelLeft").and_then(parse_bt_pct);
+        let battery_right = obj.get("device_batteryLevelRight").and_then(parse_bt_pct);
+        let battery_case = obj.get("device_batteryLevelCase").and_then(parse_bt_pct);
+        let rssi_dbm = obj.get("device_rssi").and_then(parse_bt_rssi);
+
+        let battery_percent = battery_main
+            .or(battery_left)
+            .or(battery_right)
+            .or(battery_case);
         let Some(pct) = battery_percent else {
             return;
         };
@@ -4682,6 +4802,11 @@ pub fn parse_macos_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBatteryDe
             battery_percent: Some(pct),
             charging: None,
             source: "system_profiler".to_string(),
+            battery_left,
+            battery_right,
+            battery_case,
+            rssi_dbm,
+            connected,
         });
     }
 
@@ -4694,17 +4819,19 @@ pub fn parse_macos_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBatteryDe
                     if map.contains_key("device_batteryLevelMain")
                         || map.contains_key("device_batteryPercent")
                         || map.contains_key("device_batteryLevelLeft")
+                        || map.contains_key("device_batteryLevelRight")
+                        || map.contains_key("device_batteryLevelCase")
                     {
                         let name = map
                             .get("_name")
                             .or_else(|| map.get("device_name"))
                             .and_then(Value::as_str)
                             .unwrap_or("Bluetooth Device");
-                        inspect_device_obj(name, map, &mut out);
+                        inspect_device_obj(name, map, Some(true), &mut out);
                     } else {
                         for (dev_name, dev_val) in map {
                             if let Some(dev_obj) = dev_val.as_object() {
-                                inspect_device_obj(dev_name, dev_obj, &mut out);
+                                inspect_device_obj(dev_name, dev_obj, Some(true), &mut out);
                             }
                         }
                     }
@@ -4743,6 +4870,7 @@ pub fn parse_macos_ioreg_bluetooth_batteries(raw: &str) -> Vec<BluetoothBatteryD
                     battery_percent: Some(pct),
                     charging: None,
                     source: "ioreg".to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -4845,6 +4973,7 @@ pub fn parse_windows_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBattery
             battery_percent: Some(pct),
             charging,
             source: "windows_pnp".to_string(),
+            ..Default::default()
         });
     }
 
@@ -6659,17 +6788,37 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
                         "Magic Trackpad": {
                             "device_address": "11-22-33-44-55-66",
                             "device_minorType": "Trackpad",
-                            "device_batteryLevelMain": "88%"
+                            "device_batteryLevelMain": "88%",
+                            "device_rssi": -42
+                        }
+                    },
+                    {
+                        "AirPods Pro": {
+                            "device_address": "AA-BB-CC-DD-EE-11",
+                            "device_minorType": "Headphones",
+                            "device_batteryLevelLeft": "72%",
+                            "device_batteryLevelRight": "68%",
+                            "device_batteryLevelCase": "95%",
+                            "device_rssi": "-51 dBm"
                         }
                     }
                 ]
             }]
         }"#;
         let mac_devs = parse_macos_bluetooth_batteries_json(mac_sp);
-        assert_eq!(mac_devs.len(), 1);
+        assert_eq!(mac_devs.len(), 2);
         assert_eq!(mac_devs[0].name, "Magic Trackpad");
         assert_eq!(mac_devs[0].kind, "mouse");
         assert_eq!(mac_devs[0].battery_percent, Some(88));
+        assert_eq!(mac_devs[0].rssi_dbm, Some(-42));
+        assert_eq!(mac_devs[0].connected, Some(true));
+        assert_eq!(mac_devs[1].name, "AirPods Pro");
+        assert_eq!(mac_devs[1].battery_percent, Some(72));
+        assert_eq!(mac_devs[1].battery_left, Some(72));
+        assert_eq!(mac_devs[1].battery_right, Some(68));
+        assert_eq!(mac_devs[1].battery_case, Some(95));
+        assert_eq!(mac_devs[1].rssi_dbm, Some(-51));
+        assert_eq!(mac_devs[1].connected, Some(true));
 
         let mac_ioreg = "\
 +-o AppleDeviceManagementHIDEventService  <class AppleDeviceManagementHIDEventService>
@@ -6769,12 +6918,18 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert!(lin.power_watts.is_some_and(|w| (w + 11.2).abs() < 0.05));
         assert!(lin.time_remaining_mins.is_some_and(|m| m > 180));
         assert!(lin.temp_celsius.is_some_and(|t| (t - 31.5).abs() < 0.1));
+        assert_eq!(lin.voltage_mv, Some(11500));
+        assert_eq!(lin.fully_charged, Some(false));
 
         let ioreg_sample = concat!(
             "\"BatteryInstalled\" = Yes\n",
             "\"IsCharging\" = Yes\n",
+            "\"ExternalConnected\" = Yes\n",
+            "\"FullyCharged\" = No\n",
             "\"CurrentCapacity\" = 84\n",
             "\"MaxCapacity\" = 100\n",
+            "\"AppleRawMaxCapacity\" = 5400\n",
+            "\"DesignCapacity\" = 6000\n",
             "\"InstantAmperage\" = 1800\n",
             "\"Voltage\" = 12000\n",
             "\"AvgTimeToFull\" = 42\n",
@@ -6785,6 +6940,13 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert!(mac_bat.power_watts.is_some_and(|w| (w - 21.6).abs() < 0.1));
         assert_eq!(mac_bat.time_remaining_mins, Some(42));
         assert_eq!(mac_bat.adapter_watts, Some(96));
+        assert_eq!(mac_bat.full_charge_mah, Some(5400));
+        assert_eq!(mac_bat.design_capacity_mah, Some(6000));
+        assert_eq!(mac_bat.voltage_mv, Some(12000));
+        assert_eq!(mac_bat.amperage_ma, Some(1800));
+        assert_eq!(mac_bat.external_connected, Some(true));
+        assert_eq!(mac_bat.fully_charged, Some(false));
+        assert_eq!(mac_bat.adapter_name.as_deref(), Some("USB-C"));
         assert!(
             mac_bat
                 .temp_celsius

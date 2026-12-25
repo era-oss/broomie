@@ -716,7 +716,7 @@ pub fn render<S: GuiHost>(
             let rescan_cta = Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshActiveSection);
                 })
                 .build(k)
@@ -735,7 +735,7 @@ pub fn render<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::SPARKLE)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshActiveSection);
                 })
                 .build(k)
@@ -806,7 +806,7 @@ pub fn render<S: GuiHost>(
             Button::new(tr(lang, "gui.cleaner.clean_safe"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanSafeItems);
                 })
                 .build(k)
@@ -820,7 +820,7 @@ pub fn render<S: GuiHost>(
                     ButtonVariant::Submit
                 })
                 .control_size(ControlSize::Regular)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanCleaner);
                 })
                 .build(k)
@@ -1090,7 +1090,7 @@ fn render_cleaner_items_card<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(2.0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectCleanerItem(id_inspect.clone()));
             })
             .child(title_row)
@@ -1119,7 +1119,7 @@ fn render_cleaner_items_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::LOCK)
-                    .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                    .on_press(move |st: &mut S, tx: &mut Tx| {
                         dispatch(st, tx, GuiAction::RequestElevateItem(id_elev.clone()));
                     })
                     .build(k)
@@ -1165,7 +1165,7 @@ fn render_cleaner_items_card<S: GuiHost>(
             Button::new(tr(lang, "explainer.explain_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1185,7 +1185,7 @@ fn render_cleaner_items_card<S: GuiHost>(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .label(reveal_label)
-                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                .on_press(move |st: &mut S, tx: &mut Tx| {
                     dispatch(st, tx, GuiAction::RevealPath(path_reveal.clone()));
                 })
                 .build(k),
@@ -1195,7 +1195,7 @@ fn render_cleaner_items_card<S: GuiHost>(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .label(copy_label)
-                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                .on_press(move |st: &mut S, tx: &mut Tx| {
                     dispatch(st, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                 })
                 .build(k),
@@ -1365,7 +1365,7 @@ pub(crate) fn render_post_clean_banner<S: GuiHost>(
                 Button::new(dismiss_label)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissCleanBanner);
                     })
                     .build(k)
@@ -1406,7 +1406,7 @@ fn render_nist_guidance_banner<S: GuiHost>(
                     Button::new(tr(lang, "jobs.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ProbeVolumeSanitization);
                         })
                         .build(k)
@@ -1450,7 +1450,7 @@ fn render_cleanup_plan_card<S: GuiHost>(
     let gen_btn = Button::new(tr(lang, "plan.title"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::GenerateCleanupPlan);
         })
         .build(k)
@@ -1467,7 +1467,7 @@ fn render_cleanup_plan_card<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::CHECK)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let cur_lang = s.gui().active_lang();
                     if let Some(p) = s.gui().last_cleanup_plan.clone() {
                         match verify_cleanup_plan(&p, Some(&p.plan_sha256)) {
@@ -1514,7 +1514,7 @@ fn render_cleanup_plan_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .icon(&glyphs::COPY)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1532,7 +1532,7 @@ fn render_cleanup_plan_card<S: GuiHost>(
             Button::new(tr(lang, "plan.apply_dry_run"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::DryRunCleanupPlan);
                 })
                 .build(k)
@@ -1653,7 +1653,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanOsTraces);
             })
             .build(k);
@@ -1726,7 +1726,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ScanOsTraces);
                 })
                 .build(k)
@@ -1735,7 +1735,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.os_trace_clean_items().is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanOsTraces);
                 })
                 .build(k)
@@ -1876,7 +1876,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         Button::new(tr(lang, "privacy.fix_ssh_perms"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1905,7 +1905,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AuditSecretHygiene);
                 })
                 .build(k)
@@ -1997,7 +1997,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         let audit_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::AuditPrivacyPermissions);
             })
             .build(k);
@@ -2022,7 +2022,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AuditPrivacyPermissions);
                 })
                 .build(k)
@@ -2036,7 +2036,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         Button::new(tr(lang, "picker.choose_file"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::PickFile(FilePickTarget::MetadataInspect));
             })
             .build(k)
@@ -2051,7 +2051,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             Button::new(tr(lang, "delete_mode.dry_run"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2068,7 +2068,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             Button::new(tr(lang, "privacy.scrub_metadata"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2239,7 +2239,7 @@ fn render_cleaner_undo_bar<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(state.backend_read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
                 })
                 .build(k)
@@ -2269,7 +2269,7 @@ fn render_winapp2_import_panel<S: GuiHost>(
                     Button::new(tr(lang, "winapp2.import_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickFile(FilePickTarget::Winapp2IniFile));
                         })
                         .build(k)
@@ -2295,7 +2295,7 @@ fn render_winapp2_import_panel<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(state.winapp2_ini_draft.trim().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let ini = s.gui().winapp2_ini_draft.clone();
                             let sha = s.gui().winapp2_sha256_draft.trim().to_string();
                             dispatch(
@@ -2317,7 +2317,7 @@ fn render_winapp2_import_panel<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(state.winapp2_ini_draft.trim().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let ini = s.gui().winapp2_ini_draft.clone();
                             let sha = s.gui().winapp2_sha256_draft.trim().to_string();
                             dispatch(
@@ -2405,7 +2405,7 @@ fn render_pup_scanner_card<S: GuiHost>(
     let scan_btn = Button::new(tr(lang, "pup.scan_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanPupThreats);
         })
         .build(k)
@@ -2482,7 +2482,7 @@ fn render_pup_scanner_card<S: GuiHost>(
                             Button::new(tr(lang, "pup.quarantine_btn"))
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -2527,7 +2527,7 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
     let pick_root = Button::new(tr(lang, "picker.choose_folder"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::HygieneRoot));
         })
         .build(k)
@@ -2536,7 +2536,7 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
     let sanitize_btn = Button::new(tr(lang, "hygiene.sanitizer_preview_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanFilenameSanitize);
         })
         .build(k)
@@ -2545,7 +2545,7 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
     let video_btn = Button::new(tr(lang, "hygiene.video_scan_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanCorruptedVideosAndElf);
         })
         .build(k)
@@ -2584,7 +2584,7 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
                         Button::new(tr(lang, "hygiene.sanitizer_apply_btn"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -2685,7 +2685,7 @@ fn render_wipe_free_space_card<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetWipeFreeMaxMb(mb));
                 })
                 .build(k)
@@ -2742,7 +2742,7 @@ fn render_wipe_free_space_card<S: GuiHost>(
                     Button::new(tr(lang, "picker.choose_folder"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::WipeFreeDir));
                         })
                         .build(k)
@@ -2761,7 +2761,7 @@ fn render_wipe_free_space_card<S: GuiHost>(
                     Button::new(tr(lang, "delete_mode.dry_run"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestWipeFreeSpace { dry_run: true });
                         })
                         .build(k)
@@ -2772,7 +2772,7 @@ fn render_wipe_free_space_card<S: GuiHost>(
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestWipeFreeSpace { dry_run: false });
                         })
                         .build(k)
@@ -2812,7 +2812,7 @@ fn render_external_volume<S: GuiHost>(
     let pick_btn = Button::new(tr(lang, "external.pick_volume"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -2824,7 +2824,7 @@ fn render_external_volume<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.external_volume_root.is_none())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanExternalVolume);
         })
         .build(k);
@@ -2832,7 +2832,7 @@ fn render_external_volume<S: GuiHost>(
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Regular)
         .disabled(state.selected_external_ids.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanExternalVolume);
         })
         .build(k)
@@ -2921,7 +2921,7 @@ fn render_external_volume<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::FOLDER)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -3000,7 +3000,7 @@ fn render_external_volume<S: GuiHost>(
                 .w_full()
                 .min_w(0.0)
                 .gap(2.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectCleanerItem(id_inspect.clone()));
                 })
                 .child(title_row)

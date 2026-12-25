@@ -17,7 +17,11 @@ use sysinfo::{
 use crate::error::MonitorError;
 use crate::network::{ProcessBandwidthSnapshot, sample_single_process_endpoints};
 
-const TOP_PROCESS_LIMIT: usize = 10;
+const TOP_PROCESS_LIMIT: usize = 40;
+const TOP_PROCESS_CPU_QUOTA: usize = 15;
+const TOP_PROCESS_RAM_QUOTA: usize = 15;
+const TOP_PROCESS_DISK_QUOTA: usize = 10;
+const REPLAY_RING_TOP_PROCESS_LIMIT: usize = 10;
 const MAX_WAKEUP_SAMPLE_PIDS: usize = 64;
 
 /// Configurable per-subsystem refresh cadence (in sample ticks) for [`ResourceMonitor`].
@@ -1076,6 +1080,18 @@ impl ResourceMonitor {
                 .then_with(|| a.pid.cmp(&b.pid))
         };
 
+        let cmp_by_mem = |a: &LightProc, b: &LightProc| {
+            b.mem_bytes
+                .cmp(&a.mem_bytes)
+                .then_with(|| a.pid.cmp(&b.pid))
+        };
+        let cmp_by_disk = |a: &LightProc, b: &LightProc| {
+            b.disk_io_bytes_per_sec
+                .total_cmp(&a.disk_io_bytes_per_sec)
+                .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+                .then_with(|| a.pid.cmp(&b.pid))
+        };
+
         let mut light_procs: Vec<LightProc> = self
             .system
             .processes()
@@ -1098,27 +1114,37 @@ impl ResourceMonitor {
             })
             .collect();
 
-        if light_procs.len() > TOP_PROCESS_LIMIT {
-            light_procs.select_nth_unstable_by(TOP_PROCESS_LIMIT - 1, cmp_light_proc);
-            light_procs[..TOP_PROCESS_LIMIT].sort_by(cmp_light_proc);
-        } else {
-            light_procs.sort_by(cmp_light_proc);
-        }
+        // Build a bounded union of top-CPU, top-RAM, and top-Disk I/O processes so low-CPU
+        // memory/disk hogs remain visible when users sort by RAM or Disk I/O.
+        let mut selected_procs: Vec<LightProc> = select_bounded_top_processes(
+            &mut light_procs,
+            |p| p.pid,
+            cmp_light_proc,
+            cmp_by_mem,
+            cmp_by_disk,
+        );
 
         if refresh_wakeups {
-            let top_slice_len = TOP_PROCESS_LIMIT.min(light_procs.len());
             let mut top_pids: Vec<u32> =
                 Vec::with_capacity(MAX_WAKEUP_SAMPLE_PIDS.min(light_procs.len()));
-            for p in &light_procs[..top_slice_len] {
-                top_pids.push(p.pid);
+            let mut seen_pids: HashSet<u32> =
+                HashSet::with_capacity(MAX_WAKEUP_SAMPLE_PIDS.min(light_procs.len()));
+            for p in &selected_procs {
+                if top_pids.len() >= MAX_WAKEUP_SAMPLE_PIDS {
+                    break;
+                }
+                if seen_pids.insert(p.pid) {
+                    top_pids.push(p.pid);
+                }
             }
-            if top_pids.len() < MAX_WAKEUP_SAMPLE_PIDS && light_procs.len() > top_slice_len {
-                let mut active_tail: Vec<LightProc> = light_procs[top_slice_len..]
+            if top_pids.len() < MAX_WAKEUP_SAMPLE_PIDS {
+                let mut active_tail: Vec<LightProc> = light_procs
                     .iter()
                     .copied()
                     .filter(|p| {
-                        (p.cpu_percent.is_finite() && p.cpu_percent > 0.0)
-                            || p.disk_io_bytes_per_sec > 0.0
+                        !seen_pids.contains(&p.pid)
+                            && ((p.cpu_percent.is_finite() && p.cpu_percent > 0.0)
+                                || p.disk_io_bytes_per_sec > 0.0)
                     })
                     .collect();
                 let remaining = MAX_WAKEUP_SAMPLE_PIDS - top_pids.len();
@@ -1184,9 +1210,9 @@ impl ResourceMonitor {
             })
             .collect();
 
-        if energy_candidates.len() > TOP_PROCESS_LIMIT {
-            energy_candidates.select_nth_unstable_by(TOP_PROCESS_LIMIT - 1, cmp_energy);
-            energy_candidates.truncate(TOP_PROCESS_LIMIT);
+        if energy_candidates.len() > REPLAY_RING_TOP_PROCESS_LIMIT {
+            energy_candidates.select_nth_unstable_by(REPLAY_RING_TOP_PROCESS_LIMIT - 1, cmp_energy);
+            energy_candidates.truncate(REPLAY_RING_TOP_PROCESS_LIMIT);
         }
         energy_candidates.sort_by(cmp_energy);
 
@@ -1208,7 +1234,8 @@ impl ResourceMonitor {
             })
             .collect();
 
-        let top_processes: Vec<TopProcessEntry> = light_procs
+        selected_procs.sort_by(cmp_light_proc);
+        let top_processes: Vec<TopProcessEntry> = selected_procs
             .into_iter()
             .take(TOP_PROCESS_LIMIT)
             .map(|p| {
@@ -1375,6 +1402,49 @@ impl ResourceMonitor {
         }
         max_usage
     }
+}
+
+fn select_bounded_top_processes<T, FKey, FCpu, FMem, FDisk>(
+    procs: &mut [T],
+    pid_of: FKey,
+    cmp_cpu: FCpu,
+    cmp_mem: FMem,
+    cmp_disk: FDisk,
+) -> Vec<T>
+where
+    T: Copy,
+    FKey: Fn(&T) -> u32,
+    FCpu: Fn(&T, &T) -> std::cmp::Ordering,
+    FMem: Fn(&T, &T) -> std::cmp::Ordering,
+    FDisk: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    let mut selected: Vec<T> = Vec::with_capacity(TOP_PROCESS_LIMIT.min(procs.len()));
+    let mut seen: HashSet<u32> = HashSet::with_capacity(TOP_PROCESS_LIMIT.min(procs.len()));
+
+    let mut take_axis =
+        |items: &mut [T], quota: usize, cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering| {
+            if items.is_empty() || quota == 0 || selected.len() >= TOP_PROCESS_LIMIT {
+                return;
+            }
+            let k = quota.min(items.len());
+            if items.len() > k {
+                items.select_nth_unstable_by(k - 1, cmp);
+            }
+            items[..k].sort_by(cmp);
+            for item in &items[..k] {
+                if selected.len() >= TOP_PROCESS_LIMIT {
+                    break;
+                }
+                if seen.insert(pid_of(item)) {
+                    selected.push(*item);
+                }
+            }
+        };
+
+    take_axis(procs, TOP_PROCESS_CPU_QUOTA, &cmp_cpu);
+    take_axis(procs, TOP_PROCESS_RAM_QUOTA, &cmp_mem);
+    take_axis(procs, TOP_PROCESS_DISK_QUOTA, &cmp_disk);
+    selected
 }
 
 #[cfg(target_os = "linux")]
@@ -3421,7 +3491,7 @@ impl ProcessReplayRingBuffer {
         Self::with_limits(
             TELEMETRY_RING_CAPACITY,
             MAX_INTERNED_PROCESS_NAMES,
-            TOP_PROCESS_LIMIT,
+            REPLAY_RING_TOP_PROCESS_LIMIT,
         )
     }
 
@@ -4185,6 +4255,54 @@ Pages occupied by compressor:              5000.
 
         // Truncated buffer fails safely without panic.
         assert!(parse_windows_system_process_context_switches_64(&buf[..32], &targets).is_empty());
+    }
+
+    #[test]
+    fn select_bounded_top_processes_preserves_low_cpu_ram_and_disk_hogs() {
+        #[derive(Clone, Copy)]
+        struct FakeProc {
+            pid: u32,
+            cpu: f32,
+            mem: u64,
+            disk: f64,
+        }
+
+        let mut procs: Vec<FakeProc> = (1..=30)
+            .map(|pid| FakeProc {
+                pid,
+                cpu: 100.0 - pid as f32,
+                mem: 10_000,
+                disk: 0.0,
+            })
+            .collect();
+        // Low-CPU RAM hog and low-CPU Disk I/O hog must both survive selection.
+        procs.push(FakeProc {
+            pid: 9001,
+            cpu: 0.2,
+            mem: 99_000_000_000,
+            disk: 0.0,
+        });
+        procs.push(FakeProc {
+            pid: 9002,
+            cpu: 0.1,
+            mem: 1_000,
+            disk: 500_000_000.0,
+        });
+
+        let selected = select_bounded_top_processes(
+            &mut procs,
+            |p| p.pid,
+            |a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.pid.cmp(&b.pid)),
+            |a, b| b.mem.cmp(&a.mem).then_with(|| a.pid.cmp(&b.pid)),
+            |a, b| b.disk.total_cmp(&a.disk).then_with(|| a.pid.cmp(&b.pid)),
+        );
+
+        assert!(selected.len() <= TOP_PROCESS_LIMIT);
+        let pids: HashSet<u32> = selected.iter().map(|p| p.pid).collect();
+        assert_eq!(pids.len(), selected.len(), "selected PIDs must be unique");
+        assert!(pids.contains(&1), "top CPU process must be kept");
+        assert!(pids.contains(&9001), "low-CPU RAM hog must be kept");
+        assert!(pids.contains(&9002), "low-CPU Disk I/O hog must be kept");
     }
 
     #[test]

@@ -36,8 +36,13 @@ pub fn format_system_info_clipboard(state: &AppState) -> String {
     } else {
         tr(lang, "ui_mode.standard")
     };
+    let runtime_mode = match &state.runtime_info.mode {
+        broomie_core::BackendMode::Daemon { .. } => "daemon",
+        broomie_core::BackendMode::Standalone => "in-process",
+    };
     format!(
-        "broomie v{ver}\nOS: {os_lbl} ({})\nPrivilege: {priv_lbl}\n{}: {pkg_lbl}\n{}: {mode_lbl}\n{}: {}\nConfig: {}\n{}: https://github.com/{DEFAULT_UPDATE_REPO}",
+        "broomie v{ver} (build {})\nRuntime: {runtime_mode}\nOS: {os_lbl} ({})\nPrivilege: {priv_lbl}\n{}: {pkg_lbl}\n{}: {mode_lbl}\n{}: {}\nConfig: {}\n{}: https://github.com/{DEFAULT_UPDATE_REPO}",
+        state.runtime_info.build_id,
         state.profile.arch,
         tr(lang, "tui.update.packaging_label"),
         tr(lang, "ui_mode.label"),
@@ -304,4 +309,39 @@ fn render_safety_guarantees_card(frame: &mut Frame<'_>, area: Rect, state: &mut 
         Some(palette.base_style()),
     );
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::platform::{PlatformProfile, StandardPaths};
+    use broomie_core::{BackendMode, BroomieConfig};
+
+    use super::format_system_info_clipboard;
+    use crate::app::AppState;
+
+    #[test]
+    fn format_system_info_includes_build_id_and_runtime_mode() {
+        let mut state = AppState::new(
+            PlatformProfile::detect(),
+            BroomieConfig::default(),
+            StandardPaths::resolve().expect("paths"),
+            None,
+        );
+        state.runtime_info.build_id = "abc1234-test".to_string();
+        state.runtime_info.mode = BackendMode::Standalone;
+        let standalone_txt = format_system_info_clipboard(&state);
+        assert!(standalone_txt.contains("abc1234-test"));
+        assert!(standalone_txt.contains("Runtime: in-process"));
+
+        state.runtime_info.mode = BackendMode::Daemon {
+            pid: 4242,
+            uptime_secs: 60,
+            active_jobs: 0,
+            persistent: false,
+            socket_path: "/tmp/broomie.sock".to_string(),
+        };
+        let daemon_txt = format_system_info_clipboard(&state);
+        assert!(daemon_txt.contains("abc1234-test"));
+        assert!(daemon_txt.contains("Runtime: daemon"));
+    }
 }

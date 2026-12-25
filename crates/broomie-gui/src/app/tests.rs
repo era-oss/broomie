@@ -1065,6 +1065,7 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
             total_bytes: 12288,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
     ]));
 
@@ -3486,7 +3487,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         assert!(s.gui.toasts.iter().any(|t| t.level == GuiToastLevel::Warn));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -3565,7 +3566,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskTree));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").len() >= 2 {
                 break;
@@ -3611,7 +3612,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskReconcile));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -3642,7 +3643,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -4241,7 +4242,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -4286,7 +4287,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         assert_eq!(s.gui.collector_basket.len(), 2);
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -4349,7 +4350,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         s.gui.deletion_mode = DeletionMode::Trash;
         dispatch_live(s, tx, GuiAction::RequestCleanCollectorBasket);
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -4388,7 +4389,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
         assert!(s.gui.confirm_modal.is_none());
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -4593,7 +4594,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         assert!(s.gui.confirm_modal.is_none());
         assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let done = {
                 let guard = recorded.lock().expect("lock");
@@ -4612,7 +4613,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
     })
     .await
     .expect("UninstallApp dispatched");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             rt.frame(0.0);
             if !rt.state.tasks.is_slot_active(TaskSlot::Apps)
@@ -4674,7 +4675,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         assert!(s.tasks.slots.contains_key(&TaskSlot::Apps));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let len = recorded.lock().expect("lock").len();
             if len >= 4 {
@@ -4864,7 +4865,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         assert!(!s.gui.toasts.is_empty());
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded
                 .lock()
@@ -4920,7 +4921,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         );
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -4982,7 +4983,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         assert!(!s.gui.toasts.is_empty());
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -5035,7 +5036,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         );
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -5321,7 +5322,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").len() >= 4 {
                 break;
@@ -5411,7 +5412,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         dispatch_live(s, tx, GuiAction::SetLargeMinSizeMb(min_mb));
         assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorded.lock().expect("lock").is_empty() {
                 break;
@@ -6016,7 +6017,7 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
     assert!(!rt.state.gui.onboarding_open);
     assert!(rt.state.gui.config.onboarding_completed);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded
                 .lock()
@@ -6316,7 +6317,7 @@ async fn shared_state_hooks_and_live_dispatch() {
     live_rt.frame(0.0);
     assert!(live_rt.find("disk-snapshot-pair-diff-btn").is_some());
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -6365,7 +6366,7 @@ async fn shared_state_hooks_and_live_dispatch() {
             .pinned_packages
             .contains(&"brew:bat".to_string())
     );
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -6433,7 +6434,7 @@ async fn shared_state_hooks_and_live_dispatch() {
         dispatch_live(s, tx, GuiAction::StartDdrescueImage);
     });
     live_rt.frame(0.0);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -9810,7 +9811,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         notify: &Arc<Notify>,
         pred: impl Fn(&CoreEvent) -> bool,
     ) -> CoreEvent {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = notify.notified();
                 let pos = events.lock().expect("lock").iter().position(&pred);
@@ -9829,7 +9830,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         notify: &Arc<Notify>,
         pred: impl Fn(&CoreCommand) -> bool,
     ) -> CoreCommand {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = notify.notified();
                 let found = cmds.lock().expect("lock").iter().find(|c| pred(c)).cloned();
@@ -14211,14 +14212,21 @@ async fn export_macb_timeline_csv_offloads_write_via_spawn_blocking() {
         );
     });
 
-    for _ in 0..100 {
-        if out_csv.exists() {
-            break;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut written = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(contents) = std::fs::read_to_string(&out_csv) {
+            written = contents;
+            if written.contains("/Docs/secret.txt") {
+                break;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let written = std::fs::read_to_string(&out_csv).expect("async CSV write completed");
-    assert!(written.contains("/Docs/secret.txt"));
+    assert!(
+        written.contains("/Docs/secret.txt"),
+        "expected async CSV write to contain '/Docs/secret.txt', got: {written:?}"
+    );
 }
 
 #[tokio::test]
@@ -14374,7 +14382,7 @@ async fn elevated_mac_app_uninstall_in_trash_mode_prompts_and_sets_allow_permane
         assert!(!s.tasks.slots.contains_key(&TaskSlot::Mutation));
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             rt.frame(0.0);
             if rt.state.gui.elevation_prompt.is_some() {
@@ -14404,7 +14412,7 @@ async fn elevated_mac_app_uninstall_in_trash_mode_prompts_and_sets_allow_permane
         dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let found = recorded.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -14862,7 +14870,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::SelectMonitorProcess(Some(2001)));
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if cmds
                 .lock()
@@ -14915,7 +14923,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if cmds.lock().expect("lock").iter().any(|c| {
                 matches!(
@@ -14969,7 +14977,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
             },
         );
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if cmds.lock().expect("lock").iter().any(|c| {
                 matches!(

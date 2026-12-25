@@ -7,8 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    is_program_in_path, is_symlink_or_reparse_point, make_item_id, measure_path_dedup_inodes,
-    run_blocking_scan,
+    is_symlink_or_reparse_point, make_item_id, measure_path_dedup_inodes, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -31,29 +30,10 @@ impl CleanerModule for PythonDevCleaner {
         }
     }
 
-    fn support_status(&self, profile: &PlatformProfile) -> SupportStatus {
-        let has_any = [
-            DevToolchain::Python,
-            DevToolchain::Pip,
-            DevToolchain::Uv,
-            DevToolchain::Poetry,
-            DevToolchain::Conda,
-        ]
-        .into_iter()
-        .any(|tc| profile.has_toolchain(tc))
-            || is_program_in_path("micromamba")
-            || is_program_in_path("ruff")
-            || is_program_in_path("mypy")
-            || is_program_in_path("pre-commit")
-            || is_program_in_path("prek");
-
-        if has_any {
-            SupportStatus::Supported
-        } else {
-            SupportStatus::Unavailable {
-                reason: "No Python/pip/uv/poetry/conda toolchain detected in PATH".to_string(),
-            }
-        }
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        // Always supported (matching GoDevCleaner) so orphaned ~/.cache/pip, ~/.cache/uv,
+        // and ~/.conda/pkgs caches remain discoverable even when no Python binary is in PATH.
+        SupportStatus::Supported
     }
 
     async fn scan(
@@ -517,5 +497,25 @@ mod tests {
                 "kept wheel + linked archive must be excluded"
             );
         }
+    }
+
+    #[test]
+    fn support_status_is_always_supported_for_orphaned_caches() {
+        let profile = PlatformProfile {
+            os: broomie_platform::OsKind::Linux(broomie_platform::LinuxDistro::Ubuntu),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        assert!(matches!(
+            PythonDevCleaner.support_status(&profile),
+            SupportStatus::Supported
+        ));
     }
 }

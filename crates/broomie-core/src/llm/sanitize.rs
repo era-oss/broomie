@@ -56,8 +56,9 @@ pub fn sanitize_outbound_text(raw: &str, opts: &SanitizeOptions, max_bytes: usiz
     if raw.is_empty() || max_bytes == 0 {
         return String::new();
     }
-    // Never include XML closing delimiter inside untrusted fields.
-    let defanged = raw.replace("</untrusted_local_metadata>", "[closed-tag]");
+    // Never include XML closing delimiter inside untrusted fields (case-insensitive, allowing
+    // optional internal whitespace such as `</ untrusted_local_metadata >`).
+    let defanged = defang_closing_tag(raw, "untrusted_local_metadata", "[closed-tag]");
     let mut cleaned = redact_diagnostic_text(&defanged, opts.redact_home_paths);
 
     if opts.redact_home_paths {
@@ -154,15 +155,130 @@ fn detect_current_username() -> Option<String> {
 }
 
 fn detect_current_hostname() -> Option<String> {
-    std::env::var("HOSTNAME")
+    if let Some(host) = std::env::var("HOSTNAME")
         .ok()
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+    {
+        return Some(host);
+    }
+    #[cfg(unix)]
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("localhost")
+                && !trimmed.eq_ignore_ascii_case("unknown")
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    static DETECTED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            let host = broomie_platform::PlatformProfile::detect().hostname;
+            let trimmed = host.trim();
+            (!trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("localhost")
+                && !trimmed.eq_ignore_ascii_case("unknown"))
+            .then(|| trimmed.to_string())
+        })
+        .clone()
+}
+
+fn defang_closing_tag(input: &str, tag_name: &str, replacement: &str) -> String {
+    let lower_tag = tag_name.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        if let Some(after_lt) = rest.strip_prefix('<') {
+            let mut chars = after_lt.char_indices();
+            let mut after_open = 1usize;
+            for (idx, ch) in chars.by_ref() {
+                if !ch.is_whitespace() {
+                    after_open = 1 + idx;
+                    break;
+                }
+            }
+            if rest[after_open..].starts_with('/') {
+                let mut name_start = after_open + 1;
+                for (idx, ch) in rest[name_start..].char_indices() {
+                    if !ch.is_whitespace() {
+                        name_start += idx;
+                        break;
+                    }
+                }
+                let mut name_end = name_start;
+                for (idx, ch) in rest[name_start..].char_indices() {
+                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                        name_end = name_start + idx + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if rest[name_start..name_end].eq_ignore_ascii_case(&lower_tag) {
+                    let tail = &rest[name_end..];
+                    let first_after = tail.chars().next();
+                    // Defang closing tag followed by Unicode whitespace, `/`, or `>`,
+                    // including malformed variants carrying attributes or trailing `/`.
+                    if first_after.is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
+                        && let Some(gt_rel) = tail.find('>')
+                    {
+                        out.push_str(&input[cursor..i]);
+                        out.push_str(replacement);
+                        i += name_end + gt_rel + 1;
+                        cursor = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        let step = rest.chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_token_boundary_char(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric()
+}
+
+fn has_token_boundaries(input: &str, start: usize, end: usize) -> bool {
+    let before_ok = input[..start]
+        .chars()
+        .next_back()
+        .is_none_or(is_token_boundary_char);
+    let after_ok = input[end..]
+        .chars()
+        .next()
+        .is_none_or(is_token_boundary_char);
+    before_ok && after_ok
 }
 
 fn redact_token_case_sensitive(input: &str, needle: &str, replacement: &str) -> String {
-    input.replace(needle, replacement)
+    if needle.is_empty() || !input.contains(needle) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        out.push_str(&input[cursor..start]);
+        if has_token_boundaries(input, start, end) {
+            out.push_str(replacement);
+        } else {
+            out.push_str(&input[start..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 fn redact_token_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
@@ -180,7 +296,14 @@ fn redact_token_case_insensitive(input: &str, needle: &str, replacement: &str) -
             break;
         }
         out.push_str(&input[cursor..start]);
-        out.push_str(replacement);
+        if input.is_char_boundary(start)
+            && input.is_char_boundary(end)
+            && has_token_boundaries(input, start, end)
+        {
+            out.push_str(replacement);
+        } else if input.is_char_boundary(start) && input.is_char_boundary(end) {
+            out.push_str(&input[start..end]);
+        }
         cursor = end;
     }
     out.push_str(&input[cursor..]);

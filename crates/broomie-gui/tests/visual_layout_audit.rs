@@ -3874,6 +3874,7 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             time_remaining_mins: Some(28),
             adapter_watts: Some(100),
             temp_celsius: Some(33.2),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0n1".to_string(),
@@ -3892,6 +3893,7 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             battery_percent: Some(78),
             charging: Some(false),
             source: "upower".to_string(),
+            ..Default::default()
         }],
     });
     base.deep_sensors = Some(DeepSensorsSnapshot {
@@ -4447,6 +4449,7 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             signal_dbm: Some(-49),
             channel: Some(149),
             is_connected: true,
+            ..Default::default()
         }],
         lan_neighbors: vec![
             LanNeighborEntry {

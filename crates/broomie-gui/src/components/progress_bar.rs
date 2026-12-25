@@ -92,7 +92,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                 .gap(8.0)
                 .center_y()
                 .hover_fill(k.c.layer_02)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenJobsDrawer);
                 })
                 .child(
@@ -161,7 +161,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                         .border(1.0, k.c.info.border)
                         .center_y()
                         .shrink()
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenJobsDrawer);
                         })
                         .child(
@@ -189,7 +189,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                         .control_size(ControlSize::Mini)
                         .label(tr(lang, "progress.bar.cancel_hint"))
                         .help(tr(lang, "progress.bar.cancel_hint"))
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(slot) = cancel_action_slot {
                                 dispatch(s, tx, GuiAction::CancelRunningTask(slot));
                             } else if let Some(job_id) = &cancel_job_id {
@@ -280,7 +280,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                 .gap(8.0)
                 .center_y()
                 .hover_fill(k.c.layer_02)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenJobsDrawer);
                 })
                 .child(icon(status_glyph, 13.0).color(accent_fg).a11y_hidden())

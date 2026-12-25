@@ -149,7 +149,7 @@ fn render_live_traffic_ports<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshProcessBandwidth);
         })
         .build(k)
@@ -660,7 +660,7 @@ fn render_network_interfaces_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SampleNetworkContext);
         })
         .build(k)
@@ -836,7 +836,7 @@ fn render_dev_listening_ports_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshSocketInspection);
         })
         .build(k)
@@ -984,7 +984,7 @@ fn render_dev_listening_ports_card<S: GuiHost>(
                                 Button::new(tr(lang, "network.copy_url"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -1001,7 +1001,7 @@ fn render_dev_listening_ports_card<S: GuiHost>(
                                 Button::new(format!(":{port_num}"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -1016,7 +1016,7 @@ fn render_dev_listening_ports_card<S: GuiHost>(
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Mini)
                                     .disabled(protected_or_ro)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -1106,7 +1106,7 @@ fn render_socket_connections_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshSocketInspection);
         })
         .build(k)
@@ -1345,7 +1345,7 @@ pub(super) fn render_network_anomalies_section<S: GuiHost>(
     let scan_btn = Button::new(tr(lang, "anomalies.scan_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshNetworkAnomalies);
         })
         .build(k)
@@ -1467,7 +1467,7 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshNetworkTimeMachine);
         })
         .build(k)
@@ -1739,7 +1739,7 @@ pub(super) fn render_pcap_section<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1755,7 +1755,7 @@ pub(super) fn render_pcap_section<S: GuiHost>(
     let inspect_btn = Button::new(tr(lang, "pcap.inspect_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1961,7 +1961,7 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.ecmp_target_host.trim().is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunEcmpTraceroute);
                 })
                 .build(k)
@@ -2126,7 +2126,7 @@ fn render_lan_neighbors_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SampleNetworkContext);
         })
         .build(k)

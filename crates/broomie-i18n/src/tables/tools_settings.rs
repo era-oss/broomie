@@ -381,6 +381,8 @@ crate::i18n_table! {
     "menubar.modules.title" => { en: "Active Modules", vi: "Mô-đun Đang bật" },
     "menubar.modules.desc" => { en: "Toggle which hardware metrics appear in the menu bar strip.", vi: "Bật/tắt các thông số phần cứng hiển thị trên thanh menu." },
     "menubar.settings.title" => { en: "Menu Bar System Monitor", vi: "Giám sát Thanh menu" },
+    "menubar.settings.show_in_bar" => { en: "Show in Menu Bar / System Tray", vi: "Hiện trên Thanh menu / Khay hệ thống" },
+    "menubar.settings.show_in_bar_desc" => { en: "Keep the live system monitor visible in the OS menu bar (on by default on macOS, independent of Minimize to Tray).", vi: "Giữ màn hình giám sát trực tiếp trên thanh menu hệ thống (mặc định bật trên macOS, độc lập với Thu nhỏ xuống khay)." },
     "menubar.settings.show_title" => { en: "Show Live Text Readout", vi: "Hiện chỉ số dạng chữ" },
     "menubar.settings.show_title_desc" => { en: "Display compact values beside the icon (supported on macOS and Linux bars).", vi: "Hiển thị giá trị gọn cạnh biểu tượng (hỗ trợ trên macOS và thanh Linux)." },
     "menubar.settings.separators" => { en: "Show Module Separators", vi: "Hiện vạch ngăn mô-đun" },

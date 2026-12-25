@@ -350,7 +350,7 @@ fn sidebar_nav_row<S: GuiHost>(
     }
 
     // Apply role("listitem") after on_press_tx so the sidebar's keyboard focus group tracks rows.
-    r.on_press_tx(on_select).role("listitem").key(nav_key)
+    r.on_press(on_select).role("listitem").key(nav_key)
 }
 
 fn render_section_row<S: GuiHost>(
@@ -402,7 +402,7 @@ pub fn render_sidebar<S: GuiHost>(
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::Navigate(GuiSection::About));
         })
         .child(
@@ -565,7 +565,7 @@ pub fn render_sidebar<S: GuiHost>(
         .radius(999.0)
         .fill(pill_bg)
         .border(1.0, pill_border)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleJobsDrawer);
         })
         .child(status_dot)
@@ -619,7 +619,7 @@ pub fn render_sidebar<S: GuiHost>(
                         k.c.layer_02
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -667,7 +667,7 @@ pub fn render_sidebar<S: GuiHost>(
                         k.c.layer_02
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
                 });
             if !is_power_mode {

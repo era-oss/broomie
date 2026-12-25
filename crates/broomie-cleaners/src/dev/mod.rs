@@ -168,6 +168,29 @@ fn resolve_env_override_paths(var_name: &str, subpath: &str, home: &Path) -> Vec
     resolve_env_override_paths_from_raw(&raw, subpath, home, real_home.as_deref())
 }
 
+/// Resolves a single-directory environment variable override (without splitting on `:` / `;`,
+/// so valid POSIX paths containing `:` are preserved intact).
+pub(crate) fn resolve_single_env_override_dir(var_name: &str, home: &Path) -> Option<PathBuf> {
+    let raw = std::env::var_os(var_name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let real_home = broomie_platform::StandardPaths::resolve()
+        .ok()
+        .map(|p| p.home);
+    let is_real_home = real_home.as_deref() == Some(home);
+    let base = PathBuf::from(raw);
+    if !base.is_absolute() {
+        return None;
+    }
+    if !is_real_home && !base.starts_with(home) {
+        return None;
+    }
+    std::fs::symlink_metadata(&base)
+        .ok()
+        .and_then(|m| (!m.file_type().is_symlink() && m.is_dir()).then_some(base))
+}
+
 fn resolve_env_override_paths_from_raw(
     raw: &std::ffi::OsStr,
     subpath: &str,

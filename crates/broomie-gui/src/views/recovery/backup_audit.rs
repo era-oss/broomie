@@ -38,7 +38,7 @@ pub(crate) fn render_rollback_alert_banner<S: GuiHost>(
             Button::new(tr(lang, "impact.btn_dismiss"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::DismissPostUpdateRollbackBanner);
                 })
                 .build(k)
@@ -278,7 +278,7 @@ pub(crate) fn render_backup_readiness_card<S: GuiHost>(
                 Button::new(tr(lang, "gui_m.backup.coverage_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshBackupCoverageAndDrills);
                     })
                     .build(k)
@@ -288,7 +288,7 @@ pub(crate) fn render_backup_readiness_card<S: GuiHost>(
                 Button::new(tr(lang, "gui_m.backup.drill_dry_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let repo = s.gui().v14_edits.backup_drill_repo.text.clone();
                         dispatch(
                             s,
@@ -315,7 +315,7 @@ pub(crate) fn render_backup_readiness_card<S: GuiHost>(
             Button::new(tr(lang, "gui_m.backup.refresh_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshBackupAudit);
                 })
                 .build(k)
@@ -385,7 +385,7 @@ pub(crate) fn render_audit_chain_bar<S: GuiHost>(
             Button::new(tr(lang, "gui_m.audit.verify_chain_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::VerifyAuditChain);
                 })
                 .build(k)
@@ -436,7 +436,7 @@ pub(crate) fn render_snapshot_ref_rollback_row<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(!snap.rollback_supported)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

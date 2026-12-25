@@ -154,7 +154,7 @@ pub fn render<S: GuiHost>(
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectScheduleProfile(pname.clone()));
                     })
                     .build(k)
@@ -193,7 +193,7 @@ pub fn render<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -220,7 +220,7 @@ pub fn render<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetSmartCareLowDiskThreshold(pct));
                 dispatch(s, tx, GuiAction::SaveSmartCareRulesNow);
             })
@@ -503,7 +503,7 @@ fn render_profile_detail<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -543,7 +543,7 @@ fn render_profile_detail<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -575,7 +575,7 @@ fn render_profile_detail<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -622,7 +622,7 @@ fn render_profile_detail<S: GuiHost>(
                 Button::new("−")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -645,7 +645,7 @@ fn render_profile_detail<S: GuiHost>(
                 Button::new("+")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -669,7 +669,7 @@ fn render_profile_detail<S: GuiHost>(
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -709,7 +709,7 @@ fn render_profile_detail<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -752,7 +752,7 @@ fn render_profile_detail<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -800,7 +800,7 @@ fn render_profile_detail<S: GuiHost>(
         Button::new(expand_lbl)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSchedulesTechDetails);
             })
             .build(k)
@@ -911,7 +911,7 @@ fn render_profile_detail<S: GuiHost>(
             Button::new(tr(lang, "hygiene.dry_run"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -928,7 +928,7 @@ fn render_profile_detail<S: GuiHost>(
             Button::new(tr(lang, "hygiene.run_now"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

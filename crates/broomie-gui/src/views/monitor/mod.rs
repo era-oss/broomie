@@ -238,7 +238,7 @@ pub fn render<S: GuiHost>(
                 let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshMonitorNow);
                     })
                     .build(k);
@@ -286,7 +286,7 @@ pub fn render<S: GuiHost>(
                 let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshMonitorNow);
                     })
                     .build(k);
@@ -392,7 +392,7 @@ fn render_chrome_trailing<S: GuiHost>(
                 k.c.border_muted
             },
         )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,

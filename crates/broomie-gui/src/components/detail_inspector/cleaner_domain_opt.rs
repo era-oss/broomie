@@ -259,7 +259,7 @@ fn render_domain_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .icon(&glyphs::CLOSE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectBrowserDomain(None));
                         })
                         .build(k)
@@ -323,7 +323,7 @@ fn render_domain_inspector<S: GuiHost>(
             } else {
                 &glyphs::LOCK
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleDomainAllowlist(dom.clone()));
             })
             .build(k)
@@ -616,7 +616,7 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "gui.opt.confirm_apply"))
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::ConfirmPendingOptimization);
                                     })
                                     .build(k)
@@ -626,7 +626,7 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "modal.btn_cancel"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::CancelPendingOptimization);
                                     })
                                     .build(k)
@@ -644,7 +644,7 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                             Button::new(tr(lang, "gui.opt.dry_run"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::DryRunOptimization(id_dry.clone()));
                                 })
                                 .build(k)
@@ -654,7 +654,7 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                             Button::new(tr(lang, "gui.opt.apply_short"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,

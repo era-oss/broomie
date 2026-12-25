@@ -5761,6 +5761,7 @@ mod tests {
                 total_bytes: 1_000,
                 is_allowlisted: false,
                 is_suggested_login: false,
+                has_long_lived_auth_cookie: false,
             },
             DomainStorageEntry {
                 domain: "alpha.example".to_string(),
@@ -5773,6 +5774,7 @@ mod tests {
                 total_bytes: 5_000,
                 is_allowlisted: false,
                 is_suggested_login: false,
+                has_long_lived_auth_cookie: false,
             },
             DomainStorageEntry {
                 domain: "mid.example".to_string(),
@@ -5785,6 +5787,7 @@ mod tests {
                 total_bytes: 3_000,
                 is_allowlisted: false,
                 is_suggested_login: false,
+                has_long_lived_auth_cookie: false,
             },
         ];
         let doms = |st: &GuiState| -> Vec<String> {
@@ -6479,6 +6482,7 @@ mod tests {
             total_bytes: 100,
             is_allowlisted,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         };
         state.browser_domains = vec![
             mk_dom("first.example", false),

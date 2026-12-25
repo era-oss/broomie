@@ -1,5 +1,5 @@
 .\" Generated deterministically by `broomie manpage`
-.TH BROOMIE 1 "" "broomie 2.7.0" "User Commands"
+.TH BROOMIE 1 "" "broomie 2.8.0" "User Commands"
 .SH NAME
 broomie \- Cross\-platform system/dev cleaner, resource monitor, agent reaper, and junk radar
 .SH SYNOPSIS
@@ -1848,6 +1848,18 @@ Maximum number of audit log entries to display (clamped to 1..=500)
 .TP
 \fB\-\-verify\-chain\fR
 Verify the BLAKE3 hash\-chained audit ledger integrity (exits non\-zero on tamper)
+.TP
+\fB\-\-cleaner\fR \fICLEANER_ID\fR
+Filter entries by exact cleaner or rule identifier
+.TP
+\fB\-\-outcome\fR \fIOUTCOME\fR
+Filter entries by exact outcome (e.g. Deleted, Trashed, Skipped, DryRun, Failed)
+.TP
+\fB\-\-mode\fR \fIMODE\fR
+Filter entries by exact deletion mode (e.g. DryRun, Trash, Permanent, Shred)
+.TP
+\fB\-\-session\fR \fISESSION_ID\fR
+Filter entries by exact session identifier
 .RE
 .TP
 \fBbroomie vault\fR

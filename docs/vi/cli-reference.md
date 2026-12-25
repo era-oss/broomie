@@ -235,7 +235,7 @@ Trình quét điểm nóng PUP/adware cục bộ và kho cách ly mã hóa ChaCh
 ## Ứng dụng, Nâng cấp, Bundle & Tiện ích Hệ thống
 
 - `broomie doctor`
-- `broomie history [--limit 30]`
+- `broomie history [--limit 30] [--cleaner <ID>] [--outcome <OUTCOME>] [--mode <MODE>] [--session <ID>] [--verify-chain]` *(với `--verify-chain`, kiểm tra toàn vẹn chuỗi băm BLAKE3 của sổ cái audit và thoát mã khác 0 nếu bị sửa đổi)*
 - `broomie optimize` / `broomie optimize apply <ID> [--dry-run] [--elevate] [--password-stdin] [-y]` / `broomie optimize wsl-compact [--prune-docker] [--distro <NAME>...] [-y]`
 - `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y]`
 - `broomie uninstall trace {start <LABEL> [--root <DIR>...] [--out <FILE>] | diff <APP_NAME> --baseline <FILE> | list [--limit 25] | delete <ID>}`

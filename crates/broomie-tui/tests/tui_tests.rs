@@ -8145,6 +8145,7 @@ async fn batch3_cleaner_user_cache_domain_privacy_cloud_and_safe_fixes() {
             total_bytes: 3 * 1024 * 1024,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "github.com".to_string(),
@@ -8157,6 +8158,7 @@ async fn batch3_cleaner_user_cache_domain_privacy_cloud_and_safe_fixes() {
             total_bytes: 512 * 1024,
             is_allowlisted: true,
             is_suggested_login: true,
+            has_long_lived_auth_cookie: false,
         },
     ]));
     assert_eq!(state.domain_filter_mode, DomainFilterMode::All);
@@ -9422,6 +9424,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
             total_bytes: 100,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "a-huge.example".to_string(),
@@ -9434,6 +9437,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
             total_bytes: 5_000_000,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "m-mid.example".to_string(),
@@ -9446,6 +9450,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
             total_bytes: 50_000,
             is_allowlisted: true,
             is_suggested_login: true,
+            has_long_lived_auth_cookie: false,
         },
     ];
     assert_eq!(state.domain_sort_by, DomainSortBy::Size);

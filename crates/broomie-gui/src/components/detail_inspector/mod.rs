@@ -109,7 +109,7 @@ pub fn render_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .icon(&glyphs::CLOSE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleInspector);
                         })
                         .build(k)

@@ -391,7 +391,7 @@ pub fn explainer_banner<S: GuiHost>(
                 Button::new(tr(lang, "explainer.ask_ai_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::AskAiForLastExplanation);
                     })
                     .build(k)
@@ -402,7 +402,7 @@ pub fn explainer_banner<S: GuiHost>(
                 Button::new(tr(lang, "explainer.configure_ai_btn"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -556,6 +556,8 @@ pub fn hub_tabs_bar_with_badges<S: 'static>(
                 pressed: k.on(k.c.pressed, active_fill),
                 ink: active_ink,
                 icon: k.c.bg_accent,
+                icon_hover: None,
+                icon_pressed: None,
                 disabled_opacity: 0.5,
             }
         } else {
@@ -651,7 +653,7 @@ pub fn hub_tabs_bar_with_badges<S: 'static>(
             );
         }
 
-        tab_el = tab_el.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        tab_el = tab_el.on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, act.clone());
         });
         tab_strip = tab_strip.child(tab_el);
@@ -713,7 +715,7 @@ pub fn show_power_tools_chip<S: 'static>(
         Button::new(label)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
             })
             .build(k)
@@ -777,7 +779,7 @@ pub fn canonical_jump_chip_bar<S: 'static>(
             Button::new(cta_str)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, action.clone());
                 })
                 .build(k)
@@ -824,7 +826,7 @@ pub fn empty_trash_header_pill<S: 'static>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
         .disabled(state.backend_read_only || emptying || (!scanning && known_empty))
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestEmptyTrash);
         })
         .build(k)
@@ -855,7 +857,7 @@ pub fn render_trash_pending_callout<S: 'static>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestEmptyTrash);
         })
         .build(k)
@@ -1148,7 +1150,7 @@ impl MetricTile {
             } else {
                 hover_accent.alpha(0.55)
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, action.clone());
             });
         if !reduced {
@@ -1335,7 +1337,7 @@ impl InteractiveRow {
     ) -> El {
         self.build_core(theme, true)
             .focusable(true)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, action.clone());
             })
     }
@@ -1727,6 +1729,7 @@ pub fn labeled_progress_bar_styled(
     bar_kit.metrics.progress = Some(rune_kit::ProgressMetrics {
         height,
         border_width: 1.0,
+        track_radius: 999.0,
         fill_radius: 999.0,
     });
 
@@ -1798,7 +1801,7 @@ pub fn copyable_command_box_localized<S: 'static>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::COPY)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2059,7 +2062,7 @@ pub fn docker_deletion_mode_pills_compact_keyed<S: 'static>(
             Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDeletionMode(mode));
                 })
                 .build(k)
@@ -2124,7 +2127,7 @@ fn deletion_mode_pills_compact_inner<S: 'static>(
             Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDeletionMode(mode));
                 })
                 .build(k),
@@ -2185,7 +2188,7 @@ fn render_deletion_mode_bar<S: 'static>(
             Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDeletionMode(mode));
                 })
                 .build(k),
@@ -2263,7 +2266,7 @@ pub fn sort_controls_bar<S: 'static>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, action.clone());
                 })
                 .build(k)
@@ -2280,7 +2283,7 @@ pub fn sort_controls_bar<S: 'static>(
         Button::new(dir_label)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, toggle_dir_action.clone());
             })
             .build(k)
@@ -2911,7 +2914,7 @@ mod tests {
                     Button::new("Scan Now")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|h: &mut Harness, _| {
+                        .on_press(|h: &mut Harness, _: &mut rune::Tx| {
                             h.dispatched.push(GuiAction::SmartCareScan);
                         })
                         .build(k)

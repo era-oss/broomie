@@ -231,7 +231,8 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
         assert!(!item.selected_by_default);
     }
 
-    // Active process guard (`llama-server`, `lms`, `comfyui`, `gpt4all`) prevents default selection
+    // Active process guard is scoped per app: running `llama-server` locks `llama.cpp`
+    // without locking unrelated apps (LM Studio, GPT4All, ComfyUI, HuggingFace, MLX).
     let busy_inspector = MockProcessBackend::new(
         vec![make_proc(4242, "llama-server", vec!["llama-server"])],
         1,
@@ -252,10 +253,27 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
         .await
         .expect("ai_dev busy scan");
     assert!(!busy_items.is_empty());
-    for item in &busy_items {
-        assert_eq!(item.active_pids, vec![4242]);
-        assert!(!item.selected_by_default);
+    let llama_item = busy_items
+        .iter()
+        .find(|i| i.path == root.join(".cache/llama.cpp"))
+        .expect("llama.cpp item");
+    assert_eq!(llama_item.active_pids, vec![4242]);
+    assert!(!llama_item.selected_by_default);
+    for item in busy_items
+        .iter()
+        .filter(|i| i.path != root.join(".cache/llama.cpp"))
+    {
+        assert!(
+            item.active_pids.is_empty(),
+            "running llama-server must not lock unrelated item {}",
+            item.path.display()
+        );
     }
+    let lms_tmp_busy = busy_items
+        .iter()
+        .find(|i| i.path == root.join(".cache/lm-studio/tmp"))
+        .expect("lm-studio tmp item");
+    assert!(lms_tmp_busy.selected_by_default);
 }
 
 #[tokio::test]

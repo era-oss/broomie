@@ -7367,6 +7367,8 @@ menubar.style.icon_only	Icono
 menubar.modules.title	Módulos activos
 menubar.modules.desc	Activa o desactiva las métricas visibles en la barra de menú.
 menubar.settings.title	Monitor en barra de menú
+menubar.settings.show_in_bar	Mostrar en barra de menú / bandeja
+menubar.settings.show_in_bar_desc	Mantiene el monitor del sistema visible en la barra de menú (activo por defecto en macOS, independiente de minimizar a la bandeja).
 menubar.settings.show_title	Mostrar texto en vivo
 menubar.settings.show_title_desc	Muestra valores compactos junto al icono (macOS y Linux).
 menubar.settings.separators	Mostrar separadores

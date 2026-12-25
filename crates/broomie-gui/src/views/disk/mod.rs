@@ -226,7 +226,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "picker.choose_folder"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
                     })
                     .build(k),
@@ -239,7 +239,7 @@ pub fn render<S: GuiHost>(
                         state.runtime_info.mode,
                         broomie_core::BackendMode::Daemon { .. }
                     ))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
                     })
                     .build(k),
@@ -336,7 +336,7 @@ fn render_quick_look_drawer<S: GuiHost>(
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Mini)
         .icon(&glyphs::CLOSE)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::CloseQuickLook);
         })
         .build(k)

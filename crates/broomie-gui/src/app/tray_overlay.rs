@@ -26,13 +26,14 @@ use tokio::sync::mpsc;
 use super::dispatch::dispatch_live;
 use super::menubar_popover_tabs::{
     PopoverBatteryDetails, PopoverDiskVolume, PopoverFanEntry, PopoverGpuCard,
-    PopoverNetworkDetails, PopoverPowerRails, PopoverRamDetails, PopoverSmartDisk,
-    PopoverStatsDetails, PopoverThermalEntry, TrayPopoverTab, render_module_tab, render_tab_bar,
+    PopoverNetworkDetails, PopoverPowerRails, PopoverRamDetails, PopoverSleepBlocker,
+    PopoverSmartDisk, PopoverStatsDetails, PopoverThermalEntry, TrayPopoverTab, render_module_tab,
+    render_tab_bar,
 };
 use super::tray_poll::{RuneAppState, sync_live_or_tray_wakes};
 use crate::state::{
     AppsSubView, GuiAction, GuiSection, GuiState, TrayPendingUpdates, TraySentinelPrompt,
-    format_bytes_localized, format_rate_localized, now_epoch_ms,
+    format_bytes_localized, now_epoch_ms,
 };
 
 const MAX_SPARK_POINTS: usize = 24;
@@ -636,6 +637,8 @@ fn build_popover_stats_details(
             pressure_level: pressure_level.clone(),
             page_ins_per_sec: mc.page_ins_per_sec,
             page_outs_per_sec: mc.page_outs_per_sec,
+            swap_ins_per_sec: mc.swap_ins_per_sec,
+            swap_outs_per_sec: mc.swap_outs_per_sec,
         })
     });
 
@@ -694,16 +697,31 @@ fn build_popover_stats_details(
                 }
             })
         });
-        let top_net_procs = r
-            .top_processes
-            .iter()
-            .filter_map(|p| {
-                p.network_bytes_per_sec
-                    .filter(|&b| b > 0.0)
-                    .map(|b| (p.name.clone(), p.pid, b))
+        let top_net_procs: Vec<(String, u32, f64)> = gui
+            .process_bandwidth
+            .as_ref()
+            .map(|bw| {
+                bw.processes
+                    .iter()
+                    .filter_map(|p| {
+                        let bps = p.rx_bytes_per_sec.saturating_add(p.tx_bytes_per_sec) as f64;
+                        (bps > 0.0).then(|| (p.process_name.clone(), p.pid, bps))
+                    })
+                    .take(4)
+                    .collect()
             })
-            .take(4)
-            .collect();
+            .filter(|v: &Vec<_>| !v.is_empty())
+            .unwrap_or_else(|| {
+                r.top_processes
+                    .iter()
+                    .filter_map(|p| {
+                        p.network_bytes_per_sec
+                            .filter(|&b| b > 0.0)
+                            .map(|b| (p.name.clone(), p.pid, b))
+                    })
+                    .take(4)
+                    .collect()
+            });
         PopoverNetworkDetails {
             total_rx_bytes: r.net_total_rx_bytes,
             total_tx_bytes: r.net_total_tx_bytes,
@@ -774,6 +792,17 @@ fn build_popover_stats_details(
         })
         .unwrap_or_default();
 
+    let sleep_blockers = gui
+        .sleep_blockers
+        .iter()
+        .take(4)
+        .map(|sb| PopoverSleepBlocker {
+            process_name: sb.process_name.clone(),
+            assertion_type: sb.assertion_type.clone(),
+            reason: sb.reason.clone(),
+        })
+        .collect();
+
     PopoverStatsDetails {
         cpu_brand,
         logical_cores,
@@ -794,6 +823,7 @@ fn build_popover_stats_details(
         fans,
         thermals,
         power_rails,
+        sleep_blockers,
         net_rx_history: tail(&gui.net_rx_history),
         net_tx_history: tail(&gui.net_tx_history),
         temp_unit: mb.temperature_unit,
@@ -914,6 +944,129 @@ impl TrayOverlayFingerprint {
                 e.name.hash(&mut h);
                 e.pid.hash(&mut h);
                 (e.power_score.round() as i32).hash(&mut h);
+            }
+            // Hash extended popover tab details so async sensor/hardware/network updates repaint.
+            if let Some(r) = res {
+                r.memory_composition
+                    .map(|mc| {
+                        (
+                            mc.active_bytes,
+                            mc.wired_bytes,
+                            mc.compressed_bytes,
+                            mc.cached_reclaimable_bytes,
+                            mc.swap_used_bytes,
+                            mc.page_ins_per_sec.map(|v| v.round() as i64),
+                            mc.page_outs_per_sec.map(|v| v.round() as i64),
+                            mc.swap_ins_per_sec.map(|v| v.round() as i64),
+                            mc.swap_outs_per_sec.map(|v| v.round() as i64),
+                        )
+                    })
+                    .hash(&mut h);
+                r.disks.len().min(4).hash(&mut h);
+                for d in r.disks.iter().take(4) {
+                    d.name.hash(&mut h);
+                    d.available_bytes.hash(&mut h);
+                    (d.read_bytes_per_sec.round() as i64).hash(&mut h);
+                    (d.write_bytes_per_sec.round() as i64).hash(&mut h);
+                }
+                (r.net_total_rx_bytes, r.net_total_tx_bytes).hash(&mut h);
+            }
+            if let Some(bw) = gui.process_bandwidth.as_ref() {
+                bw.processes.len().min(4).hash(&mut h);
+                for p in bw.processes.iter().take(4) {
+                    (
+                        p.pid,
+                        &p.process_name,
+                        p.rx_bytes_per_sec,
+                        p.tx_bytes_per_sec,
+                    )
+                        .hash(&mut h);
+                }
+            } else {
+                0usize.hash(&mut h);
+            }
+            if let Some(hw) = gui.hardware_health.as_ref() {
+                hw.smart_disks.len().min(4).hash(&mut h);
+                for sd in hw.smart_disks.iter().take(4) {
+                    sd.device.hash(&mut h);
+                    sd.temperature_celsius
+                        .map(|t| t.round() as i32)
+                        .hash(&mut h);
+                    sd.wear_percent_used.hash(&mut h);
+                    sd.power_on_hours.hash(&mut h);
+                    sd.data_units_written_tb
+                        .map(|v| (v * 10.0).round() as i64)
+                        .hash(&mut h);
+                    sd.healthy.hash(&mut h);
+                }
+                if let Some(bat) = hw.battery.as_ref() {
+                    (
+                        bat.present,
+                        bat.percent.map(|p| p.round() as i32),
+                        bat.charging,
+                        bat.cycle_count,
+                        bat.max_capacity_percent.map(|p| p.round() as i32),
+                        bat.power_watts.map(|w| (w * 10.0).round() as i32),
+                        bat.adapter_watts,
+                        bat.time_remaining_mins,
+                        bat.temp_celsius.map(|t| t.round() as i32),
+                    )
+                        .hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+            } else {
+                0usize.hash(&mut h);
+            }
+            if let Some(ds) = gui.deep_sensors.as_ref() {
+                ds.gpus.len().min(3).hash(&mut h);
+                for g in ds.gpus.iter().take(3) {
+                    g.card.hash(&mut h);
+                    g.busy_percent.map(|p| p.round() as i32).hash(&mut h);
+                    g.vram_used_bytes.hash(&mut h);
+                    g.temp_celsius.map(|t| t.round() as i32).hash(&mut h);
+                    g.fan_rpm.hash(&mut h);
+                    g.power_watts
+                        .map(|w| (w * 10.0).round() as i32)
+                        .hash(&mut h);
+                }
+                ds.fans.len().min(4).hash(&mut h);
+                for f in ds.fans.iter().take(4) {
+                    (&f.label, f.rpm).hash(&mut h);
+                }
+                if let Some(a) = ds.apple_silicon.as_ref() {
+                    a.thermal_zones.len().min(5).hash(&mut h);
+                    for tz in a.thermal_zones.iter().take(5) {
+                        (&tz.label, tz.celsius.round() as i32).hash(&mut h);
+                    }
+                    a.memory_pressure_level.hash(&mut h);
+                    a.package_power_watts
+                        .map(|w| (w * 10.0).round() as i32)
+                        .hash(&mut h);
+                }
+                ds.thermal_throttle.hash(&mut h);
+            } else {
+                0usize.hash(&mut h);
+            }
+            if let Some(net) = gui.network_context.as_deref() {
+                net.wifi
+                    .first()
+                    .map(|w| (&w.ssid, w.signal_dbm))
+                    .hash(&mut h);
+                net.interfaces
+                    .first()
+                    .map(|i| (&i.name, &i.ipv4, &i.gateway, i.link_speed_mbps))
+                    .hash(&mut h);
+                net.dns_posture
+                    .as_ref()
+                    .map(|dp| (dp.overall_encrypted, dp.encrypted_count, dp.plaintext_count))
+                    .hash(&mut h);
+            } else {
+                0usize.hash(&mut h);
+            }
+            gui.sleep_blockers.len().min(4).hash(&mut h);
+            for sb in gui.sleep_blockers.iter().take(4) {
+                (&sb.process_name, &sb.assertion_type, &sb.reason).hash(&mut h);
             }
         }
         Self {
@@ -1106,7 +1259,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+            .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                 if let Some(b) = &s.bridge {
                     b.send(TrayOverlayAction::ToggleMenuBarPaused);
                 }
@@ -1118,7 +1271,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
             Button::new(tr(lang, "menubar.action.settings"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                     if let Some(b) = &s.bridge {
                         b.send(TrayOverlayAction::OpenMenuBarSettings);
                     }
@@ -1167,7 +1320,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         Button::new(tr(lang, "tray.popover.open_main_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                            .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                                 if let Some(b) = &s.bridge {
                                     b.send(TrayOverlayAction::OpenMainWindow);
                                 }
@@ -1379,7 +1532,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         Button::new(tr(lang, "tray.popover.safe_renice_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                            .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                                 if let Some(b) = &s.bridge {
                                     b.send(TrayOverlayAction::SafeRenice {
                                         pid: pid_renice,
@@ -1394,7 +1547,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         Button::new(tr(lang, "tray.popover.kill_btn"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                            .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                                 if let Some(b) = &s.bridge {
                                     b.send(TrayOverlayAction::KillProcess(pid_kill));
                                 }
@@ -1417,7 +1570,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::SPARKLE)
-                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                     if let Some(b) = &s.bridge {
                         b.send(TrayOverlayAction::SmartCareScan);
                     }
@@ -1429,7 +1582,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
             Button::new(tr(lang, "tray.popover.screen_clean_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                     if let Some(b) = &s.bridge {
                         b.send(TrayOverlayAction::StartScreenClean);
                     }
@@ -1452,7 +1605,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                     if let Some(b) = &s.bridge {
                         b.send(TrayOverlayAction::ToggleFloatingWidget);
                     }
@@ -1465,7 +1618,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
             Button::new(tr(lang, "tray.popover.open_main_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                     if let Some(b) = &s.bridge {
                         b.send(TrayOverlayAction::OpenMainWindow);
                     }
@@ -1553,7 +1706,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                     Button::new(tr(lang, "tray.popover.ai_inspect_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                        .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                             if let Some(b) = &s.bridge {
                                 b.send(TrayOverlayAction::OpenAgentsBurn);
                             }
@@ -1643,7 +1796,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                             Button::new(tr(lang, "tray.popover.sentinel_inspect_btn"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                                     if let Some(b) = &s.bridge {
                                         b.send(TrayOverlayAction::InspectSentinelRemnants(
                                             inspect_app.clone(),
@@ -1657,7 +1810,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                             Button::new(tr(lang, "tray.popover.dismiss_btn"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                                     if let Some(b) = &s.bridge {
                                         b.send(TrayOverlayAction::DismissSentinelPrompt);
                                     }
@@ -1708,7 +1861,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                     Button::new(tr(lang, "tray.popover.safe_updates_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                        .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
                             if let Some(b) = &s.bridge {
                                 b.send(TrayOverlayAction::OpenAppsUpdates);
                             }
@@ -1876,8 +2029,8 @@ pub fn view_floating_mini_widget(
         super::resolve_cached_theme_scaled(snap.theme_kind, cx.system_dark(), snap.ui_font_scale);
     let k = &theme.kit;
 
-    let rx_str = format_rate_localized(lang, snap.net_rx_bps);
-    let tx_str = format_rate_localized(lang, snap.net_tx_bps);
+    let rx_str = snap.details.speed_unit.format_rate(snap.net_rx_bps);
+    let tx_str = snap.details.speed_unit.format_rate(snap.net_tx_bps);
     let strip = tr_fmt(
         lang,
         "tray.floating.strip_fmt",
@@ -1890,7 +2043,7 @@ pub fn view_floating_mini_widget(
     );
     let temp_badge = snap
         .cpu_temp_c
-        .map(|t| format!("{t:.0}°C"))
+        .map(|t| snap.details.temp_unit.format_celsius(t))
         .unwrap_or_else(|| format!("${:.2}", snap.agent_5h_cost_usd));
 
     row()
@@ -1907,7 +2060,7 @@ pub fn view_floating_mini_widget(
         .fill(k.c.layer_01.alpha(0.95))
         .border(1.0, k.c.border_muted)
         .hover_fill(k.c.layer_02)
-        .on_press_tx(|s: &mut FloatingMiniWidgetState, _tx: &mut Tx| {
+        .on_press(|s: &mut FloatingMiniWidgetState, _tx: &mut Tx| {
             if let Some(b) = &s.bridge {
                 b.send(TrayOverlayAction::OpenPopoverFromMiniWidget);
             }
@@ -2401,8 +2554,14 @@ impl TrayOverlays {
                         .agent_usage
                         .as_ref()
                         .map_or(0.0, |u| u.rolling_window.window_usd);
+                    let temp_unit = gui.config.menubar_stats.temperature_unit;
+                    let speed_unit = gui.config.menubar_stats.network_speed_unit;
                     flt.update_if(move |s, _tx| {
-                        s.apply_compact_metrics(
+                        let units_changed = s.snapshot.details.temp_unit != temp_unit
+                            || s.snapshot.details.speed_unit != speed_unit;
+                        s.snapshot.details.temp_unit = temp_unit;
+                        s.snapshot.details.speed_unit = speed_unit;
+                        let metrics_changed = s.apply_compact_metrics(
                             lang,
                             theme_kind,
                             cpu_percent,
@@ -2412,7 +2571,8 @@ impl TrayOverlays {
                             cpu_temp_c,
                             agent_5h_cost_usd,
                             true,
-                        )
+                        );
+                        units_changed || metrics_changed
                     });
                     flt.show();
                 } else {
@@ -2514,5 +2674,202 @@ impl TrayOverlays {
             sc.close();
         }
         self.last_overlay_fingerprint = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::events::NetworkContextSnapshot;
+    use broomie_core::monitor::{
+        BandwidthCaptureMode, DeepSensorsSnapshot, DiskSmartHealth, GpuDeviceTelemetry,
+        HardwareHealthSnapshot, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ResourceSnapshot,
+        SleepBlockerEntry, ThermalThrottleState, WifiConnectionObservation,
+    };
+    use broomie_core::platform::PlatformProfile;
+    use broomie_core::{BroomieConfig, NetworkSpeedUnit, TemperatureUnit};
+    use chrono::Utc;
+    use rune::{Env, Runtime};
+
+    use super::{
+        FloatingMiniWidgetState, TrayOverlayFingerprint, TrayPopoverSnapshot,
+        view_floating_mini_widget,
+    };
+    use crate::state::GuiState;
+
+    #[test]
+    fn fingerprint_tracks_extended_details_and_bandwidth_populates_top_net_procs() {
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.tray_popover_open = true;
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 0.0,
+            cpu_per_core: Vec::new(),
+            load_avg: [0.0; 3],
+            mem_total_bytes: 0,
+            mem_used_bytes: 0,
+            mem_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+
+        let base_fp = TrayOverlayFingerprint::from_gui(&gui);
+
+        gui.hardware_health = Some(HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: vec![DiskSmartHealth {
+                device: "nvme0".to_string(),
+                model: None,
+                wear_percent_used: None,
+                temperature_celsius: None,
+                power_on_hours: Some(1234),
+                data_units_written_tb: Some(12.5),
+                healthy: Some(true),
+                detail: String::new(),
+            }],
+            bluetooth_batteries: Vec::new(),
+        });
+        let hw_fp = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(base_fp, hw_fp);
+
+        gui.deep_sensors = Some(DeepSensorsSnapshot {
+            captured_at: Utc::now(),
+            platform: "linux".to_string(),
+            apple_silicon: None,
+            linux_psi: None,
+            gpus: vec![GpuDeviceTelemetry {
+                card: "card0".to_string(),
+                busy_percent: Some(55.0),
+                ..GpuDeviceTelemetry::default()
+            }],
+            process_gpu_usage: Vec::new(),
+            npu: None,
+            notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: ThermalThrottleState::Nominal,
+            fanless_hint: false,
+        });
+        let ds_fp = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(hw_fp, ds_fp);
+
+        gui.network_context = Some(Box::new(NetworkContextSnapshot {
+            wifi: vec![WifiConnectionObservation {
+                ssid: "StudioWiFi".to_string(),
+                signal_dbm: Some(-52),
+                is_connected: true,
+                ..WifiConnectionObservation::default()
+            }],
+            lan_neighbors: Vec::new(),
+            interfaces: Vec::new(),
+            dns_posture: None,
+            tailscale_exposures: Vec::new(),
+            sampled_at: Utc::now(),
+        }));
+        let net_fp = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(ds_fp, net_fp);
+
+        gui.sleep_blockers.push(SleepBlockerEntry {
+            pid: Some(777),
+            process_name: "caffeinate".to_string(),
+            assertion_type: "PreventUserIdleSystemSleep".to_string(),
+            reason: "build".to_string(),
+            duration_secs: None,
+        });
+        let sb_fp = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(net_fp, sb_fp);
+
+        gui.process_bandwidth = Some(ProcessBandwidthSnapshot {
+            captured_at: Utc::now(),
+            capture_mode: BandwidthCaptureMode::KernelZeroDriver,
+            fallback_note: None,
+            total_rx_bytes_per_sec: 2048,
+            total_tx_bytes_per_sec: 512,
+            processes: vec![ProcessBandwidthEntry {
+                pid: 9001,
+                process_name: "curl".to_string(),
+                rx_bytes_total: 4096,
+                tx_bytes_total: 1024,
+                rx_bytes_per_sec: 2048,
+                tx_bytes_per_sec: 512,
+                active_sockets: 1,
+                top_hosts: Vec::new(),
+            }],
+            top_remote_hosts: Vec::new(),
+        });
+        let bw_fp = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(sb_fp, bw_fp);
+
+        let snap = TrayPopoverSnapshot::from_gui(&gui);
+        let net = snap.details.network.expect("network details");
+        assert_eq!(net.top_net_procs.len(), 1);
+        assert_eq!(net.top_net_procs[0].0, "curl");
+        assert_eq!(net.top_net_procs[0].1, 9001);
+        assert!((net.top_net_procs[0].2 - 2560.0).abs() < 0.01);
+        assert_eq!(snap.details.sleep_blockers.len(), 1);
+    }
+
+    #[test]
+    fn floating_mini_widget_honors_temp_and_speed_units() {
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.config.menubar_stats.temperature_unit = TemperatureUnit::Fahrenheit;
+        gui.config.menubar_stats.network_speed_unit = NetworkSpeedUnit::BitsPerSec;
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 0.0,
+            cpu_per_core: Vec::new(),
+            load_avg: [0.0; 3],
+            mem_total_bytes: 0,
+            mem_used_bytes: 0,
+            mem_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 125_000.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            cpu_temp_celsius: Some(100.0),
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+        let flt = FloatingMiniWidgetState::from_gui(&gui);
+        let mut rt = Runtime::new(
+            flt,
+            view_floating_mini_widget,
+            (400.0, 56.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let joined: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains("212°F"),
+            "expected Fahrenheit temp in floating widget, got: {joined}"
+        );
+        assert!(
+            joined.contains("bps") || joined.contains("Mbps") || joined.contains("Kbps"),
+            "expected bit/s unit in floating widget, got: {joined}"
+        );
     }
 }

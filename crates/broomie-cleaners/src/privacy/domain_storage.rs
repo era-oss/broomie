@@ -87,6 +87,8 @@ pub struct DomainStorageEntry {
     pub total_bytes: u64,
     pub is_allowlisted: bool,
     pub is_suggested_login: bool,
+    #[serde(default)]
+    pub has_long_lived_auth_cookie: bool,
 }
 
 #[derive(Default)]
@@ -317,6 +319,7 @@ pub fn inspect_browser_domain_storage_with_cancel(
                 total_bytes,
                 is_allowlisted,
                 is_suggested_login,
+                has_long_lived_auth_cookie: acc.has_long_lived_auth_cookie,
             }
         })
         .collect();

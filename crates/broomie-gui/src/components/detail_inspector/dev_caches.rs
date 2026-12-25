@@ -55,7 +55,7 @@ fn render_dev_subview_empty<S: GuiHost>(
             Button::new(tr(lang, "dev.scan"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, rescan_action.clone());
                 })
                 .build(k)
@@ -156,7 +156,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.reveal"))
                                         .variant(ButtonVariant::Outline)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -170,7 +170,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.copy_path"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -278,7 +278,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.clean_now"))
                                         .variant(ButtonVariant::Submit)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             if !s
                                                 .gui()
                                                 .selected_agent_storage_ids
@@ -305,7 +305,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     })
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -319,7 +319,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.reveal"))
                                         .variant(ButtonVariant::Outline)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -333,7 +333,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.copy_path"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -510,7 +510,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -542,7 +542,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                         .variant(ButtonVariant::Outline)
                                         .control_size(ControlSize::Small)
                                         .disabled(!safe_opt)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -560,7 +560,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                         .variant(ButtonVariant::Submit)
                                         .control_size(ControlSize::Small)
                                         .disabled(!safe_opt)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -577,7 +577,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.reveal"))
                                         .variant(ButtonVariant::Outline)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -591,7 +591,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.copy_path"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -747,7 +747,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                         })
                                         .control_size(ControlSize::Small)
                                         .disabled(!is_removable)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -771,7 +771,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
                                     .disabled(!is_removable)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -787,7 +787,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.reveal"))
                                         .variant(ButtonVariant::Outline)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -801,7 +801,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(tr(lang, "dev.inspector.copy_path"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -896,7 +896,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(tr(lang, "dev.scan"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanDevCaches);
                     })
                     .build(k)
@@ -1073,7 +1073,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(tr(lang, "dev.inspector.clean_now"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if !s.gui().is_item_selected(&item_id_clean) {
                             dispatch(s, tx, GuiAction::ToggleCleanItem(item_id_clean.clone()));
                         }
@@ -1090,7 +1090,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleCleanItem(item_id.clone()));
                 })
                 .build(k)
@@ -1100,7 +1100,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(tr(lang, "dev.inspector.reveal"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
                     })
                     .build(k)
@@ -1110,7 +1110,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(tr(lang, "dev.inspector.copy_path"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
                     })
                     .build(k)
@@ -1120,7 +1120,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(tr(lang, "dev.inspector.exclude"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::AddExcludePattern(exclude_pattern.clone()));
                     })
                     .build(k)

@@ -3,7 +3,7 @@
 %{!?_metainfodir:%global _metainfodir %{_datadir}/metainfo}
 
 Name:           broomie
-Version:        2.7.0
+Version:        2.8.0
 Release:        1%{?dist}
 Summary:        Cross-platform system/dev cleaner, resource monitor, agent reaper, and recovery suite
 
@@ -82,6 +82,9 @@ install -Dm644 assets/icons/broomie-256.png %{buildroot}%{_datadir}/icons/hicolo
 %{_datadir}/icons/hicolor/256x256/apps/broomie.png
 
 %changelog
+* Fri Dec 25 2026 Broomie Contributors <maintainers@era-oss.dev> - 2.8.0-1
+- Release v2.8.0
+
 * Thu Dec 24 2026 Broomie Contributors <maintainers@era-oss.dev> - 2.7.0-1
 - Release v2.7.0
 

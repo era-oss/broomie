@@ -36,6 +36,7 @@ pub(super) const AGENTS_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const AGENTS_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
+pub(super) const TRAY_EXTRA_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_PUBSUB_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -274,6 +275,12 @@ pub(crate) fn overlay_poll_plan_with_pubsub(
             interval.max(DASHBOARD_POLL_INTERVAL),
             CoreCommand::SampleResourcesLite,
         ))
+    } else if broomie_core::should_show_tray_icon(
+        gui.active_minimize_to_tray(),
+        &gui.config.menubar_stats,
+    ) && gui.config.menubar_stats.widget_style != MenuBarWidgetStyle::IconOnly
+    {
+        Some((interval, CoreCommand::SampleResourcesLite))
     } else {
         None
     }
@@ -891,10 +898,15 @@ impl RuneAppState {
     }
 
     pub(super) fn ensure_tray(&mut self) {
-        if !self.gui.active_minimize_to_tray() {
+        if !broomie_core::should_show_tray_icon(
+            self.gui.active_minimize_to_tray(),
+            &self.gui.config.menubar_stats,
+        ) {
             self.tray = None;
             self.tray_rx = None;
             self.last_tray_fingerprint = None;
+            self.tray_overlays.last_menubar_icon_fp = None;
+            self.tray_overlays.menubar_icon_is_custom = false;
             return;
         }
         if self.tray.is_some() {
@@ -903,7 +915,7 @@ impl RuneAppState {
         }
 
         let mut icon = load_tray_icon();
-        let live_sample = build_menubar_live_sample(&self.gui, true);
+        let live_sample = build_menubar_live_sample(&self.gui, menubar_dark_bar(&self.gui));
         let wide_strip = cfg!(target_os = "macos");
         let mut custom = false;
         if let Some(live_icon) = super::menubar_icon::render_menubar_tray_icon(
@@ -962,7 +974,7 @@ impl RuneAppState {
 
         // 1. Update live menu bar icon & title (fingerprint-gated for <1% idle CPU).
         let wide_strip = cfg!(target_os = "macos");
-        let live_sample = build_menubar_live_sample(&self.gui, true);
+        let live_sample = build_menubar_live_sample(&self.gui, menubar_dark_bar(&self.gui));
         let icon_fp = live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip);
         let mut updated = overlay_changed;
         if self.tray_overlays.last_menubar_icon_fp != Some(icon_fp) {
@@ -1176,6 +1188,81 @@ fn load_tray_icon() -> TrayIcon {
     }
 }
 
+/// Tracks the last observed OS appearance (`0 = unknown, 1 = light, 2 = dark`) so menu bar
+/// icons render crisp tracks/needles in both macOS Light Mode and Dark Mode.
+static LAST_SYSTEM_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(super) fn record_system_dark(dark: bool) {
+    LAST_SYSTEM_DARK.store(
+        if dark { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn menubar_dark_bar(gui: &GuiState) -> bool {
+    match LAST_SYSTEM_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => !matches!(gui.active_theme(), broomie_core::ThemeKind::StudioLight),
+    }
+}
+
+/// Returns the extra slow-cadence hardware/sensor commands needed when `Battery`, `Bluetooth`,
+/// or `Sensors` are enabled in the menu bar even while the popover is closed.
+pub(super) fn menubar_extra_refresh_commands(
+    gui: &GuiState,
+    last_poll: Option<Instant>,
+    now: Instant,
+) -> Vec<CoreCommand> {
+    let mb = &gui.config.menubar_stats;
+    if mb.paused || !broomie_core::should_show_tray_icon(gui.active_minimize_to_tray(), mb) {
+        return Vec::new();
+    }
+    let needs_hw = mb.is_module_enabled(MenuBarModule::Battery)
+        || mb.is_module_enabled(MenuBarModule::Bluetooth);
+    let needs_sensors = mb.is_module_enabled(MenuBarModule::Sensors);
+    if !needs_hw && !needs_sensors {
+        return Vec::new();
+    }
+    if last_poll.is_some_and(|prev| now.saturating_duration_since(prev) < TRAY_EXTRA_POLL_INTERVAL)
+    {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if needs_hw {
+        cmds.push(CoreCommand::SampleHardwareHealth);
+    }
+    if needs_sensors {
+        cmds.push(CoreCommand::SampleDeepSensors);
+    }
+    cmds
+}
+
+fn is_root_or_boot_mount(mount_point: &str) -> bool {
+    let trimmed = mount_point.trim();
+    if trimmed == "/" {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper == "C:\\" || upper == "C:/" || upper == "C:"
+}
+
+fn select_menubar_disk(
+    disks: &[broomie_core::monitor::DiskStats],
+) -> Option<&broomie_core::monitor::DiskStats> {
+    disks
+        .iter()
+        .filter(|d| d.total_bytes > 0)
+        .find(|d| is_root_or_boot_mount(&d.mount_point.to_string_lossy()))
+        .or_else(|| {
+            disks.iter().filter(|d| d.total_bytes > 0).min_by(|a, b| {
+                let fa = a.available_bytes as f64 / a.total_bytes as f64;
+                let fb = b.available_bytes as f64 / b.total_bytes as f64;
+                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+}
+
 pub(super) fn build_menubar_live_sample(
     gui: &GuiState,
     dark_bar: bool,
@@ -1195,11 +1282,9 @@ pub(super) fn build_menubar_live_sample(
         }
     });
     let disk_used_percent = res.and_then(|r| {
-        r.disks.first().and_then(|d| {
-            (d.total_bytes > 0).then(|| {
-                let used = d.total_bytes.saturating_sub(d.available_bytes);
-                ((used as f64 / d.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
-            })
+        select_menubar_disk(&r.disks).map(|d| {
+            let used = d.total_bytes.saturating_sub(d.available_bytes);
+            ((used as f64 / d.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
         })
     });
     let (battery_percent, battery_charging) = gui
@@ -1213,16 +1298,13 @@ pub(super) fn build_menubar_live_sample(
             .as_ref()
             .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
     });
+    // Use the lowest connected Bluetooth device battery % so a low accessory is never masked.
     let bluetooth_avg_percent = gui.hardware_health.as_ref().and_then(|hw| {
-        let mut sum = 0u32;
-        let mut count = 0u32;
-        for b in &hw.bluetooth_batteries {
-            if let Some(p) = b.battery_percent {
-                sum += u32::from(p);
-                count += 1;
-            }
-        }
-        (count > 0).then(|| (sum / count).min(100) as u8)
+        hw.bluetooth_batteries
+            .iter()
+            .filter_map(|b| b.battery_percent)
+            .min()
+            .map(|p| p.min(100))
     });
 
     let tail = |src: &std::collections::VecDeque<f32>| -> Vec<f32> {
@@ -1306,7 +1388,7 @@ fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
         items.push(TrayItem::Separator);
     }
 
-    let sample = build_menubar_live_sample(gui, true);
+    let sample = build_menubar_live_sample(gui, menubar_dark_bar(gui));
     let live_line = format!(
         "CPU {:.0}% · RAM {:.0}% · ↓{} ↑{}",
         sample.cpu_percent,
@@ -1768,9 +1850,21 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     {
         if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
+            let mut cmds = vec![poll_cmd];
+            if !s.gui.tray_popover_open {
+                let extra = menubar_extra_refresh_commands(
+                    &s.gui,
+                    s.tray_overlays.last_menubar_extra_poll,
+                    now,
+                );
+                if !extra.is_empty() {
+                    s.tray_overlays.last_menubar_extra_poll = Some(now);
+                    cmds.extend(extra);
+                }
+            }
             let _ = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
-                vec![poll_cmd],
+                cmds,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
@@ -1783,7 +1877,13 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     {
         s.last_tray_poll = now;
         let include_analytics = should_fetch_tray_analytics(&s.gui, now);
-        let cmds = hidden_tray_poll_commands(include_analytics);
+        let mut cmds = hidden_tray_poll_commands(include_analytics);
+        let extra =
+            menubar_extra_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
+        if !extra.is_empty() {
+            s.tray_overlays.last_menubar_extra_poll = Some(now);
+            cmds.extend(extra);
+        }
         if include_analytics {
             s.gui.last_space_reclaimed_fetch = Some(now);
             s.gui.tray_analytics_dirty = false;
@@ -1807,6 +1907,19 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             );
         }
         s.sync_task_state();
+    } else if !s.gui.tray_popover_open && s.tray.is_some() {
+        let extra =
+            menubar_extra_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
+        if !extra.is_empty() {
+            s.tray_overlays.last_menubar_extra_poll = Some(now);
+            let _ = s.tasks.try_spawn_commands(
+                TaskSlot::MonitorTick,
+                extra,
+                SpawnPolicy::IgnoreIfRunning,
+                &[],
+            );
+            s.sync_task_state();
+        }
     }
     sync_live_or_tray_wakes(s, tx, now);
 
@@ -2722,6 +2835,120 @@ mod tests {
         assert_eq!(
             active_states.lock().expect("lock").last().copied(),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn menubar_sample_picks_boot_or_lowest_free_disk_and_lowest_bluetooth_battery() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        use broomie_core::monitor::{
+            BluetoothBatteryDevice, DiskStats, HardwareHealthSnapshot, ResourceSnapshot,
+        };
+        use broomie_core::{MenuBarModule, platform::PlatformProfile};
+        use chrono::Utc;
+
+        use super::{
+            TRAY_EXTRA_POLL_INTERVAL, build_menubar_live_sample, menubar_extra_refresh_commands,
+        };
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 0.0,
+            cpu_per_core: Vec::new(),
+            load_avg: [0.0; 3],
+            mem_total_bytes: 0,
+            mem_used_bytes: 0,
+            mem_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: vec![
+                DiskStats {
+                    name: "ext".to_string(),
+                    mount_point: PathBuf::from("/mnt/backup"),
+                    total_bytes: 1000,
+                    available_bytes: 900,
+                    read_bytes_per_sec: 0.0,
+                    write_bytes_per_sec: 0.0,
+                },
+                DiskStats {
+                    name: "root".to_string(),
+                    mount_point: PathBuf::from("/"),
+                    total_bytes: 1000,
+                    available_bytes: 200,
+                    read_bytes_per_sec: 0.0,
+                    write_bytes_per_sec: 0.0,
+                },
+            ],
+            top_processes: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+        gui.hardware_health = Some(HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: Vec::new(),
+            bluetooth_batteries: vec![
+                BluetoothBatteryDevice {
+                    name: "Keyboard".to_string(),
+                    battery_percent: Some(100),
+                    charging: Some(false),
+                    ..Default::default()
+                },
+                BluetoothBatteryDevice {
+                    name: "AirPods".to_string(),
+                    battery_percent: Some(10),
+                    charging: Some(false),
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let sample = build_menubar_live_sample(&gui, true);
+        assert_eq!(sample.disk_used_percent.map(|v| v.round() as i32), Some(80));
+        assert_eq!(sample.bluetooth_avg_percent, Some(10));
+
+        // Windows root path case also preferred over first volume.
+        gui.resources.as_mut().expect("res").disks[1].mount_point = PathBuf::from("C:\\");
+        let sample_win = build_menubar_live_sample(&gui, true);
+        assert_eq!(
+            sample_win.disk_used_percent.map(|v| v.round() as i32),
+            Some(80)
+        );
+
+        // Without root/boot mount, lowest free space volume wins.
+        gui.resources.as_mut().expect("res").disks[1].mount_point = PathBuf::from("/Volumes/Data");
+        let sample_low = build_menubar_live_sample(&gui, true);
+        assert_eq!(
+            sample_low.disk_used_percent.map(|v| v.round() as i32),
+            Some(80)
+        );
+
+        // Extra slow refresh commands trigger for Battery/Bluetooth/Sensors when enabled.
+        gui.config.menubar_stats.show_in_menu_bar = true;
+        gui.config.menubar_stats.paused = false;
+        gui.config.menubar_stats.enabled_modules =
+            vec![MenuBarModule::Battery, MenuBarModule::Sensors];
+        let now = Instant::now();
+        let cmds = menubar_extra_refresh_commands(&gui, None, now);
+        assert_eq!(cmds.len(), 2);
+        assert!(
+            menubar_extra_refresh_commands(&gui, Some(now), now + Duration::from_secs(10))
+                .is_empty()
+        );
+        assert_eq!(
+            menubar_extra_refresh_commands(&gui, Some(now), now + TRAY_EXTRA_POLL_INTERVAL).len(),
+            2
         );
     }
 }

@@ -7366,6 +7366,8 @@ menubar.style.icon_only	アイコン
 menubar.modules.title	有効モジュール
 menubar.modules.desc	メニューバーに表示する項目を切り替えます。
 menubar.settings.title	メニューバーシステムモニター
+menubar.settings.show_in_bar	メニューバー / システムトレイに表示
+menubar.settings.show_in_bar_desc	OSメニューバーにライブモニターを表示します（macOSでは既定でオン、トレイに最小化とは独立）。
 menubar.settings.show_title	ライブ数値テキストを表示
 menubar.settings.show_title_desc	アイコンの横に簡潔な値を表示します（macOS / Linux）。
 menubar.settings.separators	区切り線を表示

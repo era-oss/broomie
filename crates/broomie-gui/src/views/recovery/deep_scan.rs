@@ -68,7 +68,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectRecoverySource(p.clone()));
                 })
                 .build(k)
@@ -80,7 +80,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             Button::new(tr(lang, "recovery.scan.choose_image"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -94,7 +94,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshRecoveryDrives);
                 })
                 .build(k),
@@ -182,7 +182,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     Button::new(tr(lang, "smart.image_first_cta"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
                         })
                         .build(k)
@@ -201,7 +201,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                         Button::new(tr(lang, "modal.btn_cancel"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetRecoveryAllowFailingDrive(false));
                             })
                             .build(k)
@@ -212,7 +212,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     Button::new(tr(lang, "smart.override_failing"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestOverrideFailingDrive);
                         })
                         .build(k)
@@ -273,7 +273,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                             Button::new(tr(lang, "recovery.unlock.inline_drawer_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ToggleRecoveryInlineUnlockDrawer);
                                 })
                                 .build(k)
@@ -326,7 +326,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                                     rec.selected_source_path.is_none()
                                         || rec.unlock_passphrase_draft.is_empty(),
                                 )
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
                                 })
                                 .build(k)
@@ -392,7 +392,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ClearRecoveryCategories);
             })
             .build(k),
@@ -407,7 +407,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleRecoveryCategory(cat));
                 })
                 .build(k),
@@ -444,7 +444,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                         || locked_encrypted
                         || smart_blocked,
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartRecoveryScan);
                 })
                 .build(k)
@@ -463,7 +463,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                             broomie_core::BackendMode::Daemon { .. }
                         ),
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SubmitRecoveryScanBackgroundJob);
                 })
                 .build(k)
@@ -474,7 +474,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(!rec.scanning)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CancelRecoveryScan);
                 })
                 .build(k)
@@ -523,7 +523,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     Button::new(tr(lang, "carver_rules.reload_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ReloadExternalCarvingRules);
                         })
                         .build(k)
@@ -692,7 +692,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleRecoveryHideNoiseAndCorrupt);
         })
         .build(k)
@@ -868,7 +868,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                                     k.c.border_muted
                                 },
                             )
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1008,7 +1008,7 @@ fn render_export_and_repair<S: GuiHost>(
                 Button::new(tr(lang, "picker.choose_folder"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1103,7 +1103,7 @@ fn render_export_and_repair<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(!rec.can_export_candidates())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestExportRecoveryCandidates);
                 })
                 .build(k)
@@ -1221,7 +1221,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                     Button::new(tr(lang, "recovery.mp4_repair.broken"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickFile(FilePickTarget::Mp4BrokenFile));
                         })
                         .build(k)
@@ -1251,7 +1251,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                     Button::new(tr(lang, "recovery.mp4_repair.reference"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickFile(FilePickTarget::Mp4ReferenceFile));
                         })
                         .build(k)
@@ -1282,7 +1282,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(!can_repair)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunMp4RepairStreaming { dry_run: true });
                         })
                         .build(k)
@@ -1293,7 +1293,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(!can_repair || state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunMp4RepairStreaming { dry_run: false });
                         })
                         .build(k)
@@ -1450,7 +1450,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
                     Button::new(tr(lang, "unlock.close_btn"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CloseUnlockedVolume);
                         })
                         .build(k)
@@ -1501,7 +1501,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
                             rec.selected_source_path.is_none()
                                 || rec.unlock_passphrase_draft.is_empty(),
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
                         })
                         .build(k)
@@ -1547,7 +1547,7 @@ fn render_acr_video_stitch_card<S: GuiHost>(
                 Button::new(tr(lang, "picker.choose_folder"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1572,7 +1572,7 @@ fn render_acr_video_stitch_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(rec.selected_source_path.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::StitchCameraVideoAcr { dry_run: true });
                     })
                     .build(k)
@@ -1583,7 +1583,7 @@ fn render_acr_video_stitch_card<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(rec.selected_source_path.is_none() || state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::StitchCameraVideoAcr { dry_run: false });
                     })
                     .build(k)
@@ -1649,7 +1649,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(rec.active_session_id.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::BuildRecoveryMacbTimeline);
                 })
                 .build(k)
@@ -1660,7 +1660,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(rec.macb_csv.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::PickFile(FilePickTarget::MacbCsvSaveFile));
                 })
                 .build(k)
@@ -1676,7 +1676,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetMacbClusterWindowSecs(secs));
                 })
                 .build(k),
@@ -1770,7 +1770,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                     .disabled(
                         rec.selected_source_path.is_none() || rec.keyword_query.trim().is_empty(),
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SearchUnallocatedKeywords);
                     })
                     .build(k)
@@ -1871,7 +1871,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRaidChunkSizeBytes(bytes));
                 })
                 .build(k),
@@ -1958,7 +1958,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
             Button::new(tr(lang, "raid.members"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AddRaidMemberPath(None));
                 })
                 .build(k)
@@ -1968,7 +1968,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
             Button::new(tr(lang, "picker.choose_file"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1983,7 +1983,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(rec.raid_member_paths.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ScanVirtualRaid { run_scan: true });
                 })
                 .build(k)
@@ -2034,7 +2034,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
                     )
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleRaidMemberMissingSlot(idx));
                     })
                     .build(k),
@@ -2043,7 +2043,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
                     Button::new("x")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveRaidMemberSlot(idx));
                         })
                         .build(k),

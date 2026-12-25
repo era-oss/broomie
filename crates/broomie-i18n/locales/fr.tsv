@@ -7367,6 +7367,8 @@ menubar.style.icon_only	Icône
 menubar.modules.title	Modules actifs
 menubar.modules.desc	Activez les métriques affichées dans la barre de menus.
 menubar.settings.title	Moniteur de barre de menus
+menubar.settings.show_in_bar	Afficher dans la barre de menus / zone de notification
+menubar.settings.show_in_bar_desc	Garde le moniteur système visible dans la barre de menus (activé par défaut sur macOS, indépendant de réduire dans la zone de notification).
 menubar.settings.show_title	Afficher le texte en direct
 menubar.settings.show_title_desc	Affiche des valeurs compactes à côté de l'icône (macOS et Linux).
 menubar.settings.separators	Afficher les séparateurs

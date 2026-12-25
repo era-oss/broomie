@@ -474,7 +474,7 @@ const AGENT_METADATA_TABLE: &[AgentMetadataRow] = &[
         has_process_monitor: true,
         has_storage_cleanup: false,
         has_config_mcp_inspection: false,
-        hint_key: "agents.hint.forgecode",
+        hint_key: "agents.hint.live_process_tree",
         storage_agent_names: &[],
         single_cleaner_ids: &[],
         path_markers: &["/.letta/"],
@@ -1004,4 +1004,20 @@ fn path_matches_any(norm_path: &str, markers: &[&str]) -> bool {
             norm_path.contains(marker)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letta_does_not_reuse_forgecode_hint_key() {
+        let catalog = supported_coding_agents_catalog();
+        let letta = catalog
+            .iter()
+            .find(|a| a.id == "letta")
+            .expect("letta in catalog");
+        assert_ne!(letta.hint_key, "agents.hint.forgecode");
+        assert_eq!(letta.hint_key, "agents.hint.live_process_tree");
+    }
 }

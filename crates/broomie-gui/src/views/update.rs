@@ -63,7 +63,7 @@ pub fn render<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(busy)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::CheckForUpdates);
         })
         .build(k)
@@ -81,7 +81,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "update.open_release_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                     })
                     .build(k)
@@ -97,7 +97,7 @@ pub fn render<S: GuiHost>(
                     })
                     .control_size(ControlSize::Small)
                     .disabled(busy)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DownloadAndRestartUpdate);
                     })
                     .build(k)
@@ -108,7 +108,7 @@ pub fn render<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(busy)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
                     })
                     .build(k)
@@ -123,7 +123,7 @@ pub fn render<S: GuiHost>(
                     })
                     .control_size(ControlSize::Small)
                     .disabled(state.update_applying)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ForceApplyUpdate);
                     })
                     .build(k)
@@ -136,7 +136,7 @@ pub fn render<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CheckAndUpdate);
                 })
                 .build(k)
@@ -147,7 +147,7 @@ pub fn render<S: GuiHost>(
             Button::new(tr(lang, "update.open_release_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                 })
                 .build(k)
@@ -329,7 +329,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "update.external_pkg_cmd_label"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                     })
                     .build(k)
@@ -337,7 +337,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "update.open_release_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                     })
                     .build(k)
@@ -353,7 +353,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "update.force_btn"))
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ForceApplyUpdate);
                     })
                     .build(k)
@@ -451,7 +451,7 @@ pub fn render<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(!cancel_allowed)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CancelRunningTask(TaskSlot::Update));
                 })
                 .build(k)
@@ -480,7 +480,7 @@ pub fn render<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(applied.relaunch_path.is_none() && applied.pending_installer.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RestartAfterUpdate);
                 })
                 .build(k)
@@ -633,7 +633,7 @@ pub fn render<S: GuiHost>(
             Button::new(tr(lang, "settings.clear_skipped_version_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResetSkippedUpdateVersion);
                 })
                 .build(k)

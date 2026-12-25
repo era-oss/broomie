@@ -117,7 +117,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .disabled(!can_undo)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
                             })
                             .build(k)
@@ -139,7 +139,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshRecoveryTrash);
                 })
                 .build(k)
@@ -421,7 +421,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
             .disabled(rec.trash_items.is_empty() || state.backend_read_only || emptying_trash)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RequestEmptyTrash);
             })
             .build(k)
@@ -464,7 +464,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 Button::new(tr(lang, "recovery.trash.open_fda_settings"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -479,7 +479,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshRecoveryTrash);
                 })
                 .build(k)
@@ -523,7 +523,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                     Button::new(tr(lang, "picker.choose_folder"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -537,7 +537,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(rec.trash_restore_dest.is_none())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
                         })
                         .build(k)
@@ -549,7 +549,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .disabled(rec.selected_trash_ids.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestRestoreSelectedTrash);
                 })
                 .build(k)
@@ -613,7 +613,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
             Button::new(tr(lang, "picker.choose_file"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::PickFile(FilePickTarget::VaultProtectFile));
                 })
                 .build(k)
@@ -624,7 +624,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(rec.vault_protect_path.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(path) = s.gui().recovery.vault_protect_path.clone() {
                         dispatch(
                             s,
@@ -682,7 +682,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
             Button::new(tr(lang, "picker.choose_folder"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -697,7 +697,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(rec.trash_restore_dest.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
                 })
                 .build(k)
@@ -820,7 +820,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                         },
                     )
                     .hover_fill(k.c.layer_03)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -861,7 +861,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                         Button::new(tr(lang, "vault.restore"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -895,7 +895,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshVaultEntries);
                     })
                     .build(k)
@@ -903,7 +903,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 Button::new(tr(lang, "vault.prune_expired"))
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestPruneVaultExpired);
                     })
                     .build(k)

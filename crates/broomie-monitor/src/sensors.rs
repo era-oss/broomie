@@ -2877,7 +2877,7 @@ pub fn parse_macos_ioreport_channels(
             // Values > 1_000_000 uJ over a short interval correspond to Watts = uJ / 1e6 / dt.
             let watts = (val as f32) / 1_000_000.0 / dt;
             if cl.contains("gpu") {
-                summary.gpu_power_watts = Some(watts);
+                summary.gpu_power_watts = Some(summary.gpu_power_watts.unwrap_or(0.0) + watts);
             } else if cl.contains("ane") {
                 summary.ane_power_watts = Some(watts);
             } else if cl.contains("cpu") || cl.contains("ecpu") || cl.contains("pcpu") {
@@ -4420,6 +4420,7 @@ mod tests {
                 ("GPU Stats", "GPUPH", 350, 1000),
                 ("ANE Stats", "IDLE", 800, 1000),
                 ("Energy Model", "GPU Energy", 4_200_000, 0),
+                ("Energy Model", "GPU SRAM Energy", 800_000, 0),
                 ("Energy Model", "ANE Energy", 800_000, 0),
                 ("Energy Model", "ECPU", 1_500_000, 0),
                 ("Energy Model", "PCPU", 3_500_000, 0),
@@ -4428,7 +4429,7 @@ mod tests {
         );
         assert_eq!(ioreport.gpu_busy_percent, Some(35.0));
         assert!((ioreport.ane_busy_percent.expect("ane busy") - 20.0).abs() < 0.01);
-        assert!((ioreport.gpu_power_watts.expect("gpu w") - 4.2).abs() < 0.01);
+        assert!((ioreport.gpu_power_watts.expect("gpu w") - 5.0).abs() < 0.01);
         assert!((ioreport.ane_power_watts.expect("ane w") - 0.8).abs() < 0.01);
         assert!((ioreport.cpu_power_watts.expect("cpu w") - 5.0).abs() < 0.01);
 

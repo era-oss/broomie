@@ -154,7 +154,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
                     Button::new(tr(lang, "gui.agents.graceful_kill"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -172,7 +172,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
                     Button::new(tr(lang, "gui.agents.force_tree_kill"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -192,7 +192,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(node.state != AgentState::TrueZombie)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -215,7 +215,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
                 Button::new(tr(lang, "gui.agents.dry_run_signal"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -396,7 +396,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .icon(&glyphs::FOLDER)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
                         })
                         .build(k),
@@ -406,7 +406,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(is_cloud)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PreviewLargeFile(p_preview.clone()));
                         })
                         .build(k)
@@ -427,7 +427,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .disabled(protected)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleLargeFile(p_toggle.clone()));
                         })
                         .build(k),
@@ -437,7 +437,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(protected)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -475,7 +475,7 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
                 Button::new(tr(lang, "space_lens.basket_browse_lens"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -534,7 +534,7 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .icon(&glyphs::CLOSE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveFromCollectorBasket(rm_path.clone()));
                         })
                         .build(k),
@@ -579,7 +579,7 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
                     Button::new(tr(lang, "space_lens.basket_clear"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ClearCollectorBasket);
                         })
                         .build(k),
@@ -588,7 +588,7 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
                     Button::new(tr(lang, "space_lens.basket_review_clean"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestCleanCollectorBasket);
                         })
                         .build(k)

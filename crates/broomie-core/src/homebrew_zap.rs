@@ -465,10 +465,19 @@ pub fn compile_homebrew_casks_json(
             .unwrap_or(token)
             .to_string();
 
-        let id = sanitize_cask_id(token);
-        if !used_ids.insert(id.clone()) {
-            continue;
-        }
+        let base_id = sanitize_cask_id(token);
+        let id = if used_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let digest = blake3::hash(token.as_bytes()).to_hex();
+            let mut candidate = format!("{base_id}-{}", &digest[..8]);
+            let mut suffix = 2usize;
+            while !used_ids.insert(candidate.clone()) {
+                candidate = format!("{base_id}-{}-{suffix}", &digest[..8]);
+                suffix += 1;
+            }
+            candidate
+        };
 
         report.blueprints.push(AppBlueprintEntry {
             id,
@@ -515,15 +524,203 @@ pub fn validate_homebrew_zap_blueprints_toml(
             })?;
         }
         for p in &entry.paths_linux {
-            validate_homebrew_zap_path(p, &guard, paths).map_err(|reason| {
+            validate_linux_zap_path(p, &guard, paths).map_err(|reason| {
                 BroomieError::Other(format!(
                     "blueprint '{}' unsafe Linux path '{p}': {reason}",
                     entry.id
                 ))
             })?;
         }
+        for p in &entry.paths_windows {
+            validate_windows_zap_path(p, &guard, paths).map_err(|reason| {
+                BroomieError::Other(format!(
+                    "blueprint '{}' unsafe Windows path '{p}': {reason}",
+                    entry.id
+                ))
+            })?;
+        }
     }
     Ok(doc.apps)
+}
+
+fn validate_zap_path_common(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty zap path".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("NUL byte in zap path".to_string());
+    }
+    for forbidden in ["$(", "`", "&&", "||", ";", "|", ">", "<", "#{"] {
+        if trimmed.contains(forbidden) {
+            return Err(format!(
+                "unresolved shell/Ruby interpolation or command token '{forbidden}'"
+            ));
+        }
+    }
+    let mut norm = trimmed.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("${HOME}/") {
+        norm = format!("~/{rest}");
+    } else if let Some(rest) = norm.strip_prefix("$HOME/") {
+        norm = format!("~/{rest}");
+    } else if norm == "$HOME" || norm == "${HOME}" || norm == "~" || norm == "~/" {
+        return Err("broad $HOME / ~ target is strictly forbidden".to_string());
+    }
+    if norm
+        .split('/')
+        .any(|seg| seg == "." || seg == ".." || seg.contains(".."))
+    {
+        return Err("path traversal segment '.' or '..' is forbidden".to_string());
+    }
+    Ok(norm)
+}
+
+/// Validates a Linux blueprint path without applying macOS `/Library/...` rules.
+pub fn validate_linux_zap_path(
+    raw: &str,
+    guard: &SafetyGuard,
+    paths: &StandardPaths,
+) -> Result<String, String> {
+    let norm = validate_zap_path_common(raw)?;
+    let segs: Vec<&str> = if let Some(rel) = norm.strip_prefix("~/") {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return Err("empty relative path under ~/".to_string());
+        }
+        if parts[0].eq_ignore_ascii_case("library") {
+            return Err("macOS ~/Library path is invalid in paths_linux".to_string());
+        }
+        validate_user_relative_segments(&parts, raw)?;
+        parts
+    } else if norm.starts_with('/') {
+        let lower = norm.to_ascii_lowercase();
+        const ALLOWED_LINUX_PREFIXES: &[&str] =
+            &["/opt/", "/var/cache/", "/var/lib/", "/usr/share/"];
+        let Some(matched_prefix) = ALLOWED_LINUX_PREFIXES
+            .iter()
+            .find(|p| lower.starts_with(*p))
+        else {
+            return Err(format!(
+                "system Linux path '{raw}' is outside allowed Linux app-support roots"
+            ));
+        };
+        let rest = &norm[matched_prefix.len()..];
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() || contains_glob(parts[0]) {
+            return Err(format!(
+                "system Linux path '{raw}' lacks a concrete app directory"
+            ));
+        }
+        parts
+    } else {
+        return Err("unanchored relative Linux path is forbidden".to_string());
+    };
+
+    if segs.len() > 1 && segs[..segs.len() - 1].iter().any(|s| contains_glob(s)) {
+        return Err("wildcard in non-final directory segment is forbidden".to_string());
+    }
+    if let Some(last) = segs.last()
+        && contains_glob(last)
+    {
+        let literals = last.chars().filter(|c| !matches!(c, '*' | '?')).count();
+        if literals < 3 || last.starts_with("*.") {
+            return Err("overly broad wildcard pattern in leaf segment is forbidden".to_string());
+        }
+    }
+
+    let synthetic_str = norm.replace('*', "sample_app").replace('?', "x");
+    let candidate_path = expand_blueprint_template(&synthetic_str, paths)
+        .ok_or_else(|| format!("cannot expand Linux path '{raw}' within safe blueprint roots"))?;
+    if guard.is_protected_path(&candidate_path) {
+        return Err("rejected by SafetyGuard protected-path policy".to_string());
+    }
+    if is_protected_cleaner_target(&candidate_path) {
+        return Err("rejected by cleaner protected-target policy".to_string());
+    }
+    Ok(norm)
+}
+
+/// Validates a Windows blueprint path (purely lexical so it enforces identically on POSIX/Windows).
+pub fn validate_windows_zap_path(
+    raw: &str,
+    _guard: &SafetyGuard,
+    _paths: &StandardPaths,
+) -> Result<String, String> {
+    let norm = validate_zap_path_common(raw)?;
+    let lower = norm.to_ascii_lowercase();
+    const ALLOWED_WIN_PREFIXES: &[&str] = &[
+        "%localappdata%/",
+        "%appdata%/",
+        "%programdata%/",
+        "%userprofile%/",
+        "~/",
+    ];
+    let Some(matched_prefix) = ALLOWED_WIN_PREFIXES.iter().find(|p| lower.starts_with(*p)) else {
+        return Err(format!(
+            "Windows path '{raw}' must start with %LOCALAPPDATA%, %APPDATA%, %PROGRAMDATA%, %USERPROFILE%, or ~/"
+        ));
+    };
+    let rest = &norm[matched_prefix.len()..];
+    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || contains_glob(parts[0]) {
+        return Err(format!(
+            "Windows path '{raw}' lacks a concrete app directory"
+        ));
+    }
+    let first = parts[0].to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "documents"
+            | "desktop"
+            | "downloads"
+            | "pictures"
+            | "videos"
+            | "music"
+            | "appdata"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".kube"
+            | ".azure"
+            | ".docker"
+            | ".env"
+            | ".git"
+            | "ssh"
+    ) {
+        return Err(format!(
+            "Windows path '{raw}' points inside protected personal/credential folder '{}'",
+            parts[0]
+        ));
+    }
+    let rest_lower = rest.to_ascii_lowercase();
+    const FORBIDDEN_WIN_SUBPATHS: &[&str] = &[
+        "microsoft/credentials",
+        "microsoft/protect",
+        "microsoft/vault",
+        "microsoft/windows/start menu/programs/startup",
+        "microsoft/crypto",
+        "ssh/",
+    ];
+    if FORBIDDEN_WIN_SUBPATHS
+        .iter()
+        .any(|needle| rest_lower.starts_with(needle) || rest_lower.contains(&format!("/{needle}")))
+    {
+        return Err(format!(
+            "Windows path '{raw}' points inside protected Windows credential/startup store"
+        ));
+    }
+    if parts.len() > 1 && parts[..parts.len() - 1].iter().any(|s| contains_glob(s)) {
+        return Err("wildcard in non-final directory segment is forbidden".to_string());
+    }
+    if let Some(last) = parts.last()
+        && contains_glob(last)
+    {
+        let literals = last.chars().filter(|c| !matches!(c, '*' | '?')).count();
+        if literals < 3 || last.starts_with("*.") {
+            return Err("overly broad wildcard pattern in leaf segment is forbidden".to_string());
+        }
+    }
+    Ok(norm)
 }
 
 /// Serializes validated [`AppBlueprintEntry`] items into Broomie `[[app]]` TOML.
@@ -619,5 +816,91 @@ name = "Evil"
 paths_macos = ["~/Library/*"]
 "#;
         assert!(validate_homebrew_zap_blueprints_toml(bad_toml, &paths).is_err());
+    }
+
+    #[test]
+    fn windows_zap_blocks_credentials_dotfiles_and_appdata_escalation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let guard = SafetyGuard::new(&paths, broomie_platform::PrivilegeLevel::User);
+        for bad in [
+            "%USERPROFILE%\\.aws\\credentials",
+            "%USERPROFILE%\\.kube\\config",
+            "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Protect",
+            "%APPDATA%\\Microsoft\\Credentials",
+            "%LOCALAPPDATA%\\Microsoft\\Vault",
+            "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\evil.lnk",
+            "%PROGRAMDATA%\\ssh\\ssh_host_rsa_key",
+        ] {
+            assert!(
+                validate_windows_zap_path(bad, &guard, &paths).is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_linux_and_windows_blueprint_paths_use_os_specific_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let good_toml = r#"
+[[app]]
+id = "cross-app"
+name = "Cross App"
+paths_linux = ["~/.config/cross-app", "~/.cache/cross-app"]
+paths_windows = ['%APPDATA%\CrossApp', '%LOCALAPPDATA%\CrossApp\Cache']
+"#;
+        let parsed = validate_homebrew_zap_blueprints_toml(good_toml, &paths).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        let bad_linux_macos_prefix = r#"
+[[app]]
+id = "bad-linux"
+name = "Bad Linux"
+paths_linux = ["/Library/Application Support/Foo"]
+"#;
+        assert!(validate_homebrew_zap_blueprints_toml(bad_linux_macos_prefix, &paths).is_err());
+
+        let bad_windows_personal = r#"
+[[app]]
+id = "bad-win"
+name = "Bad Win"
+paths_windows = ['%USERPROFILE%\Documents\Secret']
+"#;
+        assert!(validate_homebrew_zap_blueprints_toml(bad_windows_personal, &paths).is_err());
+
+        let bad_windows_broad = r#"
+[[app]]
+id = "bad-win-broad"
+name = "Bad Win Broad"
+paths_windows = ['%APPDATA%\*']
+"#;
+        assert!(validate_homebrew_zap_blueprints_toml(bad_windows_broad, &paths).is_err());
+    }
+
+    #[test]
+    fn compile_homebrew_casks_json_disambiguates_slug_collisions_deterministically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let cask_json = serde_json::json!([
+            {
+                "token": "my.app",
+                "name": ["My App Dot"],
+                "zap": { "trash": ["~/Library/Caches/com.example.mydot"] }
+            },
+            {
+                "token": "my/app",
+                "name": ["My App Slash"],
+                "zap": { "trash": ["~/Library/Caches/com.example.myslash"] }
+            }
+        ])
+        .to_string();
+
+        let report = compile_homebrew_casks_json(&cask_json, &paths).unwrap();
+        assert_eq!(report.blueprints.len(), 2);
+        assert_ne!(report.blueprints[0].id, report.blueprints[1].id);
+        let report2 = compile_homebrew_casks_json(&cask_json, &paths).unwrap();
+        assert_eq!(report.blueprints[0].id, report2.blueprints[0].id);
+        assert_eq!(report.blueprints[1].id, report2.blueprints[1].id);
     }
 }

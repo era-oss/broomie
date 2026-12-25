@@ -582,10 +582,31 @@ pub fn evaluate_menubar_alerts(
     out
 }
 
+fn default_show_in_menu_bar() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Returns `true` when the OS menu bar / system tray icon should exist.
+///
+/// Keeping menu bar visibility decoupled from `minimize_to_tray` lets macOS display the live
+/// `exelban/stats`-style monitor strip immediately on launch while closing the window still
+/// honors `minimize_to_tray`.
+#[must_use]
+pub const fn should_show_tray_icon(
+    minimize_to_tray: bool,
+    menubar_stats: &MenuBarStatsConfig,
+) -> bool {
+    minimize_to_tray || menubar_stats.show_in_menu_bar
+}
+
 /// Complete persisted menu bar monitor configuration stored inside `BroomieConfig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuBarStatsConfig {
+    /// Display Broomie's live menu bar / system tray monitor icon even when `minimize_to_tray`
+    /// is disabled (defaults to `true` on macOS, `false` elsewhere).
+    #[serde(default = "default_show_in_menu_bar")]
+    pub show_in_menu_bar: bool,
     /// Ordered list of active modules displayed in the menu bar / tray strip and Overview.
     pub enabled_modules: Vec<MenuBarModule>,
     /// Visual style rendered in the menu bar / system tray icon.
@@ -615,6 +636,7 @@ pub struct MenuBarStatsConfig {
 impl Default for MenuBarStatsConfig {
     fn default() -> Self {
         Self {
+            show_in_menu_bar: default_show_in_menu_bar(),
             enabled_modules: MenuBarModule::default_enabled(),
             widget_style: MenuBarWidgetStyle::default(),
             show_title_text: true,
@@ -925,6 +947,25 @@ mod tests {
             !alerts
                 .iter()
                 .any(|a| a.kind == MenuBarAlertKind::LowBluetoothBattery && a.label == "Mouse")
+        );
+    }
+
+    #[test]
+    fn tray_icon_visibility_decouples_menubar_from_minimize_to_tray() {
+        let mut cfg = MenuBarStatsConfig {
+            show_in_menu_bar: true,
+            ..MenuBarStatsConfig::default()
+        };
+        assert!(should_show_tray_icon(false, &cfg));
+        assert!(should_show_tray_icon(true, &cfg));
+
+        cfg.show_in_menu_bar = false;
+        assert!(!should_show_tray_icon(false, &cfg));
+        assert!(should_show_tray_icon(true, &cfg));
+
+        assert_eq!(
+            MenuBarStatsConfig::default().show_in_menu_bar,
+            cfg!(target_os = "macos")
         );
     }
 }

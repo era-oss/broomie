@@ -595,6 +595,7 @@ mod rune_ui_tests {
                 battery_percent: Some(82),
                 charging: Some(false),
                 source: "upower".to_string(),
+                ..Default::default()
             }],
         });
         state.resources = Some(ResourceSnapshot {

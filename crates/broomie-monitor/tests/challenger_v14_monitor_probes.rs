@@ -113,6 +113,7 @@ fn challenger_v14_prometheus_bind_normalization_and_label_escaping() {
                 battery_percent: Some(77),
                 charging: Some(false),
                 source: "upower".to_string(),
+                ..Default::default()
             }],
         }),
         ..Default::default()

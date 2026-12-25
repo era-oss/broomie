@@ -271,7 +271,7 @@ pub fn filter_segment_track<S: 'static>(
             .center_y()
             .radius(k.radius.sm)
             .continuous_corners()
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, act.clone());
             });
 
@@ -398,7 +398,7 @@ pub fn filter_trigger_button<S: 'static>(
         .fill(bg)
         .border(1.0, border)
         .hover_fill(k.on(k.c.hover, bg))
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, on_press.clone());
         });
 
@@ -596,7 +596,7 @@ pub fn filter_popover_chip_grid<S: 'static>(
             .fill(fill)
             .border(1.0, border)
             .hover_fill(k.on(k.c.hover, fill))
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, act.clone());
             });
 
@@ -660,7 +660,7 @@ pub fn filter_popover_footer<S: 'static>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(!has_active)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, reset_action.clone());
                 })
                 .build(k),
@@ -670,7 +670,7 @@ pub fn filter_popover_footer<S: 'static>(
             Button::new(tr(lang, "gui.filter.done"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseFilterMenu);
                 })
                 .build(k),
@@ -962,7 +962,7 @@ pub fn active_filter_chips_bar<S: 'static>(
             .fill(chip_bg)
             .border(1.0, chip_border)
             .hover_fill(k.on(k.c.hover, chip_bg))
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, act.clone());
             });
 
@@ -997,7 +997,7 @@ pub fn active_filter_chips_bar<S: 'static>(
             Button::new(reset_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, reset_act.clone());
                 })
                 .build(k)
@@ -1056,7 +1056,7 @@ pub fn list_selection_header<S: 'static>(
             Button::new(h_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, h_act.clone());
                 })
                 .build(k)

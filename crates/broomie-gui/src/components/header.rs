@@ -101,7 +101,7 @@ pub fn build_toolbar<S: GuiHost>(
                 .radius(999.0)
                 .fill(k.c.warning.bg)
                 .border(1.0, k.c.warning.border)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleUiMode);
                 })
                 .child(
@@ -132,13 +132,13 @@ pub fn build_toolbar<S: GuiHost>(
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleJobsDrawer);
         })
         .build(k)
         .key("action-jobs-drawer");
 
-    let mut trailing = row().gap(5.0).center_y().shrink();
+    let mut trailing = row().gap(4.0).center_y().shrink().min_w(0.0);
 
     if section_shows_header_search(state.section) {
         let placeholder = if cfg!(target_os = "macos") {
@@ -146,12 +146,12 @@ pub fn build_toolbar<S: GuiHost>(
         } else {
             tr(lang, "gui.header.search_ctrl_f")
         };
-        let mut search_group = row().gap(2.0).center_y().child(
+        let mut search_group = row().gap(2.0).center_y().shrink().min_w(0.0).child(
             TextInput::new(&state.widgets.search_edit)
                 .placeholder(placeholder)
                 .label(placeholder)
                 .leading_icon(&glyphs::SEARCH)
-                .width(Some(132.0))
+                .width(Some(92.0))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.search_edit)
                 .on_change(move |s: &mut S, tx: &mut Tx| {
                     let q = s.gui().widgets.search_edit.text.clone();
@@ -167,7 +167,7 @@ pub fn build_toolbar<S: GuiHost>(
                     .control_size(ControlSize::Small)
                     .label(tr(lang, "gui.header.clear_search"))
                     .help(tr(lang, "gui.header.clear_search"))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.search_edit.clear();
                         dispatch(s, tx, GuiAction::SetSearchQuery(String::new()));
                     })
@@ -184,7 +184,7 @@ pub fn build_toolbar<S: GuiHost>(
         Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshActiveSection);
             })
             .build(k)
@@ -212,7 +212,7 @@ pub fn build_toolbar<S: GuiHost>(
                 } else {
                     "Ctrl+Alt+I"
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleInspector);
                 })
                 .build(k)

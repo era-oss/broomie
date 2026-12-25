@@ -130,7 +130,7 @@ pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(page == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -148,7 +148,7 @@ pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(page + 1 >= total_pages)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

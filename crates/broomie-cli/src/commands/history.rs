@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::storage::{AuditChainVerificationReport, AuditRecord};
+use broomie_core::storage::{AuditChainVerificationReport, AuditLogFilter, AuditRecord, StorageDb};
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 
@@ -14,7 +14,75 @@ use crate::output::{
     format_number, pad_display, write_json,
 };
 
-/// Runs `broomie history [--limit N] [--verify-chain]` to display audit logs or verify BLAKE3 chain integrity.
+fn build_history_filter(args: &HistoryArgs) -> Option<AuditLogFilter> {
+    let session_id = args
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cleaner_id = args
+        .cleaner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let outcome = args
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let deletion_mode = args
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if session_id.is_none() && cleaner_id.is_none() && outcome.is_none() && deletion_mode.is_none()
+    {
+        return None;
+    }
+
+    Some(AuditLogFilter {
+        session_id,
+        cleaner_id,
+        outcome,
+        deletion_mode,
+        risk_level: None,
+        since: None,
+        until: None,
+        search: None,
+    })
+}
+
+fn record_matches_filter(record: &AuditRecord, filter: &AuditLogFilter) -> bool {
+    if let Some(ref sid) = filter.session_id
+        && record.session_id != *sid
+    {
+        return false;
+    }
+    if let Some(ref cid) = filter.cleaner_id
+        && record.cleaner_id != *cid
+    {
+        return false;
+    }
+    if let Some(ref outcome) = filter.outcome
+        && record.outcome != *outcome
+    {
+        return false;
+    }
+    if let Some(ref mode) = filter.deletion_mode
+        && record.deletion_mode != *mode
+    {
+        return false;
+    }
+    true
+}
+
+/// Runs `broomie history [--limit N] [--cleaner ID] [--outcome O] [--mode M] [--session S] [--verify-chain]`
+/// to display audit logs or verify BLAKE3 chain integrity.
 pub async fn run(
     args: HistoryArgs,
     json: bool,
@@ -26,22 +94,71 @@ pub async fn run(
     }
 
     let limit = args.limit.clamp(1, 500);
-    let events = run_command(backend, CoreCommand::ListAuditLogs { limit }).await?;
-    let logs = events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::AuditLogsReady(records) => Some(records),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            miette!(
-                "{}",
-                cli_tr_fmt(
-                    "cli.common.missing_backend_event",
-                    &[("event", "AuditLogsReady")],
+    let logs = if let Some(filter) = build_history_filter(&args) {
+        let is_standalone = matches!(
+            backend.runtime_info().mode,
+            broomie_core::BackendMode::Standalone
+        );
+        let db_rows = if is_standalone {
+            let db_path = backend.paths().broomie_telemetry_db();
+            let db_filter = filter.clone();
+            tokio::task::spawn_blocking(move || -> miette::Result<Option<Vec<AuditRecord>>> {
+                let Some(db) = StorageDb::open_read_only(&db_path).into_diagnostic()? else {
+                    return Ok(None);
+                };
+                let rows = db
+                    .list_audit_logs_filtered(&db_filter, limit, 0)
+                    .into_diagnostic()?;
+                Ok(Some(rows))
+            })
+            .await
+            .into_diagnostic()??
+        } else {
+            None
+        };
+
+        if let Some(rows) = db_rows {
+            rows
+        } else {
+            let events = run_command(backend, CoreCommand::ListAuditLogs { limit: 500 }).await?;
+            let all = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::AuditLogsReady(records) => Some(records),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "AuditLogsReady")],
+                        )
+                    )
+                })?;
+            all.into_iter()
+                .filter(|r| record_matches_filter(r, &filter))
+                .take(limit)
+                .collect()
+        }
+    } else {
+        let events = run_command(backend, CoreCommand::ListAuditLogs { limit }).await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::AuditLogsReady(records) => Some(records),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "AuditLogsReady")],
+                    )
                 )
-            )
-        })?;
+            })?
+    };
 
     if json {
         return write_json(out, &logs);

@@ -484,6 +484,7 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             battery_percent: Some(74),
             charging: Some(false),
             source: "upower".to_string(),
+            ..Default::default()
         }],
     }));
     state.apply_event(CoreEvent::ResourceTick(Box::new(ResourceSnapshot {
@@ -1058,6 +1059,7 @@ fn phase3_monitor_surfaces_otlp_alert_sinks_wifi_energy_and_sys_spec() {
                 signal_dbm: Some(-48),
                 channel: Some(6),
                 is_connected: true,
+                ..Default::default()
             }],
             lan_neighbors: vec![LanNeighborEntry {
                 ip: "192.168.1.1".to_string(),
@@ -1248,6 +1250,7 @@ fn v14_phase4_monitor_ports_blockers_pinning_timeline_and_boot_diff_parity() {
             time_remaining_mins: Some(255),
             adapter_watts: None,
             temp_celsius: Some(32.5),
+            ..Default::default()
         }),
         smart_disks: Vec::new(),
         bluetooth_batteries: Vec::new(),

@@ -121,7 +121,7 @@ pub fn render<S: GuiHost>(
             Button::new(policy_label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRecoveryConflictPolicy(next_policy));
                 })
                 .build(k)
@@ -241,7 +241,7 @@ pub fn render<S: GuiHost>(
             Button::new(triage_toggle_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleRecoveryTriageGuide);
                 })
                 .build(k)
@@ -316,7 +316,7 @@ fn render_triage_entry_strip<S: GuiHost>(
                 .radius(k.radius.sm)
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_muted)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectRecoveryTriageScenario(idx));
                 })
                 .child(
@@ -475,7 +475,7 @@ pub(super) fn drive_permission_banner<S: GuiHost>(
         Button::new(tr(lang, "recovery.scan.choose_image"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -487,7 +487,7 @@ pub(super) fn drive_permission_banner<S: GuiHost>(
         Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RefreshRecoveryDrives);
             })
             .build(k)

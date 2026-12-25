@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0](https://github.com/era-oss/broomie/releases/tag/v2.8.0) - 2026-12-25
+
+### Added
+
+- **Dedicated macOS Menu Bar visibility toggle & richer Stats telemetry (`broomie-core`, `broomie-gui`, `broomie-i18n`)**: Decoupled menu bar monitor visibility (`show_in_menu_bar`, defaulting to `true` on macOS) from `minimize_to_tray`, added `Settings -> Appearance` switch (`settings-mb-visible-switch`) and 7-language copy, polled lightweight telemetry at `update_interval()` whenever the menu bar icon is visible and not `IconOnly`, tracked live macOS dark/light appearance (`LAST_SYSTEM_DARK`) for crisp contrast, added `net_history` sparklines, extended floating widget/popover metrics (`power_on_hours`/`tbw`, `swap_ins/outs`, `sleep_blockers`, localized `throttle_state`, Clock `Today` button, top network processes, unit toggles), Settings module reordering and world clock quick-add/remove UI, and `boot`/lowest-free disk & lowest BLE battery tray readouts.
+- **Cross-crate feature upgrades (`broomie-cleaners`, `broomie-monitor`, `broomie-analyzer`, `broomie-core`, `broomie-cli`, `broomie-gui`, `broomie-tui`)**:
+  - *Cleaners & Rules*: Partial-failure isolation preserving `Cancelled` propagation, `AgentStorageCleaner` ordered ahead of `NodeDevCleaner`, per-app `active_pids` guards (`messenger`, `mail_attachments`, `ai_dev`, `editors_gaming.toml`, `virtualization.toml`), `state.vscdb` raw/fragmentation reporting, `CLAUDE_CONFIG_DIR` & `PLAYWRIGHT_BROWSERS_PATH` single-dir overrides, `watchOS`/`tvOS`/`visionOS` SDK retention, macOS `tmutil` probe, Linux DaVinci Resolve, `has_long_lived_auth_cookie`, Flatpak/Snap browser coverage, per-file `.lnk` traces with age summary, and macOS/Windows/systemd timer parsing.
+  - *Monitor & Sensors*: Expanded `BatteryHealth` (+7 optional capacity/power/adapter fields), `BluetoothBatteryDevice` (+5 L/R/Case/RSSI/connected fields), `WifiConnectionObservation` (`noise_dbm`, `snr_db`), multi-rail GPU energy summation, and `TOP_PROCESS_LIMIT` raised from `10` to `40` (union of top CPU, RAM, and Disk processes).
+  - *Analyzer & Storage*: ML/VM/package classification (`.gguf`, `.safetensors`, `.onnx`, `.pt`, `.ckpt`, `.qcow2`, `.vhdx`, `.vmdk`, `.vdi`, `.whl`, `.crate`, compound `.tar.*`), pre-compact apparent age/MIME indices, Linux XFS reflink geometry probe (`O_NONBLOCK | O_NOFOLLOW`), `SpaceQuery` `is:sparse/cloud/reflink/clone` predicates, richer `insights` probes (Podman/Lima/Colima/Ollama/HF/LM Studio/AVD/Gradle/WSL2 `ext4.vhdx`), smart duplicate keeper comparator, and `Zstd` default for `insert_disk_snapshot`.
+  - *Core, CLI, GUI & TUI*: 10 MiB rotation + `0600` atomic symlink-safe `operations.log`, expanded `normalize_harness_id` & `pricing_unknown`, `SmartCareSkippedBreakdown`, cached `brew list --cask --versions` in Uninstaller, `broomie history --cleaner/--outcome/--mode/--session` filters, macOS signing/TCC in `diagnostics`, `runtime`/config/tools in `doctor`, 30d daily / 90d weekly dashboard analytics buckets, GPU/NVMe/thermal_zone alert coverage, `avg/min/max` entropy in `drive_imaging`, `build_id`/runtime mode in TUI `About`, and `[Sparse]` provenance badge ordering in TUI `Disk`.
+
+### Changed
+
+- **Upgraded `rune`, `rune-kit`, workspace dependencies & `mise` tools**: Updated `anomalyco/rune` and `rune-kit` to `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` (removing obsolete `[patch.crates-io]` overrides, migrating `.on_press_tx` → `.on_press`, enabling `layer-effects`, `retained-paint`, `partial-damage`, `macos-standard-menus`, `desktop-shell`, `ico`, `cpu-boot`, `tooling`, and updating `APPROVED_RUNE_REV` and `OFL-1.1` in `deny.toml`); bumped `libc`, `lzma-rust2`, `notify`, `thiserror`, `tokio`, `zip`, `zune-jpeg`, `cargo-binstall`, and `just`.
+
+### Fixed
+
+- **Two-pass independent code review & security hardening**:
+  - Refused `PinMcpBaseline` when no real probed `schema_blake3` exists (and now retries with `probe_live_schemas: true` when an initially discovered server lacks a schema hash instead of falling back to `entrypoint_blake3`).
+  - Hardened `operations.log` rotation with `O_NOFOLLOW`, `fchmod`, and safe append fallback on rename failure; expanded `homebrew_zap` forbidden personal/credential/AppData/startup/SSH guards; ensured `os_traces` never deletes parent `Recent` directories wholesale.
+  - Defanged attribute/trailing-slash/Unicode-whitespace closing tags and `_` token boundaries in `llm::sanitize`; made `llm::test_profile` fail when the configured model is missing and fall back only on `404`/`405`/`501`.
+  - Fixed single-pass `parse_generic_reclaimed_bytes`, `resolve_single_env_override_dir` (no `split_paths`), `has_claude_config_marker`, `ProtectedTargetException::ClaudeStaleTranscript` preservation on `.claude/projects/*/*.jsonl`, `O_NONBLOCK | O_NOFOLLOW` on XFS ioctl, `redact_diagnostic_text` on `doctor` TOML errors, `0 Second(s)` timer guard, 0-block sparse/cloud measurement in `insights`, `saturating_add` on bandwidth, `BackendMode::Standalone` guard in `history`, `Recovery` toolbar VI `1.15x` overflow, and `export_macb_timeline_csv_offloads_write_via_spawn_blocking` readiness polling.
+
 ## [2.7.0](https://github.com/era-oss/broomie/releases/tag/v2.7.0) - 2026-12-25
 
 ### Added

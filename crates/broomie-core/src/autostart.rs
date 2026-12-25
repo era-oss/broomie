@@ -1188,7 +1188,18 @@ pub fn set_autostart_for_profile(
                 "systemctl",
                 &["--user", "enable", "--now", LINUX_SYSTEMD_SERVICE_FILENAME],
             ) {
-                tracing::debug!(%err, "systemctl --user enable --now returned error (best-effort)");
+                tracing::warn!(%err, unit = LINUX_SYSTEMD_SERVICE_FILENAME, "systemctl --user enable --now failed");
+                let (_, parsed_mode, command) = parse_linux_systemd_user_service(&content);
+                return Ok(AutoStartStatus {
+                    enabled: true,
+                    mode: parsed_mode,
+                    backend: AutoStartBackend::LinuxSystemdUser,
+                    command,
+                    location,
+                    detail: format!(
+                        "systemd --user unit written ({parsed_mode:?}); activation warning: {err}"
+                    ),
+                });
             }
             let (_, parsed_mode, command) = parse_linux_systemd_user_service(&content);
             return Ok(AutoStartStatus {
@@ -1283,7 +1294,14 @@ pub fn set_autostart_for_os(
                 }
                 write_file_atomic(&path, &content)?;
                 if let Err(err) = runner.run("launchctl", &["bootstrap", &domain, &location]) {
-                    tracing::debug!(%err, "launchctl bootstrap returned error (best-effort)");
+                    if let Err(rm_err) = remove_file_idempotent(&path) {
+                        tracing::debug!(%rm_err, %location, "failed to remove plist after launchctl bootstrap failure");
+                    }
+                    tracing::warn!(%err, %domain, %location, "launchctl bootstrap failed");
+                    return Err(BroomieError::CommandFailed {
+                        program: "launchctl".to_string(),
+                        reason: format!("failed to bootstrap LaunchAgent {location}: {err}"),
+                    });
                 }
                 let (_, parsed_mode, command) = parse_macos_launch_agent_plist(&content);
                 Ok(AutoStartStatus {
@@ -1686,17 +1704,32 @@ mod tests {
         let (dis_en, _, _) = parse_macos_launch_agent_plist(&disabled_plist);
         assert!(!dis_en);
 
-        // Full cross-OS lifecycle using MockRunner (even when launchctl fails best-effort)
+        // Full cross-OS lifecycle using MockRunner: failure on bootstrap must return Err rather
+        // than falsely claiming `enabled: true`, and must not leak an orphan plist.
         let tmp = TempDir::new().expect("tempdir");
         let paths = StandardPaths::for_home(tmp.path().to_path_buf());
         let os = OsKind::MacOs {
             version: "15.0".to_string(),
         };
-        let runner = MockRunner::new(true);
+        let runner = MockRunner::new(false);
 
         let st0 = autostart_status_for_os(&os, &paths, None).expect("status 0");
         assert!(!st0.enabled);
         assert!(!paths.home.join("Library").exists());
+
+        let failing_runner = MockRunner::new(true);
+        let err = set_autostart_for_os(
+            &os,
+            &paths,
+            Path::new("/Applications/broomie"),
+            true,
+            AutoStartMode::Sentinel,
+            &failing_runner,
+            None,
+        )
+        .expect_err("launchctl bootstrap failure must surface as Err");
+        assert!(matches!(err, BroomieError::CommandFailed { .. }));
+        assert!(!macos_launch_agent_plist_path(&paths).exists());
 
         let st1 = set_autostart_for_os(
             &os,
@@ -1751,6 +1784,37 @@ mod tests {
         assert_eq!(calls[1].0, "launchctl");
         assert_eq!(calls[1].1[0], "bootout");
         assert!(calls[1].1[1].starts_with("gui/"));
+    }
+
+    #[test]
+    fn linux_systemd_enable_failure_surfaces_activation_warning() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Ubuntu),
+            arch: "x86_64".to_string(),
+            hostname: "server".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let failing_runner = MockRunner::new(true);
+        let status = set_autostart_for_profile(
+            &profile,
+            &paths,
+            Path::new("/usr/bin/broomie"),
+            true,
+            AutoStartMode::Daemon,
+            &failing_runner,
+            None,
+        )
+        .expect("headless systemd unit write succeeds with activation warning");
+        assert!(status.enabled);
+        assert!(status.detail.contains("activation warning"));
     }
 
     #[test]

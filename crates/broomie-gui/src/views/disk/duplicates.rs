@@ -68,7 +68,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 Button::new(tr(lang, "gui.disk.scan_exact_blake3"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanExactDuplicates);
                     })
                     .build(k),
@@ -168,7 +168,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 Button::new(tr(lang, "gui.disk.scan_media_duplicates"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanMediaDuplicates);
                     })
                     .build(k)
@@ -184,7 +184,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(state.selected_dupe_paths.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -199,7 +199,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(state.selected_dupe_paths.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -214,7 +214,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(state.selected_dupe_paths.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -401,7 +401,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 ButtonVariant::Outline
                             })
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SelectMediaSimilars(strategy));
                             })
                             .build(k)
@@ -413,7 +413,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                         Button::new(tr(lang, "media_dupes.select_all_non_keep"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SelectAllMediaNonKeep);
                             })
                             .build(k)
@@ -423,7 +423,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                         Button::new(tr(lang, "media_dupes.load_thumbnails"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RetryVisibleMediaThumbnails);
                             })
                             .build(k)
@@ -464,7 +464,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 Button::new(tr(lang, "media_dupes.save_rule_btn"))
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -478,7 +478,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 Button::new(tr(lang, "gui.modal.btn_close"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -614,7 +614,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                             .variant(IconButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
                             .label(tr(lang, "gui.disk.quick_look"))
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::OpenQuickLook(p_ql.clone()));
                             })
                             .build(k)
@@ -636,7 +636,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 .radius(k.radius.xs)
                                 .fill(if sel { k.c.layer_03 } else { k.c.layer_02 })
                                 .border(1.0, if sel { k.c.bg_accent } else { k.c.border_muted })
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ToggleMediaDuplicate(p.clone()));
                                 })
                                 .child(thumb_box)
@@ -699,7 +699,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
     let hygiene_scan_btn = Button::new(tr(lang, "gui.disk.scan_hygiene"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanHygiene);
         })
         .build(k)
@@ -708,7 +708,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.selected_hygiene_paths.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanHygiene);
         })
         .build(k)
@@ -717,7 +717,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
     let broken_scan_btn = Button::new(tr(lang, "gui.disk.scan_broken_files"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanBrokenFiles);
         })
         .build(k)
@@ -726,7 +726,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
         .disabled(state.selected_broken_paths.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanBrokenFiles);
         })
         .build(k)
@@ -992,7 +992,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                     })
                     .control_size(ControlSize::Regular)
                     .disabled(state.selected_dupe_paths.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestCleanExactDuplicates);
                     })
                     .build(k)
@@ -1023,7 +1023,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                         .variant(media_clean_variant)
                         .control_size(ControlSize::Regular)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestCleanMediaDuplicates);
                         })
                         .build(k)

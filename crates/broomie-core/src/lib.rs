@@ -212,7 +212,7 @@ pub use menubar_stats::{
     MIN_MENUBAR_UPDATE_INTERVAL_SECS, MenuBarAlertKind, MenuBarAlertSample, MenuBarAlertThresholds,
     MenuBarModule, MenuBarStatsConfig, MenuBarThresholdAlert, MenuBarWidgetStyle, NetworkSpeedUnit,
     TemperatureUnit, WorldClockEntry, build_calendar_month, evaluate_menubar_alerts,
-    shift_year_month,
+    shift_year_month, should_show_tray_icon,
 };
 pub use optimizer::{
     BTRFS_RESIZE_SLACK_THRESHOLD_BYTES, BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding,

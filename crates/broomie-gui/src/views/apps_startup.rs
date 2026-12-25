@@ -740,7 +740,7 @@ fn render_uninstaller<S: GuiHost>(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshActiveSection);
                     })
                     .build(k),
@@ -1031,7 +1031,7 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
                 Button::new(tr(lang, "uninstaller.batch_dry_run_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1046,7 +1046,7 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Mini)
                     .disabled(state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1060,7 +1060,7 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
                 Button::new(tr(lang, "uninstaller.batch_clear_btn"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ClearBatchUninstallQueue);
                     })
                     .build(k)
@@ -1099,7 +1099,7 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
                         Button::new(tr(lang, "uninstaller.batch_remove_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1207,7 +1207,7 @@ fn render_install_trace_card<S: GuiHost>(
             Button::new(tr(lang, "install_trace.capture_before"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let label = s.gui().install_trace_app_name.trim().to_string();
                     let resolved = if label.is_empty() {
                         "pre-install".to_string()
@@ -1224,7 +1224,7 @@ fn render_install_trace_card<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.install_baseline.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let app_name = s.gui().install_trace_app_name.trim().to_string();
                     let resolved = if app_name.is_empty() {
                         s.gui()
@@ -1244,7 +1244,7 @@ fn render_install_trace_card<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshInstallTraces);
                 })
                 .build(k)
@@ -1409,7 +1409,7 @@ fn render_install_trace_card<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(!can_clean)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CleanInstallTrace(tid_clean.clone()));
                             })
                             .build(k)
@@ -1419,7 +1419,7 @@ fn render_install_trace_card<S: GuiHost>(
                         Button::new(tr(lang, "settings.remove_item"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1996,7 +1996,7 @@ fn render_orphans<S: GuiHost>(
             let scan_cta = Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshActiveSection);
                 })
                 .build(k)
@@ -2014,7 +2014,7 @@ fn render_orphans<S: GuiHost>(
             let reset_cta = Button::new(tr(lang, "gui.apps.orphans_reset_filters"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResetOrphanFilters);
                 })
                 .build(k)
@@ -2121,7 +2121,7 @@ fn render_orphans<S: GuiHost>(
                 .w_full()
                 .min_w(0.0)
                 .gap(3.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectOrphanEntry(id_inspect.clone()));
                 })
                 .child(header_row)
@@ -2196,7 +2196,7 @@ fn render_orphans<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(reveal_label)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
                     })
                     .build(k)
@@ -2207,7 +2207,7 @@ fn render_orphans<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(copy_label)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                     })
                     .build(k)
@@ -2260,7 +2260,7 @@ fn render_orphans<S: GuiHost>(
             Button::new(tr(lang, "gui.apps.orphans_clear_sel"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearOrphanSelection);
                 })
                 .build(k)
@@ -2272,7 +2272,7 @@ fn render_orphans<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(state.selected_orphan_ids.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RequestCleanOrphans);
             })
             .build(k)
@@ -2609,7 +2609,7 @@ fn render_outdated<S: GuiHost>(
     let preview_btn = Button::new(tr(lang, "upgrade.preview_plan"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::PlanUniversalUpgrade);
         })
         .build(k)
@@ -2619,7 +2619,7 @@ fn render_outdated<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(ready_count == 0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -2636,7 +2636,7 @@ fn render_outdated<S: GuiHost>(
     .variant(ButtonVariant::Submit)
     .control_size(ControlSize::Small)
     .disabled(ready_count == 0)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(
             s,
             tx,
@@ -2864,7 +2864,7 @@ fn render_outdated<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::COPY)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -2924,7 +2924,7 @@ fn render_outdated<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .icon(&glyphs::COPY)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2969,7 +2969,7 @@ fn render_outdated<S: GuiHost>(
                 Button::new(tr(lang, "upgrade.preview_plan"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PlanUniversalUpgrade);
                     })
                     .build(k),
@@ -3034,7 +3034,7 @@ fn render_outdated<S: GuiHost>(
                         Button::new(tr(lang, "upgrade.bundle_diff"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -3153,7 +3153,7 @@ fn render_outdated<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -3180,7 +3180,7 @@ fn render_outdated<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(is_ver_skipped || item.latest_version.trim().is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3219,7 +3219,7 @@ fn render_outdated<S: GuiHost>(
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -3241,7 +3241,7 @@ fn render_outdated<S: GuiHost>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .icon(&glyphs::COPY)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3493,7 +3493,7 @@ fn render_outdated<S: GuiHost>(
                     Button::new(tr(lang, "upgrade.copy_bundle"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3570,7 +3570,7 @@ fn render_outdated<S: GuiHost>(
                     .control_size(ControlSize::Small)
                     .icon(&glyphs::COPY)
                     .disabled(ready_cmds.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -3585,7 +3585,7 @@ fn render_outdated<S: GuiHost>(
                 Button::new(tr(lang, "recovery.confirm.dry_run"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -3600,7 +3600,7 @@ fn render_outdated<S: GuiHost>(
                 ))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3801,7 +3801,7 @@ fn render_extensions<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ListBrowserExtensions);
                 })
                 .build(k)
@@ -4040,7 +4040,7 @@ fn render_persistence<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AuditPersistence);
                 })
                 .build(k)
@@ -4110,7 +4110,7 @@ fn render_persistence<S: GuiHost>(
                     Button::new(tr(lang, "gui_m.apps.copy_permalink"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx({
+                        .on_press({
                             let link = verdict.permalink.clone();
                             let toast_msg = tr(lang, "gui_m.apps.vt_link_copied").to_string();
                             move |s: &mut S, tx: &mut Tx| {
@@ -4224,7 +4224,7 @@ fn render_persistence<S: GuiHost>(
                 Button::new(tr(lang, "persistence.vt_lookup"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::LookupVirusTotalHash(sha_owned.clone()));
                     })
                     .build(k)
