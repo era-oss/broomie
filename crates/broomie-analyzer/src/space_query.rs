@@ -5,16 +5,18 @@
 //! - Size comparisons: `size>100mb`, `size<10kb`, `size>=1.5gib`, `size:0b`
 //! - File extensions: `ext:mp4`, `ext:mp4,mkv`
 //! - Entry kind: `type:dir`, `type:file`
+//! - Provenance flags: `is:sparse`, `is:cloud`, `is:reflink`, `is:clone`
 //! - Glob patterns: `*.iso`, `*.log`, `build-*`, `C:\Logs\*.log`
 //! - Plain substring search, quoted terms (`"my file"`), negation (`!term` / `-term`), and `AND`.
 
 use std::cmp::Ordering;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::disk_tree::DiskTreeNode;
+use crate::disk_tree::{DiskTreeNode, NodeProvenanceFlags};
 use crate::error::AnalyzerError;
 use crate::space_lens::DiskSizeBasis;
 
@@ -59,6 +61,32 @@ pub enum QueryEntryType {
     File,
 }
 
+/// Provenance flag filter for `is:sparse`, `is:cloud`, `is:reflink`, `is:clone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryProvenanceKind {
+    /// Sparse file (`NodeProvenanceFlags::SPARSE_FILE`).
+    Sparse,
+    /// Cloud-only placeholder (`NodeProvenanceFlags::CLOUD_PLACEHOLDER`).
+    Cloud,
+    /// CoW reflink-reclaimable worktree dependency directory (`NodeProvenanceFlags::REFLINK_RECLAIMABLE`).
+    Reflink,
+    /// APFS copy-on-write clone (`NodeProvenanceFlags::APFS_CLONE`).
+    Clone,
+}
+
+impl QueryProvenanceKind {
+    /// Returns the matching [`NodeProvenanceFlags`] bit.
+    #[must_use]
+    pub const fn to_flag(self) -> NodeProvenanceFlags {
+        match self {
+            Self::Sparse => NodeProvenanceFlags::SPARSE_FILE,
+            Self::Cloud => NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+            Self::Reflink => NodeProvenanceFlags::REFLINK_RECLAIMABLE,
+            Self::Clone => NodeProvenanceFlags::APFS_CLONE,
+        }
+    }
+}
+
 /// Single parsed predicate inside a [`SpaceQuery`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpaceQueryPredicate {
@@ -70,6 +98,8 @@ pub enum SpaceQueryPredicate {
     Extensions(Vec<String>),
     /// Explicit entry kind (`dir` or `file`).
     EntryType(QueryEntryType),
+    /// Provenance flag filter (`is:sparse`, `is:cloud`, `is:reflink`, `is:clone`).
+    Provenance(QueryProvenanceKind),
     /// Glob pattern matched against basename (or normalized full path when pattern contains `/` or `\`).
     Glob(String),
     /// Case-insensitive substring matched against basename or normalized path.
@@ -360,6 +390,24 @@ fn parse_single_term(token: &str) -> Result<SpaceQueryTerm, AnalyzerError> {
         });
     }
 
+    if let Some(raw_prov) = lower.strip_prefix("is:") {
+        let kind = match raw_prov.trim() {
+            "sparse" => QueryProvenanceKind::Sparse,
+            "cloud" | "dataless" | "placeholder" => QueryProvenanceKind::Cloud,
+            "reflink" | "reclaimable" => QueryProvenanceKind::Reflink,
+            "clone" | "apfs_clone" => QueryProvenanceKind::Clone,
+            other => {
+                return Err(AnalyzerError::ParseError(format!(
+                    "unsupported is:{other} filter (expected is:sparse, is:cloud, is:reflink, or is:clone)"
+                )));
+            }
+        };
+        return Ok(SpaceQueryTerm {
+            negated,
+            predicate: SpaceQueryPredicate::Provenance(kind),
+        });
+    }
+
     let predicate = if body.contains('*') || body.contains('?') {
         SpaceQueryPredicate::Glob(body.to_string())
     } else {
@@ -485,12 +533,16 @@ impl SpaceQuery {
             !t.negated
                 && matches!(
                     t.predicate,
-                    SpaceQueryPredicate::Glob(_) | SpaceQueryPredicate::Substring(_)
+                    SpaceQueryPredicate::Glob(_)
+                        | SpaceQueryPredicate::Substring(_)
+                        | SpaceQueryPredicate::Provenance(
+                            QueryProvenanceKind::Reflink | QueryProvenanceKind::Cloud
+                        )
                 )
         })
     }
 
-    /// Evaluates whether a single entry matches all terms in `self`.
+    /// Evaluates whether a single entry matches all terms in `self` (without provenance flags).
     #[must_use]
     pub fn matches_entry(
         &self,
@@ -499,6 +551,31 @@ impl SpaceQuery {
         size_bytes: u64,
         modified_at: Option<DateTime<Utc>>,
         is_dir: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.matches_entry_with_provenance(
+            name,
+            path,
+            size_bytes,
+            modified_at,
+            is_dir,
+            NodeProvenanceFlags::NONE,
+            now,
+        )
+    }
+
+    /// Evaluates whether a single entry matches all terms in `self`, including `provenance` flags
+    /// for `is:sparse`, `is:cloud`, `is:reflink`, and `is:clone` predicates.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn matches_entry_with_provenance(
+        &self,
+        name: &str,
+        path: &Path,
+        size_bytes: u64,
+        modified_at: Option<DateTime<Utc>>,
+        is_dir: bool,
+        provenance: NodeProvenanceFlags,
         now: DateTime<Utc>,
     ) -> bool {
         let base = lexical_basename(path, name);
@@ -529,6 +606,7 @@ impl SpaceQuery {
                     QueryEntryType::Dir => is_dir,
                     QueryEntryType::File => !is_dir,
                 },
+                SpaceQueryPredicate::Provenance(kind) => provenance.contains(kind.to_flag()),
                 SpaceQueryPredicate::Glob(pat) => {
                     let norm_pat = normalize_slashes(pat);
                     if norm_pat.contains('/') {
@@ -571,6 +649,26 @@ impl SpaceQuery {
             now,
         )
     }
+
+    /// Evaluates whether a [`DiskTreeNode`] matches all terms under `basis` with `provenance`.
+    #[must_use]
+    pub fn matches_node_with_provenance(
+        &self,
+        node: &DiskTreeNode,
+        provenance: NodeProvenanceFlags,
+        now: DateTime<Utc>,
+        basis: DiskSizeBasis,
+    ) -> bool {
+        self.matches_entry_with_provenance(
+            &node.name,
+            &node.path,
+            basis.node_bytes(node),
+            node.modified_at,
+            node.is_dir,
+            provenance,
+            now,
+        )
+    }
 }
 
 /// Filters `root` recursively in-memory according to `query` without re-walking the filesystem.
@@ -589,23 +687,47 @@ pub fn filter_disk_tree(
     if query.is_empty() {
         return Some(root.clone());
     }
-    filter_disk_tree_inner(root, query, now, basis, true)
+    filter_disk_tree_inner(root, query, None, now, basis, true)
+}
+
+/// Filters `root` recursively using `provenance_by_path` so `is:sparse`, `is:cloud`,
+/// `is:reflink`, and `is:clone` match annotated nodes accurately.
+#[must_use]
+pub fn filter_disk_tree_with_provenance(
+    root: &DiskTreeNode,
+    query: &SpaceQuery,
+    provenance_by_path: &BTreeMap<PathBuf, NodeProvenanceFlags>,
+    now: DateTime<Utc>,
+    basis: DiskSizeBasis,
+) -> Option<DiskTreeNode> {
+    if query.is_empty() {
+        return Some(root.clone());
+    }
+    filter_disk_tree_inner(root, query, Some(provenance_by_path), now, basis, true)
 }
 
 fn filter_disk_tree_inner(
     node: &DiskTreeNode,
     query: &SpaceQuery,
+    provenance_by_path: Option<&BTreeMap<PathBuf, NodeProvenanceFlags>>,
     now: DateTime<Utc>,
     basis: DiskSizeBasis,
     is_root: bool,
 ) -> Option<DiskTreeNode> {
+    let prov = provenance_by_path
+        .and_then(|m| m.get(&node.path).copied())
+        .unwrap_or(NodeProvenanceFlags::NONE);
     if !node.is_dir {
-        return query.matches_node(node, now, basis).then(|| node.clone());
+        return query
+            .matches_node_with_provenance(node, prov, now, basis)
+            .then(|| node.clone());
     }
 
     let mut filtered_children = Vec::new();
     for child in &node.children {
-        if let Some(kept) = filter_disk_tree_inner(child, query, now, basis, false) {
+        if let Some(kept) =
+            filter_disk_tree_inner(child, query, provenance_by_path, now, basis, false)
+        {
             filtered_children.push(kept);
         }
     }
@@ -648,7 +770,10 @@ fn filter_disk_tree_inner(
         });
     }
 
-    if !is_root && query.can_match_dir_directly() && query.matches_node(node, now, basis) {
+    if !is_root
+        && query.can_match_dir_directly()
+        && query.matches_node_with_provenance(node, prov, now, basis)
+    {
         return Some(node.clone());
     }
 
@@ -838,10 +963,80 @@ mod tests {
     fn rejects_malformed_queries_cleanly() {
         assert!(SpaceQuery::parse("\"unclosed").is_err());
         assert!(SpaceQuery::parse("type:symlink").is_err());
+        assert!(SpaceQuery::parse("is:").is_err());
+        assert!(SpaceQuery::parse("is:unknown").is_err());
         assert!(SpaceQuery::parse("size>abc").is_err());
         assert!(SpaceQuery::parse("age>10z").is_err());
         assert!(SpaceQuery::parse("ext:").is_err());
         assert!(SpaceQuery::parse("!").is_err());
         assert!(SpaceQuery::parse("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn provenance_predicates_match_flags_and_negations() {
+        let now = Utc::now();
+        let sparse = file_node("vm.qcow2", "/vms/vm.qcow2", 4096, Some(now));
+        let cloud = file_node("movie.mov", "/cloud/movie.mov", 0, Some(now));
+        let clone = file_node("dup.bin", "/data/dup.bin", 8192, Some(now));
+        let reflink_dir = dir_node("node_modules", "/repo/node_modules", Some(now), Vec::new());
+        let plain = file_node("notes.txt", "/docs/notes.txt", 128, Some(now));
+        let root = dir_node(
+            "root",
+            "/",
+            Some(now),
+            vec![
+                sparse.clone(),
+                cloud.clone(),
+                clone.clone(),
+                reflink_dir.clone(),
+                plain,
+            ],
+        );
+
+        let mut prov = BTreeMap::new();
+        prov.insert(sparse.path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+        prov.insert(cloud.path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+        prov.insert(clone.path.clone(), NodeProvenanceFlags::APFS_CLONE);
+        prov.insert(
+            reflink_dir.path.clone(),
+            NodeProvenanceFlags::REFLINK_RECLAIMABLE,
+        );
+
+        for (query, expected_name) in [
+            ("is:sparse", "vm.qcow2"),
+            ("is:cloud", "movie.mov"),
+            ("is:dataless", "movie.mov"),
+            ("is:clone", "dup.bin"),
+            ("is:reflink", "node_modules"),
+        ] {
+            let parsed = SpaceQuery::parse(query).unwrap();
+            let filtered = filter_disk_tree_with_provenance(
+                &root,
+                &parsed,
+                &prov,
+                now,
+                DiskSizeBasis::Allocated,
+            )
+            .expect(query);
+            assert_eq!(filtered.children.len(), 1, "query={query}");
+            assert_eq!(filtered.children[0].name, expected_name, "query={query}");
+        }
+
+        // Negation excludes sparse files and keeps remaining entries.
+        let q_not_sparse = SpaceQuery::parse("!is:sparse type:file").unwrap();
+        let kept = filter_disk_tree_with_provenance(
+            &root,
+            &q_not_sparse,
+            &prov,
+            now,
+            DiskSizeBasis::Allocated,
+        )
+        .unwrap();
+        assert_eq!(kept.file_count, 3);
+        assert!(kept.children.iter().all(|c| c.name != "vm.qcow2"));
+
+        // Without provenance map, is:sparse yields no matches.
+        let q_sparse = SpaceQuery::parse("is:sparse").unwrap();
+        assert!(filter_disk_tree(&root, &q_sparse, now, DiskSizeBasis::Allocated).is_none());
     }
 }

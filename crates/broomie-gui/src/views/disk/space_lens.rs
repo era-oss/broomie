@@ -42,7 +42,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
     let choose_folder_btn = Button::new(tr(lang, "picker.choose_folder"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
         })
         .build(k)
@@ -348,7 +348,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
                             k.c.border_muted
                         },
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectMountedVolume(mp.clone()));
                     })
                     .child(
@@ -420,7 +420,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SwitchDiskSessionCache(root.clone()));
                     })
                     .build(k)
@@ -463,7 +463,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
                 Button::new(tr(lang, "space_lens.open_privacy_settings"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenPrivacySettings);
                     })
                     .build(k)
@@ -473,7 +473,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
                 Button::new(tr(lang, "space_lens.reveal_app"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RevealAppBundle);
                     })
                     .build(k)
@@ -483,7 +483,7 @@ fn render_space_lens_top_strip<S: GuiHost>(
                 Button::new(tr(lang, "space_lens.toggle_unreadable_drawer"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleDiskUnreadableDrawer);
                     })
                     .build(k)
@@ -562,7 +562,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().disk_selected_age_ym == Some(ym) {
                         None
                     } else {
@@ -606,7 +606,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                         k.c.border_muted
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().disk_selected_mime_group.as_deref()
                         == Some(group_name.as_str())
                     {
@@ -647,7 +647,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                 && state.disk_selected_age_ym.is_none()
                 && state.disk_selected_mime_group.is_none(),
         )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ClearSpaceLensFilters);
         })
         .build(k)
@@ -736,7 +736,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(state.disk_hook_template_draft.trim().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SaveCustomDiskHook);
                         })
                         .build(k)
@@ -786,7 +786,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                                 || state.backend_read_only
                                 || tp.as_os_str().is_empty(),
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -805,7 +805,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .icon(&glyphs::CLOSE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DeleteCustomDiskHook(hid_del.clone()));
                         })
                         .build(k)
@@ -962,7 +962,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::ByType));
                 })
                 .build(k)
@@ -976,7 +976,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::ByAge));
                 })
                 .build(k)
@@ -990,7 +990,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::BySize));
                 })
                 .build(k)
@@ -1014,7 +1014,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
             Button::new(root_crumb_display)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
                 })
                 .build(k)
@@ -1029,7 +1029,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 Button::new(seg_display)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(depth));
                     })
                     .build(k)
@@ -1043,7 +1043,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
             Button::new(up_label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(parent_depth));
                 })
                 .build(k)
@@ -1090,7 +1090,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 Button::new(tr(lang, "delete_mode.dry_run"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1106,7 +1106,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 Button::new(tr(lang, "worktree.dedupe_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1253,7 +1253,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             Button::new(tr(lang, "gui.disk.scan_subfolder"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::DrillIntoDiskPath(scan_p.clone()));
                                 })
                                 .build(k)
@@ -1266,7 +1266,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             Button::new(up_label)
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1338,7 +1338,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
                             .disabled(state.disk_breadcrumb.is_empty())
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::MillerMoveColumn(-1));
                             })
                             .build(k)
@@ -1348,7 +1348,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         Button::new("↑")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::MillerMoveRow(-1));
                             })
                             .build(k)
@@ -1358,7 +1358,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         Button::new("↓")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::MillerMoveRow(1));
                             })
                             .build(k)
@@ -1368,7 +1368,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         Button::new("→")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::MillerMoveColumn(1));
                             })
                             .build(k)
@@ -1486,7 +1486,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                                     k.c.border_muted
                                 },
                             )
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1528,7 +1528,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let next = if s.gui().disk_selected_ext_filter.as_deref()
                                 == Some(ext_name.as_str())
                             {
@@ -1625,7 +1625,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                                 })
                                 .control_size(ControlSize::Mini)
                                 .disabled(state.disk_is_remote_readonly)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1698,7 +1698,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     })
                     .control_size(ControlSize::Mini)
                     .disabled(target_covered || state.disk_is_remote_readonly)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1717,7 +1717,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(tr(lang, "gui.disk.quick_look"))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenQuickLook(p_ql_hdr.clone()));
                     })
                     .build(k)
@@ -1760,7 +1760,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if s.gui().disk_sort_by == col_kind {
                             dispatch(s, tx, GuiAction::ToggleDiskSortDir);
                         } else {
@@ -1954,17 +1954,16 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 body_col = body_col
                     .role("button")
                     .label(tr_args(lang, "gui.disk.open", &[&child.name]))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetDiskSelectedPath(Some(p_sel.clone())));
                         dispatch(s, tx, GuiAction::DrillIntoDiskPath(p.clone()));
                     });
             } else {
-                body_col = body_col
-                    .role("button")
-                    .label(child.name.clone())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                body_col = body_col.role("button").label(child.name.clone()).on_press(
+                    move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetDiskSelectedPath(Some(p_sel.clone())));
-                    });
+                    },
+                );
             }
 
             let stage_btn = if is_covered {
@@ -1987,7 +1986,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 })
                 .control_size(ControlSize::Mini)
                 .disabled(state.disk_is_remote_readonly)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2007,7 +2006,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 .control_size(ControlSize::Mini)
                 .label(tr(lang, "gui.disk.quick_look"))
                 .disabled(child_prov.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenQuickLook(p_ql.clone()));
                 })
                 .build(k)
@@ -2160,7 +2159,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "gui.disk.scan_space_lens"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanDiskRoot);
             })
             .build(k);
@@ -2221,7 +2220,7 @@ fn render_space_lens_query_and_rclone_bar<S: GuiHost>(
             Button::new(tr(lang, "key.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearSpaceLensQuery);
                 })
                 .build(k)
@@ -2270,7 +2269,7 @@ fn render_space_lens_query_and_rclone_bar<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
         .disabled(rclone_target_val.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanRcloneDisk(rclone_target_val.clone()));
         })
         .build(k)

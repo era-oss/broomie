@@ -644,7 +644,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshAggregatedApps);
         })
         .build(k)
@@ -763,7 +763,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                     Button::new(tr(lang, "monitor.inspect_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
                         })
                         .build(k)
@@ -777,7 +777,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Mini)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::WakeApp(wake_id.clone()));
                         })
                         .build(k)
@@ -792,7 +792,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,

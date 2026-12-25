@@ -1,6 +1,6 @@
 pkgbase = broomie
 	pkgdesc = Cross-platform system/dev cleaner, resource monitor, agent reaper, and read-only recovery suite
-	pkgver = 2.7.0
+	pkgver = 2.8.0
 	pkgrel = 1
 	url = https://github.com/era-oss/broomie
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = broomie
 	makedepends = libx11
 	makedepends = libxcb
 	makedepends = fontconfig
-	source = broomie-2.7.0.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v2.7.0.tar.gz
+	source = broomie-2.8.0.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v2.8.0.tar.gz
 	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = broomie

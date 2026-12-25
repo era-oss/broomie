@@ -46,7 +46,7 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .disabled(!has_dup_clusters)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::DedupeAllAiModelWeights);
             })
             .build(k)
@@ -75,7 +75,7 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetVramAdvisorContext(ctx_val));
                 })
                 .build(k)
@@ -105,7 +105,7 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetVramAdvisorKvQuant(quant));
                 })
                 .build(k)
@@ -135,7 +135,7 @@ pub(crate) fn render_ai_models_vram_section<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetVramAdvisorParallel(slots));
                 })
                 .build(k)

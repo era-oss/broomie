@@ -27,12 +27,24 @@ chrono = { workspace = true }
 image = { workspace = true, optional = true }
 rune = { workspace = true, features = [
   "accessibility",
+  "cpu-boot",
+  "desktop-shell",
   "embedded-fonts",
-  "png",
-  "svg",
+  "ico",
+  "layer-effects",
   "native-file-dialog",
+  "partial-damage",
+  "png",
+  "retained-paint",
+  "svg",
+  "tooling",
 ], optional = true }
-rune-kit = { workspace = true, optional = true }
+rune-kit = { workspace = true, features = [
+  "chart",
+  "menu",
+  "shell-layout",
+  "table",
+], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -55,7 +67,10 @@ rune = { workspace = true, features = [
 ], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rune = { workspace = true, features = ["metal-backend"], optional = true }
+rune = { workspace = true, features = [
+  "metal-backend",
+  "macos-standard-menus",
+], optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { workspace = true }

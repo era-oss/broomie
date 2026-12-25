@@ -728,7 +728,8 @@ fn probe_4_precompacted_extras_survive_ipc_compaction_and_fallback_when_absent()
     assert_eq!(fb_exts.len(), 2);
     let (fb_age, fb_mime) = direct_state.cached_age_matrix_and_mime();
     assert_eq!(fb_age.len(), 2);
-    assert_eq!(fb_mime.len(), 2);
+    // Both `vm_disk.qcow2` and `archive.tar.zst` classify under `archive` after VM image support.
+    assert_eq!(fb_mime.len(), 1);
 
     let mut rt = new_headless_runtime(direct_state, (1280.0, 900.0));
     rt.frame(0.0);
@@ -765,7 +766,7 @@ fn probe_4_precompacted_extras_survive_ipc_compaction_and_fallback_when_absent()
 
     let (_, post_exts) = drill_state.cached_flat_file_index_and_extensions();
     assert!(
-        post_exts.iter().any(|e| e.extension == "zst"),
-        "Lazy subdir DiskTreeExtrasReady must not clobber root's precompacted extensions (.zst): {post_exts:?}"
+        post_exts.iter().any(|e| e.extension == "tar.zst"),
+        "Lazy subdir DiskTreeExtrasReady must not clobber root's precompacted extensions (.tar.zst): {post_exts:?}"
     );
 }

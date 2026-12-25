@@ -262,7 +262,7 @@ pub fn render_toast_stack<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(tr(lang, "gui.modal.btn_close"))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissToast(id));
                     })
                     .build(k)
@@ -291,7 +291,7 @@ pub fn render_toast_stack<S: GuiHost>(
                     Button::new(tr(lang, "nav.section.logs"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenLogsFromToast(id));
                         })
                         .build(k)
@@ -303,7 +303,7 @@ pub fn render_toast_stack<S: GuiHost>(
                     Button::new(tr(lang, "toast.btn_undo"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,

@@ -30,7 +30,7 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshQuarantineEntries);
         })
         .build(k)
@@ -130,7 +130,7 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
                         Button::new(tr(lang, "delete_mode.dry_run"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -151,7 +151,7 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
                             .disabled(state.backend_read_only)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -172,7 +172,7 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
                             .disabled(state.backend_read_only)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,

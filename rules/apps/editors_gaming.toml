@@ -4,27 +4,10 @@ description = "HTTP, media, and build caches for Steam, Zed, Sublime Text, Teleg
 category = "App"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
-process_names = [
-  "steam",
-  "steam.exe",
-  "steam_osx",
-  "zed",
-  "zed-editor",
-  "Zed",
-  "sublime_text",
-  "Sublime Text",
-  "sublime_text.exe",
-  "telegram-desktop",
-  "Telegram",
-  "Telegram.exe",
-  "thunderbird",
-  "thunderbird-bin",
-  "thunderbird.exe",
-  "Thunderbird",
-]
 
 [[targets]]
 label = "Steam Web & HTTP Caches"
+process_names = ["steam", "steam.exe", "steam_osx"]
 paths = [
   "~/.local/share/Steam/appcache/httpcache",
   "~/.local/share/Steam/config/htmlcache",
@@ -44,6 +27,7 @@ notes = "Steam browser/HTTP caches only; installed games and saves are untouched
 
 [[targets]]
 label = "Steam Depot Cache"
+process_names = ["steam", "steam.exe", "steam_osx"]
 paths = [
   "~/.local/share/Steam/depotcache",
   "~/.steam/steam/depotcache",
@@ -56,6 +40,7 @@ notes = "Steam manifest/depot download cache; installed games are untouched"
 
 [[targets]]
 label = "Zed Editor Caches & Logs"
+process_names = ["zed", "zed-editor", "Zed"]
 paths = [
   "$XDG_CACHE_HOME/zed",
   "~/.local/share/zed/logs",
@@ -68,6 +53,7 @@ risk = "Safe"
 
 [[targets]]
 label = "Sublime Text Caches"
+process_names = ["sublime_text", "Sublime Text", "sublime_text.exe"]
 paths = [
   "$XDG_CACHE_HOME/sublime-text",
   "$XDG_CACHE_HOME/sublime-text-3",
@@ -80,6 +66,7 @@ risk = "Safe"
 
 [[targets]]
 label = "Telegram Media Caches"
+process_names = ["telegram-desktop", "Telegram", "Telegram.exe"]
 paths = [
   "~/.local/share/TelegramDesktop/tdata/user_data/cache",
   "~/.local/share/TelegramDesktop/tdata/user_data/media_cache",
@@ -94,6 +81,12 @@ notes = "Downloaded media cache only; Telegram login sessions are preserved"
 
 [[targets]]
 label = "Thunderbird Caches"
+process_names = [
+  "thunderbird",
+  "thunderbird-bin",
+  "thunderbird.exe",
+  "Thunderbird",
+]
 paths = [
   "$XDG_CACHE_HOME/thunderbird/*/cache2",
   "~/.thunderbird/*/startupCache",

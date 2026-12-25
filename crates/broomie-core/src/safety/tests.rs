@@ -2104,6 +2104,114 @@ fn append_operations_log_creates_private_0600_file() {
     assert_eq!(mode, 0o600);
 }
 
+#[cfg(unix)]
+#[test]
+fn append_operations_log_rotates_at_size_limit_and_keeps_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("state/operations.log");
+    let mk_rec = |sid: &str| AuditRecord {
+        id: None,
+        session_id: sid.to_string(),
+        timestamp: Utc::now(),
+        cleaner_id: "test.cleaner".to_string(),
+        path: "/tmp/example-rotated".to_string(),
+        size_bytes: 128,
+        deletion_mode: "Trash".to_string(),
+        risk_level: "Safe".to_string(),
+        outcome: "Succeeded".to_string(),
+        error_msg: None,
+    };
+
+    super::script_ledger::append_operations_log_with_max_bytes(
+        &log_path,
+        &[mk_rec("sess-first")],
+        50,
+    );
+    assert!(log_path.is_file());
+    let rotated = tmp.path().join("state/operations.log.1");
+    assert!(!rotated.exists());
+
+    super::script_ledger::append_operations_log_with_max_bytes(
+        &log_path,
+        &[mk_rec("sess-second")],
+        50,
+    );
+    assert!(rotated.is_file());
+    let old_content = std::fs::read_to_string(&rotated).expect("read .1");
+    let new_content = std::fs::read_to_string(&log_path).expect("read current");
+    assert!(old_content.contains("sess-first"));
+    assert!(new_content.contains("sess-second"));
+    assert!(!new_content.contains("sess-first"));
+
+    let rot_mode = std::fs::symlink_metadata(&rotated)
+        .expect("stat .1")
+        .permissions()
+        .mode()
+        & 0o777;
+    let cur_mode = std::fs::symlink_metadata(&log_path)
+        .expect("stat log")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(rot_mode, 0o600);
+    assert_eq!(cur_mode, 0o600);
+
+    // Refuse symlink at rotated path.
+    std::fs::remove_file(&rotated).expect("remove .1");
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, b"keep").expect("write victim");
+    std::os::unix::fs::symlink(&victim, &rotated).expect("symlink .1");
+    super::script_ledger::append_operations_log_with_max_bytes(
+        &log_path,
+        &[mk_rec("sess-blocked")],
+        50,
+    );
+    assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_clean_report_ledger_is_atomic_0600_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let report_path = tmp.path().join("reports/clean.ledger");
+    let summary = CleanSummary {
+        session_id: "sess-ledger".to_string(),
+        mode: DeletionMode::DryRun,
+        freed_bytes: 2048,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![],
+    };
+    super::script_ledger::write_clean_report_ledger(&report_path, &summary, &[])
+        .expect("write ledger");
+    let mode = std::fs::symlink_metadata(&report_path)
+        .expect("stat ledger")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, b"untouched").expect("write victim");
+    let link_path = tmp.path().join("reports/link.ledger");
+    std::os::unix::fs::symlink(&victim, &link_path).expect("symlink ledger");
+    let err = super::script_ledger::write_clean_report_ledger(&link_path, &summary, &[])
+        .expect_err("must refuse symlink");
+    assert!(matches!(
+        err,
+        BroomieError::SafetyViolation(SafetyError::SymlinkEscape { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim untouched"),
+        "untouched"
+    );
+}
+
 #[test]
 fn antigravity_cli_conversation_pruner_allowlist_is_strict() {
     let tmp = tempfile::tempdir().expect("tempdir");

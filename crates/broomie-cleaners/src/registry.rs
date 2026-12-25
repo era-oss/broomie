@@ -180,6 +180,12 @@ impl CleanerRegistry {
         #[cfg(target_os = "windows")]
         registry.register(Arc::new(WindowsSystemCleaner));
 
+        // Specialized AI coding agent storage, SQLite VACUUM, and revision/checkpoint pruner
+        // (registered before NodeDevCleaner so safe Playwright revision pruning isn't shadowed by
+        // whole-folder `~/.cache/ms-playwright`, and before RuleCleaner so age-gated FileDelete
+        // paths win deduplication).
+        registry.register(Arc::new(AgentStorageCleaner));
+
         // Global developer toolchain cleaners.
         registry.register(Arc::new(RustDevCleaner));
         registry.register(Arc::new(GoDevCleaner));
@@ -204,10 +210,6 @@ impl CleanerRegistry {
         registry.register(Arc::new(BrowserPrivacyCleaner));
         registry.register(Arc::new(ServiceWorkerCacheCleaner));
         registry.register(Arc::new(OsTracesCleaner));
-
-        // Specialized AI coding agent storage, SQLite VACUUM, and revision/checkpoint pruner
-        // (registered before RuleCleaner so age-gated FileDelete paths win deduplication).
-        registry.register(Arc::new(AgentStorageCleaner));
 
         // Embedded TOML rules + user overrides.
         for rule in load_rules(paths)? {
@@ -353,6 +355,8 @@ impl CleanerRegistry {
         let mut all_items = Vec::new();
         let mut seen_file_delete_paths = crate::fs_util::PathDedupSet::default();
         let mut seen_sweep_paths = crate::fs_util::PathDedupSet::default();
+        let mut seen_vacuum_paths: HashSet<PathBuf> = HashSet::new();
+        let mut seen_cli_commands: HashSet<(String, Vec<String>)> = HashSet::new();
 
         // Phase 1a: specialized built-ins (including HomeProjectScanner, SdkRetentionCleaner &
         // AgentStorageCleaner) run first so their age-gated / Keep-Latest-N items deterministically
@@ -365,6 +369,8 @@ impl CleanerRegistry {
             &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
+            &mut seen_vacuum_paths,
+            &mut seen_cli_commands,
             &mut all_items,
         )
         .await?;
@@ -380,6 +386,8 @@ impl CleanerRegistry {
                 &governed_by_owner,
                 &mut seen_file_delete_paths,
                 &mut seen_sweep_paths,
+                &mut seen_vacuum_paths,
+                &mut seen_cli_commands,
                 &mut all_items,
             )
             .await?;
@@ -394,6 +402,8 @@ impl CleanerRegistry {
             &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
+            &mut seen_vacuum_paths,
+            &mut seen_cli_commands,
             &mut all_items,
         )
         .await?;
@@ -408,6 +418,8 @@ impl CleanerRegistry {
             &governed_by_owner,
             &mut seen_file_delete_paths,
             &mut seen_sweep_paths,
+            &mut seen_vacuum_paths,
+            &mut seen_cli_commands,
             &mut all_items,
         )
         .await?;
@@ -448,6 +460,7 @@ pub(crate) fn normalize_dedup_path(path: &Path) -> PathBuf {
 
 const SCAN_MODULE_CONCURRENCY: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_scan_phase(
     modules: Vec<Arc<dyn CleanerModule>>,
     ctx: &ScanContext<'_>,
@@ -456,6 +469,8 @@ async fn run_scan_phase(
     governed_by_owner: &HashMap<String, crate::fs_util::PathDedupSet>,
     seen_file_delete_paths: &mut crate::fs_util::PathDedupSet,
     seen_sweep_paths: &mut crate::fs_util::PathDedupSet,
+    seen_vacuum_paths: &mut HashSet<PathBuf>,
+    seen_cli_commands: &mut HashSet<(String, Vec<String>)>,
     all_items: &mut Vec<CleanItem>,
 ) -> Result<(), CleanerError> {
     if modules.is_empty() {
@@ -499,13 +514,9 @@ async fn run_scan_phase(
                             os_errno,
                             error_code = "CLEANER_SCAN",
                             error = %err,
-                            "cleaner module scan failed"
+                            "cleaner module scan failed; isolating module and continuing scan"
                         );
-                        Err(CleanerError::ModuleScanFailed {
-                            module_id: meta.id,
-                            module_name: meta.name,
-                            message: err.to_string(),
-                        })
+                        Ok((idx, Vec::new()))
                     }
                 }
             }
@@ -531,29 +542,37 @@ async fn run_scan_phase(
         if let Some(ids) = &filter.only_ids {
             items.retain(|item| ids.contains(&item.cleaner_id) || ids.contains(&item.id));
         }
-        items.retain(|item| {
-            if !matches!(item.method, CleanMethod::FileDelete) {
-                return true;
+        items.retain(|item| match &item.method {
+            CleanMethod::SqliteVacuum => {
+                let canon = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+                seen_vacuum_paths.insert(normalize_dedup_path(&canon))
             }
-            let norm = normalize_dedup_path(&item.path);
-            let blocked_by_governed = governed_by_owner
-                .iter()
-                .any(|(owner_id, set)| *owner_id != item.cleaner_id && set.overlaps(&norm));
-            if blocked_by_governed {
-                return false;
+            CleanMethod::CliCommand { program, args } => {
+                let key = (program.trim().to_ascii_lowercase(), args.clone());
+                seen_cli_commands.insert(key)
             }
-            if item.cleaner_id == "dev.rust.sweep" {
-                if seen_sweep_paths.overlaps(&norm) {
+            CleanMethod::FileDelete => {
+                let norm = normalize_dedup_path(&item.path);
+                let blocked_by_governed = governed_by_owner
+                    .iter()
+                    .any(|(owner_id, set)| *owner_id != item.cleaner_id && set.overlaps(&norm));
+                if blocked_by_governed {
                     return false;
                 }
-                seen_sweep_paths.insert(norm);
-                return true;
+                if item.cleaner_id == "dev.rust.sweep" {
+                    if seen_sweep_paths.overlaps(&norm) {
+                        return false;
+                    }
+                    seen_sweep_paths.insert(norm);
+                    return true;
+                }
+                if seen_file_delete_paths.overlaps(&norm) {
+                    return false;
+                }
+                seen_file_delete_paths.insert(norm);
+                true
             }
-            if seen_file_delete_paths.overlaps(&norm) {
-                return false;
-            }
-            seen_file_delete_paths.insert(norm);
-            true
+            _ => true,
         });
         all_items.extend(items);
     }
@@ -684,5 +703,180 @@ mod tests {
             unc_set.insert(unc_parent);
             assert!(unc_set.overlaps(&unc_child));
         }
+    }
+
+    struct StubCleaner {
+        id: &'static str,
+        fail: Option<fn() -> CleanerError>,
+        items: Vec<CleanItem>,
+    }
+
+    #[async_trait::async_trait]
+    impl CleanerModule for StubCleaner {
+        fn meta(&self) -> crate::traits::CleanerMeta {
+            crate::traits::CleanerMeta {
+                id: self.id.to_string(),
+                name: self.id.to_string(),
+                description: String::new(),
+                category: crate::traits::CleanerCategory::System,
+                risk: crate::traits::RiskLevel::Safe,
+            }
+        }
+
+        fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+            SupportStatus::Supported
+        }
+
+        async fn scan(
+            &self,
+            _ctx: &ScanContext<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Vec<CleanItem>, CleanerError> {
+            if let Some(mk_err) = self.fail {
+                return Err(mk_err());
+            }
+            Ok(self.items.clone())
+        }
+    }
+
+    fn test_profile() -> PlatformProfile {
+        PlatformProfile {
+            os: broomie_platform::OsKind::Linux(broomie_platform::LinuxDistro::Ubuntu),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        }
+    }
+
+    fn test_item(id: &str, path: PathBuf, method: CleanMethod) -> CleanItem {
+        CleanItem {
+            id: id.to_string(),
+            cleaner_id: id.to_string(),
+            label: id.to_string(),
+            path,
+            allowed_root: None,
+            size_bytes: 1024,
+            file_count: 1,
+            category: crate::traits::CleanerCategory::System,
+            risk: crate::traits::RiskLevel::Safe,
+            method,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn with_builtins_registers_agent_storage_before_node_dev() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let reg = CleanerRegistry::with_builtins(&paths).expect("with_builtins");
+        let agent_idx = reg
+            .modules()
+            .iter()
+            .position(|m| m.meta().id == "ai.agent_storage")
+            .expect("ai.agent_storage registered");
+        let node_idx = reg
+            .modules()
+            .iter()
+            .position(|m| m.meta().id == "dev.nodejs")
+            .expect("dev.nodejs registered");
+        assert!(
+            agent_idx < node_idx,
+            "AgentStorageCleaner must precede NodeDevCleaner so Playwright revision pruning wins dedup"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_all_isolates_module_errors_and_deduplicates_vacuum_and_cli_items() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let db_path = tmp.path().join("state.sqlite");
+        std::fs::write(&db_path, b"SQLite format 3\0").expect("write db");
+        let profile = test_profile();
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let mut reg = CleanerRegistry::new();
+        reg.register(Arc::new(StubCleaner {
+            id: "stub.failing",
+            fail: Some(|| CleanerError::InvalidRule("boom".to_string())),
+            items: Vec::new(),
+        }));
+        reg.register(Arc::new(StubCleaner {
+            id: "stub.first",
+            fail: None,
+            items: vec![
+                test_item("vac.a", db_path.clone(), CleanMethod::SqliteVacuum),
+                test_item(
+                    "cli.a",
+                    tmp.path().to_path_buf(),
+                    CleanMethod::CliCommand {
+                        program: "brew".to_string(),
+                        args: vec!["cleanup".to_string()],
+                    },
+                ),
+            ],
+        }));
+        reg.register(Arc::new(StubCleaner {
+            id: "stub.dup",
+            fail: None,
+            items: vec![
+                test_item("vac.b", db_path, CleanMethod::SqliteVacuum),
+                test_item(
+                    "cli.b",
+                    tmp.path().to_path_buf(),
+                    CleanMethod::CliCommand {
+                        program: "BREW".to_string(),
+                        args: vec!["cleanup".to_string()],
+                    },
+                ),
+            ],
+        }));
+
+        let items = reg
+            .scan_all(&ctx, &ScanFilter::default(), &CancellationToken::new())
+            .await
+            .expect("scan_all should isolate non-cancel module error");
+        assert_eq!(
+            items.len(),
+            2,
+            "duplicate vacuum and CLI items must collapse"
+        );
+        assert_eq!(items[0].id, "vac.a");
+        assert_eq!(items[1].id, "cli.a");
+
+        // Cancellation must still propagate.
+        let mut cancel_reg = CleanerRegistry::new();
+        cancel_reg.register(Arc::new(StubCleaner {
+            id: "stub.cancelled",
+            fail: Some(|| CleanerError::Cancelled),
+            items: Vec::new(),
+        }));
+        let err = cancel_reg
+            .scan_all(&ctx, &ScanFilter::default(), &CancellationToken::new())
+            .await
+            .expect_err("cancel must propagate");
+        assert!(matches!(err, CleanerError::Cancelled));
     }
 }

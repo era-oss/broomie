@@ -2074,6 +2074,18 @@ pub struct HistoryArgs {
     /// Verify the BLAKE3 hash-chained audit ledger integrity (exits non-zero on tamper)
     #[arg(long)]
     pub verify_chain: bool,
+    /// Filter entries by exact cleaner or rule identifier
+    #[arg(long, value_name = "CLEANER_ID")]
+    pub cleaner: Option<String>,
+    /// Filter entries by exact outcome (e.g. Deleted, Trashed, Skipped, DryRun, Failed)
+    #[arg(long, value_name = "OUTCOME")]
+    pub outcome: Option<String>,
+    /// Filter entries by exact deletion mode (e.g. DryRun, Trash, Permanent, Shred)
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+    /// Filter entries by exact session identifier
+    #[arg(long, value_name = "SESSION_ID")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Args)]

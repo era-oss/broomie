@@ -661,38 +661,55 @@ impl RealCoreBackend {
                     .iter()
                     .find(|s| s.server_id == server_id || s.server_name == server_id)
                     .cloned();
-                let srv = if let Some(s) = matched {
-                    s
-                } else {
-                    report = audit_mcp_security(
-                        &paths,
-                        &McpSecurityAuditOptions {
-                            probe_live_schemas: true,
-                            project_roots: Vec::new(),
-                            baselines: existing_baselines,
-                            ..Default::default()
-                        },
-                    );
-                    report
-                        .servers
-                        .into_iter()
-                        .find(|s| s.server_id == server_id || s.server_name == server_id)
-                        .ok_or_else(|| {
-                            BroomieError::NotFound(format!(
-                                "MCP server '{server_id}' was not found in discovered agent configs"
-                            ))
-                        })?
+                let srv = match matched {
+                    Some(s)
+                        if s.schema_blake3
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty()) =>
+                    {
+                        s
+                    }
+                    _ => {
+                        report = audit_mcp_security(
+                            &paths,
+                            &McpSecurityAuditOptions {
+                                probe_live_schemas: true,
+                                project_roots: Vec::new(),
+                                baselines: existing_baselines,
+                                ..Default::default()
+                            },
+                        );
+                        report
+                            .servers
+                            .into_iter()
+                            .find(|s| s.server_id == server_id || s.server_name == server_id)
+                            .ok_or_else(|| {
+                                BroomieError::NotFound(format!(
+                                    "MCP server '{server_id}' was not found in discovered agent configs"
+                                ))
+                            })?
+                    }
                 };
 
+                let Some(real_schema_blake3) = srv
+                    .schema_blake3
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(BroomieError::Other(format!(
+                        "MCP server '{}' has no probed schema hash; enable live schema probing before pinning a baseline",
+                        srv.server_name
+                    )));
+                };
                 let now = Utc::now();
                 let rec = McpBaselineRecord {
                     server_id: srv.server_id.clone(),
                     config_path: srv.config_path.to_string_lossy().into_owned(),
                     server_name: srv.server_name,
                     entrypoint_cmd: srv.entrypoint_cmd,
-                    entrypoint_blake3: srv.entrypoint_blake3.clone(),
+                    entrypoint_blake3: srv.entrypoint_blake3,
                     lockfile_blake3: srv.lockfile_blake3,
-                    schema_blake3: srv.schema_blake3.unwrap_or(srv.entrypoint_blake3),
+                    schema_blake3: real_schema_blake3,
                     tools_count: srv.tools_count,
                     resources_count: srv.resources_count,
                     prompts_count: srv.prompts_count,

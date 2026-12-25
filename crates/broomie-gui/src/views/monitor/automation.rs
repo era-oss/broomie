@@ -151,7 +151,7 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(boot.is_none() || state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ExportBootProfileCsv);
         })
         .build(k)
@@ -159,7 +159,7 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshBootProfile);
         })
         .build(k)
@@ -411,7 +411,7 @@ fn render_automation_timeline_card<S: GuiHost>(
     let forensics_btn = Button::new(tr(lang, "automation.open_causal_forensics"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
             dispatch(
                 s,
@@ -527,7 +527,7 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.file_lock_inspect_path.trim().is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let raw = s.gui().file_lock_inspect_path.trim().to_string();
                     if !raw.is_empty() {
                         dispatch(s, tx, GuiAction::InspectFileLocks(vec![PathBuf::from(raw)]));
@@ -697,7 +697,7 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshAppSleepStates);
         })
         .build(k)
@@ -706,7 +706,7 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RestoreAllAppSleep);
         })
         .build(k)
@@ -799,7 +799,7 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Mini)
                         .disabled(state.backend_read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::WakeApp(app_id.clone()));
                         })
                         .build(k)
@@ -833,7 +833,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
     let eval_btn = Button::new(tr(lang, "triggers.evaluate_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::EvaluateTriggersNow);
         })
         .build(k)
@@ -854,7 +854,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
         ButtonVariant::Submit
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleTriggersModal(next_modal));
     })
     .build(k)
@@ -1114,7 +1114,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
                 Button::new(tr(lang, "triggers.save_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SaveTriggerRuleDraft);
                     })
                     .build(k)
@@ -1182,7 +1182,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
                             .disabled(state.backend_read_only)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DeleteTriggerRule(rule_id.clone()));
                             })
                             .build(k)
@@ -1243,7 +1243,7 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(state.backend_read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ApplyPrometheusBindSetting);
                 })
                 .build(k)
@@ -1253,7 +1253,7 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
             Button::new(tr(lang, "prometheus.preview_btn"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RenderPrometheusMetrics);
                 })
                 .build(k)
@@ -1280,7 +1280,7 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
                     Button::new(tr(lang, "key.copy"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1375,7 +1375,7 @@ fn render_otlp_exporter_section<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::PushOtlpMetricsNow);
         })
         .build(k)
@@ -1449,7 +1449,7 @@ fn render_alert_sinks_card<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only || sinks.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::TestAlertSinksNow);
         })
         .build(k)

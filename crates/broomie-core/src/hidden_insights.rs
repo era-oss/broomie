@@ -299,6 +299,7 @@ pub(crate) fn execute_hidden_space_insight_action(
             action,
             &command_display,
             res.succeeded,
+            res.reclaimed_bytes,
             res.error.clone(),
         );
         return Ok(res);
@@ -349,6 +350,12 @@ fn execute_allowlisted_cli(
         Some(format!("`{command_display}` terminated abnormally"))
     };
 
+    let reclaimed_bytes = if cap.succeeded {
+        parse_cli_reclaimed_bytes(action, &cap.stdout, &cap.stderr)
+    } else {
+        0
+    };
+
     Ok(HiddenSpaceInsightCleanResult {
         insight_id,
         action,
@@ -357,9 +364,141 @@ fn execute_allowlisted_cli(
         exit_code: cap.exit_code,
         stdout: cap.stdout,
         stderr: cap.stderr,
-        reclaimed_bytes: 0,
+        reclaimed_bytes,
         error,
     })
+}
+
+/// Parses reclaimed byte totals from allowlisted Docker / OrbStack / mise CLI stdout/stderr.
+pub fn parse_cli_reclaimed_bytes(
+    action: HiddenSpaceInsightAction,
+    stdout: &str,
+    stderr: &str,
+) -> u64 {
+    match action {
+        HiddenSpaceInsightAction::DockerSystemPrune
+        | HiddenSpaceInsightAction::OrbStackDockerPrune => parse_docker_reclaimed_bytes(stdout)
+            .or_else(|| parse_docker_reclaimed_bytes(stderr))
+            .unwrap_or(0),
+        HiddenSpaceInsightAction::MisePrune => parse_generic_reclaimed_bytes(stdout)
+            .or_else(|| parse_generic_reclaimed_bytes(stderr))
+            .unwrap_or(0),
+        HiddenSpaceInsightAction::PruneUnavailableSimulators
+        | HiddenSpaceInsightAction::TrashXcodeDerivedData
+        | HiddenSpaceInsightAction::TrashXcodeSimulatorCaches => 0,
+    }
+}
+
+fn parse_docker_reclaimed_bytes(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("total reclaimed space:")
+            && let Some(bytes) = parse_size_token(rest.trim())
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn is_pure_number_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.chars().any(|c| c.is_ascii_digit())
+        && raw.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && raw.chars().filter(|&c| c == '.').count() <= 1
+}
+
+fn is_generic_unit_token(raw: &str) -> bool {
+    matches!(
+        raw,
+        "byte" | "bytes" | "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib" | "tib"
+    )
+}
+
+fn parse_generic_reclaimed_bytes(output: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if !(lower.contains("reclaim") || lower.contains("freed") || lower.contains("removed")) {
+            continue;
+        }
+        // Take the first authoritative size per summary line to avoid double-counting
+        // parenthetical equivalents like `"removed 100 MB (100000000 bytes)"`.
+        let tokens: Vec<&str> = lower.split_whitespace().collect();
+        let mut i = 0usize;
+        let mut line_total = 0u64;
+        let mut line_found = false;
+        while i < tokens.len() {
+            let cur = tokens[i].trim_matches(['(', ')', ',', '.', ':']);
+            if is_pure_number_token(cur) && i + 1 < tokens.len() && {
+                let next = tokens[i + 1].trim_matches(['(', ')', ',', '.', ':']);
+                is_generic_unit_token(next)
+            } {
+                let next = tokens[i + 1].trim_matches(['(', ')', ',', '.', ':']);
+                if let Some(bytes) = parse_size_token(&format!("{cur}{next}")) {
+                    line_total = line_total.saturating_add(bytes);
+                    line_found = true;
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+            if cur.chars().any(|c| c.is_ascii_alphabetic())
+                && !matches!(
+                    cur.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.'),
+                    "b" | "k" | "m" | "g" | "t"
+                )
+                && let Some(bytes) = parse_size_token(cur)
+            {
+                line_total = line_total.saturating_add(bytes);
+                line_found = true;
+                break;
+            }
+            i += 1;
+        }
+        if line_found {
+            total = total.saturating_add(line_total);
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+fn parse_size_token(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let num_part = trimmed[..split_idx].trim();
+    let unit_part = trimmed[split_idx..].trim().to_ascii_lowercase();
+    if num_part.is_empty() {
+        return None;
+    }
+    let value: f64 = num_part.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit_part.as_str() {
+        "b" | "byte" | "bytes" => 1.0,
+        "kb" => 1_000.0,
+        "mb" => 1_000_000.0,
+        "gb" => 1_000_000_000.0,
+        "tb" => 1_000_000_000_000.0,
+        "kib" | "k" => 1_024.0,
+        "mib" | "m" => 1_024.0 * 1_024.0,
+        "gib" | "g" => 1_024.0 * 1_024.0 * 1_024.0,
+        "tib" | "t" => 1_024.0 * 1_024.0 * 1_024.0 * 1_024.0,
+        _ => return None,
+    };
+    let bytes = value * mult;
+    if !bytes.is_finite() || bytes < 0.0 {
+        return None;
+    }
+    Some(bytes.round() as u64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -484,6 +623,7 @@ fn record_insight_cli_audit(
     action: HiddenSpaceInsightAction,
     command_display: &str,
     succeeded: bool,
+    reclaimed_bytes: u64,
     error_msg: Option<String>,
 ) {
     let Some(db) = storage else {
@@ -495,7 +635,7 @@ fn record_insight_cli_audit(
         timestamp: Utc::now(),
         cleaner_id: format!("hidden_insight.{}", action.insight_id()),
         path: command_display.to_string(),
-        size_bytes: 0,
+        size_bytes: reclaimed_bytes,
         deletion_mode: "CliCommand".to_string(),
         risk_level: "Safe".to_string(),
         outcome: if succeeded { "Deleted" } else { "Failed" }.to_string(),
@@ -795,6 +935,55 @@ mod tests {
                 assert!(!args.iter().any(|a| *a == "-c" || *a == "/C"));
             }
         }
+    }
+
+    #[test]
+    fn parse_cli_reclaimed_bytes_does_not_double_count_or_concat_adjacent_numbers() {
+        assert_eq!(
+            parse_generic_reclaimed_bytes("mise removed 2 150MB"),
+            Some(150_000_000)
+        );
+        assert_eq!(
+            parse_generic_reclaimed_bytes("removed 100 MB (100000000 bytes)"),
+            Some(100_000_000)
+        );
+        assert_eq!(parse_generic_reclaimed_bytes("removed 2 m"), None);
+    }
+
+    #[test]
+    fn parse_cli_reclaimed_bytes_parses_docker_orbstack_and_mise_outputs() {
+        assert_eq!(
+            parse_cli_reclaimed_bytes(
+                HiddenSpaceInsightAction::DockerSystemPrune,
+                "Deleted Containers:\nabc\nTotal reclaimed space: 1.5GB\n",
+                ""
+            ),
+            1_500_000_000
+        );
+        assert_eq!(
+            parse_cli_reclaimed_bytes(
+                HiddenSpaceInsightAction::OrbStackDockerPrune,
+                "Total reclaimed space: 256.5MiB\n",
+                ""
+            ),
+            (256.5 * 1024.0 * 1024.0_f64).round() as u64
+        );
+        assert_eq!(
+            parse_cli_reclaimed_bytes(
+                HiddenSpaceInsightAction::DockerSystemPrune,
+                "Total reclaimed space: 0B\n",
+                ""
+            ),
+            0
+        );
+        assert_eq!(
+            parse_cli_reclaimed_bytes(
+                HiddenSpaceInsightAction::MisePrune,
+                "mise removed node@18.0.0 (freed 140MB)\n",
+                ""
+            ),
+            140_000_000
+        );
     }
 
     #[cfg(unix)]

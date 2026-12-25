@@ -1038,7 +1038,7 @@ fn llm_orchestration_access_class_migration_secrets_and_safety_clamp() {
         Ok(LlmTransportResponse {
             status: 200,
             headers: Vec::new(),
-            body: serde_json::to_vec(&explain_json).unwrap(),
+            body: serde_json::to_vec(&models_json).unwrap(),
         }),
         Ok(LlmTransportResponse {
             status: 200,
@@ -1061,7 +1061,7 @@ fn llm_orchestration_access_class_migration_secrets_and_safety_clamp() {
     )
     .expect("test profile");
     assert!(probe.ok);
-    assert!(probe.structured_supported);
+    assert!(probe.detail.contains("/models"));
 
     let (resolved_id, models) = list_llm_models_with(
         &runtime_cfg,

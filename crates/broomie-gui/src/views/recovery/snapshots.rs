@@ -43,7 +43,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
             Button::new(tr(lang, "recovery.snapshots.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshRecoverySnapshots);
                 })
                 .build(k)
@@ -87,7 +87,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                             k.c.border_muted
                         },
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectRecoverySnapshot(sid.clone()));
                         dispatch(
                             s,
@@ -140,7 +140,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(rec.snapshot_rel_path.as_os_str().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::NavigateSnapshotParent);
                         })
                         .build(k)
@@ -189,7 +189,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                     Button::new(format!("{}/", entry.name))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::BrowseSnapshotPath(rel.clone()));
                         })
                         .build(k),
@@ -284,7 +284,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                     Button::new(tr(lang, "picker.choose_folder"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -301,7 +301,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                             rec.selected_snapshot_paths.is_empty()
                                 || rec.snapshot_restore_dest.is_none(),
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RequestRestoreSelectedSnapshot);
                         })
                         .build(k)
@@ -446,7 +446,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!can_diff)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DiffSnapperSnapshots);
                     })
                     .build(k)
@@ -457,7 +457,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(rollback_target_id.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if let Some(id) = rollback_target_id {
                             dispatch(
                                 s,
@@ -478,7 +478,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(rollback_target_id.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if let Some(id) = rollback_target_id {
                             dispatch(
                                 s,
@@ -646,7 +646,7 @@ fn render_unified_snapshot_history_card<S: GuiHost>(
                     Button::new(tr(lang, "recovery.snapshots.history_search_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SearchSnapshotHistory);
                         })
                         .build(k)
@@ -696,7 +696,7 @@ fn render_unified_snapshot_history_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(!can_diff)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DiffUnifiedSnapshots);
                         })
                         .build(k)
@@ -756,7 +756,7 @@ fn render_unified_snapshot_history_card<S: GuiHost>(
                             Button::new(tr(lang, "recovery.snapshots.restore_one_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,

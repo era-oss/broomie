@@ -118,7 +118,7 @@ pub fn render_mcp_setup_card<S: GuiHost>(
                 })
                 .control_size(ControlSize::Mini)
                 .disabled(props.busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     on_select(s, tx, choice);
                 })
                 .build(k)
@@ -202,7 +202,7 @@ pub fn render_mcp_setup_card<S: GuiHost>(
                     })
                     .control_size(ControlSize::Mini)
                     .disabled(props.busy)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         on_install(s, tx, client_kind, selected_profile);
                     })
                     .build(k)
@@ -215,7 +215,7 @@ pub fn render_mcp_setup_card<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .disabled(props.busy)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         on_uninstall(s, tx, client_kind);
                     })
                     .build(k)
@@ -275,7 +275,7 @@ pub fn render_mcp_setup_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(props.busy)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             on_preview(s, tx, profile_for_preview);
                         })
                         .build(k)
@@ -286,7 +286,7 @@ pub fn render_mcp_setup_card<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(props.busy)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             on_install_all(s, tx, profile_for_install);
                         })
                         .build(k)

@@ -91,7 +91,7 @@ pub fn render<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(true)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ResetSettingsDraft);
                     })
                     .build(k)
@@ -102,7 +102,7 @@ pub fn render<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(true)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SaveSettings);
                     })
                     .build(k)
@@ -190,7 +190,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "settings.reset"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ResetSettingsDraft);
                     })
                     .build(k)
@@ -198,7 +198,7 @@ pub fn render<S: GuiHost>(
                 Button::new(tr(lang, "settings.save"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SaveSettings);
                     })
                     .build(k)
@@ -397,7 +397,7 @@ fn render_appearance_tab<S: GuiHost>(
             )
             .hover_fill(k.c.layer_02)
             .hover_border(k.c.border_base)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if !reduced_motion {
                     tx.color_motion(color_motion);
                 }
@@ -443,7 +443,7 @@ fn render_appearance_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetLanguagePreview(option_lang));
                 })
                 .build(k)
@@ -540,7 +540,7 @@ fn render_appearance_tab<S: GuiHost>(
                 Button::new(tr(lang, "gui.settings.re_open_setup_wizard"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenOnboarding);
                     })
                     .build(k)
@@ -566,7 +566,7 @@ fn render_appearance_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(!can_dec_font)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StepUiFontScale(-1));
                 })
                 .build(k)
@@ -589,7 +589,7 @@ fn render_appearance_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(!can_inc_font)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StepUiFontScale(1));
                 })
                 .build(k)
@@ -601,7 +601,7 @@ fn render_appearance_tab<S: GuiHost>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .disabled(is_default_font_scale)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResetUiFontScale);
                 })
                 .build(k)
@@ -678,7 +678,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSettingsIdleDays(days));
                 })
                 .build(k),
@@ -691,7 +691,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
             Button::new("-1d")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSettingsIdleDays(dec_idle));
                 })
                 .build(k),
@@ -700,7 +700,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
             Button::new("+1d")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSettingsIdleDays(inc_idle));
                 })
                 .build(k),
@@ -781,7 +781,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     Button::new(tr(lang, "settings.add_item"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let val = s.gui().widgets.exclude_edit.text.trim().to_string();
                             if !val.is_empty() {
                                 s.gui_mut().widgets.exclude_edit.clear();
@@ -794,7 +794,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     Button::new(tr(lang, "picker.add_exclude"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -827,7 +827,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     Button::new(format!("× {}", tr(lang, "settings.remove_item")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveExcludePattern(i));
                         })
                         .build(k),
@@ -875,7 +875,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     Button::new(tr(lang, "settings.add_item"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let val = s.gui().widgets.whitelist_edit.text.trim().to_string();
                             if !val.is_empty() {
                                 s.gui_mut().widgets.whitelist_edit.clear();
@@ -908,7 +908,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     Button::new(format!("× {}", tr(lang, "settings.remove_item")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveWhitelistDomain(i));
                         })
                         .build(k),
@@ -944,7 +944,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetVaultMaxQuotaMb(mb));
                 })
                 .build(k)
@@ -962,7 +962,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetVaultRetentionDays(days));
                 })
                 .build(k)
@@ -1057,7 +1057,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1083,7 +1083,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetSmartCareLowDiskThreshold(pct));
             })
             .build(k)
@@ -1167,7 +1167,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRunawayCpuPercent(pct));
                 })
                 .build(k),
@@ -1184,7 +1184,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRunawayRssMb(mb));
                 })
                 .build(k),
@@ -1201,7 +1201,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRadarIntervalMinutes(mins));
                 })
                 .build(k),
@@ -1218,7 +1218,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetMinReleaseAgeDays(days));
                 })
                 .build(k)
@@ -1364,7 +1364,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                         Button::new(tr(lang, "settings.add_item"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let val = s.gui().widgets.vt_api_key_edit.text.clone();
                                 s.gui_mut().widgets.clear_vt_api_key();
                                 dispatch(s, tx, GuiAction::SetVirusTotalApiKey(val));
@@ -1377,7 +1377,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(!vt_configured)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ClearVirusTotalApiKey);
                             })
                             .build(k)
@@ -1424,7 +1424,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     Button::new(tr(lang, "picker.choose_file"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickFile(FilePickTarget::CleanerMlXmlFile));
                         })
                         .build(k)
@@ -1435,7 +1435,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(state.cleanerml_xml_draft.trim().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let xml = s.gui().cleanerml_xml_draft.clone();
                             dispatch(
                                 s,
@@ -1572,7 +1572,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                             state.community_rule_filename.trim().is_empty()
                                 || state.community_rule_toml_draft.trim().is_empty(),
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1594,7 +1594,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                             state.community_rule_filename.trim().is_empty()
                                 || state.community_rule_toml_draft.trim().is_empty(),
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1719,7 +1719,7 @@ fn render_policy_envelopes_card<S: GuiHost>(
                 Button::new(tr(lang, "gui_m.envelope.inspect_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::InspectPolicyEnvelopes);
                     })
                     .build(k)
@@ -1820,7 +1820,7 @@ fn render_policy_envelopes_card<S: GuiHost>(
                                 Button::new(dry_label)
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -1838,7 +1838,7 @@ fn render_policy_envelopes_card<S: GuiHost>(
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Mini)
                                     .disabled(env.revoked)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -2100,7 +2100,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDaemonIdleTimeoutSecs(secs));
                 })
                 .build(k),
@@ -2220,7 +2220,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetMenuBarWidgetStyle(target));
                 })
                 .build(k)
@@ -2240,13 +2240,118 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleMenuBarModule(target));
                 })
                 .build(k)
                 .key(format!("settings-mb-mod-{}", target.id())),
         );
     }
+
+    let active_len = mb.enabled_modules.len();
+    let mut active_order_row = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for (idx, &module) in mb.enabled_modules.iter().enumerate() {
+        let mod_id = module.id();
+        active_order_row = active_order_row.child(
+            row()
+                .key(format!("settings-mb-order-chip-{mod_id}"))
+                .px(6.0)
+                .py(2.0)
+                .gap(3.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(tr(lang, module.i18n_key()))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("↑")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .disabled(idx == 0)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::MoveMenuBarModule { module, delta: -1 });
+                        })
+                        .build(k)
+                        .key(format!("settings-mb-move-up-{mod_id}")),
+                )
+                .child(
+                    Button::new("↓")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .disabled(idx + 1 >= active_len)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::MoveMenuBarModule { module, delta: 1 });
+                        })
+                        .build(k)
+                        .key(format!("settings-mb-move-down-{mod_id}")),
+                ),
+        );
+    }
+
+    let mut world_clocks_col = col().w_full().min_w(0.0).gap(6.0);
+    if !mb.world_clocks.is_empty() {
+        let mut pinned_row = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+        for (idx, wc) in mb.world_clocks.iter().enumerate() {
+            pinned_row = pinned_row.child(
+                row()
+                    .key(format!("settings-mb-clock-pinned-{idx}"))
+                    .px(6.0)
+                    .py(2.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(format!("{} ({})", wc.label, wc.formatted_offset()))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::RemoveWorldClock(idx));
+                            })
+                            .build(k)
+                            .key(format!("settings-mb-clock-rm-{idx}")),
+                    ),
+            );
+        }
+        world_clocks_col = world_clocks_col.child(pinned_row);
+    }
+    let mut presets_row = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for preset in broomie_core::WorldClockEntry::presets() {
+        let already_pinned = mb.world_clocks.iter().any(|w| {
+            w.label.eq_ignore_ascii_case(&preset.label)
+                && w.utc_offset_minutes == preset.utc_offset_minutes
+        });
+        let slug = preset.label.to_ascii_lowercase().replace(' ', "-");
+        let add_entry = preset.clone();
+        presets_row = presets_row.child(
+            Button::new(format!("+ {}", preset.label))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(already_pinned)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AddWorldClock(add_entry.clone()));
+                })
+                .build(k)
+                .key(format!("settings-mb-clock-add-{slug}")),
+        );
+    }
+    world_clocks_col = world_clocks_col.child(presets_row);
 
     let mut interval_pills = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
     for &secs in broomie_core::MENUBAR_UPDATE_INTERVAL_OPTIONS_SECS {
@@ -2258,7 +2363,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetMenuBarUpdateInterval(secs));
                 })
                 .build(k)
@@ -2281,7 +2386,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     },
                 )
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2301,7 +2406,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     },
                 )
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2327,7 +2432,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     },
                 )
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2347,7 +2452,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     },
                 )
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2361,6 +2466,19 @@ fn render_daemon_startup_tab<S: GuiHost>(
     let menubar_stats_rows = vec![
         setting_row(
             theme,
+            "settings-row-mb-visible",
+            tr(lang, "menubar.settings.show_in_bar"),
+            Some(tr(lang, "menubar.settings.show_in_bar_desc").to_string()),
+            Switch::new(mb.show_in_menu_bar)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarVisible);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.show_in_bar"))
+                .key("settings-mb-visible-switch"),
+        ),
+        setting_row(
+            theme,
             "settings-row-mb-style",
             tr(lang, "menubar.style.title"),
             Some(tr(lang, "menubar.style.desc").to_string()),
@@ -2371,7 +2489,12 @@ fn render_daemon_startup_tab<S: GuiHost>(
             "settings-row-mb-modules",
             tr(lang, "menubar.modules.title"),
             Some(tr(lang, "menubar.modules.desc").to_string()),
-            module_pills,
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(module_pills)
+                .child(active_order_row),
         ),
         setting_row(
             theme,
@@ -2432,6 +2555,13 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 .build(k)
                 .label(tr(lang, "menubar.settings.week_numbers"))
                 .key("settings-mb-weeks-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-world-clocks",
+            tr(lang, "menubar.mod.clock"),
+            None,
+            world_clocks_col,
         ),
         setting_row(
             theme,
@@ -2544,14 +2674,14 @@ fn render_daemon_startup_tab<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshDaemonJobs);
                 })
                 .build(k),
             Button::new(tr(lang, "nav.open_jobs_drawer"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleJobsDrawer);
                 })
                 .build(k),
@@ -2559,7 +2689,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(!is_daemon)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestStopDaemon);
                 })
                 .build(k),
@@ -2760,7 +2890,7 @@ fn render_permissions_tab<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.permissions_busy)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::StabilizeMacosSigning);
                     })
                     .build(k)
@@ -2794,7 +2924,7 @@ fn render_permissions_tab<S: GuiHost>(
             Button::new(tr(lang, "gui.settings.setup_wizard"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenOnboarding);
                 })
                 .build(k)
@@ -2803,7 +2933,7 @@ fn render_permissions_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(state.permissions_busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshPermissions);
                 })
                 .build(k)
@@ -2812,7 +2942,7 @@ fn render_permissions_tab<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.permissions_busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::GrantAllPermissions);
                 })
                 .build(k)
@@ -2864,7 +2994,7 @@ fn render_permissions_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetElevationPreference(pref));
                 })
                 .build(k)
@@ -2951,7 +3081,7 @@ fn render_permissions_tab<S: GuiHost>(
                     Button::new(tr(lang, "elevation.session.lock_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ClearSessionElevationPassword);
                         })
                         .build(k)
@@ -3077,7 +3207,7 @@ fn render_permission_row<S: GuiHost>(
         .variant(btn_variant)
         .control_size(ControlSize::Small)
         .disabled(state.permissions_busy || !entry.can_grant)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::GrantPermission(perm_id));
         })
         .build(k)
@@ -3189,7 +3319,7 @@ fn render_system_helper_tab<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "helper.refresh_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshHelperStatus);
         })
         .build(k)
@@ -3198,7 +3328,7 @@ fn render_system_helper_tab<S: GuiHost>(
     let dry_run_btn = Button::new(tr(lang, "helper.dry_run_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::DryRunInstallHelperService);
         })
         .build(k)
@@ -3208,7 +3338,7 @@ fn render_system_helper_tab<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(installed)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestInstallHelperService);
         })
         .build(k)
@@ -3218,7 +3348,7 @@ fn render_system_helper_tab<S: GuiHost>(
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
         .disabled(!installed)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestUninstallHelperService);
         })
         .build(k)
@@ -3383,7 +3513,7 @@ fn render_datasets_tab<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "datasets.refresh_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshDatasetStatuses);
         })
         .build(k)
@@ -3636,7 +3766,7 @@ fn render_datasets_tab<S: GuiHost>(
             Button::new(tr(lang, "datasets.sync_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncCatalogDatasetPack(entry_kind));
                 })
                 .build(k)
@@ -3705,7 +3835,7 @@ fn render_datasets_tab<S: GuiHost>(
                     Button::new(tr(lang, "picker.choose_file"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3749,7 +3879,7 @@ fn render_datasets_tab<S: GuiHost>(
                     Button::new(tr(lang, "datasets.install_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::InstallSelectedDatasetPack);
                         })
                         .build(k)

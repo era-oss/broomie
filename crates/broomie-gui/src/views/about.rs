@@ -126,7 +126,7 @@ pub fn render<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .icon(&glyphs::COPY)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -144,7 +144,7 @@ pub fn render<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .icon(&glyphs::SPARKLE)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::Navigate(GuiSection::Update));
                             dispatch(s, tx, GuiAction::CheckForUpdates);
                         })
@@ -155,7 +155,7 @@ pub fn render<S: GuiHost>(
                     Button::new(tr(lang, "about.shortcuts_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleShortcutsModal);
                         })
                         .build(k)
@@ -165,7 +165,7 @@ pub fn render<S: GuiHost>(
                     Button::new(tr(lang, "gui.settings.setup_wizard"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenOnboarding);
                         })
                         .build(k)

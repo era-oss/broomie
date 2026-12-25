@@ -923,15 +923,14 @@ pub(super) fn render_tree_master(
         );
         let basket_status = state.basket_path_status(&child.path);
         let prov_flags = state.provenance_flags_for_node(child);
-        let mut entry_spans = vec![
-            Span::raw(format!("{icon} {}{kind} ", child.name)),
-            Span::styled(color_tag, Style::default().fg(bar_color)),
-        ];
+        let mut entry_spans = vec![Span::raw(format!("{icon} {}{kind}", child.name))];
         entry_spans.extend(format_provenance_badges(
             prov_flags,
             state.is_power_mode(),
             &palette,
         ));
+        entry_spans.push(Span::raw(" "));
+        entry_spans.push(Span::styled(color_tag, Style::default().fg(bar_color)));
         if let Some((badge, style)) = basket_status_badge(basket_status, &palette) {
             entry_spans.push(Span::raw(" "));
             entry_spans.push(Span::styled(badge, style));

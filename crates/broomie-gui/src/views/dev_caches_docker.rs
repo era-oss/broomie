@@ -84,7 +84,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDockerRuntimeFilter(None));
                 })
                 .build(k)
@@ -107,7 +107,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -140,7 +140,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!has_safe_items)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectSafeDockerItems);
                     })
                     .build(k)
@@ -162,7 +162,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                 })
                 .control_size(ControlSize::Small)
                 .disabled(!has_any_tier1_or_2)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSelectAllDockerItems);
                 })
                 .build(k)
@@ -173,7 +173,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(stats.section_selected_count == 0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ClearDockerSelection);
                     })
                     .build(k)
@@ -183,7 +183,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                 Button::new(tr(lang, "docker.scan_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanDevCaches);
                     })
                     .build(k)
@@ -227,7 +227,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanDevCaches);
             })
             .build(k)
@@ -462,7 +462,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestDryRunDevCaches);
                 })
                 .build(k)
@@ -477,7 +477,7 @@ pub(super) fn render_dev_docker_tab<S: GuiHost>(
                 })
                 .control_size(ControlSize::Regular)
                 .disabled(stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanDevCaches);
                 })
                 .build(k)
@@ -618,7 +618,7 @@ fn render_docker_item_row<S: GuiHost>(
     let inspect_body = el()
         .grow(1.0)
         .min_w(0.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectDevItem(inspect_id.clone()));
         })
         .child(content);
@@ -653,7 +653,7 @@ fn render_docker_item_row<S: GuiHost>(
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .label(copy_lbl)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -739,7 +739,7 @@ fn render_docker_vm_summary_card<S: GuiHost>(
             Button::new(tr(lang, "docker.vm_card_link"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenDevInfraFromDocker);
                 })
                 .build(k)

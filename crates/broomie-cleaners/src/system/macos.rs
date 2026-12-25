@@ -648,7 +648,10 @@ impl CleanerModule for MacosSystemCleaner {
                 }
 
                 let (size_bytes, file_count) = if cand.id_suffix == "tmutil" {
-                    estimate_tmutil_local_snapshots().unwrap_or((0, 1))
+                    match resolve_tmutil_snapshot_stats(estimate_tmutil_local_snapshots()) {
+                        Some(stats) => stats,
+                        None => continue,
+                    }
                 } else if let Some(&(b, f)) = premeasured.get(&cand.path) {
                     (b, f)
                 } else if matches!(cand.method, CleanMethod::FileDelete) {
@@ -799,6 +802,14 @@ pub fn parse_tmutil_and_apfs_snapshot_estimate(
     (snapshot_bytes, count)
 }
 
+fn resolve_tmutil_snapshot_stats(estimate: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match estimate {
+        Some((_, 0)) => None,
+        Some((bytes, count)) => Some((bytes, count)),
+        None => None,
+    }
+}
+
 fn estimate_tmutil_local_snapshots() -> Option<(u64, u64)> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -897,6 +908,12 @@ com.apple.TimeMachine.2026-12-02-100000.local
         assert_eq!(
             parse_tmutil_and_apfs_snapshot_estimate("No local snapshots found\n", None),
             (0, 0)
+        );
+        assert_eq!(resolve_tmutil_snapshot_stats(Some((0, 0))), None);
+        assert_eq!(resolve_tmutil_snapshot_stats(None), None);
+        assert_eq!(
+            resolve_tmutil_snapshot_stats(Some((1024, 2))),
+            Some((1024, 2))
         );
     }
 

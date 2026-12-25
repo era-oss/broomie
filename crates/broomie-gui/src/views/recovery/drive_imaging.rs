@@ -276,7 +276,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 Button::new(tr(lang, "recovery.imaging.save_img_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PickSaveDiskImage);
                     })
                     .build(k)
@@ -286,7 +286,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 Button::new(tr(lang, "recovery.imaging.resume_map"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -317,7 +317,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     Button::new(tr(lang, "recovery.imaging.clear_map_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetRecoveryImageMapPath(None));
                         })
                         .build(k)
@@ -400,7 +400,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(!rec.can_start_imaging())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::StartRecoveryDiskImage);
                     })
                     .build(k)
@@ -417,7 +417,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                                 broomie_core::BackendMode::Daemon { .. }
                             ),
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SubmitRecoveryImageBackgroundJob);
                     })
                     .build(k)
@@ -428,7 +428,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!rec.imaging)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CancelRecoveryDiskImage);
                     })
                     .build(k)
@@ -508,7 +508,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDdrescueRetries(retries));
                 })
                 .build(k)
@@ -541,7 +541,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(!rec.can_start_ddrescue())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartDdrescueImage);
                 })
                 .build(k)
@@ -611,7 +611,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDdrescueThermalPauseCelsius(val));
                 })
                 .build(k)
@@ -669,7 +669,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             Button::new(tr(lang, "picker.choose_file"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -684,7 +684,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(rec.selected_source_path.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::GenerateDdrescueDomainMapfile);
                 })
                 .build(k)
@@ -718,7 +718,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(rec.image_dest_path.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -735,7 +735,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(rec.active_session_id.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AnalyzeDdrescueBadSectorImpact);
                 })
                 .build(k)
@@ -955,7 +955,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .h(14.0)
                 .radius(2.0)
                 .fill(color)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectBadSectorHeatmapBin(bin_idx));
                 });
             if selected {
@@ -1143,7 +1143,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         Button::new(tr(lang, "recovery.sessions.load"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::LoadRecoverySession(sid_load.clone()));
                             })
                             .build(k),
@@ -1152,7 +1152,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         Button::new(tr(lang, "recovery.sessions.resume"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1165,7 +1165,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         Button::new(tr(lang, "recovery.sessions.delete"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1190,7 +1190,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshRecoverySessions);
                 })
                 .build(k),
@@ -1231,7 +1231,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(rec.selected_source_path.is_none() || rec.sector_hex_offset == 0)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StepRecoveryHexSector(-1));
                         })
                         .build(k)
@@ -1242,7 +1242,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(rec.selected_source_path.is_none())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StepRecoveryHexSector(1));
                         })
                         .build(k)
@@ -1292,7 +1292,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetRecoveryHexSearchMode(true));
                         })
                         .build(k)
@@ -1306,7 +1306,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetRecoveryHexSearchMode(false));
                         })
                         .build(k)
@@ -1317,7 +1317,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(rec.hex_search_query.trim().is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunRecoveryHexSearch);
                         })
                         .build(k)
@@ -1348,7 +1348,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 Button::new(format!("0x{target_off:x}"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetRecoveryHexOffset(target_off));
                     })
                     .build(k)
@@ -1359,12 +1359,25 @@ pub(super) fn render_imaging<S: GuiHost>(
     }
 
     if !rec.hex_entropy_sparkline.is_empty() {
-        let max_ent = rec
-            .hex_entropy_bins
-            .iter()
-            .map(|b| b.shannon_entropy)
-            .fold(0.0f32, f32::max);
-        let top_class = broomie_core::recovery::classify_entropy(max_ent).label();
+        let (min_ent, max_ent, avg_ent) = if rec.hex_entropy_bins.is_empty() {
+            (0.0_f32, 0.0_f32, 0.0_f32)
+        } else {
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut sum_v = 0.0_f64;
+            for b in &rec.hex_entropy_bins {
+                let e = b.shannon_entropy;
+                min_v = min_v.min(e);
+                max_v = max_v.max(e);
+                sum_v += f64::from(e);
+            }
+            (
+                min_v,
+                max_v,
+                (sum_v / rec.hex_entropy_bins.len() as f64) as f32,
+            )
+        };
+        let avg_class = broomie_core::recovery::classify_entropy(avg_ent).label();
         hex_body = hex_body.child(
             row()
                 .key("recovery-hex-entropy-row")
@@ -1385,7 +1398,9 @@ pub(super) fn render_imaging<S: GuiHost>(
                 )
                 .child(neutral_badge(
                     theme,
-                    format!("{max_ent:.2} b/B · {top_class}"),
+                    format!(
+                        "avg {avg_ent:.2} · min {min_ent:.2} / max {max_ent:.2} b/B · {avg_class}"
+                    ),
                 )),
         );
     }
@@ -1556,7 +1571,7 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
                 Button::new(tr(lang, "evac.scan_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PlanEmergencyEvacuation);
                     })
                     .build(k)
@@ -1566,7 +1581,7 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
                 Button::new(tr(lang, "picker.choose_folder"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1591,7 +1606,7 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!can_execute)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1605,7 +1620,7 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
                 Button::new(tr(lang, "gui.modal.btn_close"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleEvacuationWizard(false));
                     })
                     .build(k)
@@ -1717,7 +1732,7 @@ fn render_lost_partitions_card<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(rec.selected_source_path.is_none())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SearchLostPartitions);
         })
         .build(k)
@@ -1862,7 +1877,7 @@ fn render_lost_partitions_card<S: GuiHost>(
                             Button::new(tr(lang, "recovery.partitions.virtual_scan"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1982,7 +1997,7 @@ fn ddrescue_size_preset_row<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, make_action(val.clone()));
                 })
                 .build(k)

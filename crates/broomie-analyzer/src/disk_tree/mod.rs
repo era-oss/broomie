@@ -216,9 +216,15 @@ pub struct DiskTreeScanExtras {
     /// Pre-compacted full-tree year × month age matrix (computed before IPC tree compaction).
     #[serde(default)]
     pub precompacted_age_matrix: Vec<AgeMatrixCell>,
+    /// Pre-compacted full-tree year × month age matrix under `Apparent` basis (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_apparent_age_matrix: Vec<AgeMatrixCell>,
     /// Pre-compacted full-tree MIME/category histogram (computed before IPC tree compaction).
     #[serde(default)]
     pub precompacted_mime_histogram: Vec<MimeHistogramEntry>,
+    /// Pre-compacted full-tree MIME/category histogram under `Apparent` basis (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_apparent_mime_histogram: Vec<MimeHistogramEntry>,
     /// Estimated bytes reclaimable via Copy-on-Write worktree dependency reflinking (`node_modules`, `.venv`, `target`).
     #[serde(default)]
     pub reflink_reclaimable_bytes: u64,
@@ -233,7 +239,9 @@ impl DiskTreeScanExtras {
         self.precompacted_extensions = indices.allocated_extensions;
         self.precompacted_apparent_extensions = indices.apparent_extensions;
         self.precompacted_age_matrix = indices.age_matrix;
+        self.precompacted_apparent_age_matrix = indices.apparent_age_matrix;
         self.precompacted_mime_histogram = indices.mime_histogram;
+        self.precompacted_apparent_mime_histogram = indices.apparent_mime_histogram;
         let _ = crate::space_lens::estimate_worktree_reflink_overlay(tree, self);
     }
 

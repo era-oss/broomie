@@ -137,8 +137,9 @@ fn render_shell<S: GuiHost>(
     } else {
         gui.config.lang
     };
-    let theme_arc =
-        resolve_cached_theme_scaled(active_theme_kind, cx.system_dark(), gui.ui_font_scale);
+    let sys_dark = cx.system_dark();
+    tray_poll::record_system_dark(sys_dark);
+    let theme_arc = resolve_cached_theme_scaled(active_theme_kind, sys_dark, gui.ui_font_scale);
     ACTIVE_RENDER_THEME.with(|slot| {
         *slot.borrow_mut() = Some(Arc::clone(&theme_arc));
     });
@@ -196,7 +197,7 @@ fn render_shell<S: GuiHost>(
                     .disabled(
                         applied.relaunch_path.is_none() && applied.pending_installer.is_none(),
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RestartAfterUpdate);
                     })
                     .build(k)
@@ -220,7 +221,7 @@ fn render_shell<S: GuiHost>(
             Button::new(tr(active_lang, "update.open_release_btn"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                 })
                 .build(k)
@@ -230,7 +231,7 @@ fn render_shell<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(gui.update_applying)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
                 })
                 .build(k)
@@ -260,7 +261,7 @@ fn render_shell<S: GuiHost>(
                 Button::new(tr(active_lang, "update.banner_action"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::Navigate(GuiSection::Update));
                     })
                     .build(k)
@@ -271,7 +272,7 @@ fn render_shell<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .icon(&glyphs::CLOSE)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissUpdateBanner);
                     })
                     .build(k)
@@ -539,7 +540,7 @@ fn render_irreversible_countdown_bar<S: GuiHost>(
                     Button::new(tr(active_lang, "countdown.undo_cancel"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CancelIrreversibleCountdown);
                         })
                         .build(k)
@@ -549,7 +550,7 @@ fn render_irreversible_countdown_bar<S: GuiHost>(
                     Button::new(tr(active_lang, "countdown.flush_now"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::FlushIrreversibleCountdownNow);
                         })
                         .build(k)
@@ -1000,6 +1001,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     .tray_overlays
                     .ensure_prewarmed(&state.app_handle, &state.gui);
                 state.start_daemon_pubsub_subscription();
+                sync_live_or_tray_wakes(state, tx, Instant::now());
                 let boot_paths = state.backend.paths();
                 apply_post_update_boot_outcome(&mut state.gui, &boot_paths);
                 let (slot, cmds) = build_dashboard_startup_hydration_commands();

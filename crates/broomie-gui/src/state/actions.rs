@@ -921,6 +921,7 @@ pub enum GuiAction {
         delta: isize,
     },
     SetMenuBarWidgetStyle(broomie_core::MenuBarWidgetStyle),
+    ToggleMenuBarVisible,
     ToggleMenuBarTitleText,
     ToggleMenuBarSeparators,
     SetMenuBarTempUnit(broomie_core::TemperatureUnit),

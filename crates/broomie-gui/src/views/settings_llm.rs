@@ -108,7 +108,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
             Button::new(preset.display_name)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AddLlmPresetProfile(preset_id.clone()));
                 })
                 .build(k)
@@ -155,7 +155,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectLlmProfile(pid.clone()));
                     })
                     .build(k)
@@ -167,7 +167,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                 Button::new(tr(lang, "gui_m.llm.delete_profile"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DeleteLlmProfile(del_id.clone()));
                     })
                     .build(k)
@@ -232,7 +232,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -344,7 +344,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                     Button::new(tr(lang, "key.apply"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let val = s.gui().v14_edits.llm_endpoint.text.clone();
                             dispatch(s, tx, GuiAction::SetLlmProfileBaseUrlDraft(val));
                             dispatch(s, tx, GuiAction::ApplyLlmProfileBaseUrl);
@@ -388,7 +388,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(state.llm_testing)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::FetchLlmProfileModels);
                         })
                         .build(k)
@@ -410,7 +410,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PickLlmFetchedModel(mid.clone()));
                         })
                         .build(k)
@@ -457,7 +457,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                     Button::new(tr(lang, "gui_m.llm.save_key"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let mut val = s.gui().v14_edits.llm_api_key.text.clone();
                             s.gui_mut().v14_edits.llm_api_key.text.zeroize();
                             s.gui_mut().v14_edits.llm_api_key.clear();
@@ -473,7 +473,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(!keychain_saved)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ClearLlmProfileApiKey);
                         })
                         .build(k)
@@ -497,7 +497,7 @@ pub(crate) fn render_llm_byok_section<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(state.llm_testing)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::TestLlmProfileConnection);
                 })
                 .build(k)

@@ -110,6 +110,8 @@ pub struct PopoverRamDetails {
     pub pressure_level: Option<String>,
     pub page_ins_per_sec: Option<f64>,
     pub page_outs_per_sec: Option<f64>,
+    pub swap_ins_per_sec: Option<f64>,
+    pub swap_outs_per_sec: Option<f64>,
 }
 
 /// Compact mounted volume row for the Disk tab.
@@ -193,6 +195,14 @@ pub struct PopoverPowerRails {
     pub throttle_state: ThermalThrottleState,
 }
 
+/// Compact sleep-blocker entry rendered in the Power tab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PopoverSleepBlocker {
+    pub process_name: String,
+    pub assertion_type: String,
+    pub reason: String,
+}
+
 /// Extended Stats telemetry bundled into [`TrayPopoverSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PopoverStatsDetails {
@@ -215,6 +225,7 @@ pub struct PopoverStatsDetails {
     pub fans: Vec<PopoverFanEntry>,
     pub thermals: Vec<PopoverThermalEntry>,
     pub power_rails: PopoverPowerRails,
+    pub sleep_blockers: Vec<PopoverSleepBlocker>,
     pub net_rx_history: Vec<f32>,
     pub net_tx_history: Vec<f32>,
     pub temp_unit: TemperatureUnit,
@@ -269,7 +280,7 @@ pub fn render_tab_bar(active: TrayPopoverTab, lang: Language, theme: &BroomieThe
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                     s.active_tab = target;
                 })
                 .build(k)
@@ -718,6 +729,17 @@ fn render_ram_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                 ),
             ));
         }
+        if ram.swap_ins_per_sec.is_some() || ram.swap_outs_per_sec.is_some() {
+            summary = summary.child(stat_line(
+                theme,
+                tr(lang, "menubar.ram.swap"),
+                format!(
+                    "in {:.0}/s · out {:.0}/s",
+                    ram.swap_ins_per_sec.unwrap_or(0.0),
+                    ram.swap_outs_per_sec.unwrap_or(0.0)
+                ),
+            ));
+        }
     }
 
     col()
@@ -800,11 +822,14 @@ fn render_disk_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                 .wear_pct
                 .map(|w| format!("{w}%"))
                 .unwrap_or_else(|| "—".to_string());
-            smart = smart.child(stat_line(
-                theme,
-                label,
-                format!("{health} · {temp} · wear {wear}"),
-            ));
+            let mut summary_parts = vec![health.to_string(), temp, format!("wear {wear}")];
+            if let Some(poh) = sd.power_on_hours {
+                summary_parts.push(format!("{poh}h"));
+            }
+            if let Some(tbw) = sd.tbw {
+                summary_parts.push(format!("{tbw:.1} TBW"));
+            }
+            smart = smart.child(stat_line(theme, label, summary_parts.join(" · ")));
         }
         root = root.child(smart);
     }
@@ -1015,10 +1040,17 @@ fn render_power_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
         sensors = sensors.child(stat_line(theme, "ANE Power", format!("{w:.2} W")));
     }
     if d.power_rails.throttle_state != ThermalThrottleState::Unknown {
+        let throttle_label = match d.power_rails.throttle_state {
+            ThermalThrottleState::Nominal => tr(lang, "monitor.throttle.nominal"),
+            ThermalThrottleState::Fair => tr(lang, "monitor.throttle.fair"),
+            ThermalThrottleState::Serious => tr(lang, "monitor.throttle.serious"),
+            ThermalThrottleState::Critical => tr(lang, "monitor.throttle.critical"),
+            ThermalThrottleState::Unknown => tr(lang, "monitor.throttle.unknown"),
+        };
         sensors = sensors.child(stat_line(
             theme,
             tr(lang, "menubar.sensors.throttle"),
-            format!("{:?}", d.power_rails.throttle_state),
+            throttle_label,
         ));
     }
     for fan in d.fans.iter().take(4) {
@@ -1036,6 +1068,23 @@ fn render_power_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
         ));
     }
     root = root.child(sensors);
+
+    if !d.sleep_blockers.is_empty() {
+        let mut blockers = card_box("tray-popover-sleep-blockers-card", theme).child(
+            text(tr(lang, "monitor.sleep_blockers.title"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+        for sb in d.sleep_blockers.iter().take(4) {
+            let desc = if sb.reason.trim().is_empty() {
+                sb.assertion_type.clone()
+            } else {
+                sb.reason.clone()
+            };
+            blockers = blockers.child(stat_line(theme, &sb.process_name, desc));
+        }
+        root = root.child(blockers);
+    }
 
     // Bluetooth peripheral batteries
     let mut ble = card_box("tray-popover-bluetooth-card", theme).child(
@@ -1106,7 +1155,7 @@ fn render_clock_tab(state: &TrayPopoverState, theme: &BroomieTheme) -> El {
                 Button::new("‹")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                         let (y, m) = shift_year_month(cal_year, cal_month, -1);
                         s.calendar_year = y;
                         s.calendar_month = m;
@@ -1122,10 +1171,21 @@ fn render_clock_tab(state: &TrayPopoverState, theme: &BroomieTheme) -> El {
             )
             .child(spacer())
             .child(
+                Button::new(tr(lang, "gui.charts.time_today"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                        s.calendar_year = 0;
+                        s.calendar_month = 0;
+                    })
+                    .build(k)
+                    .key("tray-popover-cal-today"),
+            )
+            .child(
                 Button::new("›")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                         let (y, m) = shift_year_month(cal_year, cal_month, 1);
                         s.calendar_year = y;
                         s.calendar_month = m;
@@ -1244,7 +1304,7 @@ fn render_compact_hogs(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                     Button::new(tr(lang, "tray.popover.safe_renice_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                        .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                             if let Some(b) = &s.bridge {
                                 b.send(TrayOverlayAction::SafeRenice {
                                     pid: pid_renice,
@@ -1259,7 +1319,7 @@ fn render_compact_hogs(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                     Button::new(tr(lang, "tray.popover.kill_btn"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                        .on_press(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
                             if let Some(b) = &s.bridge {
                                 b.send(TrayOverlayAction::KillProcess(pid_kill));
                             }

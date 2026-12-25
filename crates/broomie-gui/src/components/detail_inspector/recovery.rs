@@ -146,7 +146,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshActiveSection);
                     })
                     .build(k)
@@ -396,7 +396,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                             || rec.active_session_id.is_none()
                                             || !has_valid_dest,
                                     )
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         if !s.gui().recovery.selected_candidate_ids.contains(&cid) {
                                             dispatch(
                                                 s,
@@ -413,7 +413,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "recovery.inspector.preview_btn"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::FocusRecoveryCandidate(cid));
                                     })
                                     .build(k)
@@ -423,7 +423,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "recovery.inspector.choose_dest"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -520,7 +520,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "recovery.inspector.restore_selected"))
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         if !selected {
                                             dispatch(
                                                 s,
@@ -537,7 +537,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "recovery.inspector.choose_dest"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -553,7 +553,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "dev.inspector.reveal"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::RevealPath(trash_path.clone()));
                                     })
                                     .build(k)
@@ -563,7 +563,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "dev.inspector.copy_path"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -656,7 +656,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "vault.restore"))
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -677,7 +677,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "dev.inspector.reveal"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::RevealPath(vault_path.clone()));
                                     })
                                     .build(k)
@@ -687,7 +687,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "dev.inspector.copy_path"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -766,7 +766,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "recovery.inspector.choose_dest"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -786,7 +786,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                         rec.selected_snapshot_paths.is_empty()
                                             || rec.snapshot_restore_dest.is_none(),
                                     )
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::RequestRestoreSelectedSnapshot);
                                     })
                                     .build(k)
@@ -796,7 +796,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                 Button::new(tr(lang, "dev.inspector.copy_path"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,

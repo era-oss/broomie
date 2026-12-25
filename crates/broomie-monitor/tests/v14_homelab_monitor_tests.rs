@@ -73,6 +73,7 @@ fn sample_prometheus_snapshot() -> PrometheusMetricsSnapshot {
                 battery_percent: Some(82),
                 charging: Some(false),
                 source: "upower".to_string(),
+                ..Default::default()
             }],
         }),
         smart_reports: vec![SmartPredictiveReport {

@@ -98,6 +98,7 @@ fn sample_rich_domains() -> Vec<DomainStorageEntry> {
             total_bytes: 23 * 1024 * 1024,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "github.com".to_string(),
@@ -114,6 +115,7 @@ fn sample_rich_domains() -> Vec<DomainStorageEntry> {
             total_bytes: 5_632 * 1024,
             is_allowlisted: true,
             is_suggested_login: true,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "accounts.google.com".to_string(),
@@ -126,6 +128,7 @@ fn sample_rich_domains() -> Vec<DomainStorageEntry> {
             total_bytes: 1_280 * 1024,
             is_allowlisted: false,
             is_suggested_login: true,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "zero-bytes-cookies.example.org".to_string(),
@@ -138,6 +141,7 @@ fn sample_rich_domains() -> Vec<DomainStorageEntry> {
             total_bytes: 0,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
     ];
 
@@ -154,6 +158,7 @@ fn sample_rich_domains() -> Vec<DomainStorageEntry> {
             total_bytes: 192 * 1024,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         });
     }
     list

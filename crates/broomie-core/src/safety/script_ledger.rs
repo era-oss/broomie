@@ -2175,7 +2175,23 @@ impl BatchProcessSnapshot {
     }
 }
 
+pub(super) const MAX_OPERATIONS_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
 pub(super) fn append_operations_log(path: &Path, audits: &[AuditRecord]) {
+    append_operations_log_with_max_bytes(path, audits, MAX_OPERATIONS_LOG_BYTES);
+}
+
+fn operations_log_rotated_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
+pub(super) fn append_operations_log_with_max_bytes(
+    path: &Path,
+    audits: &[AuditRecord],
+    max_bytes: u64,
+) {
     if audits.is_empty() {
         return;
     }
@@ -2185,18 +2201,51 @@ pub(super) fn append_operations_log(path: &Path, audits: &[AuditRecord]) {
         tracing::warn!(?parent, %err, "failed to create state directory for operations.log");
         return;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        tracing::warn!(?path, "refusing to append operations.log through symlink");
-        return;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            tracing::warn!(?path, "refusing to append operations.log through symlink");
+            return;
+        }
+        if max_bytes > 0 && meta.len() >= max_bytes {
+            let rotated = operations_log_rotated_path(path);
+            let rot_is_symlink = std::fs::symlink_metadata(&rotated)
+                .is_ok_and(|rot_meta| rot_meta.file_type().is_symlink());
+            if rot_is_symlink {
+                tracing::warn!(?rotated, "refusing to rotate operations.log onto symlink");
+            } else if let Err(err) = std::fs::rename(path, &rotated) {
+                tracing::warn!(
+                    ?path,
+                    ?rotated,
+                    %err,
+                    "failed rotating operations.log; continuing append so audit records are not dropped"
+                );
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    if let Ok(rf) = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+                        .open(&rotated)
+                        && let Err(err) = rf.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!(
+                            ?rotated,
+                            %err,
+                            "failed tightening rotated operations.log.1 permissions to 0600"
+                        );
+                    }
+                }
+            }
+        }
     }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
     }
     let mut file = match opts.open(path) {
         Ok(f) => f,
@@ -2211,8 +2260,7 @@ pub(super) fn append_operations_log(path: &Path, audits: &[AuditRecord]) {
         if let Ok(meta) = file.metadata() {
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0
-                && let Err(err) =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
             {
                 tracing::warn!(?path, %err, "failed tightening operations.log permissions to 0600");
             }
@@ -2498,6 +2546,54 @@ pub fn write_clean_report_ledger(
         }
     }
 
-    std::fs::write(report_path, buf)?;
+    if let Ok(meta) = std::fs::symlink_metadata(report_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+            path: report_path.to_path_buf(),
+            target: std::fs::read_link(report_path).unwrap_or_else(|_| report_path.to_path_buf()),
+            allowed_root: report_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+        }));
+    }
+
+    let parent = report_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        report_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clean-report"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(buf.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, report_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(BroomieError::Io(err));
+    }
     Ok(())
 }

@@ -96,7 +96,7 @@ pub struct NetworkAnomalyAlert {
 }
 
 /// Parsed Wi-Fi link or scan observation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WifiConnectionObservation {
     /// Network SSID.
     pub ssid: String,
@@ -106,6 +106,12 @@ pub struct WifiConnectionObservation {
     pub security: Option<String>,
     /// Signal strength in dBm, if reported.
     pub signal_dbm: Option<i32>,
+    /// Noise floor in dBm, if reported.
+    #[serde(default)]
+    pub noise_dbm: Option<i32>,
+    /// Signal-to-noise ratio in dB (`signal_dbm - noise_dbm`), if both are reported.
+    #[serde(default)]
+    pub snr_db: Option<i32>,
     /// Wireless channel or frequency MHz, if reported.
     pub channel: Option<u32>,
     /// Wireless interface name, if reported.
@@ -246,6 +252,7 @@ pub fn parse_linux_iw_link(raw: &str) -> Option<WifiConnectionObservation> {
         channel: freq,
         interface: None,
         is_connected: true,
+        ..Default::default()
     })
 }
 
@@ -285,6 +292,7 @@ pub fn parse_nmcli_wifi(raw: &str) -> Vec<WifiConnectionObservation> {
             channel: None,
             interface: None,
             is_connected: active,
+            ..Default::default()
         });
     }
     out
@@ -316,6 +324,7 @@ pub fn parse_macos_airport(raw: &str) -> Option<WifiConnectionObservation> {
     let mut bssid = None;
     let mut security = None;
     let mut signal_dbm = None;
+    let mut noise_dbm = None;
     let mut channel = None;
 
     for line in raw.lines() {
@@ -329,6 +338,7 @@ pub fn parse_macos_airport(raw: &str) -> Option<WifiConnectionObservation> {
             "bssid" => bssid = normalize_mac(val),
             "link auth" if !val.is_empty() => security = Some(val.to_string()),
             "agrctlrssi" => signal_dbm = val.parse::<i32>().ok(),
+            "agrctlnoise" => noise_dbm = val.parse::<i32>().ok(),
             "channel" => {
                 channel = val
                     .split(',')
@@ -339,11 +349,16 @@ pub fn parse_macos_airport(raw: &str) -> Option<WifiConnectionObservation> {
         }
     }
 
+    let snr_db = signal_dbm
+        .zip(noise_dbm)
+        .map(|(sig, noise)| sig.saturating_sub(noise));
     Some(WifiConnectionObservation {
         ssid: ssid?,
         bssid,
         security,
         signal_dbm,
+        noise_dbm,
+        snr_db,
         channel,
         interface: None,
         is_connected: true,
@@ -383,17 +398,25 @@ fn normalize_macos_security_mode(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn parse_leading_i32(val: &serde_json::Value) -> Option<i32> {
+fn parse_signal_and_noise_dbm(val: &serde_json::Value) -> (Option<i32>, Option<i32>) {
     if let Some(n) = val.as_i64() {
-        return i32::try_from(n).ok();
+        return (i32::try_from(n).ok(), None);
     }
-    let raw = val.as_str()?.trim();
-    let tok = raw
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    tok.parse::<i32>().ok()
+    let Some(raw) = val.as_str().map(str::trim) else {
+        return (None, None);
+    };
+    let mut parts = raw.splitn(2, '/');
+    let parse_dbm = |segment: &str| -> Option<i32> {
+        let tok = segment
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        tok.parse::<i32>().ok()
+    };
+    let signal = parts.next().and_then(parse_dbm);
+    let noise = parts.next().and_then(parse_dbm);
+    (signal, noise)
 }
 
 fn parse_leading_u32(val: &serde_json::Value) -> Option<u32> {
@@ -426,9 +449,13 @@ fn parse_macos_sp_network_entry(
         .get("spairport_security_mode")
         .and_then(|v| v.as_str())
         .and_then(normalize_macos_security_mode);
-    let signal_dbm = entry
+    let (signal_dbm, noise_dbm) = entry
         .get("spairport_signal_noise")
-        .and_then(parse_leading_i32);
+        .map(parse_signal_and_noise_dbm)
+        .unwrap_or((None, None));
+    let snr_db = signal_dbm
+        .zip(noise_dbm)
+        .map(|(sig, noise)| sig.saturating_sub(noise));
     let channel = entry
         .get("spairport_network_channel")
         .and_then(parse_leading_u32);
@@ -438,6 +465,8 @@ fn parse_macos_sp_network_entry(
         bssid,
         security,
         signal_dbm,
+        noise_dbm,
+        snr_db,
         channel,
         interface,
         is_connected,
@@ -557,6 +586,7 @@ pub fn parse_windows_netsh_wlan(raw: &str) -> Option<WifiConnectionObservation> 
         channel,
         interface: iface,
         is_connected: connected,
+        ..Default::default()
     })
 }
 
@@ -1563,6 +1593,7 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
             channel: None,
             interface: None,
             is_connected: true,
+            ..Default::default()
         };
         assert!(
             detector
@@ -1579,6 +1610,7 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
             channel: None,
             interface: None,
             is_connected: false,
+            ..Default::default()
         };
         let a1 = detector.evaluate_wifi_observations(
             std::slice::from_ref(&rogue_unconnected),
@@ -1706,11 +1738,16 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
         assert_eq!(obs[0].bssid.as_deref(), Some("aa:bb:cc:11:22:33"));
         assert_eq!(obs[0].security.as_deref(), Some("WPA3 Personal"));
         assert_eq!(obs[0].signal_dbm, Some(-48));
+        assert_eq!(obs[0].noise_dbm, Some(-92));
+        assert_eq!(obs[0].snr_db, Some(44));
         assert_eq!(obs[0].channel, Some(36));
         assert_eq!(obs[0].interface.as_deref(), Some("en0"));
 
         assert!(!obs[1].is_connected);
         assert_eq!(obs[1].security.as_deref(), Some("Open"));
+        assert_eq!(obs[1].signal_dbm, Some(-38));
+        assert_eq!(obs[1].noise_dbm, Some(-92));
+        assert_eq!(obs[1].snr_db, Some(54));
 
         // Evil-Twin check fires cleanly when rogue Open AP shares SSID alongside WPA3 AP.
         let mut detector = NetworkAnomalyDetector::new();
@@ -1788,5 +1825,19 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
         .to_string();
         assert!(parse_macos_system_profiler_wifi(&disconnected).is_empty());
         assert!(parse_macos_system_profiler_wifi("{invalid").is_empty());
+
+        let airport = concat!(
+            "     agrCtlRSSI: -54\n",
+            "    agrCtlNoise: -91\n",
+            "           SSID: OfficeWiFi\n",
+            "          BSSID: aa:bb:cc:dd:ee:ff\n",
+            "        channel: 149,80\n",
+            "      link auth: wpa2-psk\n",
+        );
+        let ap = parse_macos_airport(airport).expect("airport parse");
+        assert_eq!(ap.signal_dbm, Some(-54));
+        assert_eq!(ap.noise_dbm, Some(-91));
+        assert_eq!(ap.snr_db, Some(37));
+        assert_eq!(ap.channel, Some(149));
     }
 }

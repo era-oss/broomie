@@ -83,7 +83,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
                                 .disabled(forced_remnants.is_empty())
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::RequestCleanForcedUninstallRemnants);
                                 })
                                 .build(k)
@@ -93,7 +93,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                             Button::new(tr(lang, "dev.inspector.reveal"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
                                 })
                                 .build(k)
@@ -103,7 +103,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                             Button::new(tr(lang, "dev.inspector.copy_path"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -364,7 +364,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                     })
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Regular)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestUninstallApp);
                     })
                     .build(k)
@@ -375,7 +375,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                     Button::new(tr(lang, "apps.factory_reset"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ScanAppFactoryReset);
                         })
                         .build(k)
@@ -387,7 +387,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                     Button::new(tr(lang, "apps.forced_uninstall"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ScanForcedUninstall(inst_path.clone()));
                         })
                         .build(k)
@@ -436,7 +436,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(reset_remnants.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanFactoryResetRemnants);
                 })
                 .build(k)
@@ -466,7 +466,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(forced_remnants.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestCleanForcedUninstallRemnants);
                     })
                     .build(k)
@@ -780,7 +780,7 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleOrphanEntry(id_toggle.clone()));
             })
             .build(k)
@@ -790,7 +790,7 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
             Button::new(tr(lang, "gui.apps.orphans_trash_single"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanSingleOrphan(id_trash.clone()));
                 })
                 .build(k)
@@ -807,7 +807,7 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::FOLDER)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
                 })
                 .build(k)
@@ -818,7 +818,7 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::COPY)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
                 })
                 .build(k)

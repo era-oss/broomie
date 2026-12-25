@@ -242,6 +242,21 @@ async fn run_diagnostics_bundle(
     let profile = backend.profile();
     let cfg = backend.config();
     let paths = backend.paths();
+    let (macos_signing_mode, tcc_fda_status) =
+        if matches!(profile.os, broomie_core::platform::OsKind::MacOs { .. }) {
+            let signing = broomie_core::inspect_current_app_signature().map(|info| {
+                crate::commands::permissions::signing_mode_label(&info.kind).to_string()
+            });
+            let perms = broomie_core::platform::permissions::probe_system_permissions(
+                &profile, &paths, false, false, None, cfg.lang,
+            );
+            let fda = perms
+                .entry(broomie_core::platform::permissions::PermissionId::FullDiskAccess)
+                .map(|entry| format!("{:?}", entry.status));
+            (signing, fda)
+        } else {
+            (None, None)
+        };
     let env = DiagnosticEnvironment {
         ui_frontend: "CLI".to_string(),
         build_id: broomie_core::daemon::build_id().to_string(),
@@ -251,8 +266,8 @@ async fn run_diagnostics_bundle(
         schema_version: broomie_core::storage::LATEST_SCHEMA_VERSION,
         runtime_mode: format!("{:?}", backend.runtime_info().mode),
         install_source: "Cli".to_string(),
-        macos_signing_mode: None,
-        tcc_fda_status: None,
+        macos_signing_mode,
+        tcc_fda_status,
         ui_mode: format!("{:?}", cfg.ui_mode),
         active_view: "cli diagnostics bundle".to_string(),
         locale: format!("{:?}", cfg.lang),

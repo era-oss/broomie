@@ -48,6 +48,39 @@ pub(crate) fn doctor_macos_signing_from_info(info: &MacosSignatureInfo) -> Docto
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorToolAvailability {
+    #[serde(default)]
+    pub smartctl: bool,
+    #[serde(default)]
+    pub ddrescue: bool,
+    #[serde(default)]
+    pub testdisk: bool,
+    #[serde(default)]
+    pub photorec: bool,
+    #[serde(default)]
+    pub sqlite3: bool,
+    #[serde(default)]
+    pub git: bool,
+}
+
+impl DoctorToolAvailability {
+    pub(crate) fn probe() -> Self {
+        Self {
+            smartctl: broomie_core::platform::find_executable_in_enriched_path("smartctl")
+                .is_some(),
+            ddrescue: broomie_core::platform::find_executable_in_enriched_path("ddrescue")
+                .is_some(),
+            testdisk: broomie_core::platform::find_executable_in_enriched_path("testdisk")
+                .is_some(),
+            photorec: broomie_core::platform::find_executable_in_enriched_path("photorec")
+                .is_some(),
+            sqlite3: broomie_core::platform::find_executable_in_enriched_path("sqlite3").is_some(),
+            git: broomie_core::platform::find_executable_in_enriched_path("git").is_some(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub platform: PlatformProfile,
@@ -59,6 +92,27 @@ pub struct DoctorReport {
     pub log_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_code_signing: Option<DoctorMacosCodeSigning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<DoctorToolAvailability>,
+}
+
+fn check_config_validity(config_path: &std::path::Path, exists: bool) -> (bool, Option<String>) {
+    if !exists {
+        return (true, None);
+    }
+    match broomie_core::BroomieConfig::load_from(config_path) {
+        Ok(_) => (true, None),
+        Err(err) => (
+            false,
+            Some(broomie_core::redact_diagnostic_text(&err.to_string(), true)),
+        ),
+    }
 }
 
 pub async fn run(
@@ -84,15 +138,23 @@ pub async fn run(
 
     let paths = backend.paths();
     let config_path = paths.broomie_config_path();
+    let config_exists = config_path.exists();
+    let (config_valid, config_error) = check_config_validity(&config_path, config_exists);
+    let runtime_mode = format!("{:?}", backend.runtime_info().mode);
+    let tools = DoctorToolAvailability::probe();
     let report = DoctorReport {
         platform,
-        config_exists: config_path.exists(),
+        config_exists,
         config_path,
         user_rules_dir: paths.broomie_user_rules_dir(),
         telemetry_db: paths.broomie_telemetry_db(),
         log_file: paths.broomie_log_file(),
         paths,
         macos_code_signing,
+        runtime_mode: Some(runtime_mode),
+        config_valid: Some(config_valid),
+        config_error,
+        tools: Some(tools),
     };
 
     if json {
@@ -272,6 +334,31 @@ pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette:
         report.paths.temp_dir.display()
     )
     .into_diagnostic()?;
+    if let Some(ref mode) = report.runtime_mode {
+        writeln!(out, "{}{mode}", pad_display("Runtime mode", 18)).into_diagnostic()?;
+    }
+    if let Some(valid) = report.config_valid {
+        let status = match &report.config_error {
+            Some(err) if !valid => format!("invalid ({err})"),
+            _ if valid => "valid".to_string(),
+            _ => "invalid".to_string(),
+        };
+        writeln!(out, "{}{status}", pad_display("Config status", 18)).into_diagnostic()?;
+    }
+    if let Some(ref tools) = report.tools {
+        writeln!(
+            out,
+            "{}smartctl={}, ddrescue={}, testdisk={}, photorec={}, sqlite3={}, git={}",
+            pad_display("Recovery tools", 18),
+            tools.smartctl,
+            tools.ddrescue,
+            tools.testdisk,
+            tools.photorec,
+            tools.sqlite3,
+            tools.git
+        )
+        .into_diagnostic()?;
+    }
 
     if let Some(ref sig) = report.macos_code_signing {
         writeln!(out).into_diagnostic()?;

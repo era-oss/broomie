@@ -2650,6 +2650,7 @@ impl MockCoreBackend {
                         time_remaining_mins: Some(255),
                         adapter_watts: None,
                         temp_celsius: Some(31.4),
+                        ..Default::default()
                     }),
                     smart_disks: vec![DiskSmartHealth {
                         device: "/dev/nvme0n1".to_string(),
@@ -3752,6 +3753,7 @@ impl MockCoreBackend {
                         total_bytes: 2_560 * 1024,
                         is_allowlisted: true,
                         is_suggested_login: true,
+                        has_long_lived_auth_cookie: false,
                     },
                     DomainStorageEntry {
                         domain: "tracker.example.com".to_string(),
@@ -3764,6 +3766,7 @@ impl MockCoreBackend {
                         total_bytes: 12_416 * 1024,
                         is_allowlisted: false,
                         is_suggested_login: false,
+                        has_long_lived_auth_cookie: false,
                     },
                 ];
                 RealCoreBackend::emit(&events, CoreEvent::BrowserDomainStorageReady(entries)).await;
@@ -8421,6 +8424,7 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             signal_dbm: Some(-52),
             channel: Some(149),
             is_connected: true,
+            ..Default::default()
         }],
         lan_neighbors: vec![LanNeighborEntry {
             ip: "192.168.1.1".to_string(),

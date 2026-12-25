@@ -22,48 +22,75 @@ pub const DEFAULT_MIN_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 /// Minimum attachment age (30 days) surfaced by [`MailAttachmentsCleaner`].
 pub const DEFAULT_MIN_ATTACHMENT_AGE_DAYS: u64 = 30;
 
-const ATTACHMENT_CACHE_TEMPLATES: &[&str] = &[
-    // macOS Apple Mail attachment download caches
-    "~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
-    "~/Library/Mail Downloads",
-    // macOS Microsoft Outlook cached attachment files
-    "~/Library/Group Containers/UBF8T346G9.Office/Outlook/Outlook 15 Profiles/*/Files",
-    // Windows Microsoft Outlook temporary attachment & Olk caches (never .pst/.ost)
-    "%LOCALAPPDATA%/Microsoft/Windows/INetCache/Content.Outlook",
-    "%LOCALAPPDATA%/Microsoft/Windows/Temporary Internet Files/Content.Outlook",
-    "%LOCALAPPDATA%/Microsoft/Olk/Attachments",
-    // Linux Outlook / PWA / Electron client caches
-    "$XDG_CONFIG_HOME/outlook-for-linux/Cache",
-    "~/.config/outlook-for-linux/Cache",
-    "$XDG_CACHE_HOME/outlook-for-linux",
-    "~/.cache/outlook-for-linux",
-    // Thunderbird OfflineCache (never ImapMail / Mail stores)
-    "$XDG_CACHE_HOME/thunderbird/*/OfflineCache",
-    "~/.cache/thunderbird/*/OfflineCache",
-    "~/Library/Caches/Thunderbird/Profiles/*/OfflineCache",
-    "%LOCALAPPDATA%/Thunderbird/Profiles/*/OfflineCache",
-    // GNOME Geary attachment cache (preserves ~/.local/share/geary/geary.db)
-    "$XDG_CACHE_HOME/geary",
-    "~/.cache/geary",
-    "~/.var/app/org.gnome.Geary/cache/geary",
-    // GNOME Evolution mail cache (preserves ~/.local/share/evolution)
-    "$XDG_CACHE_HOME/evolution/mail",
-    "~/.cache/evolution/mail",
-    "~/.var/app/org.gnome.Evolution/cache/evolution/mail",
-];
+struct MailClientSpec {
+    app_label: &'static str,
+    process_names: &'static [&'static str],
+    templates: &'static [&'static str],
+}
 
-const MAIL_PROCESS_NAMES: &[&str] = &[
-    "Mail",
-    "thunderbird",
-    "thunderbird-bin",
-    "outlook",
-    "OUTLOOK.EXE",
-    "olk.exe",
-    "Microsoft Outlook",
-    "outlook-for-linux",
-    "geary",
-    "evolution",
-    "evolution-alarm-notify",
+const MAIL_CLIENT_SPECS: &[MailClientSpec] = &[
+    MailClientSpec {
+        app_label: "Apple Mail",
+        process_names: &["Mail"],
+        templates: &[
+            "~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
+            "~/Library/Mail Downloads",
+        ],
+    },
+    MailClientSpec {
+        app_label: "Microsoft Outlook",
+        process_names: &[
+            "outlook",
+            "OUTLOOK.EXE",
+            "olk.exe",
+            "Microsoft Outlook",
+            "outlook-for-linux",
+        ],
+        templates: &[
+            // macOS Microsoft Outlook cached attachment files
+            "~/Library/Group Containers/UBF8T346G9.Office/Outlook/Outlook 15 Profiles/*/Files",
+            // Windows Microsoft Outlook temporary attachment & Olk caches (never .pst/.ost)
+            "%LOCALAPPDATA%/Microsoft/Windows/INetCache/Content.Outlook",
+            "%LOCALAPPDATA%/Microsoft/Windows/Temporary Internet Files/Content.Outlook",
+            "%LOCALAPPDATA%/Microsoft/Olk/Attachments",
+            // Linux Outlook / PWA / Electron client caches
+            "$XDG_CONFIG_HOME/outlook-for-linux/Cache",
+            "~/.config/outlook-for-linux/Cache",
+            "$XDG_CACHE_HOME/outlook-for-linux",
+            "~/.cache/outlook-for-linux",
+        ],
+    },
+    MailClientSpec {
+        app_label: "Thunderbird",
+        process_names: &["thunderbird", "thunderbird-bin", "Thunderbird"],
+        templates: &[
+            // Thunderbird OfflineCache (never ImapMail / Mail stores)
+            "$XDG_CACHE_HOME/thunderbird/*/OfflineCache",
+            "~/.cache/thunderbird/*/OfflineCache",
+            "~/Library/Caches/Thunderbird/Profiles/*/OfflineCache",
+            "%LOCALAPPDATA%/Thunderbird/Profiles/*/OfflineCache",
+        ],
+    },
+    MailClientSpec {
+        app_label: "Geary",
+        process_names: &["geary"],
+        templates: &[
+            // GNOME Geary attachment cache (preserves ~/.local/share/geary/geary.db)
+            "$XDG_CACHE_HOME/geary",
+            "~/.cache/geary",
+            "~/.var/app/org.gnome.Geary/cache/geary",
+        ],
+    },
+    MailClientSpec {
+        app_label: "Evolution",
+        process_names: &["evolution", "evolution-alarm-notify"],
+        templates: &[
+            // GNOME Evolution mail cache (preserves ~/.local/share/evolution)
+            "$XDG_CACHE_HOME/evolution/mail",
+            "~/.cache/evolution/mail",
+            "~/.var/app/org.gnome.Evolution/cache/evolution/mail",
+        ],
+    },
 ];
 
 const FORBIDDEN_MAILBOX_FILENAMES: &[&str] = &[
@@ -140,12 +167,6 @@ impl CleanerModule for MailAttachmentsCleaner {
         }
 
         let procs = list_processes_blocking_safe(ctx.inspector)?;
-        let proc_names: Vec<String> = MAIL_PROCESS_NAMES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let active_pids = matching_process_pids(&procs, &proc_names);
-
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
         let cancel_bg = cancel.clone();
@@ -157,60 +178,70 @@ impl CleanerModule for MailAttachmentsCleaner {
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
 
-            for tmpl in ATTACHMENT_CACHE_TEMPLATES {
-                if cancel_bg.is_cancelled() {
-                    return Err(CleanerError::Cancelled);
-                }
-                let Some(expanded) = paths.expand_template(tmpl) else {
-                    continue;
-                };
-                for dir in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
-                    if !seen_dirs.insert(dir.clone()) {
-                        continue;
-                    }
-                    if is_excluded(&dir, &excludes) || is_protected_cleaner_target(&dir) {
-                        continue;
-                    }
+            for spec in MAIL_CLIENT_SPECS {
+                let proc_names: Vec<String> = spec
+                    .process_names
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let active_pids = matching_process_pids(&procs, &proc_names);
 
-                    let candidates = scan_heavy_attachments_in(
-                        &dir,
-                        DEFAULT_MIN_ATTACHMENT_BYTES,
-                        DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
-                        &cancel_bg,
-                    );
+                for tmpl in spec.templates {
                     if cancel_bg.is_cancelled() {
                         return Err(CleanerError::Cancelled);
                     }
-
-                    for mut item in candidates {
-                        if !seen_files.insert(item.path.clone()) {
+                    let Some(expanded) = paths.expand_template(tmpl) else {
+                        continue;
+                    };
+                    for dir in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
+                        if !seen_dirs.insert(dir.clone()) {
                             continue;
                         }
-                        if is_excluded(&item.path, &excludes)
-                            || is_protected_cleaner_target(&item.path)
-                        {
+                        if is_excluded(&dir, &excludes) || is_protected_cleaner_target(&dir) {
                             continue;
                         }
 
-                        total_files = total_files.saturating_add(item.file_count);
-                        total_bytes = total_bytes.saturating_add(item.size_bytes);
-
-                        item.selected_by_default = false;
-                        item.active_pids = active_pids.clone();
-                        item.guard_process_names = proc_names.clone();
-                        item.guard_app_label = Some("Mail Client".to_string());
-                        if !active_pids.is_empty() {
-                            let guard_note = format!(
-                                "Active process guard: {} running mail client(s) detected",
-                                active_pids.len()
-                            );
-                            item.notes = Some(match item.notes {
-                                Some(existing) => format!("{existing}; {guard_note}"),
-                                None => guard_note,
-                            });
+                        let candidates = scan_heavy_attachments_in(
+                            &dir,
+                            DEFAULT_MIN_ATTACHMENT_BYTES,
+                            DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
+                            &cancel_bg,
+                        );
+                        if cancel_bg.is_cancelled() {
+                            return Err(CleanerError::Cancelled);
                         }
 
-                        items.push(item);
+                        for mut item in candidates {
+                            if !seen_files.insert(item.path.clone()) {
+                                continue;
+                            }
+                            if is_excluded(&item.path, &excludes)
+                                || is_protected_cleaner_target(&item.path)
+                            {
+                                continue;
+                            }
+
+                            total_files = total_files.saturating_add(item.file_count);
+                            total_bytes = total_bytes.saturating_add(item.size_bytes);
+
+                            item.selected_by_default = false;
+                            item.active_pids = active_pids.clone();
+                            item.guard_process_names = proc_names.clone();
+                            item.guard_app_label = Some(spec.app_label.to_string());
+                            if !active_pids.is_empty() {
+                                let guard_note = format!(
+                                    "Active process guard: {} running {} process(es) detected",
+                                    active_pids.len(),
+                                    spec.app_label
+                                );
+                                item.notes = Some(match item.notes {
+                                    Some(existing) => format!("{existing}; {guard_note}"),
+                                    None => guard_note,
+                                });
+                            }
+
+                            items.push(item);
+                        }
                     }
                 }
             }
@@ -509,5 +540,85 @@ mod tests {
                 bad.display()
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mail_attachments_scopes_active_pids_per_client() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let big = vec![b'a'; (DEFAULT_MIN_ATTACHMENT_BYTES + 512) as usize];
+
+        let tb_file = home.join(".cache/thunderbird/abc.default/OfflineCache/old_video.mp4");
+        let geary_file = home.join(".cache/geary/acct1/attachments/huge_deck.pdf");
+        for p in [&tb_file, &geary_file] {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, &big).expect("write");
+            set_age_days(p, 45);
+        }
+
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::new(
+            vec![broomie_platform::ProcessInfo {
+                pid: 9001,
+                ppid: Some(1),
+                pgid: Some(9001),
+                name: "thunderbird".to_string(),
+                cmd: vec!["thunderbird".to_string()],
+                exe: None,
+                cwd: None,
+                status: broomie_platform::ProcessStatus::Running,
+                cpu_percent: 0.0,
+                memory_bytes: 0,
+                written_bytes: 0,
+                start_time_secs: 0,
+                run_time_secs: 0,
+                listening_ports: Vec::new(),
+            }],
+            9999,
+        );
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = MailAttachmentsCleaner
+            .scan(&ctx, &CancellationToken::new())
+            .await
+            .expect("scan");
+        let tb = items
+            .iter()
+            .find(|i| i.path == tb_file)
+            .expect("thunderbird item");
+        let geary = items
+            .iter()
+            .find(|i| i.path == geary_file)
+            .expect("geary item");
+        assert_eq!(tb.active_pids, vec![9001]);
+        assert_eq!(tb.guard_app_label.as_deref(), Some("Thunderbird"));
+        assert!(
+            geary.active_pids.is_empty(),
+            "running Thunderbird must not lock Geary"
+        );
+        assert_eq!(geary.guard_app_label.as_deref(), Some("Geary"));
     }
 }

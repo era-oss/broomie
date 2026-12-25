@@ -51,7 +51,7 @@ pub(super) fn render_remote_ssh_card<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.remote_ssh_uri.trim().is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ScanRemoteDiskSsh);
                     })
                     .build(k)
@@ -144,7 +144,7 @@ pub(super) fn render_remote_upgrade_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!has_hosts)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::PlanRemoteUpgrade);
                     })
                     .build(k)
@@ -155,7 +155,7 @@ pub(super) fn render_remote_upgrade_card<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!has_hosts)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ApplyRemoteUpgrade { dry_run: true });
                     })
                     .build(k)
@@ -166,7 +166,7 @@ pub(super) fn render_remote_upgrade_card<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(!has_hosts || state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ApplyRemoteUpgrade { dry_run: false });
                     })
                     .build(k)
@@ -275,7 +275,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
     let status_btn = Button::new(tr(lang, "gui_m.fleet.status_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RunFleetStatus);
         })
         .build(k)
@@ -284,7 +284,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
     let proposals_btn = Button::new(tr(lang, "gui_m.fleet.proposals_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RunFleetProposals);
         })
         .build(k)
@@ -294,7 +294,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ImportFleetTargetsSsh);
         })
         .build(k)
@@ -304,7 +304,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ImportFleetTargetsTailscale);
         })
         .build(k)
@@ -589,7 +589,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
                                     ))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -613,7 +613,7 @@ pub(super) fn render_fleet_overview_card<S: GuiHost>(
                                     ))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,

@@ -70,7 +70,12 @@ pub fn is_verified_go_build_cache(dir: &Path) -> bool {
 
 fn collect_scattered_go_caches(paths: &broomie_platform::StandardPaths) -> Vec<PathBuf> {
     let mut cache_parents = Vec::new();
-    for tmpl in ["$XDG_CACHE_HOME", "~/.cache", "~/Library/Caches"] {
+    for tmpl in [
+        "$XDG_CACHE_HOME",
+        "~/.cache",
+        "~/Library/Caches",
+        "%LOCALAPPDATA%",
+    ] {
         if let Some(p) = paths.expand_template(tmpl)
             && crate::fs_util::is_real_dir(&p)
             && !cache_parents.contains(&p)
@@ -326,5 +331,29 @@ impl CleanerModule for GoDevCleaner {
         }
         items.extend(extra_items);
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn collect_scattered_go_caches_includes_localappdata() {
+        let tmp = TempDir::new().expect("tempdir");
+        let scattered = tmp.path().join("AppData/Local/gocache-custom");
+        std::fs::create_dir_all(scattered.join("0a")).expect("mkdir bucket");
+        std::fs::write(
+            scattered.join("README"),
+            format!("{GO_CACHE_README_SIGNATURE}\n"),
+        )
+        .expect("write README");
+        let paths = broomie_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        let found = collect_scattered_go_caches(&paths);
+        assert!(
+            found.contains(&scattered),
+            "expected %LOCALAPPDATA%/gocache-custom in {found:?}"
+        );
     }
 }

@@ -1197,7 +1197,7 @@ fn disk_snapshots_zlib_compression_roundtrip_and_encoding_handling() {
     db.insert_disk_snapshot(&rec)
         .expect("insert compressed snap");
 
-    // Verify stored row uses payload_encoding = "zlib", empty payload_json, and smaller payload_blob.
+    // Verify stored row uses payload_encoding = "zstd", empty payload_json, Zstd magic, and smaller payload_blob.
     {
         let guard = db
             .writer
@@ -1213,8 +1213,9 @@ fn disk_snapshots_zlib_compression_roundtrip_and_encoding_handling() {
             )
             .expect("inspect raw row");
         assert!(stored_json.is_empty());
-        assert_eq!(encoding, "zlib");
-        assert!(blob.len() < large_payload.len() / 4);
+        assert_eq!(encoding, "zstd");
+        assert!(blob.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+        assert!(blob.len() < large_payload.len() / 2);
     }
 
     let loaded = db
@@ -1222,6 +1223,37 @@ fn disk_snapshots_zlib_compression_roundtrip_and_encoding_handling() {
         .expect("load compressed")
         .expect("present");
     assert_eq!(loaded, rec);
+
+    // Explicit legacy Zlib encoding continues to round-trip cleanly.
+    let explicit_zlib = DiskSnapshotRecord {
+        id: "snap-explicit-zlib".to_string(),
+        ..rec.clone()
+    };
+    db.insert_disk_snapshot_with_encoding(&explicit_zlib, DiskSnapshotEncoding::Zlib)
+        .expect("insert explicit zlib snap");
+    {
+        let guard = db
+            .writer
+            .as_ref()
+            .expect("writer")
+            .lock()
+            .expect("lock writer");
+        let (encoding, blob): (String, Vec<u8>) = guard
+            .query_row(
+                "SELECT payload_encoding, payload_blob FROM disk_snapshots WHERE id = 'snap-explicit-zlib'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("inspect explicit zlib row");
+        assert_eq!(encoding, "zlib");
+        assert!(blob.len() < large_payload.len() / 4);
+    }
+    assert_eq!(
+        db.load_disk_snapshot("snap-explicit-zlib")
+            .expect("load explicit zlib")
+            .expect("present"),
+        explicit_zlib
+    );
 
     // Truncated 4-byte "zstd" frame (magic only) returns a clear DataCorruption error rather than panicking.
     {

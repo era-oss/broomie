@@ -54,6 +54,10 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             gui.config.menubar_stats.widget_style = *style;
             gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
         }
+        GuiAction::ToggleMenuBarVisible => {
+            gui.config.menubar_stats.show_in_menu_bar = !gui.config.menubar_stats.show_in_menu_bar;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
         GuiAction::ToggleMenuBarTitleText => {
             gui.config.menubar_stats.show_title_text = !gui.config.menubar_stats.show_title_text;
             gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();

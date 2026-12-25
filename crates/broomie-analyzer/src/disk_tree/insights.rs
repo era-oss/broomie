@@ -404,19 +404,114 @@ pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceIn
             paths.home.join(".local/share/mise/installs"),
             "Installed mise toolchains and runtime versions; prune unused versions with 'mise prune'.",
         ),
+        (
+            "podman_storage",
+            "Podman Storage",
+            paths.home.join(".local/share/containers/storage"),
+            "Rootless Podman container images, layers, and volumes; reclaim space with 'podman system prune'.",
+        ),
+        (
+            "podman_storage",
+            "Podman Storage",
+            paths.home.join(".local/share/containers/podman"),
+            "Podman VM and machine disk images; inspect with 'podman machine ls' or prune unused data.",
+        ),
+        (
+            "lima_vms",
+            "Lima VMs",
+            paths.home.join(".lima"),
+            "Lima Linux VM disk images and caches; remove unused instances with 'limactl delete <name>'.",
+        ),
+        (
+            "colima_vms",
+            "Colima VMs",
+            paths.home.join(".colima"),
+            "Colima container runtime VM disks; reclaim space with 'colima delete' or 'docker system prune'.",
+        ),
+        (
+            "colima_vms",
+            "Colima VMs",
+            paths.home.join(".config/colima"),
+            "Colima VM configuration and disk images; reclaim space with 'colima delete' or 'docker system prune'.",
+        ),
+        (
+            "ollama_models",
+            "Ollama Models",
+            paths.home.join(".ollama/models"),
+            "Downloaded local LLM weights for Ollama; remove unused models with 'ollama rm <model>'.",
+        ),
+        (
+            "huggingface_cache",
+            "HuggingFace Cache",
+            paths.home.join(".cache/huggingface"),
+            "Cached HuggingFace Hub models and datasets; prune stale snapshots with 'huggingface-cli delete-cache'.",
+        ),
+        (
+            "lmstudio_models",
+            "LM Studio Models",
+            paths.home.join(".lmstudio/models"),
+            "Downloaded local LLM weights for LM Studio; remove unused models inside LM Studio.",
+        ),
+        (
+            "lmstudio_models",
+            "LM Studio Models",
+            paths.home.join(".cache/lm-studio/models"),
+            "Cached local LLM weights for LM Studio; remove unused models inside LM Studio.",
+        ),
+        (
+            "android_avds",
+            "Android Studio AVDs",
+            paths.home.join(".android/avd"),
+            "Android emulator virtual device disk images; remove unused AVDs in Android Studio Device Manager.",
+        ),
+        (
+            "gradle_caches",
+            "Gradle Caches",
+            paths.home.join(".gradle/caches"),
+            "Gradle build and dependency caches; safe to prune old versions when no Gradle builds are running.",
+        ),
     ];
 
-    if is_real_home_dir(&paths.home)
-        && let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+    if is_real_home_dir(&paths.home) {
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-    {
-        dir_candidates.push((
-            "mise_installs",
-            "mise installs",
-            xdg_data.join("mise/installs"),
-            "Installed mise toolchains and runtime versions; prune unused versions with 'mise prune'.",
-        ));
+        {
+            dir_candidates.push((
+                "mise_installs",
+                "mise installs",
+                xdg_data.join("mise/installs"),
+                "Installed mise toolchains and runtime versions; prune unused versions with 'mise prune'.",
+            ));
+            dir_candidates.push((
+                "podman_storage",
+                "Podman Storage",
+                xdg_data.join("containers/storage"),
+                "Rootless Podman container images, layers, and volumes; reclaim space with 'podman system prune'.",
+            ));
+        }
+        if let Some(hf_home) = std::env::var_os("HF_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            dir_candidates.push((
+                "huggingface_cache",
+                "HuggingFace Cache",
+                hf_home,
+                "Cached HuggingFace Hub models and datasets; prune stale snapshots with 'huggingface-cli delete-cache'.",
+            ));
+        }
+        if let Some(avd_home) = std::env::var_os("ANDROID_AVD_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            dir_candidates.push((
+                "android_avds",
+                "Android Studio AVDs",
+                avd_home,
+                "Android emulator virtual device disk images; remove unused AVDs in Android Studio Device Manager.",
+            ));
+        }
     }
 
     for (id, label, path, hint) in dir_candidates {
@@ -447,6 +542,25 @@ pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceIn
         })
         .collect();
 
+    let wsl2_packages = paths.home.join("AppData/Local/Packages");
+    for vhdx in collect_wsl2_vhdx_candidates_under(&wsl2_packages) {
+        let canonical = std::fs::canonicalize(&vhdx).unwrap_or_else(|_| vhdx.clone());
+        if !visited_dirs.insert(canonical) {
+            continue;
+        }
+        if let Some(size_bytes) = measure_file_physical_bytes(&vhdx)
+            && size_bytes > 0
+        {
+            insights.push(HiddenSpaceInsight {
+                id: "wsl2_vhdx".to_string(),
+                label: "WSL2 Virtual Disk".to_string(),
+                path: vhdx,
+                size_bytes,
+                hint: "WSL2 Linux distribution ext4.vhdx disk image; compact with 'wsl --manage <distro> --set-sparse true' or diskpart.".to_string(),
+            });
+        }
+    }
+
     if cfg!(target_os = "linux") && is_real_home_dir(&paths.home) {
         insights.extend(crate::btrfs::collect_live_btrfs_hidden_space_insights());
     }
@@ -459,4 +573,148 @@ pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceIn
     });
 
     insights
+}
+
+fn measure_file_physical_bytes(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || is_windows_reparse_point_metadata(&meta)
+    {
+        return None;
+    }
+    let is_placeholder = broomie_platform::is_cloud_placeholder_metadata_at(path, &meta);
+    let (_dev, _ino, _is_hardlink, phys) =
+        probe_entry_identity_and_phys(path, &meta, 4096, is_placeholder);
+    if phys > 0 {
+        Some(phys)
+    } else if is_placeholder {
+        Some(0)
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // On Unix, 0 allocated blocks on a non-empty file means a genuinely sparse file.
+            let _ = meta.blocks();
+            Some(0)
+        }
+        #[cfg(not(unix))]
+        {
+            Some(meta.len())
+        }
+    }
+}
+
+/// Pure lexical check returning `true` when `path` matches a WSL2 distribution virtual disk
+/// (`.../LocalState/ext4.vhdx`) using either POSIX `/` or Windows `\` separators.
+#[must_use]
+pub fn is_wsl2_vhdx_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let mut parts = raw.rsplit(['/', '\\']).filter(|s| !s.is_empty());
+    let Some(file_name) = parts.next() else {
+        return false;
+    };
+    let Some(parent_name) = parts.next() else {
+        return false;
+    };
+    file_name.eq_ignore_ascii_case("ext4.vhdx") && parent_name.eq_ignore_ascii_case("LocalState")
+}
+
+/// Discovers read-only WSL2 `LocalState/ext4.vhdx` virtual disk paths under a Windows
+/// `AppData/Local/Packages` directory.
+#[must_use]
+pub fn collect_wsl2_vhdx_candidates_under(packages_dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(packages_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let candidate = entry.path().join("LocalState").join("ext4.vhdx");
+        if is_wsl2_vhdx_path(&candidate)
+            && std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file())
+        {
+            found.push(candidate);
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl2_vhdx_path_matcher_handles_windows_and_posix_paths() {
+        assert!(is_wsl2_vhdx_path(Path::new(
+            r"C:\Users\Alice\AppData\Local\Packages\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc\LocalState\ext4.vhdx"
+        )));
+        assert!(is_wsl2_vhdx_path(Path::new(
+            r"C:\Users\Alice\AppData\Local\Packages\Debian\localstate\EXT4.VHDX"
+        )));
+        assert!(is_wsl2_vhdx_path(Path::new(
+            "/home/alice/AppData/Local/Packages/Ubuntu/LocalState/ext4.vhdx"
+        )));
+        assert!(!is_wsl2_vhdx_path(Path::new(
+            r"C:\Users\Alice\Downloads\ext4.vhdx"
+        )));
+        assert!(!is_wsl2_vhdx_path(Path::new(
+            "/home/alice/LocalState/other.vhdx"
+        )));
+    }
+
+    #[test]
+    fn collect_hidden_space_insights_surfaces_modern_dev_bloat_and_wsl2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        let ollama = home.join(".ollama/models");
+        let hf = home.join(".cache/huggingface");
+        let lmstudio = home.join(".lmstudio/models");
+        let podman = home.join(".local/share/containers/storage");
+        let lima = home.join(".lima");
+        let colima = home.join(".colima");
+        let avd = home.join(".android/avd");
+        let gradle = home.join(".gradle/caches");
+        let wsl_dir = home.join("AppData/Local/Packages/CanonicalGroupLimited.Ubuntu/LocalState");
+
+        for dir in [
+            &ollama, &hf, &lmstudio, &podman, &lima, &colima, &avd, &gradle, &wsl_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ollama.join("model.gguf"), vec![1u8; 4096]).unwrap();
+        std::fs::write(hf.join("weights.safetensors"), vec![2u8; 4096]).unwrap();
+        std::fs::write(lmstudio.join("q4.gguf"), vec![3u8; 4096]).unwrap();
+        std::fs::write(podman.join("layer.tar"), vec![4u8; 4096]).unwrap();
+        std::fs::write(lima.join("diffdisk"), vec![5u8; 4096]).unwrap();
+        std::fs::write(colima.join("disk.img"), vec![6u8; 4096]).unwrap();
+        std::fs::write(avd.join("userdata.img"), vec![7u8; 4096]).unwrap();
+        std::fs::write(gradle.join("dep.jar"), vec![8u8; 4096]).unwrap();
+        std::fs::write(wsl_dir.join("ext4.vhdx"), vec![9u8; 8192]).unwrap();
+
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let insights = collect_hidden_space_insights(&paths);
+        let ids: HashSet<&str> = insights.iter().map(|i| i.id.as_str()).collect();
+        for expected in [
+            "ollama_models",
+            "huggingface_cache",
+            "lmstudio_models",
+            "podman_storage",
+            "lima_vms",
+            "colima_vms",
+            "android_avds",
+            "gradle_caches",
+            "wsl2_vhdx",
+        ] {
+            assert!(
+                ids.contains(expected),
+                "missing insight {expected}; found {ids:?}"
+            );
+        }
+    }
 }

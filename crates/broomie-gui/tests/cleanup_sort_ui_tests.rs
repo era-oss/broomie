@@ -322,6 +322,7 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
             total_bytes: 5_500_000,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "github.com".to_string(),
@@ -334,6 +335,7 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
             total_bytes: 22_000_000,
             is_allowlisted: true,
             is_suggested_login: true,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "analytics.alpha.io".to_string(),
@@ -346,6 +348,7 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
             total_bytes: 1_500_000,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
     ];
 

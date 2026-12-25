@@ -823,6 +823,7 @@ fn cleanup_sort_tie_breakers_cloud_provider_and_empty_browser_domains() {
             total_bytes: 100,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
         DomainStorageEntry {
             domain: "brave.example".to_string(),
@@ -835,6 +836,7 @@ fn cleanup_sort_tie_breakers_cloud_provider_and_empty_browser_domains() {
             total_bytes: 50,
             is_allowlisted: false,
             is_suggested_login: false,
+            has_long_lived_auth_cookie: false,
         },
     ];
     state.domain_sort_by = DomainSortBy::Browser;

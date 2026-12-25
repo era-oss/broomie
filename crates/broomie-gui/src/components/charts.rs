@@ -1368,7 +1368,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
                 }
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 s.gui().ephemeral.set_treemap_ctx_menu(None);
                 dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_click.clone()));
             })
@@ -1495,7 +1495,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1513,7 +1513,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                     Button::new(drill_btn_label)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             s.gui().ephemeral.set_treemap_card_hovered(None);
                             dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_card_drill.clone()));
                         })
@@ -2030,7 +2030,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
                 }
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 s.gui().ephemeral.set_treemap_ctx_menu(None);
                 if is_other {
                     dispatch(s, tx, GuiAction::ToggleDiskTreemapOtherExpanded);
@@ -2219,7 +2219,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2237,7 +2237,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                     Button::new(drill_btn_label)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             s.gui().ephemeral.set_treemap_card_hovered(None);
                             dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_card_drill.clone()));
                         })
@@ -2560,7 +2560,7 @@ pub fn interactive_sunburst<S: GuiHost>(
             Button::new(tr(lang, "gui.disk.up"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(up_depth));
                 })
                 .build(k)
@@ -2630,7 +2630,7 @@ pub fn interactive_sunburst<S: GuiHost>(
                         );
                     }
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if is_other {
                         dispatch(s, tx, GuiAction::ToggleDiskTreemapOtherExpanded);
                     } else {

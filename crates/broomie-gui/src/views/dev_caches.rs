@@ -377,7 +377,7 @@ fn render_clickable_ecosystem_breakdown_bar<S: GuiHost>(
                 .radius(radius)
                 .fill(seg_fill)
                 .hover_border(k.c.text_base)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().dev_ecosystem_filter == eco {
                         DevEcosystem::All
                     } else {
@@ -520,7 +520,7 @@ fn render_dev_settings_popover<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleDevSettingsPopover);
         })
         .build(k)
@@ -681,7 +681,7 @@ fn render_dev_hero_strip<S: GuiHost>(
         Button::new(tr(lang, "dev.rescan"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanDevCaches);
             })
             .build(k)
@@ -800,7 +800,7 @@ fn render_dev_schedule_banner<S: GuiHost>(
                 Button::new(tr(lang, "hygiene.dev_banner_manage"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenDevCacheSweepSchedule);
                     })
                     .build(k)
@@ -1134,7 +1134,7 @@ fn render_dev_caches_tab<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanDevCaches);
             })
             .build(k)
@@ -1264,7 +1264,7 @@ fn render_dev_caches_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(dev_stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestDryRunDevCaches);
                 })
                 .build(k)
@@ -1279,7 +1279,7 @@ fn render_dev_caches_tab<S: GuiHost>(
                 })
                 .control_size(ControlSize::Regular)
                 .disabled(dev_stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanDevCaches);
                 })
                 .build(k)
@@ -1311,7 +1311,7 @@ fn render_live_local_llm_panel<S: GuiHost>(
         Button::new(tr(lang, "gui_m.ai.live_llm_probe_btn"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectLiveLocalLlms);
             })
             .build(k)
@@ -1418,7 +1418,7 @@ fn render_live_local_llm_panel<S: GuiHost>(
                         Button::new(tr(lang, "gui_m.ai.live_llm_unload_btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1525,7 +1525,7 @@ fn render_ai_models_tab<S: GuiHost>(
         Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanAiModels);
             })
             .build(k)
@@ -1609,7 +1609,7 @@ fn render_ai_models_tab<S: GuiHost>(
                 })
                 .control_size(ControlSize::Regular)
                 .disabled(orphan_items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanAiOrphans);
                 })
                 .build(k)
@@ -1647,7 +1647,7 @@ fn render_ai_models_tab<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanAiModels);
             })
             .build(k);
@@ -1669,7 +1669,7 @@ fn render_ai_models_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanAiModels);
             })
             .build(k);
@@ -1795,7 +1795,7 @@ fn render_ai_models_tab<S: GuiHost>(
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .disabled(targets.is_empty())
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1902,7 +1902,7 @@ fn render_ai_models_tab<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(2.0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
             })
             .child(title_row)
@@ -1924,7 +1924,7 @@ fn render_ai_models_tab<S: GuiHost>(
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .label(tr(lang, "gui.dev.copy_model_path"))
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                         })
                         .build(k),
@@ -1992,7 +1992,7 @@ fn render_ai_models_tab<S: GuiHost>(
                 .w_full()
                 .min_w(0.0)
                 .gap(2.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
                 })
                 .child(
@@ -2160,7 +2160,7 @@ fn render_agent_storage_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(state.agent_storage_age_filter == AgentStorageAgeFilter::All)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetAgentStorageAgeFilter(step_down_filter));
                 })
                 .build(k)
@@ -2174,7 +2174,7 @@ fn render_agent_storage_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2188,7 +2188,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             Button::new("+")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetAgentStorageAgeFilter(step_up_filter));
                 })
                 .build(k)
@@ -2253,7 +2253,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ScanAgentStorage);
                 })
                 .build(k)
@@ -2311,7 +2311,7 @@ fn render_agent_storage_tab<S: GuiHost>(
                 })
                 .control_size(ControlSize::Regular)
                 .disabled(clean_items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanAgentStorage);
                 })
                 .build(k)
@@ -2340,7 +2340,7 @@ fn render_agent_storage_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanAgentStorage);
             })
             .build(k);
@@ -2362,7 +2362,7 @@ fn render_agent_storage_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanAgentStorage);
             })
             .build(k);
@@ -2427,7 +2427,7 @@ fn render_agent_storage_tab<S: GuiHost>(
         let reset_cta = Button::new(tr(lang, "gui.filter.reset_all"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 s.gui_mut().widgets.search_edit.clear();
                 dispatch(
                     s,
@@ -2575,7 +2575,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(3.0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
             })
             .child(top)
@@ -2724,7 +2724,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ScanGitHygiene);
                 })
                 .build(k)
@@ -2742,7 +2742,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(wt_safe_count == 0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSelectAllWorktrees);
             })
             .build(k)
@@ -2851,7 +2851,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         let dismiss_btn = Button::new(tr(lang, "modal.btn_close"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::DismissGitOptimizeSummary);
             })
             .build(k)
@@ -2912,7 +2912,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanGitHygiene);
             })
             .build(k);
@@ -2931,7 +2931,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanGitHygiene);
             })
             .build(k);
@@ -2953,7 +2953,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         let refresh_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanGitHygiene);
             })
             .build(k);
@@ -3149,7 +3149,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .w_full()
                 .min_w(0.0)
                 .gap(3.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectDevItem(wt_id_inspect.clone()));
                 })
                 .child(top)
@@ -3191,7 +3191,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                         })
                         .control_size(ControlSize::Mini)
                         .disabled(!is_removable)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3236,7 +3236,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(reveal_lbl)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
                     })
                     .build(k),
@@ -3246,7 +3246,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(copy_lbl)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                     })
                     .build(k),
@@ -3432,7 +3432,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectGitRepo(repo_path_insp.clone()));
                 })
                 .child(top)
@@ -3460,7 +3460,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     Button::new(tr(lang, preset_key))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3482,7 +3482,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                         })
                         .control_size(ControlSize::Mini)
                         .disabled(!safe_opt)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3528,7 +3528,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(reveal_lbl)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
                     })
                     .build(k),
@@ -3538,7 +3538,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .label(copy_lbl)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                     })
                     .build(k),
@@ -3570,7 +3570,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
         .disabled(bloated_count == 0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleSelectBloatedGitRepos);
         })
         .build(k)
@@ -3587,7 +3587,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Mini)
         .disabled(repo_sel_count == 0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -3688,7 +3688,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(wt_sel_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanSelectedWorktrees);
                 })
                 .build(k)
@@ -3699,7 +3699,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .disabled(repo_sel_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3874,7 +3874,7 @@ fn render_dev_infra_tab<S: GuiHost>(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ScanDevInfra);
                 })
                 .build(k)
@@ -3884,7 +3884,7 @@ fn render_dev_infra_tab<S: GuiHost>(
             Button::new(tr(lang, "gui_m.nix.inspect_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectNixGcRoots);
                 })
                 .build(k)
@@ -3906,7 +3906,7 @@ fn render_dev_infra_tab<S: GuiHost>(
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanDevInfra);
             })
             .build(k);
@@ -4472,7 +4472,7 @@ fn render_dev_collapsible_group<S: GuiHost>(
         .gap(8.0)
         .center_y()
         .py(2.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -4548,7 +4548,7 @@ fn render_dev_collapsible_group<S: GuiHost>(
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSelectDevGroup(key_select.clone()));
             })
             .build(k)
@@ -4701,7 +4701,7 @@ fn render_dev_item_rows<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(5.0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
             })
             .child(title_row)
@@ -4725,7 +4725,7 @@ fn render_dev_item_rows<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::LOCK)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestElevateItem(id_elev.clone()));
                     })
                     .build(k),
@@ -4759,7 +4759,7 @@ fn render_dev_item_rows<S: GuiHost>(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .label(reveal_lbl)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
                 })
                 .build(k),
@@ -4769,7 +4769,7 @@ fn render_dev_item_rows<S: GuiHost>(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .label(copy_lbl)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                 })
                 .build(k),
@@ -4876,7 +4876,7 @@ pub(super) fn render_dev_clean_report_card<S: GuiHost>(
             Button::new(toggle_label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleDevCleanReportDetails);
                 })
                 .build(k)
@@ -4886,7 +4886,7 @@ pub(super) fn render_dev_clean_report_card<S: GuiHost>(
             Button::new(tr(lang, "dev.clean_report.dismiss"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::DismissDevCleanReport);
                 })
                 .build(k)

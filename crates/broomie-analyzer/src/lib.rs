@@ -271,8 +271,9 @@ pub use space_lens::{
     probe_zfs_volume_audit_with, reconcile_volume_space,
 };
 pub use space_query::{
-    QueryCompareOp, QueryEntryType, SpaceQuery, SpaceQueryPredicate, SpaceQueryStats,
-    SpaceQueryTerm, filter_disk_tree, glob_matches_ascii_case, summarize_filtered_disk_tree,
+    QueryCompareOp, QueryEntryType, QueryProvenanceKind, SpaceQuery, SpaceQueryPredicate,
+    SpaceQueryStats, SpaceQueryTerm, filter_disk_tree, filter_disk_tree_with_provenance,
+    glob_matches_ascii_case, summarize_filtered_disk_tree,
 };
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{

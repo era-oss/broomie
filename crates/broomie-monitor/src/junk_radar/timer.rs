@@ -224,6 +224,90 @@ pub(crate) fn parse_launchctl_print_result(res: Result<String, MonitorError>) ->
     }
 }
 
+pub(crate) fn parse_launchctl_print_timestamps(raw: &str) -> (Option<String>, Option<String>) {
+    let mut last_run = None;
+    let mut next_run = None;
+    for line in raw.lines() {
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_lowercase();
+        let val = rhs.trim();
+        if val.is_empty()
+            || val == "0"
+            || val.eq_ignore_ascii_case("(never)")
+            || val.eq_ignore_ascii_case("never")
+            || val.eq_ignore_ascii_case("n/a")
+        {
+            continue;
+        }
+        match key.as_str() {
+            "last run" | "last run time" | "last trigger" | "last exit time" | "spawn time"
+                if last_run.is_none() =>
+            {
+                last_run = Some(val.to_string());
+            }
+            "next run" | "next run time" | "next scheduled" | "next trigger" | "next fire date"
+                if next_run.is_none() =>
+            {
+                next_run = Some(val.to_string());
+            }
+            _ => {}
+        }
+    }
+    (last_run, next_run)
+}
+
+pub(crate) fn parse_schtasks_repeat_interval_minutes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("repeat: every:") else {
+            continue;
+        };
+        let val = rest.trim();
+        if val.is_empty()
+            || val.eq_ignore_ascii_case("disabled")
+            || val.eq_ignore_ascii_case("none")
+            || val.eq_ignore_ascii_case("n/a")
+        {
+            return None;
+        }
+        let mut total_minutes = 0u64;
+        let mut matched_any = false;
+        let mut pending_num: Option<u64> = None;
+        for token in val.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(n) = token.parse::<u64>() {
+                pending_num = Some(n);
+                continue;
+            }
+            if let Some(n) = pending_num.take() {
+                let unit = token.trim_matches(|c: char| !c.is_ascii_alphabetic());
+                if unit.starts_with("day") || unit == "d" {
+                    total_minutes = total_minutes.saturating_add(n.saturating_mul(1440));
+                    matched_any = true;
+                } else if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" {
+                    total_minutes = total_minutes.saturating_add(n.saturating_mul(60));
+                    matched_any = true;
+                } else if unit.starts_with("min") || unit == "m" {
+                    total_minutes = total_minutes.saturating_add(n);
+                    matched_any = true;
+                } else if (unit.starts_with("sec") || unit == "s") && n > 0 {
+                    total_minutes = total_minutes.saturating_add((n / 60).max(1));
+                    matched_any = true;
+                }
+            }
+        }
+        if matched_any && total_minutes > 0 {
+            return Some(total_minutes);
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_schtasks_query_output(
     raw: &str,
 ) -> (Option<bool>, Option<String>, Option<String>) {
@@ -345,8 +429,13 @@ pub fn radar_timer_status_with_runner(
                     .ok()
                     .and_then(|c| parse_launchd_interval(&c));
                 let target = current_launchd_gui_domain_target(LAUNCHD_LABEL);
-                let active =
-                    parse_launchctl_print_result(runner.run("launchctl", &["print", &target]));
+                let launchctl_res = runner.run("launchctl", &["print", &target]);
+                let (last_run_at, next_run_at) = launchctl_res
+                    .as_ref()
+                    .ok()
+                    .map(|out| parse_launchctl_print_timestamps(out))
+                    .unwrap_or((None, None));
+                let active = parse_launchctl_print_result(launchctl_res);
                 let detail = match active {
                     Some(true) => "LaunchAgent plist present and loaded".to_string(),
                     Some(false) => "LaunchAgent plist present (not loaded)".to_string(),
@@ -359,6 +448,8 @@ pub fn radar_timer_status_with_runner(
                     interval_minutes: interval,
                     detail,
                     active,
+                    last_run_at,
+                    next_run_at,
                     ..TimerStatus::default()
                 }
             } else {
@@ -380,6 +471,7 @@ pub fn radar_timer_status_with_runner(
             ) {
                 Ok(out) => {
                     let (active, last_run_at, next_run_at) = parse_schtasks_query_output(&out);
+                    let interval_minutes = parse_schtasks_repeat_interval_minutes(&out);
                     let detail = out
                         .lines()
                         .map(str::trim)
@@ -390,7 +482,7 @@ pub fn radar_timer_status_with_runner(
                         installed: true,
                         backend: "windows-task-scheduler".to_string(),
                         unit_path: None,
-                        interval_minutes: None,
+                        interval_minutes,
                         detail,
                         active,
                         last_run_at,
@@ -657,10 +749,28 @@ fn parse_systemd_interval(content: &str) -> Option<u64> {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("OnUnitActiveSec=") {
-            let num_str = val.trim().trim_end_matches("min").trim_end_matches('m');
-            if let Ok(mins) = num_str.parse::<u64>() {
-                return Some(mins);
+            let v = val.trim().to_ascii_lowercase();
+            let digit_end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+            if digit_end == 0 {
+                continue;
             }
+            let Ok(num) = v[..digit_end].parse::<u64>() else {
+                continue;
+            };
+            let suffix = v[digit_end..].trim();
+            let mins = match suffix {
+                "" | "m" | "min" | "mins" | "minute" | "minutes" => num,
+                "h" | "hr" | "hrs" | "hour" | "hours" => num.saturating_mul(60),
+                "d" | "day" | "days" => num.saturating_mul(1440),
+                "s" | "sec" | "secs" | "second" | "seconds" => {
+                    if num == 0 {
+                        return None;
+                    }
+                    (num / 60).max(1)
+                }
+                _ => continue,
+            };
+            return Some(mins);
         }
     }
     None
@@ -868,5 +978,86 @@ mod tests {
         assert!(calls.iter().any(
             |(p, args)| p == "launchctl" && args.first().map(String::as_str) == Some("bootout")
         ));
+    }
+
+    #[test]
+    fn timer_parsers_extract_launchd_timestamps_windows_repeat_and_systemd_suffixes() {
+        // systemd suffixes: m/min/h/s/d
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=15m\n"), Some(15));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=30min\n"), Some(30));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=2h\n"), Some(120));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=1d\n"), Some(1440));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=90s\n"), Some(1));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=300s\n"), Some(5));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=30s\n"), Some(1));
+        assert_eq!(parse_systemd_interval("OnUnitActiveSec=0s\n"), None);
+
+        // macOS launchctl print timestamps
+        let lc_out = "\
+gui/501/com.broomie.radar = {
+\tstate = waiting
+\tlast run = 2026-12-20 09:00:00 +0000
+\tnext scheduled = 2026-12-20 09:15:00 +0000
+}";
+        assert_eq!(
+            parse_launchctl_print_timestamps(lc_out),
+            (
+                Some("2026-12-20 09:00:00 +0000".to_string()),
+                Some("2026-12-20 09:15:00 +0000".to_string()),
+            )
+        );
+        assert_eq!(
+            parse_launchctl_print_timestamps("last run = (never)\nnext run = 0\n"),
+            (None, None)
+        );
+
+        // Windows schtasks Repeat: Every:
+        let win_out = "\
+TaskName: \\BroomieJunkRadar
+Status: Ready
+Repeat: Every: 0 Hour(s), 15 Minute(s)
+Last Run Time: 12/20/2026 9:00:00 AM
+Next Run Time: 12/20/2026 9:15:00 AM
+";
+        assert_eq!(parse_schtasks_repeat_interval_minutes(win_out), Some(15));
+        assert_eq!(
+            parse_schtasks_repeat_interval_minutes("Repeat: Every: 2 Hour(s), 30 Minute(s)\n"),
+            Some(150)
+        );
+        assert_eq!(
+            parse_schtasks_repeat_interval_minutes("Repeat: Every: Disabled\n"),
+            None
+        );
+
+        // End-to-end through radar_timer_status_with_runner
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let mut profile = PlatformProfile::detect();
+        profile.os = OsKind::MacOs {
+            version: "15.2".to_string(),
+        };
+        let plist_path = launchd_plist_path(&paths);
+        std::fs::create_dir_all(plist_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &plist_path,
+            "<key>StartInterval</key><integer>900</integer>",
+        )
+        .expect("write plist");
+        let lc_runner = ScriptedRunner::new(|_, _| {
+            Ok(
+                "state = waiting\nlast run = 2026-12-20 09:00:00\nnext run = 2026-12-20 09:15:00\n"
+                    .to_string(),
+            )
+        });
+        let mac_st = radar_timer_status_with_runner(&profile, &paths, &lc_runner);
+        assert_eq!(mac_st.last_run_at.as_deref(), Some("2026-12-20 09:00:00"));
+        assert_eq!(mac_st.next_run_at.as_deref(), Some("2026-12-20 09:15:00"));
+
+        profile.os = OsKind::Windows {
+            build: "26100".to_string(),
+        };
+        let win_runner = ScriptedRunner::new(move |_, _| Ok(win_out.to_string()));
+        let win_st = radar_timer_status_with_runner(&profile, &paths, &win_runner);
+        assert_eq!(win_st.interval_minutes, Some(15));
     }
 }

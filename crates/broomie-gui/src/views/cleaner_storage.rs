@@ -202,7 +202,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
     let scan_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ScanCloudStorage);
         })
         .build(k)
@@ -222,7 +222,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::SPARKLE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ScanCloudStorage);
             })
             .build(k)
@@ -284,7 +284,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(cloud_stats.section_selected_count == 0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RequestCleanCloudItems);
             })
             .build(k)
@@ -505,7 +505,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetCloudProviderFilter(Some(prov_filter)));
                             if s.gui().cloud_clean_items().is_empty() {
                                 dispatch(s, tx, GuiAction::ScanCloudCleanItems);
@@ -607,7 +607,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 } else {
                     accent.alpha(0.55)
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().cloud_provider_filter == Some(prov_kind) {
                         None
                     } else {
@@ -661,7 +661,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                     Button::new(tr(lang, "cloud.scan_items_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ScanCloudCleanItems);
                         })
                         .build(k)
@@ -1006,7 +1006,7 @@ fn render_cloud_item_row<S: GuiHost>(
         .w_full()
         .min_w(0.0)
         .gap(5.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectCleanerItem(id_inspect.clone()));
         })
         .child(title_row)
@@ -1049,7 +1049,7 @@ fn render_cloud_item_row<S: GuiHost>(
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .label(reveal_lbl)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
             })
             .build(k),
@@ -1059,7 +1059,7 @@ fn render_cloud_item_row<S: GuiHost>(
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .label(copy_lbl)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
             })
             .build(k),
@@ -1107,7 +1107,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectBrowserDomainStorage);
         })
         .build(k)
@@ -1118,7 +1118,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&glyphs::EYE)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectBrowserDomainStorage);
             })
             .build(k)
@@ -1190,7 +1190,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .icon(&glyphs::LOCK)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1213,7 +1213,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
             ))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1237,7 +1237,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .icon(&glyphs::CHECK)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1278,7 +1278,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .disabled(privacy_clean_items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanBrowserPrivacy);
                 })
                 .build(k)
@@ -1822,7 +1822,7 @@ fn render_domain_row<S: GuiHost>(
         .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1873,7 +1873,7 @@ fn render_domain_row<S: GuiHost>(
                 } else {
                     &glyphs::CHECK
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

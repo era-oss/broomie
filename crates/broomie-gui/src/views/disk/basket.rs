@@ -93,7 +93,7 @@ pub(super) fn render_basket_clean_summary_banner<S: GuiHost>(
                     Button::new(tr(lang, "gui.modal.btn_close"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DismissBasketCleanSummary);
                         })
                         .build(k)
@@ -178,7 +178,7 @@ fn render_basket_items_list<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::CLOSE)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RemoveFromCollectorBasket(rm_path.clone()));
                     })
                     .build(k)
@@ -283,7 +283,7 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
     let open_tab_btn = Button::new(tr(lang, "gui.disk.tab_basket"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetDiskSubView(DiskSubView::Basket));
         })
         .build(k)
@@ -293,7 +293,7 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.collector_basket.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ClearCollectorBasket);
         })
         .build(k)
@@ -307,7 +307,7 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
         })
         .control_size(ControlSize::Small)
         .disabled(state.collector_basket.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanCollectorBasket);
         })
         .build(k)
@@ -406,7 +406,7 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::CLOSE)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RemoveFromCollectorBasket(rm_path.clone()));
                     })
                     .build(k)
@@ -453,7 +453,7 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.collector_basket.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ClearCollectorBasket);
         })
         .build(k)
@@ -463,7 +463,7 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.collector_basket.is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanCollectorBasket);
         })
         .build(k)
@@ -559,7 +559,7 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
                         Button::new(tr(lang, "space_lens.basket_browse_lens"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetDiskSubView(DiskSubView::SpaceLens));
                             })
                             .build(k)
@@ -569,7 +569,7 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
                         Button::new(tr(lang, "gui.disk.tab_large"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
                             })
                             .build(k)

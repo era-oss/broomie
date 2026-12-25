@@ -244,7 +244,7 @@ fn render_context_banners<S: GuiHost>(
                     Button::new(tr(lang, "nav.section.disk"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::Navigate(GuiSection::Disk));
                         })
                         .build(k),
@@ -304,7 +304,7 @@ fn render_context_banners<S: GuiHost>(
                 Button::new(tr(lang, "nav.section.agents"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::Navigate(GuiSection::Agents));
                     })
                     .build(k),
@@ -487,7 +487,7 @@ fn render_health_card<S: GuiHost>(
         Button::new(tr(lang, "gui_m.export.svg_btn"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -505,7 +505,7 @@ fn render_health_card<S: GuiHost>(
         Button::new(tr(lang, "gui_m.export.png_btn"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -638,7 +638,7 @@ fn render_smart_care_card<S: GuiHost>(
     let smart_apply_btn = Button::new(tr(lang, "gui.dash.smart_care_run"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SmartCareRunSafeFixes);
         })
         .build(k)
@@ -647,7 +647,7 @@ fn render_smart_care_card<S: GuiHost>(
     let smart_scan_btn = Button::new(tr(lang, "gui.dash.smart_care_scan"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Regular)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SmartCareScan);
         })
         .build(k)
@@ -657,7 +657,7 @@ fn render_smart_care_card<S: GuiHost>(
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .disabled(state.smart_care_report.is_none())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SmartCarePreviewDryRun);
         })
         .build(k)
@@ -982,7 +982,7 @@ fn render_smart_care_card<S: GuiHost>(
     let clean_safe_btn = Button::new(tr(lang, "gui.cleaner.clean_safe"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanSafeItems);
         })
         .build(k)
@@ -1006,7 +1006,7 @@ fn render_smart_care_card<S: GuiHost>(
                 Button::new(tr(lang, "nav.section.cleaner"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::Navigate(GuiSection::Cleaner));
                     })
                     .build(k),
@@ -1069,7 +1069,7 @@ fn render_smart_care_card<S: GuiHost>(
                     .hover_fill(k.c.layer_03)
                     .border(1.0, k.c.border_weak)
                     .hover_border(color.alpha(0.55))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::Navigate(target_section));
                     })
                     .child(
@@ -1111,7 +1111,7 @@ fn render_smart_care_card<S: GuiHost>(
         .fill(k.c.layer_02)
         .hover_fill(k.c.layer_03)
         .border(1.0, k.c.border_weak)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1432,7 +1432,7 @@ fn render_metrics_grid<S: GuiHost>(
             } else {
                 disk_accent.alpha(0.55)
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::Navigate(GuiSection::Disk));
             });
         if !reduced_motion {
@@ -1841,7 +1841,7 @@ fn render_storage_card<S: GuiHost>(
             .hover_fill(k.c.layer_03)
             .border(1.0, k.c.border_weak)
             .hover_border(color.alpha(0.55))
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::Navigate(target));
             })
             .child(
@@ -2017,7 +2017,7 @@ fn render_storage_card<S: GuiHost>(
             Button::new(tr(lang, "nav.section.disk"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::Navigate(GuiSection::Disk));
                 })
                 .build(k)
@@ -2066,7 +2066,7 @@ fn quick_jump_tile<S: GuiHost>(
         } else {
             accent.alpha(0.5)
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::Navigate(target));
         })
         .child(
@@ -2277,7 +2277,7 @@ fn render_quick_actions_card<S: GuiHost>(
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::Navigate(GuiSection::Logs));
             })
             .build(k),
@@ -2287,7 +2287,7 @@ fn render_quick_actions_card<S: GuiHost>(
             Button::new(tr(lang, "nav.section.settings"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::Navigate(GuiSection::Settings));
                 })
                 .build(k),
@@ -2328,7 +2328,7 @@ fn render_analytics_zero_data_card<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .icon(&glyphs::SPARKLE)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SmartCareScan);
         })
         .build(k)
@@ -2345,6 +2345,50 @@ fn render_analytics_zero_data_card<S: GuiHost>(
         desc,
         Some(cta),
     )
+}
+
+struct AnalyticsChartPoint {
+    label: String,
+    full_date: String,
+    bytes: u64,
+}
+
+fn bucket_analytics_daily(
+    daily: &[broomie_core::storage::DailyReclaimedBucket],
+    active_days: i64,
+) -> Vec<AnalyticsChartPoint> {
+    if active_days >= 90 && daily.len() > 30 {
+        // Bucket 90d series into weekly bars (~13 buckets) so trends remain legible.
+        return daily
+            .chunks(7)
+            .map(|chunk| {
+                let first = &chunk[0].date;
+                let last = &chunk[chunk.len() - 1].date;
+                let bytes = chunk.iter().map(|b| b.bytes).sum();
+                let full_date = if first == last {
+                    first.clone()
+                } else {
+                    format!("{first}–{last}")
+                };
+                AnalyticsChartPoint {
+                    label: short_date_label(first),
+                    full_date,
+                    bytes,
+                }
+            })
+            .collect();
+    }
+    daily
+        .iter()
+        .rev()
+        .take(30)
+        .rev()
+        .map(|b| AnalyticsChartPoint {
+            label: short_date_label(&b.date),
+            full_date: b.date.clone(),
+            bytes: b.bytes,
+        })
+        .collect()
 }
 
 fn render_analytics_card<S: GuiHost>(
@@ -2369,7 +2413,7 @@ fn render_analytics_card<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshSpaceReclaimedAnalytics { days });
                 })
                 .build(k)
@@ -2383,15 +2427,17 @@ fn render_analytics_card<S: GuiHost>(
             analytics_body =
                 analytics_body.child(render_analytics_zero_data_card(theme, lang, dispatch));
         } else {
-            let window: Vec<_> = analytics.daily.iter().rev().take(8).rev().collect();
-            let hovered_bucket = state
-                .dashboard_chart_hover
-                .and_then(|idx| window.get(idx).copied());
+            let window = bucket_analytics_daily(&analytics.daily, active_analytics_days);
+            let hovered_bucket = state.dashboard_chart_hover.and_then(|idx| window.get(idx));
 
             let readout_el = if let Some(b) = hovered_bucket {
                 status_pill(
                     theme,
-                    format!("{} · {}", b.date, format_bytes_localized(lang, b.bytes)),
+                    format!(
+                        "{} · {}",
+                        b.full_date,
+                        format_bytes_localized(lang, b.bytes)
+                    ),
                     k.c.text_accent,
                     k.c.info.bg,
                     k.c.info.border,
@@ -2437,7 +2483,7 @@ fn render_analytics_card<S: GuiHost>(
             if !window.is_empty() {
                 let bars: Vec<(String, f32)> = window
                     .iter()
-                    .map(|b| (short_date_label(&b.date), b.bytes as f32))
+                    .map(|b| (b.label.clone(), b.bytes as f32))
                     .collect();
 
                 let bar_chart_el = interactive_bar_chart(
@@ -2455,13 +2501,13 @@ fn render_analytics_card<S: GuiHost>(
                     },
                 );
 
-                // Interactive day legend strip preserving `dashboard-analytics-day-{idx}` keys.
+                // Interactive day/week legend strip preserving `dashboard-analytics-day-{idx}` keys.
                 let mut day_strip = row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y();
                 for (idx, bucket) in window.iter().enumerate() {
                     let active = state.dashboard_chart_hover == Some(idx);
                     let lbl = format!(
                         "{}: {}",
-                        short_date_label(&bucket.date),
+                        bucket.label,
                         format_bytes_localized(lang, bucket.bytes)
                     );
                     day_strip = day_strip.child(
@@ -2470,7 +2516,7 @@ fn render_analytics_card<S: GuiHost>(
                             .role("button")
                             .label(format!(
                                 "{}: {}",
-                                bucket.date,
+                                bucket.full_date,
                                 format_bytes_localized(lang, bucket.bytes)
                             ))
                             .px(7.0)
@@ -2500,7 +2546,7 @@ fn render_analytics_card<S: GuiHost>(
                                     }),
                                 );
                             })
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let next = if s.gui().dashboard_chart_hover == Some(idx) {
                                     None
                                 } else {
@@ -2592,7 +2638,7 @@ fn render_telemetry_card<S: GuiHost>(
             Button::new(tr(lang, "nav.section.monitor"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::Navigate(GuiSection::Monitor));
                 })
                 .build(k),
@@ -2808,7 +2854,7 @@ fn render_guided_recipes_card<S: GuiHost>(
             .continuous_corners()
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_weak)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RunGuidedRecipe(recipe));
             })
             .child(
@@ -2886,7 +2932,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
             Button::new(tr(lang, "recovery.tab.deep_scan"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2901,7 +2947,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
             Button::new(tr(lang, "monitor.tab.network"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2916,7 +2962,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
             Button::new(tr(lang, "probalance.title"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2937,7 +2983,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
             Button::new(tr(lang, "datasets.tab_label"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2961,7 +3007,7 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
     let header_action = Button::new(tr(lang, "agent_usage.widget_open_details"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetAgentsSubView(AgentsSubView::UsageCost));
             dispatch(s, tx, GuiAction::Navigate(GuiSection::Agents));
         })
@@ -2982,7 +3028,7 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetAgentsSubView(AgentsSubView::UsageCost));
                 dispatch(s, tx, GuiAction::Navigate(GuiSection::Agents));
             })
@@ -3064,7 +3110,7 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
                 Button::new(tr(lang, "agent_usage.scan_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -3094,7 +3140,10 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
 mod tests {
     use broomie_core::{AutoStartMode, BackendMode, Language};
 
-    use super::{localized_health_factor_detail, localized_health_factor_name, short_date_label};
+    use super::{
+        bucket_analytics_daily, localized_health_factor_detail, localized_health_factor_name,
+        short_date_label,
+    };
     use crate::state::{format_autostart_mode_localized, format_runtime_mode_badge_localized};
 
     #[test]
@@ -3181,5 +3230,28 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::Settings);
         assert_eq!(rt.state.settings_tab, SettingsTab::CleaningVault);
+    }
+
+    #[test]
+    fn analytics_bucketing_shows_30_daily_bars_and_weekly_buckets_for_90d() {
+        use broomie_core::storage::DailyReclaimedBucket;
+
+        let mk_days = |n: usize| -> Vec<DailyReclaimedBucket> {
+            (0..n)
+                .map(|i| DailyReclaimedBucket {
+                    date: format!("2026-01-{:02}", (i % 28) + 1),
+                    bytes: 1000,
+                    item_count: 1,
+                })
+                .collect()
+        };
+
+        let d30 = bucket_analytics_daily(&mk_days(30), 30);
+        assert_eq!(d30.len(), 30);
+
+        let d90 = bucket_analytics_daily(&mk_days(90), 90);
+        assert_eq!(d90.len(), 13);
+        assert_eq!(d90[0].bytes, 7000);
+        assert_eq!(d90[12].bytes, 6000);
     }
 }

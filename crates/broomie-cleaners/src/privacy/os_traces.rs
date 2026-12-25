@@ -4,9 +4,10 @@
 //! and Windows without following symlinks, and converts cleanable traces into
 //! opt-in [`CleanItem`]s (`selected_by_default: false`, [`RiskLevel::Moderate`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use broomie_platform::{PlatformProfile, StandardPaths, SupportStatus};
@@ -224,7 +225,9 @@ pub fn scan_os_activity_traces(paths: &StandardPaths) -> Vec<OsTraceEntry> {
 /// `selected_by_default = false`.
 pub fn os_traces_to_clean_items(entries: &[OsTraceEntry]) -> Vec<CleanItem> {
     let cancel = CancellationToken::new();
+    let now = SystemTime::now();
     let mut items = Vec::new();
+    let mut recent_docs_by_dir: BTreeMap<PathBuf, Vec<&OsTraceEntry>> = BTreeMap::new();
 
     for entry in entries {
         if !entry.safe_to_clean {
@@ -234,6 +237,16 @@ pub fn os_traces_to_clean_items(entries: &[OsTraceEntry]) -> Vec<CleanItem> {
             continue;
         };
         if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        if entry.kind == OsTraceKind::WindowsRecentDocs
+            && let Some(parent) = entry.path.parent()
+        {
+            recent_docs_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .push(entry);
             continue;
         }
 
@@ -266,7 +279,88 @@ pub fn os_traces_to_clean_items(entries: &[OsTraceEntry]) -> Vec<CleanItem> {
         });
     }
 
+    for (dir, group) in recent_docs_by_dir {
+        let count = group.len() as u64;
+        let age_summary = format_entries_age_summary(&group, now);
+
+        if count == 1 {
+            let entry = group[0];
+            items.push(CleanItem {
+                id: entry.id.clone(),
+                cleaner_id: CLEANER_ID.to_string(),
+                label: entry.name.clone(),
+                path: entry.path.clone(),
+                allowed_root: Some(dir),
+                size_bytes: entry.size_bytes,
+                file_count: 1,
+                category: CleanerCategory::Privacy,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: Some(format!("{} (1 .lnk file, {})", entry.note, age_summary)),
+            });
+            continue;
+        }
+
+        // Never target the Windows Recent folder itself with FileDelete (scan->delete TOCTOU
+        // can wipe newly created Jump Lists or delete the OS shell folder). Emit per-file `.lnk`
+        // items carrying the group's age summary.
+        for entry in group {
+            items.push(CleanItem {
+                id: entry.id.clone(),
+                cleaner_id: CLEANER_ID.to_string(),
+                label: entry.name.clone(),
+                path: entry.path.clone(),
+                allowed_root: Some(dir.clone()),
+                size_bytes: entry.size_bytes,
+                file_count: 1,
+                category: CleanerCategory::Privacy,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: Some(format!(
+                    "{} ({count} .lnk files, {age_summary})",
+                    entry.note
+                )),
+            });
+        }
+    }
+
     items
+}
+
+fn format_entries_age_summary(entries: &[&OsTraceEntry], now: SystemTime) -> String {
+    let mut min_days: Option<u64> = None;
+    let mut max_days: Option<u64> = None;
+    for entry in entries {
+        let Ok(meta) = fs::symlink_metadata(&entry.path) else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let days = now
+            .duration_since(mtime)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0);
+        min_days = Some(min_days.map_or(days, |m| m.min(days)));
+        max_days = Some(max_days.map_or(days, |m| m.max(days)));
+    }
+    match (min_days, max_days) {
+        (Some(lo), Some(hi)) if lo == hi => format!("age {lo}d"),
+        (Some(lo), Some(hi)) => format!("age {lo}d–{hi}d"),
+        _ => "age unknown".to_string(),
+    }
 }
 
 /// Built-in cleaner module exposing opt-in OS activity trace cleanup (GTK `recently-used.xbel`,
@@ -385,5 +479,47 @@ mod tests {
         assert_eq!(items[0].path, xbel);
         assert!(!items[0].selected_by_default);
         assert_eq!(items[0].risk, RiskLevel::Moderate);
+    }
+
+    #[test]
+    fn windows_recent_lnk_files_never_target_parent_recent_dir_wholesale() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recent = tmp.path().join("AppData/Roaming/Microsoft/Windows/Recent");
+        std::fs::create_dir_all(&recent).expect("mkdir recent");
+        let a = recent.join("a.lnk");
+        let b = recent.join("b.lnk");
+        let c = recent.join("c.lnk");
+        std::fs::write(&a, vec![1u8; 512]).expect("write a");
+        std::fs::write(&b, vec![2u8; 1024]).expect("write b");
+        std::fs::write(&c, vec![3u8; 2048]).expect("write c");
+
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let entries = scan_os_activity_traces(&paths);
+        assert_eq!(entries.len(), 3);
+
+        let items = os_traces_to_clean_items(&entries);
+        assert_eq!(items.len(), 3);
+        assert!(
+            items.iter().all(|i| i.path != recent),
+            "Recent dir must never be targeted wholesale with FileDelete"
+        );
+        assert!(
+            items.iter().all(|i| i
+                .notes
+                .as_deref()
+                .is_some_and(|n| n.contains("3 .lnk files") && n.contains("age "))),
+            "each .lnk item must carry group count and age summary"
+        );
+
+        let auto_dest = recent.join("AutomaticDestinations");
+        std::fs::create_dir_all(&auto_dest).expect("mkdir auto");
+        std::fs::write(auto_dest.join("x.automaticDestinations-ms"), vec![4u8; 128])
+            .expect("write jump");
+        let mixed_entries = scan_os_activity_traces(&paths);
+        let mixed_items = os_traces_to_clean_items(&mixed_entries);
+        assert!(
+            mixed_items.iter().all(|i| i.path != recent),
+            "mixed Recent dir containing Jump Lists must never be targeted wholesale"
+        );
     }
 }

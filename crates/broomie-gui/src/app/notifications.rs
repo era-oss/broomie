@@ -77,6 +77,51 @@ where
     dispatch_with_hook(notifications, notifier)
 }
 
+/// Computes the hottest reported temperature across CPU, GPU, NVMe S.M.A.R.T., and Apple Silicon
+/// thermal zones for menubar threshold alerting.
+pub(crate) fn compute_max_temp_celsius(gui: &crate::state::GuiState) -> Option<(String, f32)> {
+    let mut hottest: Option<(String, f32)> = None;
+    let mut consider = |label: String, temp: f32| {
+        if !temp.is_finite() {
+            return;
+        }
+        if hottest.as_ref().is_none_or(|(_, cur)| temp > *cur) {
+            hottest = Some((label, temp));
+        }
+    };
+
+    if let Some(t) = gui.resources.as_ref().and_then(|r| r.cpu_temp_celsius) {
+        consider("CPU".to_string(), t);
+    }
+    if let Some(ds) = gui.deep_sensors.as_ref() {
+        for g in &ds.gpus {
+            if let Some(t) = g.temp_celsius {
+                consider(format!("GPU {}", g.card), t);
+            }
+        }
+        if let Some(apple) = ds.apple_silicon.as_ref() {
+            if let Some(t) = apple.cpu_temp_celsius {
+                consider("CPU".to_string(), t);
+            }
+            if let Some(t) = apple.nvme_temp_celsius {
+                consider("NVMe".to_string(), t);
+            }
+            for tz in &apple.thermal_zones {
+                consider(tz.label.clone(), tz.celsius);
+            }
+        }
+    }
+    if let Some(hw) = gui.hardware_health.as_ref() {
+        for disk in &hw.smart_disks {
+            if let Some(t) = disk.temperature_celsius {
+                let label = disk.model.as_deref().unwrap_or(&disk.device);
+                consider(format!("NVMe {label}"), t);
+            }
+        }
+    }
+    hottest
+}
+
 /// Evaluates `event` in live runtime and spawns non-blocking OS desktop notification delivery.
 pub(super) fn notify_core_event_if_minimized(s: &mut RuneAppState, event: &CoreEvent) {
     let ctx = NotificationPolicyContext {
@@ -120,15 +165,7 @@ pub(super) fn notify_core_event_if_minimized(s: &mut RuneAppState, event: &CoreE
                     })
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
             });
-            let max_temp_celsius = res
-                .and_then(|r| r.cpu_temp_celsius.map(|t| ("CPU".to_string(), t)))
-                .or_else(|| {
-                    s.gui.deep_sensors.as_ref().and_then(|d| {
-                        d.apple_silicon
-                            .as_ref()
-                            .and_then(|a| a.cpu_temp_celsius.map(|t| ("CPU".to_string(), t)))
-                    })
-                });
+            let max_temp_celsius = compute_max_temp_celsius(&s.gui);
             let battery = s
                 .gui
                 .hardware_health
@@ -399,5 +436,86 @@ mod tests {
         s.window_visible = true;
         assert!(notify_core_event_with_hook(&mut s, &smart2, 550, &mut record_hook).is_empty());
         assert_eq!(delivered.borrow().len(), 4);
+    }
+
+    #[test]
+    fn compute_max_temp_checks_gpu_nvme_and_thermal_zones() {
+        use broomie_core::monitor::{
+            AppleSiliconSensors, DeepSensorsSnapshot, DiskSmartHealth, GpuDeviceTelemetry,
+            HardwareHealthSnapshot, ResourceSnapshot, ThermalSensorReading, ThermalThrottleState,
+        };
+        use chrono::Utc;
+
+        let (_rt, mut s) = test_app_state(false);
+        s.gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 0.0,
+            cpu_per_core: Vec::new(),
+            load_avg: [0.0; 3],
+            mem_total_bytes: 0,
+            mem_used_bytes: 0,
+            mem_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            cpu_temp_celsius: Some(62.0),
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+        assert_eq!(
+            compute_max_temp_celsius(&s.gui),
+            Some(("CPU".to_string(), 62.0))
+        );
+
+        s.gui.deep_sensors = Some(DeepSensorsSnapshot {
+            captured_at: Utc::now(),
+            platform: "macos".to_string(),
+            apple_silicon: Some(AppleSiliconSensors {
+                thermal_zones: vec![ThermalSensorReading {
+                    label: "SoC Hot".to_string(),
+                    celsius: 91.5,
+                }],
+                ..AppleSiliconSensors::default()
+            }),
+            linux_psi: None,
+            gpus: vec![GpuDeviceTelemetry {
+                card: "card0".to_string(),
+                temp_celsius: Some(88.0),
+                ..GpuDeviceTelemetry::default()
+            }],
+            process_gpu_usage: Vec::new(),
+            npu: None,
+            notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: ThermalThrottleState::Nominal,
+            fanless_hint: false,
+        });
+        s.gui.hardware_health = Some(HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: vec![DiskSmartHealth {
+                device: "nvme0".to_string(),
+                model: Some("SSD990".to_string()),
+                wear_percent_used: None,
+                temperature_celsius: Some(95.0),
+                power_on_hours: None,
+                data_units_written_tb: None,
+                healthy: Some(true),
+                detail: String::new(),
+            }],
+            bluetooth_batteries: Vec::new(),
+        });
+        assert_eq!(
+            compute_max_temp_celsius(&s.gui),
+            Some(("NVMe SSD990".to_string(), 95.0))
+        );
     }
 }

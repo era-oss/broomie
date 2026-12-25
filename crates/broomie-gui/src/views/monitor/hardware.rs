@@ -68,7 +68,7 @@ pub(super) fn render_hardware_subview<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshDeepSensors);
         })
         .build(k)
@@ -818,7 +818,7 @@ fn render_sleep_blockers_card<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshSleepBlockers);
         })
         .build(k)
@@ -1182,7 +1182,7 @@ fn render_storage_smart_tab<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SamplePredictiveSmart);
         })
         .build(k)
@@ -1190,7 +1190,7 @@ fn render_storage_smart_tab<S: GuiHost>(
     let trim_btn = Button::new(tr(lang, "smart_story.trim_check_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1206,7 +1206,7 @@ fn render_storage_smart_tab<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1221,7 +1221,7 @@ fn render_storage_smart_tab<S: GuiHost>(
     let rma_btn = Button::new(tr(lang, "rma.export_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -1233,7 +1233,7 @@ fn render_storage_smart_tab<S: GuiHost>(
     let history_btn = Button::new(tr(lang, "monitor.smart.history_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::QuerySmartHistory { device_id: None });
         })
         .build(k)
@@ -1312,7 +1312,7 @@ fn render_storage_smart_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetRmaExportFormat(fmt_opt));
                 })
                 .build(k)
@@ -1348,7 +1348,7 @@ fn render_storage_smart_tab<S: GuiHost>(
                 Button::new(tr(lang, "monitor.smart.surface_scan_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let draft = s
                             .gui()
                             .v14_edits
@@ -1563,7 +1563,7 @@ fn render_storage_smart_tab<S: GuiHost>(
                         Button::new(tr(lang, "smart.image_first_cta"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1911,7 +1911,7 @@ fn render_energy_culprits_card<S: GuiHost>(
             let inspect_btn = Button::new(tr(lang, "monitor.inspect_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
                 })
                 .build(k)
@@ -2000,7 +2000,7 @@ pub(crate) fn render_disk_forecast_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ForecastDiskExhaustion);
         })
         .build(k)
@@ -2223,7 +2223,7 @@ pub(crate) fn render_disk_forecast_section<S: GuiHost>(
                                     Button::new(tr(lang, "gui.deeplink.open_space_lens"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Mini)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -2253,7 +2253,7 @@ pub(crate) fn render_disk_forecast_section<S: GuiHost>(
                                     Button::new(tr(lang, "gui.deeplink.filter_in_cleaner"))
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Mini)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
                                             dispatch(
                                                 s,
                                                 tx,
@@ -2297,7 +2297,7 @@ pub(crate) fn render_storage_pools_section<S: GuiHost>(
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectStoragePools);
         })
         .build(k)

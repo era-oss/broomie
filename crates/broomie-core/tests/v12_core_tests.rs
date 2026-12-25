@@ -305,9 +305,10 @@ async fn config_defaults_and_mcp_audit_and_baseline_pin_and_causal_forensics_wor
     assert_eq!(audit.servers.len(), 1);
     let server_id = audit.servers[0].server_id.clone();
 
-    // 2. Pin baseline
-    let (tx, mut rx) = mpsc::channel(8);
-    backend
+    // 2. Pin baseline fails closed when the server cannot produce a live schema hash
+    //    (must never substitute entrypoint_blake3 as a fake schema hash).
+    let (tx, _rx) = mpsc::channel(8);
+    let pin_err = backend
         .execute(
             CoreCommand::PinMcpBaseline {
                 server_id: server_id.clone(),
@@ -317,16 +318,11 @@ async fn config_defaults_and_mcp_audit_and_baseline_pin_and_causal_forensics_wor
             CancellationToken::new(),
         )
         .await
-        .expect("pin baseline");
-    let Some(CoreEvent::McpBaselineUpdated {
-        server_id: pinned_id,
-        pinned,
-    }) = rx.recv().await
-    else {
-        panic!("expected McpBaselineUpdated");
-    };
-    assert_eq!(pinned_id, server_id);
-    assert!(pinned);
+        .expect_err("unprobed mcp server must refuse baseline pinning");
+    assert!(
+        pin_err.to_string().contains("no probed schema hash"),
+        "unexpected pin error: {pin_err}"
+    );
 
     // 3. MigrateMcpSecretToKeychain dry-run preserves file & builds command
     let (tx, mut rx) = mpsc::channel(8);

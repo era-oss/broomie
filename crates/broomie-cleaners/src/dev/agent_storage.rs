@@ -232,6 +232,7 @@ impl CleanerModule for AgentStorageCleaner {
             }
             let mut items = convert_entries_to_clean_items(&report, Some(&processes));
             items.retain(|item| !is_excluded(&item.path, &excludes));
+            attach_advisories_to_items(&mut items, &report.advisories);
 
             let total_files: u64 = items.iter().map(|i| i.file_count).sum();
             let total_bytes: u64 = items
@@ -617,19 +618,27 @@ fn record_state_vscdb(
     let is_running = !active_pids.is_empty();
     let is_selected_by_default = can_vacuum && freelist_bytes > 0 && has_inspector && !is_running;
 
+    let raw_db_mib = raw_db_bytes as f64 / (1024.0 * 1024.0);
+    let frag_pct = if raw_db_bytes > 0 {
+        (freelist_bytes as f64 / raw_db_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let size_summary = format!("{raw_db_mib:.1} MiB ({raw_db_bytes} B), {frag_pct:.1}% fragmented");
+
     let safe_action_hint = if !valid_sqlite {
         "File is not a valid SQLite 3 database; skipping VACUUM".to_string()
     } else if !can_vacuum {
-        "state.vscdb is under 100 MiB threshold; no VACUUM needed".to_string()
+        format!("state.vscdb ({size_summary}) is under 100 MiB threshold; no VACUUM needed")
     } else if is_running {
         format!(
-            "Active process guard: close {agent_name} before running SQLite VACUUM (PIDs: {active_pids:?})"
+            "Active process guard: close {agent_name} before running SQLite VACUUM on {size_summary} (PIDs: {active_pids:?})"
         )
     } else if freelist_bytes == 0 {
-        "Large state.vscdb (>100 MiB) has 0 free pages; VACUUM not auto-selected".to_string()
+        format!("Large state.vscdb ({size_summary}) has 0 free pages; VACUUM not auto-selected")
     } else {
         format!(
-            "Large state.vscdb (>100 MiB): compact free pages via SQLite VACUUM while {agent_name} is closed"
+            "Large state.vscdb ({size_summary}): compact free pages via SQLite VACUUM while {agent_name} is closed"
         )
     };
 
@@ -983,6 +992,33 @@ fn db_and_wal_len(db_path: &Path, base_len: u64) -> u64 {
     size_bytes
 }
 
+fn resolve_claude_config_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(env_dir) =
+        crate::dev::resolve_single_env_override_dir("CLAUDE_CONFIG_DIR", &paths.home)
+        && !is_protected_cleaner_target(&env_dir)
+    {
+        dirs.push(env_dir);
+    }
+    let default_dir = paths.home.join(".claude");
+    if is_real_dir(&default_dir) && !dirs.contains(&default_dir) {
+        dirs.push(default_dir);
+    }
+    dirs.retain(|d| is_real_dir(d) && has_claude_config_marker(d));
+    dirs
+}
+
+fn has_claude_config_marker(dir: &Path) -> bool {
+    let name_ok = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let low = n.to_ascii_lowercase();
+        low == ".claude" || low == "claude" || low.starts_with("claude-")
+    });
+    name_ok
+        || dir.join("settings.json").is_file()
+        || dir.join(".claude.json").is_file()
+        || dir.join(".credentials.json").is_file()
+}
+
 fn scan_claude_storage(
     paths: &StandardPaths,
     processes: Option<&[ProcessInfo]>,
@@ -1002,12 +1038,32 @@ fn scan_claude_storage(
         return;
     }
 
-    let claude_dir = paths.home.join(".claude");
-    if !is_real_dir(&claude_dir) {
-        return;
+    for claude_dir in resolve_claude_config_dirs(paths) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        scan_single_claude_config_dir(
+            &claude_dir,
+            claude_running,
+            now,
+            cancel,
+            entries,
+            advisories,
+            seen_paths,
+        );
     }
+}
 
-    // 1. ~/.claude/projects/*/*.jsonl transcripts strictly older than 30 days
+fn scan_single_claude_config_dir(
+    claude_dir: &Path,
+    claude_running: bool,
+    now: SystemTime,
+    cancel: &CancellationToken,
+    entries: &mut Vec<AgentStorageEntry>,
+    advisories: &mut Vec<String>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
+    // 1. <claude_dir>/projects/*/*.jsonl transcripts strictly older than 30 days
     let projects_dir = claude_dir.join("projects");
     let mut found_any_transcript = false;
     if is_real_dir(&projects_dir)
@@ -1048,7 +1104,12 @@ fn scan_claude_storage(
                             continue;
                         }
                         let p = entry.path();
-                        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        if p.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                            || is_protected_cleaner_target_with_exception(
+                                &p,
+                                ProtectedTargetException::ClaudeStaleTranscript,
+                            )
+                        {
                             continue;
                         }
                         proj_found_any = true;
@@ -1151,9 +1212,9 @@ fn scan_claude_storage(
         });
     }
 
-    // 4. Unreferenced ~/.claude/plugins/cache/*
+    // 4. Unreferenced <claude_dir>/plugins/cache/*
     scan_claude_unreferenced_plugin_cache(
-        &claude_dir,
+        claude_dir,
         claude_running,
         now,
         cancel,
@@ -2563,6 +2624,8 @@ fn scan_playwright_revisions(
         "chromium-",
         "firefox-",
         "webkit-",
+        "ffmpeg-",
+        "winldd-",
     ];
 
     let playwright_running = processes.is_some_and(|procs| {
@@ -2579,6 +2642,12 @@ fn scan_playwright_revisions(
 
     let now = SystemTime::now();
     let mut cache_roots = Vec::new();
+    if let Some(env_dir) =
+        crate::dev::resolve_single_env_override_dir("PLAYWRIGHT_BROWSERS_PATH", &paths.home)
+        && !is_protected_cleaner_target(&env_dir)
+    {
+        cache_roots.push(env_dir);
+    }
     for tmpl in [
         "$XDG_CACHE_HOME/ms-playwright",
         "~/.cache/ms-playwright",
@@ -2592,6 +2661,7 @@ fn scan_playwright_revisions(
             cache_roots.push(dir);
         }
     }
+    cache_roots.retain(|dir| is_real_dir(dir));
 
     for root in cache_roots {
         if cancel.is_cancelled() {
@@ -2833,6 +2903,57 @@ fn is_targeted_devin_cli_old_version_entry(entry: &AgentStorageEntry) -> bool {
     entry.agent_name == "Devin CLI Old Version"
         && !entry.can_vacuum
         && is_devin_cli_old_version_path(&entry.path)
+}
+
+/// Surfaces `report.advisories` in emitted scan item notes so configuration advisories are not
+/// silently dropped when converting an [`AgentStorageReport`] into [`CleanItem`]s.
+fn attach_advisories_to_items(items: &mut [CleanItem], advisories: &[String]) {
+    if items.is_empty() || advisories.is_empty() {
+        return;
+    }
+
+    let append_note = |item: &mut CleanItem, advisory: &str| {
+        let tag = format!("Advisory: {advisory}");
+        match &mut item.notes {
+            Some(existing) => {
+                if !existing.contains(advisory) {
+                    existing.push_str("; ");
+                    existing.push_str(&tag);
+                }
+            }
+            None => {
+                item.notes = Some(tag);
+            }
+        }
+    };
+
+    for advisory in advisories {
+        let adv_lower = advisory.to_ascii_lowercase();
+        let needle = if adv_lower.contains("claude") {
+            Some("claude")
+        } else if adv_lower.contains("codex") {
+            Some("codex")
+        } else if adv_lower.contains("opencode") {
+            Some("opencode")
+        } else if adv_lower.contains("antigravity") {
+            Some("antigravity")
+        } else {
+            None
+        };
+
+        let target_idx = needle
+            .and_then(|n| {
+                items.iter().position(|item| {
+                    item.label.to_ascii_lowercase().contains(n)
+                        || item
+                            .guard_app_label
+                            .as_deref()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains(n))
+                })
+            })
+            .unwrap_or(0);
+        append_note(&mut items[target_idx], advisory);
+    }
 }
 
 fn convert_entries_to_clean_items(
@@ -3358,5 +3479,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn playwright_prunes_ffmpeg_and_winldd_revisions_and_surfaces_advisories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pw_root = tmp.path().join(".cache/ms-playwright");
+        for dir in ["ffmpeg-1009", "ffmpeg-1010", "winldd-1006", "winldd-1007"] {
+            let p = pw_root.join(dir);
+            std::fs::create_dir_all(&p).expect("mkdir");
+            std::fs::write(p.join("bin"), vec![1u8; 1024]).expect("write");
+        }
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let report = scan_agent_storage(&paths, &CancellationToken::new());
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("ffmpeg-1009")),
+            "old ffmpeg revision must be pruned"
+        );
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("ffmpeg-1010")),
+            "newest ffmpeg revision must be kept"
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("winldd-1006")),
+            "old winldd revision must be pruned"
+        );
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("winldd-1007")),
+            "newest winldd revision must be kept"
+        );
+
+        let mut items = convert_entries_to_clean_items(&report, None);
+        let advisories = vec!["General storage advisory".to_string()];
+        attach_advisories_to_items(&mut items, &advisories);
+        assert!(items.iter().any(|i| {
+            i.notes
+                .as_deref()
+                .is_some_and(|n| n.contains("General storage advisory"))
+        }));
+    }
+
+    #[test]
+    fn record_state_vscdb_includes_raw_bytes_and_fragmentation_percent() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = tmp.path().join("state.vscdb");
+        let conn = rusqlite::Connection::open(&db).expect("open sqlite");
+        conn.execute("CREATE TABLE kv (k TEXT, v BLOB)", [])
+            .expect("create");
+        conn.execute("INSERT INTO kv VALUES ('a', zeroblob(8192))", [])
+            .expect("insert");
+        conn.execute("DELETE FROM kv", []).expect("delete");
+        drop(conn);
+
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        record_state_vscdb(
+            "Cursor",
+            &db,
+            &[],
+            true,
+            SystemTime::now(),
+            &mut entries,
+            &mut seen,
+        );
+        assert_eq!(entries.len(), 1);
+        let hint = &entries[0].safe_action_hint;
+        assert!(
+            hint.contains(" B)") && hint.contains("% fragmented"),
+            "expected raw bytes and fragmentation % in hint: {hint}"
+        );
     }
 }

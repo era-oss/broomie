@@ -7366,6 +7366,8 @@ menubar.style.icon_only	Symbol
 menubar.modules.title	Aktive Module
 menubar.modules.desc	Legen Sie fest, welche Messwerte in der Menüleiste erscheinen.
 menubar.settings.title	Menüleisten-Systemmonitor
+menubar.settings.show_in_bar	In Menüleiste / Systemleiste anzeigen
+menubar.settings.show_in_bar_desc	Live-Systemmonitor in der OS-Menüleiste anzeigen (unter macOS standardmäßig aktiv, unabhängig von „In den Infobereich minimieren“).
 menubar.settings.show_title	Live-Text anzeigen
 menubar.settings.show_title_desc	Kompakte Werte neben dem Symbol anzeigen (macOS und Linux).
 menubar.settings.separators	Trennlinien anzeigen

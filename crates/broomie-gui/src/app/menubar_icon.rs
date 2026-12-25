@@ -69,6 +69,14 @@ impl MenuBarLiveSample {
         for &v in self.cpu_history.iter().rev().take(6) {
             (v.round() as i32).hash(&mut h);
         }
+        self.mem_history.len().min(16).hash(&mut h);
+        for &v in self.mem_history.iter().rev().take(6) {
+            (v.round() as i32).hash(&mut h);
+        }
+        self.net_history.len().min(16).hash(&mut h);
+        for &v in self.net_history.iter().rev().take(6) {
+            ((v / 1024.0).round() as i64).hash(&mut h);
+        }
         if cfg.is_module_enabled(MenuBarModule::Clock) {
             let now = chrono::Local::now();
             (now.hour(), now.minute()).hash(&mut h);
@@ -86,9 +94,9 @@ pub fn format_menubar_title(cfg: &MenuBarStatsConfig, sample: &MenuBarLiveSample
     if cfg.paused {
         return "⏸".to_string();
     }
-    let mut parts = Vec::with_capacity(cfg.enabled_modules.len().min(4));
+    let mut parts = Vec::with_capacity(cfg.enabled_modules.len().min(6));
     for module in &cfg.enabled_modules {
-        if parts.len() >= 4 {
+        if parts.len() >= 6 {
             break;
         }
         match module {
@@ -249,7 +257,7 @@ pub fn render_menubar_rgba(
             draw_sparkline_widget(&mut canvas, sample, track);
         }
         MenuBarWidgetStyle::Dial => {
-            draw_dial_widget(&mut canvas, sample, track);
+            draw_dial_widget(&mut canvas, &active, sample, track);
         }
         MenuBarWidgetStyle::CompactText => {
             let dot_col = load_color(sample.cpu_percent.max(sample.mem_percent), sample.dark_bar);
@@ -338,14 +346,19 @@ fn draw_rings_widget(
     let count = max_rings.max(1);
     let cy = canvas.h as f32 * 0.5;
     if !wide_strip {
-        // Square icon: concentric CPU (outer) + RAM (inner) rings!
+        // Square icon: honor primary (outer) and optional secondary (inner) enabled modules.
         let cx = canvas.w as f32 * 0.5;
-        let cpu_r = clamp_pct(sample.cpu_percent) / 100.0;
-        let ram_r = clamp_pct(sample.mem_percent) / 100.0;
+        let primary = active.first().copied().unwrap_or(MenuBarModule::Cpu);
+        let p_ratio = module_ratio(primary, sample);
+        let p_color = module_color(primary, p_ratio, sample);
         canvas.draw_ring(cx, cy, 16.5, 4.5, 1.0, track);
-        canvas.draw_ring(cx, cy, 16.5, 4.5, cpu_r, [56, 189, 248, 255]);
-        canvas.draw_ring(cx, cy, 9.5, 3.8, 1.0, track);
-        canvas.draw_ring(cx, cy, 9.5, 3.8, ram_r, [245, 158, 11, 255]);
+        canvas.draw_ring(cx, cy, 16.5, 4.5, p_ratio, p_color);
+        if let Some(&secondary) = active.get(1) {
+            let s_ratio = module_ratio(secondary, sample);
+            let s_color = module_color(secondary, s_ratio, sample);
+            canvas.draw_ring(cx, cy, 9.5, 3.8, 1.0, track);
+            canvas.draw_ring(cx, cy, 9.5, 3.8, s_ratio, s_color);
+        }
         return;
     }
 
@@ -395,18 +408,39 @@ fn draw_sparkline_widget(canvas: &mut RgbaCanvas, sample: &MenuBarLiveSample, tr
         }
     };
     let _ = series_len;
+    let net_peak = sample
+        .net_history
+        .iter()
+        .rev()
+        .take(16)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .fold(1024.0_f32, f32::max);
+    if !sample.net_history.is_empty() {
+        draw_series(canvas, &sample.net_history, net_peak, [34, 197, 94, 220]);
+    }
     draw_series(canvas, &sample.mem_history, 100.0, [245, 158, 11, 210]);
     draw_series(canvas, &sample.cpu_history, 100.0, [56, 189, 248, 255]);
 }
 
-fn draw_dial_widget(canvas: &mut RgbaCanvas, sample: &MenuBarLiveSample, track: [u8; 4]) {
+fn draw_dial_widget(
+    canvas: &mut RgbaCanvas,
+    active: &[MenuBarModule],
+    sample: &MenuBarLiveSample,
+    track: [u8; 4],
+) {
     let cx = canvas.w as f32 * 0.5;
     let cy = canvas.h as f32 * 0.56;
     let radius = 15.5_f32;
     let start_deg = 135.0_f32;
     let sweep_deg = 270.0_f32;
-    let cpu_r = clamp_pct(sample.cpu_percent) / 100.0;
-    let color = load_color(sample.cpu_percent, sample.dark_bar);
+    let primary = active.first().copied().unwrap_or(MenuBarModule::Cpu);
+    let ratio = module_ratio(primary, sample).clamp(0.0, 1.0);
+    let color = if primary == MenuBarModule::Cpu {
+        load_color(sample.cpu_percent, sample.dark_bar)
+    } else {
+        module_color(primary, ratio, sample)
+    };
 
     canvas.draw_arc(cx, cy, radius, 4.2, start_deg, sweep_deg, track);
     canvas.draw_arc(
@@ -415,12 +449,12 @@ fn draw_dial_widget(canvas: &mut RgbaCanvas, sample: &MenuBarLiveSample, track: 
         radius,
         4.2,
         start_deg,
-        sweep_deg * cpu_r.max(0.04),
+        sweep_deg * ratio.max(0.04),
         color,
     );
 
-    // Needle pointing to current CPU percentage.
-    let needle_rad = (start_deg + sweep_deg * cpu_r).to_radians();
+    // Needle pointing to the primary module's current ratio.
+    let needle_rad = (start_deg + sweep_deg * ratio).to_radians();
     let nx = cx + needle_rad.cos() * (radius - 3.5);
     let ny = cy + needle_rad.sin() * (radius - 3.5);
     let needle_col = if sample.dark_bar {
@@ -787,5 +821,107 @@ mod tests {
         );
         let (_, _, rgba) = render_menubar_rgba(&cfg_paused, &sample, true);
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn fingerprint_hashes_mem_and_net_history_tails() {
+        let cfg = MenuBarStatsConfig::default();
+        let base = sample_live();
+        let mut mem_changed = base.clone();
+        mem_changed.mem_history = vec![10.0, 20.0, 30.0, 40.0, 50.0];
+        let mut net_changed = base.clone();
+        net_changed.net_history = vec![100.0, 500.0, 99_000.0];
+        assert_ne!(
+            base.visual_fingerprint(&cfg, true),
+            mem_changed.visual_fingerprint(&cfg, true)
+        );
+        assert_ne!(
+            base.visual_fingerprint(&cfg, true),
+            net_changed.visual_fingerprint(&cfg, true)
+        );
+    }
+
+    #[test]
+    fn sparkline_renders_net_history_in_distinct_green() {
+        let cfg = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Sparkline,
+            ..MenuBarStatsConfig::default()
+        };
+        let mut no_net = sample_live();
+        no_net.net_history.clear();
+        let mut with_net = no_net.clone();
+        with_net.net_history = vec![1000.0, 4000.0, 8000.0, 12000.0];
+
+        let (_, _, px_no_net) = render_menubar_rgba(&cfg, &no_net, true);
+        let (_, _, px_with_net) = render_menubar_rgba(&cfg, &with_net, true);
+        assert_ne!(px_no_net, px_with_net);
+        // Verify green network stroke pixels are present.
+        assert!(
+            px_with_net
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[1] > p[0] && p[1] > p[2])
+        );
+    }
+
+    #[test]
+    fn square_rings_and_dial_honor_primary_enabled_module() {
+        let mut sample = sample_live();
+        sample.cpu_percent = 10.0;
+        sample.gpu_percent = Some(92.0);
+        let cfg_cpu = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Dial,
+            enabled_modules: vec![MenuBarModule::Cpu],
+            ..MenuBarStatsConfig::default()
+        };
+        let cfg_gpu = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Dial,
+            enabled_modules: vec![MenuBarModule::Gpu],
+            ..MenuBarStatsConfig::default()
+        };
+        let (_, _, dial_cpu) = render_menubar_rgba(&cfg_cpu, &sample, false);
+        let (_, _, dial_gpu) = render_menubar_rgba(&cfg_gpu, &sample, false);
+        assert_ne!(dial_cpu, dial_gpu);
+
+        let cfg_rings_cpu = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Rings,
+            enabled_modules: vec![MenuBarModule::Cpu, MenuBarModule::Ram],
+            ..MenuBarStatsConfig::default()
+        };
+        let cfg_rings_gpu = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Rings,
+            enabled_modules: vec![MenuBarModule::Gpu, MenuBarModule::Disk],
+            ..MenuBarStatsConfig::default()
+        };
+        let (_, _, rings_cpu) = render_menubar_rgba(&cfg_rings_cpu, &sample, false);
+        let (_, _, rings_gpu) = render_menubar_rgba(&cfg_rings_gpu, &sample, false);
+        assert_ne!(rings_cpu, rings_gpu);
+    }
+
+    #[test]
+    fn format_menubar_title_allows_up_to_six_modules() {
+        let sample = sample_live();
+        let cfg = MenuBarStatsConfig {
+            show_separators: true,
+            enabled_modules: vec![
+                MenuBarModule::Cpu,
+                MenuBarModule::Gpu,
+                MenuBarModule::Ram,
+                MenuBarModule::Disk,
+                MenuBarModule::Battery,
+                MenuBarModule::Sensors,
+                MenuBarModule::Bluetooth,
+            ],
+            ..MenuBarStatsConfig::default()
+        };
+        let title = format_menubar_title(&cfg, &sample);
+        assert_eq!(title.split(" · ").count(), 6);
+        assert!(title.contains("42%"));
+        assert!(title.contains("G31%"));
+        assert!(title.contains("R64%"));
+        assert!(title.contains("D55%"));
+        assert!(title.contains("82%+"));
+        assert!(!title.contains("B90%"));
     }
 }

@@ -196,8 +196,9 @@ impl<'a> LlmClient<'a> {
         }))
     }
 
-    /// Probes a configured profile cleanly (via model list when available, else a minimal
-    /// structured explanation check).
+    /// Probes a configured profile cleanly using the free `list_models` endpoint first when
+    /// supported by the protocol adapter, falling back to a minimal structured explanation check
+    /// when model listing is unsupported or unavailable.
     pub fn test_profile(
         &self,
         cfg: &LlmConfig,
@@ -208,6 +209,79 @@ impl<'a> LlmClient<'a> {
             .profile(profile_id)
             .ok_or_else(|| LlmError::ProfileNotFound(profile_id.to_string()))?;
         let started = Instant::now();
+        validate_profile_basics(profile)?;
+        let api_key = resolve_profile_api_key(profile, self.keychain, |k| std::env::var(k).ok())?;
+        if let Some(ref secret) = api_key {
+            validate_header_secret(secret.as_str())?;
+        }
+
+        // Try the free model-list endpoint first so connectivity checks avoid billed completions.
+        let adapter = adapter_for_protocol(profile.protocol);
+        if let Some(req) = adapter.build_list_models_request(profile, api_key.as_ref())? {
+            match self.execute_with_retry(profile, &req, cancel) {
+                Ok(resp) => match adapter.parse_list_models_response(&resp.body) {
+                    Ok(models) => {
+                        let model_present = models.iter().any(|m| m.id == profile.model);
+                        let detail = if model_present {
+                            format!(
+                                "Connected via {} (`/models` ok, {} models listed, `{}` found)",
+                                profile.protocol.as_str(),
+                                models.len(),
+                                profile.model
+                            )
+                        } else {
+                            format!(
+                                "Connected via {} (`/models` ok, {} models listed), but configured model `{}` was not found",
+                                profile.protocol.as_str(),
+                                models.len(),
+                                profile.model
+                            )
+                        };
+                        return Ok(LlmProbeResult {
+                            profile_id: profile.id.clone(),
+                            ok: model_present,
+                            protocol: profile.protocol,
+                            model: profile.model.clone(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            structured_supported: false,
+                            detail,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            protocol = %profile.protocol.as_str(),
+                            %err,
+                            "list_models response parse failed during probe; falling back to explain"
+                        );
+                    }
+                },
+                Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
+                Err(
+                    err @ LlmError::FatalHttp {
+                        status: 404 | 405 | 501,
+                        ..
+                    },
+                ) => {
+                    tracing::debug!(
+                        protocol = %profile.protocol.as_str(),
+                        %err,
+                        "list_models endpoint unsupported; falling back to explain"
+                    );
+                }
+                Err(err) => {
+                    return Ok(LlmProbeResult {
+                        profile_id: profile.id.clone(),
+                        ok: false,
+                        protocol: profile.protocol,
+                        model: profile.model.clone(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        structured_supported: false,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
         let test_input = LlmExplainInput {
             kind: "process".to_string(),
             identifier: "broomie-probe".to_string(),
@@ -638,5 +712,136 @@ mod tests {
 
         let toml_out = toml::to_string_pretty(&cfg.llm).expect("serialize LlmConfig");
         assert!(!toml_out.contains("sk-legacy-1234567890abcdef"));
+    }
+
+    #[test]
+    fn sanitize_redacts_underscore_identifiers_and_defangs_attribute_closing_tags() {
+        let opts = sanitize::SanitizeOptions {
+            username_override: Some("alice".to_string()),
+            hostname_override: Some("dev".to_string()),
+            ..Default::default()
+        };
+        let out = sanitize::sanitize_outbound_text(
+            "x </UNTRUSTED_LOCAL_METADATA foo=\"1\"> y </untrusted_local_metadata/> z",
+            &opts,
+            1024,
+        );
+        assert!(
+            !out.to_ascii_lowercase()
+                .contains("untrusted_local_metadata"),
+            "got: {out}"
+        );
+        let redacted = sanitize::sanitize_outbound_text(
+            "alice_laptop my_alice dev_key developer machine",
+            &opts,
+            1024,
+        );
+        assert!(redacted.contains("<user>_laptop"), "got: {redacted}");
+        assert!(redacted.contains("my_<user>"), "got: {redacted}");
+        assert!(redacted.contains("<host>_key"), "got: {redacted}");
+        assert!(redacted.contains("developer"), "got: {redacted}");
+    }
+
+    #[test]
+    fn sanitize_uses_word_boundaries_and_defangs_case_insensitive_closing_tags() {
+        let opts = SanitizeOptions {
+            redact_home_paths: true,
+            max_prompt_bytes: 2048,
+            hostname_override: Some("mac".to_string()),
+            username_override: Some("dev".to_string()),
+        };
+        let input =
+            "developer app machine /Users/dev/project host=mac </ UNTRUSTED_LOCAL_METADATA >";
+        let out = sanitize_outbound_text(input, &opts, 2048);
+        assert!(out.contains("developer"));
+        assert!(out.contains("machine"));
+        assert!(out.contains("<user>"));
+        assert!(out.contains("host=<host>"));
+        assert!(out.contains("[closed-tag]"));
+        assert!(
+            !out.to_ascii_lowercase()
+                .contains("untrusted_local_metadata")
+        );
+    }
+
+    #[test]
+    fn test_profile_prefers_free_list_models_before_explain() {
+        let keychain = MockKeychainBackend::new();
+        let prof = find_llm_preset("openai-chat")
+            .expect("openai-chat preset")
+            .to_profile("my-openai", None);
+        store_profile_api_key(&keychain, "my-openai", "sk-test-probe-123456").expect("store key");
+        let cfg = LlmConfig {
+            enabled: true,
+            active_profile_id: Some("my-openai".to_string()),
+            profiles: vec![prof.clone()],
+            ..Default::default()
+        };
+
+        let models_body = serde_json::json!({
+            "data": [{ "id": prof.model }]
+        });
+        let transport = ScriptedTransport::new(vec![Ok(LlmTransportResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&models_body).expect("json"),
+        })]);
+
+        let client = LlmClient::new(&keychain, &transport);
+        let probe = client
+            .test_profile(&cfg, "my-openai", &CancellationToken::new())
+            .expect("probe ok");
+        assert!(probe.ok);
+        assert!(probe.detail.contains("/models"));
+        let sent = transport.requests.lock().expect("reqs");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].url.ends_with("/models"));
+    }
+
+    #[test]
+    fn test_profile_falls_back_to_explain_when_list_models_unsupported() {
+        let keychain = MockKeychainBackend::new();
+        let prof = find_llm_preset("openai-chat")
+            .expect("openai-chat preset")
+            .to_profile("proxy", None);
+        store_profile_api_key(&keychain, "proxy", "sk-test-proxy-123456").expect("store key");
+        let cfg = LlmConfig {
+            enabled: true,
+            active_profile_id: Some("proxy".to_string()),
+            profiles: vec![prof],
+            ..Default::default()
+        };
+
+        let explain_body = serde_json::json!({
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "message": {
+                    "content": "{\"title\":\"Probe\",\"summary\":\"OK\",\"category\":\"process\",\"safety_notes\":\"none\",\"model_risk_hint\":null}"
+                }
+            }]
+        });
+        let transport = ScriptedTransport::new(vec![
+            Ok(LlmTransportResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: b"not found".to_vec(),
+            }),
+            Ok(LlmTransportResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&explain_body).expect("json"),
+            }),
+        ]);
+
+        let client = LlmClient::new(&keychain, &transport);
+        let probe = client
+            .test_profile(&cfg, "proxy", &CancellationToken::new())
+            .expect("probe fallback ok");
+        assert!(probe.ok);
+        assert!(probe.structured_supported);
+        let sent = transport.requests.lock().expect("reqs");
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].url.ends_with("/models"));
+        assert!(sent[1].url.ends_with("/chat/completions"));
     }
 }

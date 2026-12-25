@@ -548,12 +548,65 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
     }
 }
 
+const BREW_CASK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct BrewCaskCacheEntry {
+    fetched_at: std::time::Instant,
+    casks: std::collections::HashSet<String>,
+}
+
+fn brew_cask_cache() -> &'static std::sync::Mutex<Option<BrewCaskCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<BrewCaskCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(crate) fn parse_brew_cask_list_versions(stdout: &str) -> std::collections::HashSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn cached_brew_casks() -> std::collections::HashSet<String> {
+    if let Ok(guard) = brew_cask_cache().lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.fetched_at.elapsed() < BREW_CASK_CACHE_TTL
+    {
+        return entry.casks.clone();
+    }
+    let args = [
+        std::ffi::OsStr::new("list"),
+        std::ffi::OsStr::new("--cask"),
+        std::ffi::OsStr::new("--versions"),
+    ];
+    let casks = broomie_platform::run_command_bounded_os(
+        "brew",
+        &args,
+        &[],
+        std::time::Duration::from_secs(10),
+        1024 * 1024,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .map(|out| parse_brew_cask_list_versions(&String::from_utf8_lossy(&out.stdout)))
+    .unwrap_or_default();
+    if let Ok(mut guard) = brew_cask_cache().lock() {
+        *guard = Some(BrewCaskCacheEntry {
+            fetched_at: std::time::Instant::now(),
+            casks: casks.clone(),
+        });
+    }
+    casks
+}
+
 fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
-    if let Some(path) = install_path {
-        let raw = path.to_string_lossy();
-        if raw.contains("Caskroom") || path.extension().is_some_and(|e| e == "app") {
-            return true;
-        }
+    if let Some(path) = install_path
+        && path.to_string_lossy().contains("Caskroom")
+    {
+        return true;
     }
     if Path::new("/opt/homebrew/Caskroom")
         .join(identifier)
@@ -562,19 +615,7 @@ fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
     {
         return true;
     }
-    let args = [
-        std::ffi::OsStr::new("list"),
-        std::ffi::OsStr::new("--cask"),
-        std::ffi::OsStr::new(identifier),
-    ];
-    broomie_platform::run_command_bounded_os(
-        "brew",
-        &args,
-        &[],
-        std::time::Duration::from_secs(10),
-        64 * 1024,
-    )
-    .is_ok_and(|out| out.status.success())
+    cached_brew_casks().contains(&identifier.trim().to_ascii_lowercase())
 }
 
 /// Builds the [`CleanItem`] preview for uninstalling `app` (including `requires_elevation`),
@@ -981,5 +1022,31 @@ pub(crate) fn build_windows_uninstall_item(
             "Silent uninstall plan unavailable; opens Windows Programs and Features (appwiz.cpl)"
                 .to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_brew_cask_list_versions_extracts_cask_tokens() {
+        let out = "raycast 1.85.0\nvisual-studio-code 1.95.1 1.94.0\n\n  \n";
+        let casks = parse_brew_cask_list_versions(out);
+        assert!(casks.contains("raycast"));
+        assert!(casks.contains("visual-studio-code"));
+        assert_eq!(casks.len(), 2);
+    }
+
+    #[test]
+    fn is_brew_cask_does_not_treat_arbitrary_dot_app_as_cask() {
+        assert!(!is_brew_cask(
+            "nonexistent-local-app-xyz-999",
+            Some(Path::new("/Applications/SomeNonCaskApp.app"))
+        ));
+        assert!(is_brew_cask(
+            "raycast",
+            Some(Path::new("/opt/homebrew/Caskroom/raycast/1.85.0"))
+        ));
     }
 }

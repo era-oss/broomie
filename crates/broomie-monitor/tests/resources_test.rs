@@ -17,7 +17,7 @@ fn resource_monitor_samples_valid_telemetry_on_first_call() {
     assert!(snap.mem_used_bytes <= snap.mem_total_bytes);
     assert!(!snap.disks.is_empty(), "expected at least one mounted disk");
     assert!(
-        snap.top_processes.len() <= 10,
+        snap.top_processes.len() <= 40,
         "top_processes should be bounded"
     );
 

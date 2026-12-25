@@ -788,6 +788,170 @@ pub fn find_empty_and_broken(
     })
 }
 
+/// Returns `true` if `path` resides inside a transient/ephemeral folder such as `Downloads`,
+/// `tmp`/`temp`, `Trash`/`.Trash`/`$Recycle.Bin`, or `.cache`/`Caches`.
+///
+/// Purely lexical across both POSIX `/` and Windows `\` separators.
+#[must_use]
+pub fn is_ephemeral_duplicate_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let mut parts: Vec<&str> = raw.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    // Inspect parent directory segments only, not the basename itself.
+    if !parts.is_empty() {
+        parts.pop();
+    }
+    parts.into_iter().any(|seg| {
+        seg.eq_ignore_ascii_case("downloads")
+            || seg.eq_ignore_ascii_case("tmp")
+            || seg.eq_ignore_ascii_case("temp")
+            || seg.eq_ignore_ascii_case("trash")
+            || seg.eq_ignore_ascii_case(".trash")
+            || seg.eq_ignore_ascii_case("$recycle.bin")
+            || seg.eq_ignore_ascii_case(".cache")
+            || seg.eq_ignore_ascii_case("caches")
+    })
+}
+
+/// Smart keeper comparator for choosing which copy in a duplicate group to retain.
+///
+/// Returns [`std::cmp::Ordering::Less`] when `a` is preferred over `b`:
+/// 1. Paths outside ephemeral folders (`Downloads`, `tmp`, `Trash`, `.cache`, etc.) win.
+/// 2. Shorter paths (fewer segments, then fewer bytes) win.
+/// 3. Older modification timestamps (`Some(older)` before `Some(newer)`, `Some` before `None`) win.
+/// 4. Deterministic normalized lexicographical tie-breaker.
+#[must_use]
+pub fn compare_duplicate_keepers(
+    a: &Path,
+    a_mtime: Option<std::time::SystemTime>,
+    b: &Path,
+    b_mtime: Option<std::time::SystemTime>,
+) -> std::cmp::Ordering {
+    let a_ephem = is_ephemeral_duplicate_path(a);
+    let b_ephem = is_ephemeral_duplicate_path(b);
+    let ord = a_ephem.cmp(&b_ephem);
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+
+    let a_raw = a.to_string_lossy().replace('\\', "/");
+    let b_raw = b.to_string_lossy().replace('\\', "/");
+    let a_depth = a_raw.split('/').filter(|s| !s.is_empty()).count();
+    let b_depth = b_raw.split('/').filter(|s| !s.is_empty()).count();
+    let ord = a_depth
+        .cmp(&b_depth)
+        .then_with(|| a_raw.len().cmp(&b_raw.len()));
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+
+    let ord = match (a_mtime, b_mtime) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+
+    a_raw.cmp(&b_raw)
+}
+
+/// Selects the preferred keeper path from `paths` using [`compare_duplicate_keepers`] and
+/// read-only `symlink_metadata` modification timestamps.
+#[must_use]
+pub fn select_best_duplicate_keeper(paths: &[PathBuf]) -> Option<&Path> {
+    let mut best: Option<(&Path, Option<std::time::SystemTime>)> = None;
+    for path in paths {
+        let mtime = std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        match best {
+            None => best = Some((path.as_path(), mtime)),
+            Some((cur_path, cur_mtime)) => {
+                if compare_duplicate_keepers(path.as_path(), mtime, cur_path, cur_mtime)
+                    == std::cmp::Ordering::Less
+                {
+                    best = Some((path.as_path(), mtime));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+#[cfg(test)]
+mod keeper_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn smart_keeper_prefers_stable_then_shortest_then_oldest_cross_platform() {
+        let old = Some(UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+        let new = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+
+        assert!(is_ephemeral_duplicate_path(Path::new(
+            "/home/alice/Downloads/archive.zip"
+        )));
+        assert!(is_ephemeral_duplicate_path(Path::new(
+            r"C:\Users\Alice\AppData\Local\Temp\file.bin"
+        )));
+        assert!(is_ephemeral_duplicate_path(Path::new(
+            "/home/alice/.local/share/Trash/files/photo.jpg"
+        )));
+        assert!(is_ephemeral_duplicate_path(Path::new(
+            "/home/alice/.cache/foo/bar.bin"
+        )));
+        assert!(!is_ephemeral_duplicate_path(Path::new(
+            "/home/alice/Documents/downloads_notes.txt"
+        )));
+
+        // Stable older or newer beats ephemeral even when ephemeral is shorter.
+        assert_eq!(
+            compare_duplicate_keepers(
+                Path::new("/home/alice/Documents/Archive/report.pdf"),
+                new,
+                Path::new("/tmp/report.pdf"),
+                old,
+            ),
+            std::cmp::Ordering::Less
+        );
+
+        // Windows-style ephemeral Downloads loses to stable archive path.
+        assert_eq!(
+            compare_duplicate_keepers(
+                Path::new(r"D:\Archive\report.pdf"),
+                new,
+                Path::new(r"C:\Users\Alice\Downloads\report.pdf"),
+                old,
+            ),
+            std::cmp::Ordering::Less
+        );
+
+        // Among stable paths, shorter path wins over deeply nested backup copy.
+        assert_eq!(
+            compare_duplicate_keepers(
+                Path::new("/home/alice/docs/a.pdf"),
+                new,
+                Path::new("/home/alice/docs/backup/copy/a.pdf"),
+                old,
+            ),
+            std::cmp::Ordering::Less
+        );
+
+        // Equal depth & length: oldest modification timestamp wins.
+        assert_eq!(
+            compare_duplicate_keepers(
+                Path::new("/home/alice/docs/b.pdf"),
+                old,
+                Path::new("/home/alice/docs/a.pdf"),
+                new,
+            ),
+            std::cmp::Ordering::Less
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

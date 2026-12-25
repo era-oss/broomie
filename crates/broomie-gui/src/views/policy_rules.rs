@@ -36,7 +36,7 @@ pub(crate) fn render_policy_as_code_card<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.policy_code_path.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ValidatePolicyCode);
         })
         .build(k)
@@ -46,7 +46,7 @@ pub(crate) fn render_policy_as_code_card<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.policy_code_path.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::DiffPolicyCode);
         })
         .build(k)
@@ -260,7 +260,7 @@ pub(crate) fn render_sign_policy_envelope_card<S: GuiHost>(
                 || state.policy_envelope_id_draft.trim().is_empty()
                 || state.policy_envelope_categories_draft.trim().is_empty(),
         )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SignPolicyEnvelopeDraft);
         })
         .build(k)
@@ -362,7 +362,7 @@ pub(crate) fn render_community_rule_pack_card<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only || state.community_rule_pack_source.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SyncCommunityRulePack { dry_run: true });
         })
         .build(k)
@@ -372,7 +372,7 @@ pub(crate) fn render_community_rule_pack_card<S: GuiHost>(
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(state.backend_read_only || state.community_rule_pack_source.trim().is_empty())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SyncCommunityRulePack { dry_run: false });
         })
         .build(k)

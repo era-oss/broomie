@@ -63,7 +63,7 @@ pub fn render_sticky_large_old_dock<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(stats.selected_count == 0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ClearLargeFileSelection);
         })
         .build(k)
@@ -77,7 +77,7 @@ pub fn render_sticky_large_old_dock<S: GuiHost>(
         })
         .control_size(ControlSize::Small)
         .disabled(stats.selected_count == 0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanLargeFiles);
         })
         .build(k)
@@ -438,7 +438,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                 Button::new(tr(lang, "gui.disk.show_all_sizes"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetLargeFilesSizeBucket(None));
                     })
                     .build(k),
@@ -449,7 +449,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .icon(&glyphs::SPARKLE)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshActiveSection);
                     })
                     .build(k)
@@ -667,7 +667,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .label(tr(cell_lang, "gui.charts.reveal_in_file_manager"))
-                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                        .on_press(move |st: &mut S, tx: &mut Tx| {
                             dispatch(st, tx, GuiAction::RevealPath(p_rev.clone()));
                         })
                         .build(&theme_cell.kit)
@@ -682,7 +682,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                         .control_size(ControlSize::Mini)
                         .label(preview_lbl)
                         .disabled(is_cloud)
-                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                        .on_press(move |st: &mut S, tx: &mut Tx| {
                             dispatch(st, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
                         })
                         .build(&theme_cell.kit)
@@ -692,7 +692,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                         .control_size(ControlSize::Mini)
                         .label(tr(cell_lang, "gui.disk.clean_single_file"))
                         .disabled(protected)
-                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                        .on_press(move |st: &mut S, tx: &mut Tx| {
                             dispatch(
                                 st,
                                 tx,
@@ -772,7 +772,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .icon(&glyphs::FOLDER)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RevealPath(p_rev.clone()));
                 })
                 .build(k);
@@ -780,7 +780,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .disabled(is_cloud)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
                 })
                 .build(k);
@@ -788,7 +788,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Mini)
                 .disabled(protected)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -937,7 +937,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetLargeFilesSizeBucket(None));
             })
             .build(k)
@@ -965,7 +965,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetLargeFilesSizeBucket(next));
                 })
                 .build(k)

@@ -167,7 +167,7 @@ pub(crate) fn render_agent_quota_guard_card<S: GuiHost>(
             Button::new(tr(lang, "gui_m.quota.refresh_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::EvaluateAgentQuotas);
                 })
                 .build(k)

@@ -528,7 +528,7 @@ impl StorageDb {
 
     /// Inserts or updates a persisted [`DiskSnapshotRecord`] keyed by `id`.
     pub fn insert_disk_snapshot(&self, rec: &DiskSnapshotRecord) -> Result<(), StorageError> {
-        self.insert_disk_snapshot_with_encoding(rec, DiskSnapshotEncoding::Zlib)
+        self.insert_disk_snapshot_with_encoding(rec, DiskSnapshotEncoding::Zstd)
     }
 
     /// Inserts or updates a persisted [`DiskSnapshotRecord`] using the requested compression encoding.

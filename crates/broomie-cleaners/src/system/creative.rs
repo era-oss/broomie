@@ -107,6 +107,8 @@ impl CleanerModule for CreativeStudioCleaner {
                 CreativeSpec {
                     label: "DaVinci Resolve CacheClip",
                     templates: &[
+                        "$XDG_DATA_HOME/DaVinciResolve/CacheClip",
+                        "~/.local/share/DaVinciResolve/CacheClip",
                         "~/Movies/CacheClip",
                         "~/Videos/Resolve/CacheClip",
                         "~/Library/Application Support/Blackmagic Design/DaVinci Resolve/CacheClip",
@@ -121,6 +123,8 @@ impl CleanerModule for CreativeStudioCleaner {
                 CreativeSpec {
                     label: "DaVinci Resolve ProxyMedia",
                     templates: &[
+                        "$XDG_DATA_HOME/DaVinciResolve/ProxyMedia",
+                        "~/.local/share/DaVinciResolve/ProxyMedia",
                         "~/Movies/ProxyMedia",
                         "~/Library/Application Support/Blackmagic Design/DaVinci Resolve/ProxyMedia",
                         "%APPDATA%/Blackmagic Design/DaVinci Resolve/Support/ProxyMedia",
@@ -404,4 +408,55 @@ fn read_mobilesync_device_name(backup_dir: &Path) -> Option<String> {
     let str_close = after_open.find("</string>")?;
     let name = after_open[..str_close].trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{LinuxDistro, MockProcessBackend, OsKind, PrivilegeLevel};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn creative_studio_discovers_linux_davinci_resolve_caches() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cache_clip = tmp.path().join(".local/share/DaVinciResolve/CacheClip");
+        let proxy_media = tmp.path().join(".local/share/DaVinciResolve/ProxyMedia");
+        std::fs::create_dir_all(&cache_clip).expect("mkdir cache_clip");
+        std::fs::create_dir_all(&proxy_media).expect("mkdir proxy_media");
+        std::fs::write(cache_clip.join("clip.dvcc"), vec![1u8; 2048]).expect("write cache_clip");
+        std::fs::write(proxy_media.join("proxy.mov"), vec![2u8; 4096]).expect("write proxy_media");
+
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Ubuntu),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = CreativeStudioCleaner
+            .scan(&ctx, &CancellationToken::new())
+            .await
+            .expect("scan");
+        assert!(items.iter().any(|i| i.path == cache_clip));
+        assert!(items.iter().any(|i| i.path == proxy_media));
+    }
 }

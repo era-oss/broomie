@@ -37,7 +37,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -54,7 +54,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -156,7 +156,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .disabled(state.backend_read_only)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::WakeApp(wake_id.clone()));
             })
             .build(k)
@@ -168,7 +168,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(protected_or_ro)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -230,7 +230,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -248,7 +248,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(protected_or_ro)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -267,7 +267,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             Button::new(tr(lang, "gui.deeplink.open_in_agents"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -291,7 +291,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(protected_or_ro)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -311,7 +311,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(protected_or_ro)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SafeRenicePid { pid, nice: 10 });
                 })
                 .build(k)
@@ -321,7 +321,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             Button::new(tr(lang, "app_group.action_locks"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -339,7 +339,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             Button::new(tr(lang, "app_group.action_explain"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -358,7 +358,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             Button::new(tr(lang, "monitor.copy_pid_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -377,7 +377,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
             Button::new(tr(lang, "monitor.copy_cmd_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -686,7 +686,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 Button::new(format!("{} {local_url}", tr(lang, "key.copy")))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,

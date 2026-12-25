@@ -447,7 +447,7 @@ fn mount_confirm_modal<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
                             .disabled(review.scanning || total_leftovers == 0 || all_selected)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetAllUninstallLeftovers(true));
                             })
                             .build(k)
@@ -458,7 +458,7 @@ fn mount_confirm_modal<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
                             .disabled(review.scanning || selected_cnt == 0)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetAllUninstallLeftovers(false));
                             })
                             .build(k)
@@ -1854,7 +1854,7 @@ fn mount_confirm_modal<S: GuiHost>(
             ButtonVariant::Submit
         })
         .disabled(!can_execute)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ConfirmModalExecute);
         })
         .build(k)
@@ -1862,7 +1862,7 @@ fn mount_confirm_modal<S: GuiHost>(
 
     let cancel_btn = Button::new(tr(lang, "modal.btn_cancel"))
         .variant(ButtonVariant::Ghost)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ConfirmModalCancel);
         })
         .build(k)
@@ -1879,7 +1879,7 @@ fn mount_confirm_modal<S: GuiHost>(
         footer = footer.child(
             Button::new(tr(lang, "update.force_btn"))
                 .variant(ButtonVariant::Danger)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ConfirmForceUpdate);
                 })
                 .build(k)
@@ -2154,7 +2154,7 @@ fn mount_running_apps_modal<S: GuiHost>(
         .child(
             Button::new(tr(lang, "modal.btn_cancel"))
                 .variant(ButtonVariant::Ghost)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunningAppsCancel);
                 })
                 .build(k)
@@ -2164,7 +2164,7 @@ fn mount_running_apps_modal<S: GuiHost>(
             Button::new(tr(lang, "running_apps.btn_recheck"))
                 .variant(ButtonVariant::Ghost)
                 .disabled(modal.busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunningAppsRecheck);
                 })
                 .build(k)
@@ -2174,7 +2174,7 @@ fn mount_running_apps_modal<S: GuiHost>(
             Button::new(tr(lang, "running_apps.btn_skip_clean"))
                 .variant(ButtonVariant::Outline)
                 .disabled(modal.busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
                 })
                 .build(k)
@@ -2186,7 +2186,7 @@ fn mount_running_apps_modal<S: GuiHost>(
             Button::new(tr(lang, "running_apps.btn_force_quit"))
                 .variant(ButtonVariant::Danger)
                 .disabled(modal.busy || selected_targets_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunningAppsQuitSelected { force: true });
                 })
                 .build(k)
@@ -2198,7 +2198,7 @@ fn mount_running_apps_modal<S: GuiHost>(
         Button::new(tr(lang, "running_apps.btn_quit_clean"))
             .variant(ButtonVariant::Submit)
             .disabled(modal.busy || selected_targets_count == 0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::RunningAppsQuitSelected { force: false });
             })
             .build(k)
@@ -2407,7 +2407,7 @@ fn mount_update_available_modal<S: GuiHost>(
                                         UpdateStage::Checking | UpdateStage::Downloading
                                     )
                                 }))
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelRunningTask(TaskSlot::Update));
                                 })
                                 .build(k)
@@ -2481,7 +2481,7 @@ fn mount_update_available_modal<S: GuiHost>(
             Button::new(tr(lang, "update.skip_version_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SkipUpdateVersion);
                 })
                 .build(k)
@@ -2492,7 +2492,7 @@ fn mount_update_available_modal<S: GuiHost>(
             Button::new(tr(lang, "update.remind_later_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RemindLaterUpdatePopup);
                 })
                 .build(k)
@@ -2504,7 +2504,7 @@ fn mount_update_available_modal<S: GuiHost>(
             Button::new(tr(lang, "update.open_release_btn"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                 })
                 .build(k)
@@ -2516,7 +2516,7 @@ fn mount_update_available_modal<S: GuiHost>(
                 Button::new(tr(lang, "update.open_release_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
                     })
                     .build(k)
@@ -2527,7 +2527,7 @@ fn mount_update_available_modal<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.update_applying)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DownloadAndRestartUpdate);
                     })
                     .build(k)
@@ -2815,7 +2815,7 @@ fn mount_elevation_modal<S: GuiHost>(
         Button::new(tr(lang, "modal.btn_cancel"))
             .variant(ButtonVariant::Ghost)
             .disabled(prompt.submitting)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::CancelElevation);
             })
             .build(k)
@@ -2826,7 +2826,7 @@ fn mount_elevation_modal<S: GuiHost>(
         Button::new(tr(lang, "gui.elevate.btn_native_prompt"))
             .variant(ButtonVariant::Outline)
             .disabled(prompt.submitting)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SubmitNativeElevation);
             })
             .build(k)
@@ -2846,7 +2846,7 @@ fn mount_elevation_modal<S: GuiHost>(
                 ButtonVariant::Submit
             })
             .disabled(prompt.submitting)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SubmitPasswordElevation);
             })
             .build(k)
@@ -3521,7 +3521,7 @@ fn mount_command_palette<S: GuiHost>(
                         k.c.border_muted
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExecutePaletteAction(act.clone()));
                 })
                 .child(
@@ -3747,7 +3747,7 @@ fn mount_shortcuts_modal<S: GuiHost>(
                 Button::new(tr(lang, "impact.btn_dismiss"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseShortcutsModal);
                     })
                     .build(k)
@@ -3809,7 +3809,7 @@ fn mount_supported_agents_catalog_modal<S: GuiHost>(
                 Button::new(tr(lang, "agents.supported_catalog_close"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseSupportedAgentsCatalog);
                     })
                     .build(k)
@@ -3875,7 +3875,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                     k.c.border_muted
                 },
             )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetOnboardingStep(s_idx));
             })
             .child(
@@ -3952,7 +3952,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                                 k.c.border_muted
                             },
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetOnboardingPersona(persona));
                         })
                         .child(
@@ -4034,7 +4034,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                                         k.c.border_muted
                                     },
                                 )
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -4075,7 +4075,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                                         k.c.border_muted
                                     },
                                 )
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -4153,7 +4153,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                                 Button::new(tr(lang, "gui.modal.grant"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(s, tx, GuiAction::GrantPermission(pid));
                                     })
                                     .build(k)
@@ -4263,7 +4263,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                         Button::new(tr(lang, "gui.onboarding.btn_run_scan"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Regular)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CompleteOnboarding);
                                 dispatch(s, tx, GuiAction::Navigate(GuiSection::Dashboard));
                                 dispatch(s, tx, GuiAction::SmartCareScan);
@@ -4275,7 +4275,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                         Button::new(tr(lang, "gui.onboarding.btn_finish"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Regular)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CompleteOnboarding);
                             })
                             .build(k)
@@ -4292,7 +4292,7 @@ fn mount_onboarding_modal<S: GuiHost>(
             Button::new(tr(lang, "gui.onboarding.btn_skip"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SkipOnboarding);
                 })
                 .build(k)
@@ -4305,7 +4305,7 @@ fn mount_onboarding_modal<S: GuiHost>(
             Button::new(tr(lang, "gui.onboarding.btn_back"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetOnboardingStep(step - 1));
                 })
                 .build(k)
@@ -4317,7 +4317,7 @@ fn mount_onboarding_modal<S: GuiHost>(
             Button::new(tr(lang, "gui.onboarding.btn_next"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetOnboardingStep(step + 1));
                 })
                 .build(k)
@@ -4364,7 +4364,7 @@ fn mount_onboarding_modal<S: GuiHost>(
         .label(close_label)
         .build(k)
         .key("close")
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SkipOnboarding);
         })
         .size(20.0, 20.0)
@@ -4467,7 +4467,7 @@ fn mount_jobs_drawer<S: GuiHost>(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RefreshDaemonJobs);
                     })
                     .build(k),
@@ -4477,7 +4477,7 @@ fn mount_jobs_drawer<S: GuiHost>(
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(state.daemon_status.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RequestStopDaemon);
                     })
                     .build(k),
@@ -4636,7 +4636,7 @@ fn mount_jobs_drawer<S: GuiHost>(
                         Button::new(tr(lang, "jobs.cancel_task"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CancelRunningTask(slot));
                             })
                             .build(k)
@@ -4706,7 +4706,7 @@ fn mount_jobs_drawer<S: GuiHost>(
                             Button::new(tr(lang, "jobs.attach"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -4719,7 +4719,7 @@ fn mount_jobs_drawer<S: GuiHost>(
                             Button::new(tr(lang, "jobs.cancel"))
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -4754,7 +4754,7 @@ fn mount_jobs_drawer<S: GuiHost>(
         row().w_full().justify_end().child(
             Button::new(tr(lang, "gui.modal.btn_close"))
                 .variant(ButtonVariant::Ghost)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseJobsDrawer);
                 })
                 .build(k),

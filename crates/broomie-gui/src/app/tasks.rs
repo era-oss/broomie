@@ -3382,6 +3382,9 @@ mod tests {
         let mut gui = GuiAdapter::new(Arc::clone(&backend)).initial_state();
         gui.section = GuiSection::Dashboard;
         gui.monitor_live = true;
+        // Disable the menu bar monitor (which defaults on for macOS) so this test
+        // isolates Dashboard/Cleaner WAKE_LIVE_POLL gating.
+        gui.config.menubar_stats.show_in_menu_bar = false;
         let spec = rune::AppSpec::new(
             "test-keyed-wakes",
             (1024.0, 768.0),

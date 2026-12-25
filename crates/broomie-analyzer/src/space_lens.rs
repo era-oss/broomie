@@ -151,7 +151,7 @@ pub fn classify_file_visual_category(path: &Path) -> FileVisualCategory {
             ext,
             &[
                 "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "dmg", "iso", "img",
-                "pkg", "cab", "lz4",
+                "pkg", "cab", "lz4", "qcow2", "vhdx", "vmdk", "vdi", "whl", "crate",
             ],
         ) {
             return FileVisualCategory::Archive;
@@ -180,8 +180,29 @@ pub fn classify_file_visual_category(path: &Path) -> FileVisualCategory {
         if ext_matches_ascii_lower(
             ext,
             &[
-                "app", "exe", "msi", "msix", "appx", "dll", "so", "dylib", "deb", "rpm",
-                "appimage", "apk", "ipa", "wasm", "bin", "elf", "sys", "kext",
+                "app",
+                "exe",
+                "msi",
+                "msix",
+                "appx",
+                "dll",
+                "so",
+                "dylib",
+                "deb",
+                "rpm",
+                "appimage",
+                "apk",
+                "ipa",
+                "wasm",
+                "bin",
+                "elf",
+                "sys",
+                "kext",
+                "gguf",
+                "safetensors",
+                "onnx",
+                "pt",
+                "ckpt",
             ],
         ) {
             return FileVisualCategory::AppOrBinary;
@@ -2868,6 +2889,18 @@ impl Ord for BoundedFlatEntry {
 }
 
 fn with_normalized_extension_label<R>(path: &Path, f: impl FnOnce(&str) -> R) -> R {
+    const COMPOUND_TAR_EXTS: &[&str] = &["tar.gz", "tar.zst", "tar.xz", "tar.bz2", "tar.lz4"];
+    if let Some(fname) = path.file_name().and_then(|n| n.to_str()).map(str::trim) {
+        for &compound in COMPOUND_TAR_EXTS {
+            let suffix_len = compound.len() + 1;
+            if fname.len() > suffix_len
+                && fname.as_bytes()[fname.len() - suffix_len] == b'.'
+                && ends_with_ignore_ascii_case(fname, compound)
+            {
+                return f(compound);
+            }
+        }
+    }
     let Some(ext) = path
         .extension()
         .and_then(|e| e.to_str())
@@ -3046,7 +3079,54 @@ pub(crate) struct PrecompactedIndices {
     pub allocated_extensions: Vec<ExtensionBreakdownEntry>,
     pub apparent_extensions: Vec<ExtensionBreakdownEntry>,
     pub age_matrix: Vec<AgeMatrixCell>,
+    pub apparent_age_matrix: Vec<AgeMatrixCell>,
     pub mime_histogram: Vec<MimeHistogramEntry>,
+    pub apparent_mime_histogram: Vec<MimeHistogramEntry>,
+}
+
+fn finalize_age_matrix(age_map: HashMap<(i32, u8), (u64, u64)>) -> Vec<AgeMatrixCell> {
+    let mut age_matrix: Vec<AgeMatrixCell> = age_map
+        .into_iter()
+        .map(|((year, month), (file_count, bytes))| AgeMatrixCell {
+            year,
+            month,
+            file_count,
+            bytes,
+        })
+        .collect();
+    age_matrix.sort_by(|a, b| a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month)));
+    age_matrix
+}
+
+fn finalize_mime_histogram(
+    mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)>,
+    total_bytes_all: u128,
+) -> Vec<MimeHistogramEntry> {
+    let total_f64 = total_bytes_all as f64;
+    let mut mime_histogram: Vec<MimeHistogramEntry> = mime_map
+        .into_iter()
+        .map(|((category, mime_group), (file_count, bytes))| {
+            let ratio = if total_f64 > 0.0 {
+                (bytes as f64 / total_f64) as f32
+            } else {
+                0.0
+            };
+            MimeHistogramEntry {
+                category,
+                mime_group: mime_group.to_string(),
+                file_count,
+                bytes,
+                ratio,
+            }
+        })
+        .collect();
+    mime_histogram.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.mime_group.cmp(&b.mime_group))
+    });
+    mime_histogram
 }
 
 /// Single-traversal builder for all `DiskTreeScanExtras::precompacted_*` Space Lens indices.
@@ -3056,8 +3136,11 @@ pub(crate) fn build_precompacted_indices(root: &DiskTreeNode, top_n: usize) -> P
     let mut app_heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(heap_cap);
     let mut alloc_ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
     let mut app_ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
-    let mut age_map: HashMap<(i32, u8), (u64, u64)> = HashMap::new();
-    let mut mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)> = HashMap::new();
+    let mut alloc_age_map: HashMap<(i32, u8), (u64, u64)> = HashMap::new();
+    let mut app_age_map: HashMap<(i32, u8), (u64, u64)> = HashMap::new();
+    let mut alloc_mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)> =
+        HashMap::new();
+    let mut app_mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)> = HashMap::new();
     let mut total_alloc_all: u128 = 0;
     let mut total_app_all: u128 = 0;
 
@@ -3097,59 +3180,35 @@ pub(crate) fn build_precompacted_indices(root: &DiskTreeNode, top_n: usize) -> P
 
         if let Some(ts) = node.modified_at {
             let key = (ts.year(), ts.month() as u8);
-            let cell = age_map.entry(key).or_insert((0, 0));
-            cell.0 = cell.0.saturating_add(1);
-            cell.1 = cell.1.saturating_add(alloc_bytes);
+            let alloc_cell = alloc_age_map.entry(key).or_insert((0, 0));
+            alloc_cell.0 = alloc_cell.0.saturating_add(1);
+            alloc_cell.1 = alloc_cell.1.saturating_add(alloc_bytes);
+
+            let app_cell = app_age_map.entry(key).or_insert((0, 0));
+            app_cell.0 = app_cell.0.saturating_add(1);
+            app_cell.1 = app_cell.1.saturating_add(app_bytes);
         }
 
-        let bucket = mime_map.entry((category, mime_group)).or_insert((0, 0));
-        bucket.0 = bucket.0.saturating_add(1);
-        bucket.1 = bucket.1.saturating_add(alloc_bytes);
+        let alloc_bucket = alloc_mime_map
+            .entry((category, mime_group))
+            .or_insert((0, 0));
+        alloc_bucket.0 = alloc_bucket.0.saturating_add(1);
+        alloc_bucket.1 = alloc_bucket.1.saturating_add(alloc_bytes);
+
+        let app_bucket = app_mime_map.entry((category, mime_group)).or_insert((0, 0));
+        app_bucket.0 = app_bucket.0.saturating_add(1);
+        app_bucket.1 = app_bucket.1.saturating_add(app_bytes);
     }
-
-    let mut age_matrix: Vec<AgeMatrixCell> = age_map
-        .into_iter()
-        .map(|((year, month), (file_count, bytes))| AgeMatrixCell {
-            year,
-            month,
-            file_count,
-            bytes,
-        })
-        .collect();
-    age_matrix.sort_by(|a, b| a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month)));
-
-    let total_alloc_f64 = total_alloc_all as f64;
-    let mut mime_histogram: Vec<MimeHistogramEntry> = mime_map
-        .into_iter()
-        .map(|((category, mime_group), (file_count, bytes))| {
-            let ratio = if total_alloc_f64 > 0.0 {
-                (bytes as f64 / total_alloc_f64) as f32
-            } else {
-                0.0
-            };
-            MimeHistogramEntry {
-                category,
-                mime_group: mime_group.to_string(),
-                file_count,
-                bytes,
-                ratio,
-            }
-        })
-        .collect();
-    mime_histogram.sort_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| b.file_count.cmp(&a.file_count))
-            .then_with(|| a.mime_group.cmp(&b.mime_group))
-    });
 
     PrecompactedIndices {
         allocated_flat: finalize_flat_files(alloc_heap, DiskSizeBasis::Allocated),
         apparent_flat: finalize_flat_files(app_heap, DiskSizeBasis::Apparent),
         allocated_extensions: finalize_extension_breakdown(alloc_ext_map, total_alloc_all),
         apparent_extensions: finalize_extension_breakdown(app_ext_map, total_app_all),
-        age_matrix,
-        mime_histogram,
+        age_matrix: finalize_age_matrix(alloc_age_map),
+        apparent_age_matrix: finalize_age_matrix(app_age_map),
+        mime_histogram: finalize_mime_histogram(alloc_mime_map, total_alloc_all),
+        apparent_mime_histogram: finalize_mime_histogram(app_mime_map, total_app_all),
     }
 }
 
@@ -3311,8 +3370,93 @@ pub struct WorktreeReflinkOverlay {
     pub reclaimable_dirs: Vec<WorktreeReflinkDirSummary>,
 }
 
+/// Returns `true` when `XFS_FSOP_GEOM_FLAGS_REFLINK` (`1 << 20`) is set in `flags`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const fn xfs_geom_flags_support_reflink(flags: u32) -> bool {
+    const XFS_FSOP_GEOM_FLAGS_REFLINK: u32 = 1 << 20;
+    (flags & XFS_FSOP_GEOM_FLAGS_REFLINK) != 0
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+#[derive(Default)]
+struct XfsFsopGeomV1 {
+    blocksize: u32,
+    rtextsize: u32,
+    agblocks: u32,
+    agcount: u32,
+    logblocks: u32,
+    sectsize: u32,
+    inodesize: u32,
+    imaxpct: u32,
+    datablocks: u64,
+    rtblocks: u64,
+    rtextents: u64,
+    logstart: u64,
+    uuid: [u8; 16],
+    sunit: u32,
+    swidth: u32,
+    version: i32,
+    flags: u32,
+    logsectsize: u32,
+    rtsectsize: u32,
+    dirblocksize: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_xfs_supports_reflinks(path: &Path) -> bool {
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86",
+        target_arch = "arm"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux generic `_IOR('X', 100, struct xfs_fsop_geom_v1)` where `_IOC_READ == 2`.
+        const XFS_IOC_FSGEOMETRY_V1: libc::c_ulong = ((2u64 << 30)
+            | ((std::mem::size_of::<XfsFsopGeomV1>() as u64) << 16)
+            | ((b'X' as u64) << 8)
+            | 100) as libc::c_ulong;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            return false;
+        }
+        let mut geom = XfsFsopGeomV1::default();
+        // SAFETY: `file` is a valid open descriptor on an XFS filesystem, `geom` is a properly
+        // aligned writable `XfsFsopGeomV1` matching the Linux UAPI `xfs_fsop_geom_v1` layout.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), XFS_IOC_FSGEOMETRY_V1, &raw mut geom) };
+        if rc != 0 {
+            return false;
+        }
+        xfs_geom_flags_support_reflink(geom.flags)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86",
+        target_arch = "arm"
+    )))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Returns `true` when `path` resides on a local filesystem supporting zero-copy Copy-on-Write
-/// file cloning (`APFS` on macOS, `Btrfs`/`XFS`/`bcachefs` on Linux, `ReFS` on Windows).
+/// file cloning (`APFS` on macOS, `Btrfs`/`XFS` with `reflink=1`/`bcachefs` on Linux, `ReFS` on Windows).
 #[must_use]
 pub fn path_supports_cow_reflinks(path: &Path) -> bool {
     if std::fs::symlink_metadata(path).is_err() {
@@ -3338,7 +3482,13 @@ pub fn path_supports_cow_reflinks(path: &Path) -> bool {
         let ftype = sfs.f_type as i64;
         #[allow(clippy::unnecessary_cast)]
         let btrfs_magic = libc::BTRFS_SUPER_MAGIC as i64;
-        ftype == btrfs_magic || ftype == XFS_SUPER_MAGIC || ftype == BCACHEFS_SUPER_MAGIC
+        if ftype == btrfs_magic || ftype == BCACHEFS_SUPER_MAGIC {
+            true
+        } else if ftype == XFS_SUPER_MAGIC {
+            linux_xfs_supports_reflinks(path)
+        } else {
+            false
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -3696,13 +3846,21 @@ mod tests {
         assert_eq!(mime[1].bytes, 100);
 
         let (flat_app_2, ext_app_2) = build_flat_file_index(&root, DiskSizeBasis::Apparent, 2);
+        let (age_app, mime_app) =
+            build_age_matrix_and_mime_histogram(&root, DiskSizeBasis::Apparent);
         let fused = build_precompacted_indices(&root, 2);
         assert_eq!(fused.allocated_flat, flat_alloc);
         assert_eq!(fused.allocated_extensions, ext_alloc);
         assert_eq!(fused.apparent_flat, flat_app_2);
         assert_eq!(fused.apparent_extensions, ext_app_2);
         assert_eq!(fused.age_matrix, age);
+        assert_eq!(fused.apparent_age_matrix, age_app);
         assert_eq!(fused.mime_histogram, mime);
+        assert_eq!(fused.apparent_mime_histogram, mime_app);
+        // Apparent basis must reflect clip.mp4's 1000-byte logical length, not its 100-byte allocated size.
+        assert_eq!(fused.apparent_age_matrix[0].bytes, 1000);
+        assert_eq!(fused.apparent_mime_histogram[0].mime_group, "video");
+        assert_eq!(fused.apparent_mime_histogram[0].bytes, 1000);
 
         // ANA-10: verify APFS snapshot probe mounts include Data volume and Snapshot Mount Point.
         let diskutil_sample = "\
@@ -4194,5 +4352,59 @@ Shadow Copy Storage association
             bd2.reconciliation.expect("rec2").unexplained_residual_bytes,
             0
         );
+    }
+
+    #[test]
+    fn classifies_dev_vm_ml_and_compound_tar_extensions_accurately() {
+        for ml_ext in [
+            "model.gguf",
+            "weights.safetensors",
+            "net.onnx",
+            "ckpt.pt",
+            "epoch.ckpt",
+            "MODEL.GGUF",
+        ] {
+            assert_eq!(
+                classify_file_visual_category(Path::new(ml_ext)),
+                FileVisualCategory::AppOrBinary,
+                "expected AppOrBinary for {ml_ext}"
+            );
+        }
+        for archive_ext in [
+            "vm.qcow2",
+            "ext4.vhdx",
+            "disk.vmdk",
+            "box.vdi",
+            "pkg-1.0.whl",
+            "broomie-1.0.crate",
+            r"C:\WSL\ext4.VHDX",
+        ] {
+            assert_eq!(
+                classify_file_visual_category(Path::new(archive_ext)),
+                FileVisualCategory::Archive,
+                "expected Archive for {archive_ext}"
+            );
+        }
+        with_normalized_extension_label(Path::new("/tmp/archive.tar.gz"), |ext| {
+            assert_eq!(ext, "tar.gz")
+        });
+        with_normalized_extension_label(Path::new("/tmp/backup.TAR.ZST"), |ext| {
+            assert_eq!(ext, "tar.zst")
+        });
+        with_normalized_extension_label(Path::new("/tmp/src.tar.xz"), |ext| {
+            assert_eq!(ext, "tar.xz")
+        });
+        with_normalized_extension_label(Path::new("/tmp/plain.gz"), |ext| assert_eq!(ext, "gz"));
+    }
+
+    #[test]
+    fn xfs_reflink_geometry_flag_and_abi_layout() {
+        assert!(!xfs_geom_flags_support_reflink(0));
+        assert!(!xfs_geom_flags_support_reflink(1 << 19)); // RMAPBT alone is not reflink
+        assert!(xfs_geom_flags_support_reflink(1 << 20)); // XFS_FSOP_GEOM_FLAGS_REFLINK
+        assert!(xfs_geom_flags_support_reflink((1 << 20) | (1 << 19) | 1));
+        assert_eq!(std::mem::offset_of!(XfsFsopGeomV1, flags), 92);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<XfsFsopGeomV1>(), 112);
     }
 }

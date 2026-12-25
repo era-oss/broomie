@@ -7367,6 +7367,8 @@ menubar.style.icon_only	仅图标
 menubar.modules.title	启用模块
 menubar.modules.desc	选择在菜单栏中显示的硬件监控模块。
 menubar.settings.title	菜单栏系统监控
+menubar.settings.show_in_bar	在菜单栏 / 系统托盘中显示
+menubar.settings.show_in_bar_desc	在系统菜单栏中保持显示实时监控（macOS 默认开启，与最小化到托盘相互独立）。
 menubar.settings.show_title	显示实时数值文字
 menubar.settings.show_title_desc	在图标旁显示精简数值（支持 macOS 与 Linux 状态栏）。
 menubar.settings.separators	显示模块分隔线
