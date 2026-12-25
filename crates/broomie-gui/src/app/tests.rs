@@ -15005,11 +15005,22 @@ fn ui8_overlay_poll_plan_and_fan_sample_gating() {
     let backend = MockCoreBackend::new();
     let mut gui = GuiState::new(backend.profile(), backend.config());
 
-    // Disabled floating widget + closed popover => no overlay polling.
+    // Disabled floating widget + closed popover + hidden menu bar => no overlay polling.
     gui.tray_popover_open = false;
     gui.config.tray_floating_widget_enabled = false;
+    gui.config.menubar_stats.show_in_menu_bar = false;
     gui.monitor_live = true;
     assert!(overlay_poll_plan(&gui).is_none());
+
+    // Visible menu bar monitor (non-IconOnly) polls lightweight metrics even when popover
+    // is closed, floating widget is off, and main window monitor_live is paused.
+    gui.config.menubar_stats.show_in_menu_bar = true;
+    gui.config.menubar_stats.widget_style = broomie_core::MenuBarWidgetStyle::Bars;
+    gui.monitor_live = false;
+    let mb_plan = overlay_poll_plan(&gui).expect("visible menu bar plan");
+    assert!(matches!(mb_plan.1, CoreCommand::SampleResourcesLite));
+    gui.config.menubar_stats.show_in_menu_bar = false;
+    gui.monitor_live = true;
 
     // Floating widget enabled while live => lightweight SampleResourcesLite at 5s interval.
     gui.config.tray_floating_widget_enabled = true;
