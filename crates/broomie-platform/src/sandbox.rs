@@ -840,10 +840,20 @@ pub fn path_starts_with(path: &Path, prefix: &Path) -> bool {
 pub fn path_starts_with_os(path: &Path, prefix: &Path, target_os: SandboxOs) -> bool {
     let raw_path = path.to_string_lossy();
     let raw_prefix = prefix.to_string_lossy();
-    let Ok(mut norm_path) = normalize_sandbox_path_str(&raw_path) else {
+    let norm_raw_path = if target_os == SandboxOs::Windows {
+        raw_path.replace('\\', "/")
+    } else {
+        raw_path.to_string()
+    };
+    let norm_raw_prefix = if target_os == SandboxOs::Windows {
+        raw_prefix.replace('\\', "/")
+    } else {
+        raw_prefix.to_string()
+    };
+    let Ok(mut norm_path) = normalize_sandbox_path_str(&norm_raw_path) else {
         return false;
     };
-    let Ok(mut norm_prefix) = normalize_sandbox_path_str(&raw_prefix) else {
+    let Ok(mut norm_prefix) = normalize_sandbox_path_str(&norm_raw_prefix) else {
         return false;
     };
     if norm_path.is_empty() || norm_prefix.is_empty() {

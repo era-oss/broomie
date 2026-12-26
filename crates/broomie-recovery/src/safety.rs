@@ -581,7 +581,7 @@ where
         match named_temp.persist_noclobber(&candidate_path) {
             Ok(_file) => {
                 sync_dir_best_effort(&safe_dir);
-                return Ok(candidate_path);
+                return Ok(dest_dir.join(&candidate_name));
             }
             Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
                 named_temp = err.file;
@@ -1070,7 +1070,11 @@ mod tests {
         })
         .expect("write_atomic_noclobber through symlinked prefix");
         let canon_real = std::fs::canonicalize(&real_dir).expect("canon");
-        assert_eq!(written, canon_real.join("sub").join("out.bin"));
+        assert_eq!(written, target_dir.join("out.bin"));
+        assert_eq!(
+            std::fs::canonicalize(&written).expect("written canon"),
+            canon_real.join("sub").join("out.bin")
+        );
         assert_eq!(std::fs::read(&written).expect("read"), b"hello");
     }
 }

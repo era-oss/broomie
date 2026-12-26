@@ -3559,7 +3559,13 @@ fn validate_read_only_path_with_config(
         }
     }
 
-    Ok(resolved)
+    let is_direct_symlink =
+        std::fs::symlink_metadata(raw).is_ok_and(|m| m.file_type().is_symlink());
+    Ok(if is_direct_symlink {
+        resolved
+    } else {
+        raw.to_path_buf()
+    })
 }
 
 async fn validate_read_only_path_async(

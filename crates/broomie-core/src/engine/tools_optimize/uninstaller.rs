@@ -544,8 +544,8 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
     }
     #[cfg(not(unix))]
     {
-        let _ = bundle_path;
-        false
+        std::fs::metadata(bundle_path).is_ok()
+            && !broomie_platform::sandbox::path_starts_with(bundle_path, Path::new("/Applications"))
     }
 }
 

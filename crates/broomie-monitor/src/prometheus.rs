@@ -1335,7 +1335,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-const PROMETHEUS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROMETHEUS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn extract_bearer_token(req_text: &str) -> Option<&str> {
     let mut token: Option<&str> = None;
