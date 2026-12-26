@@ -11,7 +11,7 @@ use crate::peer_auth::resolve_helper_socket_endpoint;
 use crate::priority::adjust_priority_safe_for_peer;
 use crate::protocol::{
     HELPER_PROTOCOL_VERSION, HelperCapabilities, HelperError, HelperRejectCode, HelperRequest,
-    HelperResponse, parse_helper_request_frame, read_bounded_frame, write_json_frame,
+    HelperResponse, parse_helper_request_frame, read_bounded_frame_into, write_json_frame,
 };
 use crate::sensors::read_privileged_sensors;
 
@@ -151,15 +151,24 @@ impl HelperServer {
 
         #[cfg(target_os = "windows")]
         {
-            let expected_sid = config
-                .allowed_sid
-                .clone()
-                .or_else(crate::peer_auth::current_user_sid_string)
-                .ok_or_else(|| {
-                    HelperError::UnauthorizedPeer(
-                        "unable to resolve authorized Windows user SID".to_string(),
-                    )
-                })?;
+            let expected_sid = match config.allowed_sid.clone() {
+                Some(sid) => sid,
+                None => {
+                    let fallback =
+                        crate::peer_auth::current_user_sid_string().ok_or_else(|| {
+                            HelperError::UnauthorizedPeer(
+                                "unable to resolve authorized Windows user SID".to_string(),
+                            )
+                        })?;
+                    if fallback.eq_ignore_ascii_case("S-1-5-19") {
+                        tracing::warn!(
+                            sid = %fallback,
+                            "broomie-helper started without --allowed-sid; falling back to LOCAL SERVICE (S-1-5-19)"
+                        );
+                    }
+                    fallback
+                }
+            };
             let first = crate::peer_auth::create_helper_pipe_instance(
                 &config.socket_path,
                 &expected_sid,
@@ -476,8 +485,14 @@ where
     }
 
     let mut reader = BufReader::new(read_half);
+    let mut frame_buf = Vec::with_capacity(4096);
     loop {
-        let line = match tokio::time::timeout(idle_timeout, read_bounded_frame(&mut reader)).await {
+        let line = match tokio::time::timeout(
+            idle_timeout,
+            read_bounded_frame_into(&mut reader, &mut frame_buf),
+        )
+        .await
+        {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(HelperError::FrameError(msg))) => {
@@ -500,7 +515,7 @@ where
             continue;
         }
 
-        let response = match parse_helper_request_frame(&line) {
+        let response = match parse_helper_request_frame(line) {
             Ok(req) => dispatch_verified_request_for_peer(req, verified_peer.clone()).await,
             Err((code, message)) => HelperResponse::Rejected { code, message },
         };

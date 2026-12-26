@@ -13,7 +13,8 @@ use zeroize::Zeroizing;
 
 use crate::cli::SecretRunArgs;
 use crate::commands::sandbox_run::{
-    build_sandbox_request_from_host, run_sandboxed_child_with_signals_and_redactor,
+    await_redaction_pump, build_sandbox_request_from_host,
+    run_sandboxed_child_with_signals_and_redactor,
 };
 use crate::output::{cli_tr, cli_tr_fmt};
 
@@ -56,8 +57,9 @@ pub fn run_secret_run_with_backend(
     args: SecretRunArgs,
     keychain: &dyn KeychainBackend,
 ) -> miette::Result<ExitStatus> {
+    let (env_var, secret, program) = resolve_validated_secret(&args, keychain)?;
+
     if args.sandbox {
-        let (env_var, secret, program) = resolve_validated_secret(&args, keychain)?;
         let (paths, req) = build_sandbox_request_from_host(
             args.allow_read.clone(),
             args.allow_write.clone(),
@@ -118,8 +120,6 @@ pub fn run_secret_run_with_backend(
     }
 
     if args.flight {
-        // Validate args before taking a flight checkpoint.
-        let _ = validate_secret_run_inputs(&args)?;
         let cwd = std::env::current_dir().map_err(|e| {
             miette!(
                 "{}",
@@ -165,9 +165,11 @@ pub fn run_secret_run_with_backend(
         } else {
             (Stdio::inherit(), Stdio::inherit())
         };
-        let (mut child, redactor) = spawn_secret_run_with_stdio_and_redactor(
-            args,
-            keychain,
+        let (mut child, redactor) = spawn_secret_run_with_resolved_secret_and_redactor(
+            &args,
+            env_var,
+            secret,
+            &program,
             Stdio::inherit(),
             out_cfg,
             err_cfg,
@@ -192,12 +194,16 @@ pub fn run_secret_run_with_backend(
         let status = wait_child_with_signals(child, signals).await?;
         #[cfg(not(unix))]
         let status = wait_child_with_signals(child).await?;
-        if let Some(pump) = stdout_pump {
-            drop(pump.await);
-        }
-        if let Some(pump) = stderr_pump {
-            drop(pump.await);
-        }
+        let out_res = match stdout_pump {
+            Some(pump) => await_redaction_pump("stdout", pump).await,
+            None => Ok(()),
+        };
+        let err_res = match stderr_pump {
+            Some(pump) => await_redaction_pump("stderr", pump).await,
+            None => Ok(()),
+        };
+        out_res?;
+        err_res?;
         Ok(status)
     })
 }
@@ -333,14 +339,15 @@ fn resolve_validated_secret(
     Ok((env_var, secret, program))
 }
 
-fn prepare_secret_run_command(
+fn prepare_secret_run_command_with_secret(
     args: &SecretRunArgs,
-    keychain: &dyn KeychainBackend,
+    env_var: String,
+    secret: Zeroizing<String>,
+    program: &str,
     stdin_cfg: Stdio,
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
-) -> miette::Result<(Command, Option<Arc<SecretRedactor>>)> {
-    let (env_var, secret, program) = resolve_validated_secret(args, keychain)?;
+) -> (Command, Option<Arc<SecretRedactor>>) {
     let cmd_args = &args.command[1..];
 
     let redactor = if args.redact_output {
@@ -357,7 +364,7 @@ fn prepare_secret_run_command(
         .stderr(stderr_cfg);
     drop(secret);
 
-    Ok((cmd, redactor))
+    (cmd, redactor)
 }
 
 /// Spawns the wrapped child process with explicit `Stdio` handles (used by both live `secret-run`
@@ -370,20 +377,25 @@ pub(crate) fn spawn_secret_run_with_stdio(
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
 ) -> miette::Result<std::process::Child> {
-    spawn_secret_run_with_stdio_and_redactor(args, keychain, stdin_cfg, stdout_cfg, stderr_cfg)
-        .map(|(child, _)| child)
+    let (env_var, secret, program) = resolve_validated_secret(&args, keychain)?;
+    spawn_secret_run_with_resolved_secret_and_redactor(
+        &args, env_var, secret, &program, stdin_cfg, stdout_cfg, stderr_cfg,
+    )
+    .map(|(child, _)| child)
 }
 
-fn spawn_secret_run_with_stdio_and_redactor(
-    args: SecretRunArgs,
-    keychain: &dyn KeychainBackend,
+fn spawn_secret_run_with_resolved_secret_and_redactor(
+    args: &SecretRunArgs,
+    env_var: String,
+    secret: Zeroizing<String>,
+    program: &str,
     stdin_cfg: Stdio,
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
 ) -> miette::Result<(std::process::Child, Option<Arc<SecretRedactor>>)> {
-    let program = args.command.first().cloned().unwrap_or_default();
-    let (mut cmd, redactor) =
-        prepare_secret_run_command(&args, keychain, stdin_cfg, stdout_cfg, stderr_cfg)?;
+    let (mut cmd, redactor) = prepare_secret_run_command_with_secret(
+        args, env_var, secret, program, stdin_cfg, stdout_cfg, stderr_cfg,
+    );
     let child_res = cmd.spawn();
     drop(cmd);
 
@@ -392,7 +404,7 @@ fn spawn_secret_run_with_stdio_and_redactor(
             "{}",
             cli_tr_fmt(
                 "cli.secret_run.spawn_failed",
-                &[("program", &program), ("error", &e.to_string())],
+                &[("program", program), ("error", &e.to_string())],
             )
         )
     })?;

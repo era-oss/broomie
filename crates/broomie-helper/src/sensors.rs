@@ -358,6 +358,91 @@ fn read_bounded_sysfs_string(path: &Path) -> std::io::Result<String> {
     String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
+/// Target plan derived from validated macOS sensor device paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacosSensorPlan {
+    pub query_all_smc: bool,
+    pub smc_keys: Vec<[u8; 4]>,
+    pub query_all_iohid: bool,
+    pub iohid_indices: Vec<i64>,
+}
+
+/// Computes which AppleSMC keys and IOHID indices need to be probed for `validated_paths`.
+pub fn plan_macos_sensor_targets(validated_paths: &[PathBuf]) -> MacosSensorPlan {
+    if validated_paths.is_empty() {
+        return MacosSensorPlan {
+            query_all_smc: true,
+            smc_keys: Vec::new(),
+            query_all_iohid: true,
+            iohid_indices: Vec::new(),
+        };
+    }
+    let mut plan = MacosSensorPlan::default();
+    for path in validated_paths {
+        let s = path.to_string_lossy();
+        if s.eq_ignore_ascii_case("/AppleSMC") {
+            plan.query_all_smc = true;
+            plan.smc_keys.clear();
+        } else if let Some(rest) = s
+            .strip_prefix("/AppleSMC/")
+            .or_else(|| s.strip_prefix("/applesmc/"))
+        {
+            if !plan.query_all_smc && rest.len() == 4 {
+                let bytes = rest.as_bytes();
+                let key = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                if !plan.smc_keys.contains(&key) {
+                    plan.smc_keys.push(key);
+                }
+            }
+        } else if s.eq_ignore_ascii_case("/IOHID") {
+            plan.query_all_iohid = true;
+            plan.iohid_indices.clear();
+        } else if let Some(rest) = s
+            .strip_prefix("/IOHID/")
+            .or_else(|| s.strip_prefix("/iohid/"))
+            && !plan.query_all_iohid
+            && let Ok(idx) = rest.parse::<i64>()
+            && !plan.iohid_indices.contains(&idx)
+        {
+            plan.iohid_indices.push(idx);
+        }
+    }
+    plan
+}
+
+/// Target plan derived from validated Windows sensor device paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsSensorPlan {
+    pub drive_indices: Vec<u32>,
+    pub query_wmi: bool,
+}
+
+/// Computes which `\\.\PhysicalDriveN` handles and whether WMI ACPI thermal zones should be probed.
+pub fn plan_windows_sensor_targets(validated_paths: &[PathBuf]) -> WindowsSensorPlan {
+    if validated_paths.is_empty() {
+        return WindowsSensorPlan {
+            drive_indices: (0..16u32).collect(),
+            query_wmi: true,
+        };
+    }
+    let mut plan = WindowsSensorPlan::default();
+    for path in validated_paths {
+        let s = path.to_string_lossy();
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(r"\\.\physicaldrive") {
+            if let Ok(idx) = rest.parse::<u32>()
+                && idx < 16
+                && !plan.drive_indices.contains(&idx)
+            {
+                plan.drive_indices.push(idx);
+            }
+        } else if lower.starts_with(r"root\wmi:msacpi_thermalzonetemperature") {
+            plan.query_wmi = true;
+        }
+    }
+    plan
+}
+
 /// Performs read-only sensor inspection across Linux hwmon/thermal/NVMe, macOS IOKit/AppleSMC,
 /// or Windows storage/NVMe/WMI thermal interfaces, returning bounded [`PrivilegedSensorReading`]s.
 pub fn read_privileged_sensors(
@@ -373,7 +458,7 @@ pub fn read_privileged_sensors(
     #[cfg(target_os = "macos")]
     {
         Ok(filter_readings_by_validated_paths(
-            macos_native::read_macos_sensors(),
+            macos_native::read_macos_sensors(&validated),
             &validated,
         ))
     }
@@ -381,7 +466,7 @@ pub fn read_privileged_sensors(
     #[cfg(target_os = "windows")]
     {
         Ok(filter_readings_by_validated_paths(
-            windows_native::read_windows_sensors(),
+            windows_native::read_windows_sensors(&validated),
             &validated,
         ))
     }
@@ -1420,14 +1505,19 @@ mod macos_native {
         .as_ref()
     }
 
-    pub(super) fn read_macos_sensors() -> Vec<PrivilegedSensorReading> {
+    pub(super) fn read_macos_sensors(validated_paths: &[PathBuf]) -> Vec<PrivilegedSensorReading> {
         let Some(apis) = load_apis() else {
             return Vec::new();
         };
+        let plan = super::plan_macos_sensor_targets(validated_paths);
         let mut out = Vec::new();
-        collect_applesmc_readings(apis, &mut out);
-        if out.len() < MAX_LOCK_TARGET_PATHS {
-            collect_iohid_thermal_readings(apis, &mut out);
+        if plan.query_all_smc || !plan.smc_keys.is_empty() {
+            collect_applesmc_readings(apis, &plan, &mut out);
+        }
+        if out.len() < MAX_LOCK_TARGET_PATHS
+            && (plan.query_all_iohid || !plan.iohid_indices.is_empty())
+        {
+            collect_iohid_thermal_readings(apis, &plan, &mut out);
         }
         out
     }
@@ -1479,7 +1569,11 @@ mod macos_native {
         ))
     }
 
-    fn collect_applesmc_readings(apis: &MacosSensorApis, out: &mut Vec<PrivilegedSensorReading>) {
+    fn collect_applesmc_readings(
+        apis: &MacosSensorApis,
+        plan: &super::MacosSensorPlan,
+        out: &mut Vec<PrivilegedSensorReading>,
+    ) {
         if apis.mach_task_self_val == 0 {
             return;
         }
@@ -1513,7 +1607,13 @@ mod macos_native {
             *b"VC0C", *b"VP0R",
         ];
 
-        for &key in WELL_KNOWN_KEYS {
+        let target_keys: &[[u8; 4]] = if plan.query_all_smc {
+            WELL_KNOWN_KEYS
+        } else {
+            &plan.smc_keys
+        };
+
+        for &key in target_keys {
             if out.len() >= MAX_LOCK_TARGET_PATHS {
                 break;
             }
@@ -1527,8 +1627,9 @@ mod macos_native {
             }
         }
 
-        // Enumerate SMC keys via `#KEY` index lookup to cover Apple Silicon (`Tp*`, `Te*`) and new Macs.
-        if let Some((_, count_bytes)) = read_smc_key(apis, conn, *b"#KEY")
+        // Enumerate SMC keys via `#KEY` index lookup only when all SMC keys are requested.
+        if plan.query_all_smc
+            && let Some((_, count_bytes)) = read_smc_key(apis, conn, *b"#KEY")
             && count_bytes.len() >= 4
         {
             let total = u32::from_be_bytes([
@@ -1573,6 +1674,7 @@ mod macos_native {
 
     fn collect_iohid_thermal_readings(
         apis: &MacosSensorApis,
+        plan: &super::MacosSensorPlan,
         out: &mut Vec<PrivilegedSensorReading>,
     ) {
         let (
@@ -1673,6 +1775,9 @@ mod macos_native {
         for idx in 0..count {
             if out.len() >= MAX_LOCK_TARGET_PATHS {
                 break;
+            }
+            if !plan.query_all_iohid && !plan.iohid_indices.contains(&(idx as i64)) {
+                continue;
             }
             // SAFETY: `0 <= idx < count`.
             let svc = unsafe { (apis.cf_array_get_value_at_index)(services, idx) };
@@ -1777,10 +1882,15 @@ mod windows_native {
         parse_wmi_decikelvin_celsius,
     };
 
-    pub(super) fn read_windows_sensors() -> Vec<PrivilegedSensorReading> {
+    pub(super) fn read_windows_sensors(
+        validated_paths: &[PathBuf],
+    ) -> Vec<PrivilegedSensorReading> {
+        let plan = super::plan_windows_sensor_targets(validated_paths);
         let mut out = Vec::new();
-        collect_physical_drive_sensors(&mut out);
-        if out.len() < MAX_LOCK_TARGET_PATHS {
+        if !plan.drive_indices.is_empty() {
+            collect_physical_drive_sensors(&plan.drive_indices, &mut out);
+        }
+        if out.len() < MAX_LOCK_TARGET_PATHS && plan.query_wmi {
             collect_wmi_acpi_thermal_zones(&mut out);
         }
         out
@@ -1825,8 +1935,11 @@ mod windows_native {
         None
     }
 
-    fn collect_physical_drive_sensors(out: &mut Vec<PrivilegedSensorReading>) {
-        for idx in 0..16u32 {
+    fn collect_physical_drive_sensors(
+        drive_indices: &[u32],
+        out: &mut Vec<PrivilegedSensorReading>,
+    ) {
+        for &idx in drive_indices {
             if out.len() >= MAX_LOCK_TARGET_PATHS {
                 break;
             }
@@ -2636,5 +2749,33 @@ mod tests {
             1
         );
         assert_eq!(filter_readings_by_validated_paths(readings, &[]).len(), 2);
+    }
+
+    #[test]
+    fn sensor_target_planners_skip_unrequested_backends_and_keys() {
+        let mac_smc_only = plan_macos_sensor_targets(&[PathBuf::from("/AppleSMC/TC0P")]);
+        assert!(!mac_smc_only.query_all_smc);
+        assert_eq!(mac_smc_only.smc_keys, vec![*b"TC0P"]);
+        assert!(!mac_smc_only.query_all_iohid);
+        assert!(mac_smc_only.iohid_indices.is_empty());
+
+        let mac_iohid_only = plan_macos_sensor_targets(&[PathBuf::from("/IOHID/2")]);
+        assert!(!mac_iohid_only.query_all_smc);
+        assert!(mac_iohid_only.smc_keys.is_empty());
+        assert!(!mac_iohid_only.query_all_iohid);
+        assert_eq!(mac_iohid_only.iohid_indices, vec![2]);
+
+        let mac_all = plan_macos_sensor_targets(&[]);
+        assert!(mac_all.query_all_smc && mac_all.query_all_iohid);
+
+        let win_drive = plan_windows_sensor_targets(&[PathBuf::from(r"\\.\PhysicalDrive3")]);
+        assert_eq!(win_drive.drive_indices, vec![3]);
+        assert!(!win_drive.query_wmi);
+
+        let win_wmi = plan_windows_sensor_targets(&[PathBuf::from(
+            r"root\WMI:MSAcpi_ThermalZoneTemperature",
+        )]);
+        assert!(win_wmi.drive_indices.is_empty());
+        assert!(win_wmi.query_wmi);
     }
 }

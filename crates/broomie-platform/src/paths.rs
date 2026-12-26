@@ -200,24 +200,17 @@ impl StandardPaths {
             return join_relative(&self.home, rest);
         } else {
             let mut s = normalized;
-            let replacements: [(&str, &Path); 12] = [
-                ("${HOME}", &self.home),
-                ("$HOME", &self.home),
-                ("${XDG_CONFIG_HOME}", &xdg_config),
-                ("$XDG_CONFIG_HOME", &xdg_config),
-                ("${XDG_DATA_HOME}", &xdg_data),
-                ("$XDG_DATA_HOME", &xdg_data),
-                ("${XDG_CACHE_HOME}", &xdg_cache),
-                ("$XDG_CACHE_HOME", &xdg_cache),
-                ("${XDG_STATE_HOME}", &xdg_state),
-                ("$XDG_STATE_HOME", &xdg_state),
-                ("${TMPDIR}", &self.temp_dir),
-                ("$TMPDIR", &self.temp_dir),
+            let replacements: [(&str, &Path); 6] = [
+                ("HOME", &self.home),
+                ("XDG_CONFIG_HOME", &xdg_config),
+                ("XDG_DATA_HOME", &xdg_data),
+                ("XDG_CACHE_HOME", &xdg_cache),
+                ("XDG_STATE_HOME", &xdg_state),
+                ("TMPDIR", &self.temp_dir),
             ];
-            for (token, path) in replacements {
-                if s.contains(token) {
-                    s = s.replace(token, &path.to_string_lossy());
-                }
+            for (name, path) in replacements {
+                let value = path.to_string_lossy();
+                s = replace_shell_var(&s, name, &value);
             }
 
             let win_replacements: [(&str, &Path); 5] = [
@@ -305,6 +298,38 @@ fn join_relative(base: &Path, rest: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn replace_shell_var(input: &str, name: &str, value: &str) -> String {
+    if !input.contains('$') {
+        return input.to_string();
+    }
+    let braced = format!("${{{name}}}");
+    let out = if input.contains(&braced) {
+        input.replace(&braced, value)
+    } else {
+        input.to_string()
+    };
+    let bare = format!("${name}");
+    if !out.contains(&bare) {
+        return out;
+    }
+    let mut result = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find(&bare) {
+        result.push_str(&rest[..pos]);
+        let after = &rest[pos + bare.len()..];
+        let next_byte = after.as_bytes().first().copied();
+        let is_word_boundary = next_byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+        if is_word_boundary {
+            result.push_str(value);
+        } else {
+            result.push_str(&bare);
+        }
+        rest = after;
+    }
+    result.push_str(rest);
+    result
+}
+
 fn has_unresolved_var(s: &str) -> bool {
     let bytes = s.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
@@ -343,12 +368,14 @@ fn collect_macos_trash_dirs(
 ) -> Vec<PathBuf> {
     let mut dirs = vec![home.join(".Trash")];
     let uid_str = uid.to_string();
+    let mut known_mounts = std::collections::HashSet::new();
 
     for vol in volumes {
-        if vol.is_read_only || vol.is_disk_image {
+        if !vol.mount_point.starts_with("/Volumes") || vol.mount_point == Path::new("/Volumes") {
             continue;
         }
-        if !vol.mount_point.starts_with("/Volumes") || vol.mount_point == Path::new("/Volumes") {
+        known_mounts.insert(vol.mount_point.clone());
+        if vol.is_read_only || vol.is_disk_image {
             continue;
         }
         let vol_trashes = vol.mount_point.join(".Trashes");
@@ -366,6 +393,9 @@ fn collect_macos_trash_dirs(
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             let path = entry.path();
+            if known_mounts.contains(&path) {
+                continue;
+            }
             if let Ok(meta) = std::fs::symlink_metadata(&path)
                 && !meta.file_type().is_symlink()
                 && meta.is_dir()
@@ -618,6 +648,25 @@ mod tests {
             !mac_trashes
                 .iter()
                 .any(|p| p.to_string_lossy().contains("BroomieDMG"))
+        );
+
+        let paths = StandardPaths::for_home(PathBuf::from("/home/alice"));
+        assert_eq!(
+            paths.expand_template("$HOME/cache"),
+            Some(PathBuf::from("/home/alice/cache"))
+        );
+        assert_eq!(
+            paths.expand_template("${HOME}/cache"),
+            Some(PathBuf::from("/home/alice/cache"))
+        );
+        assert_eq!(
+            paths.expand_template("${HOME}_dir/cache"),
+            Some(PathBuf::from("/home/alice_dir/cache"))
+        );
+        assert_eq!(
+            paths.expand_template("$HOME_DIR/cache"),
+            None,
+            "$HOME must not corrupt longer variable names like $HOME_DIR"
         );
 
         let win_vols = vec![

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use broomie_core::Language;
 use broomie_core::analyzer::DiskTreeNode;
@@ -57,6 +58,8 @@ impl GuiHost for GuiState {
         crate::app::dispatch_headless(self, tx, action);
     }
 }
+
+type GpuProcsCache = Mutex<Option<(u64, Arc<Vec<broomie_core::monitor::ProcessGpuUsage>>)>>;
 
 /// Persistent `rune` / `rune-kit` UI widget states (`TreeModel`, `TextEdit`,
 /// `PaneState`) kept cleanly separated from UI-framework-agnostic core state.
@@ -128,6 +131,7 @@ pub struct GuiWidgets {
     pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
     pub media_thumbnail_pixels_lru: VecDeque<PathBuf>,
     pub app_icons: AppIconCache,
+    pub gpu_procs_cache: GpuProcsCache,
 
     // Sonner-style collapsible toast stack machine & measured toast heights
     pub toast_stack: ToastStack<u64>,
@@ -200,6 +204,7 @@ impl Default for GuiWidgets {
             media_thumbnail_pixels: HashMap::new(),
             media_thumbnail_pixels_lru: VecDeque::new(),
             app_icons: AppIconCache::default(),
+            gpu_procs_cache: Mutex::new(None),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
         }
@@ -272,6 +277,7 @@ impl Clone for GuiWidgets {
             media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
             media_thumbnail_pixels_lru: self.media_thumbnail_pixels_lru.clone(),
             app_icons: self.app_icons.clone(),
+            gpu_procs_cache: Mutex::new(self.gpu_procs_cache.lock().ok().and_then(|g| g.clone())),
             toast_stack: self.toast_stack.clone(),
             toast_heights: self.toast_heights.clone(),
         }

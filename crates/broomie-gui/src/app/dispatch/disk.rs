@@ -1293,11 +1293,11 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::SaveCustomDiskHook | GuiAction::DeleteCustomDiskHook(_) => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::ApplyMediaLearningPreference(accept) if accept => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::LoadVisibleMediaThumbnails | GuiAction::RetryVisibleMediaThumbnails => {
             let force_retry = matches!(action, GuiAction::RetryVisibleMediaThumbnails);

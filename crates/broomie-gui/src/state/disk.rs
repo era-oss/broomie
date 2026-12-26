@@ -14,6 +14,7 @@ use broomie_core::analyzer::{
     read_jpeg_sof_dimensions, select_media_similars, summarize_filtered_disk_tree,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::platform::sandbox::path_starts_with;
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
     CleanSummary, DeletionMode, HiddenSpaceInsightGuidance, classify_hidden_space_insight,
@@ -1685,13 +1686,13 @@ impl GuiState {
         }
         if items
             .iter()
-            .any(|item| item.is_dir && path != item.path && path.starts_with(&item.path))
+            .any(|item| item.is_dir && path != item.path && path_starts_with(path, &item.path))
         {
             return BasketPathStatus::CoveredByAncestor;
         }
         let nested = items
             .iter()
-            .filter(|item| item.path != path && item.path.starts_with(path))
+            .filter(|item| item.path != path && path_starts_with(&item.path, path))
             .count();
         if nested > 0 {
             BasketPathStatus::ContainsStagedDescendants(nested)
@@ -2589,7 +2590,7 @@ impl GuiState {
                 self.disk_tree = None;
                 self.disk_breadcrumb.clear();
                 self.disk_session_cache.retain(|e| e.root != root_path);
-            } else if pruned_paths.iter().any(|p| p.starts_with(&root_path)) {
+            } else if pruned_paths.iter().any(|p| path_starts_with(p, &root_path)) {
                 // Temporarily release the duplicate cache Arc ref when shared so `Arc::make_mut`
                 // mutates in place instead of deep-cloning the full `DiskTreeNode` tree.
                 let cache_idx = self
@@ -2737,7 +2738,7 @@ fn merge_subtree_recursive(node: &mut DiskTreeNode, subtree: &DiskTreeNode) -> b
     // in case a symlinked/non-canonical prefix was used in synthetic trees.
     for child in &mut node.children {
         if child.is_dir
-            && (child.path == subtree.path || subtree.path.starts_with(&child.path))
+            && (child.path == subtree.path || path_starts_with(&subtree.path, &child.path))
             && merge_subtree_recursive(child, subtree)
         {
             merged = true;
@@ -4608,5 +4609,21 @@ mod hidden_insight_tests {
         );
         assert_eq!(pruned_tree.children.len(), 1);
         assert!(Arc::ptr_eq(pruned_tree, &state.disk_session_cache[0].tree));
+    }
+
+    #[test]
+    fn path_starts_with_handles_windows_case_and_verbatim_prefixes() {
+        assert!(path_starts_with(
+            Path::new(r"\\?\c:\users\alice\cache\sub"),
+            Path::new(r"C:\Users\Alice\Cache")
+        ));
+        assert!(path_starts_with(
+            Path::new(r"C:\Users\Alice\Cache\item.tmp"),
+            Path::new(r"\\?\C:\Users\Alice\Cache")
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"C:\Users\Alice\CacheOther\item.tmp"),
+            Path::new(r"C:\Users\Alice\Cache")
+        ));
     }
 }

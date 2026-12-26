@@ -1335,7 +1335,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const PROMETHEUS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn extract_bearer_token(req_text: &str) -> Option<&str> {
+    let mut token: Option<&str> = None;
     for line in req_text.lines().skip(1) {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -1347,13 +1350,18 @@ fn extract_bearer_token(req_text: &str) -> Option<&str> {
         if !name.trim().eq_ignore_ascii_case("authorization") {
             continue;
         }
+        if token.is_some() {
+            // Reject duplicate Authorization headers to prevent header-smuggling ambiguity.
+            return None;
+        }
         let val = val.trim();
         let prefix = val.get(..7)?;
-        if prefix.eq_ignore_ascii_case("bearer ") {
-            return Some(val[7..].trim());
+        if !prefix.eq_ignore_ascii_case("bearer ") {
+            return None;
         }
+        token = Some(val[7..].trim());
     }
-    None
+    token
 }
 
 async fn handle_prometheus_connection<F, S>(
@@ -1559,26 +1567,55 @@ async fn handle_prometheus_connection<F, S>(
             Arc::clone(cached_payload)
         } else {
             let state_for_blocking = Arc::clone(&state_fn);
-            let Ok(snapshot) = tokio::task::spawn_blocking(move || state_for_blocking()).await
-            else {
-                drop(
-                    tokio::time::timeout(
-                        CONNECTION_IO_TIMEOUT,
-                        write_http_response(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            "text/plain; charset=utf-8",
-                            "",
-                            b"snapshot collection failed\n",
-                        ),
-                    )
-                    .await,
-                );
-                return;
+            let snapshot_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = tokio::time::timeout(
+                    PROMETHEUS_SNAPSHOT_TIMEOUT,
+                    tokio::task::spawn_blocking(move || state_for_blocking()),
+                ) => res,
             };
-            let rendered = Arc::new(snapshot.render_prometheus_text());
-            *guard = Some((Instant::now(), Arc::clone(&rendered)));
-            rendered
+            match snapshot_res {
+                Ok(Ok(snapshot)) => {
+                    let rendered = Arc::new(snapshot.render_prometheus_text());
+                    *guard = Some((Instant::now(), Arc::clone(&rendered)));
+                    rendered
+                }
+                Err(_elapsed) => {
+                    drop(guard);
+                    drop(
+                        tokio::time::timeout(
+                            CONNECTION_IO_TIMEOUT,
+                            write_http_response(
+                                &mut stream,
+                                "504 Gateway Timeout",
+                                "text/plain; charset=utf-8",
+                                "",
+                                b"snapshot collection timed out\n",
+                            ),
+                        )
+                        .await,
+                    );
+                    return;
+                }
+                Ok(Err(_join_err)) => {
+                    drop(guard);
+                    drop(
+                        tokio::time::timeout(
+                            CONNECTION_IO_TIMEOUT,
+                            write_http_response(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "text/plain; charset=utf-8",
+                                "",
+                                b"snapshot collection failed\n",
+                            ),
+                        )
+                        .await,
+                    );
+                    return;
+                }
+            }
         }
     };
     let content_type = "application/openmetrics-text; version=1.0.0; charset=utf-8";
@@ -2320,5 +2357,18 @@ mod tests {
             .expect("prometheus server must drain/abort idle connections promptly on cancel")?;
         join_res?;
         Ok(())
+    }
+
+    #[test]
+    fn extract_bearer_token_rejects_duplicate_authorization_headers() {
+        let valid =
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret123\r\n\r\n";
+        assert_eq!(extract_bearer_token(valid), Some("secret123"));
+
+        let dup = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer first\r\nAuthorization: Bearer second\r\n\r\n";
+        assert_eq!(extract_bearer_token(dup), None);
+
+        let mixed = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic abc\r\nAuthorization: Bearer secret\r\n\r\n";
+        assert_eq!(extract_bearer_token(mixed), None);
     }
 }

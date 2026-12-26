@@ -280,12 +280,15 @@ pub(super) fn merge_scan_extras(dst: &mut DiskTreeScanExtras, src: DiskTreeScanE
     dst.permission_denied_count = dst
         .permission_denied_count
         .saturating_add(src.permission_denied_count);
-    for p in src.unreadable_paths {
-        if dst.unreadable_paths.len() >= MAX_UNREADABLE_PATHS {
-            break;
-        }
-        if !dst.unreadable_paths.contains(&p) {
-            dst.unreadable_paths.push(p);
+    if dst.unreadable_paths.len() < MAX_UNREADABLE_PATHS && !src.unreadable_paths.is_empty() {
+        let mut seen: HashSet<PathBuf> = dst.unreadable_paths.iter().cloned().collect();
+        for p in src.unreadable_paths {
+            if dst.unreadable_paths.len() >= MAX_UNREADABLE_PATHS {
+                break;
+            }
+            if seen.insert(p.clone()) {
+                dst.unreadable_paths.push(p);
+            }
         }
     }
     for (p, flags) in src.provenance_by_path {
@@ -724,6 +727,7 @@ fn trim_provenance_map_to_limit(
     let mut old = std::mem::take(&mut extras.provenance_by_path);
     let mut kept = BTreeMap::new();
 
+    // 1. Always prioritize unreadable directory entries (PERMISSION_DENIED).
     for path in &extras.unreadable_paths {
         if kept.len() >= limit {
             break;
@@ -732,6 +736,43 @@ fn trim_provenance_map_to_limit(
             kept.insert(k, v);
         }
     }
+
+    // 2. Prioritize remaining high-priority provenance flags in tree BFS order so leaf
+    //    HARDLINK_DUPLICATE / SPARSE_FILE / APFS_CLONE entries never evict structural
+    //    caveats (PERMISSION_DENIED, SKIPPED_MOUNT, FIRMLINK_TWIN, CLOUD_PLACEHOLDER,
+    //    REFLINK_RECLAIMABLE).
+    if kept.len() < limit {
+        let mut queue = VecDeque::new();
+        queue.push_back(tree);
+        while let Some(node) = queue.pop_front() {
+            if kept.len() >= limit {
+                break;
+            }
+            if old.get(&node.path).is_some_and(|f| f.is_high_priority())
+                && let Some((k, v)) = old.remove_entry(&node.path)
+            {
+                kept.insert(k, v);
+            }
+            for child in &node.children {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    // 2b. Retain any remaining high-priority entries (e.g. from precompacted_*_flat).
+    if kept.len() < limit {
+        let mut remaining_low = BTreeMap::new();
+        for (k, v) in old {
+            if kept.len() < limit && v.is_high_priority() {
+                kept.insert(k, v);
+            } else {
+                remaining_low.insert(k, v);
+            }
+        }
+        old = remaining_low;
+    }
+
+    // 3. Retain entries referenced by pre-compacted top-files lists.
     for entry in extras
         .precompacted_allocated_flat
         .iter()
@@ -745,6 +786,7 @@ fn trim_provenance_map_to_limit(
         }
     }
 
+    // 4. Fill remaining budget with leaf provenance entries in tree BFS order.
     if kept.len() < limit {
         let mut queue = VecDeque::new();
         queue.push_back(tree);

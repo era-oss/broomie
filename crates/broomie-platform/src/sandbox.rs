@@ -699,7 +699,18 @@ pub fn is_windows_style_path_str(raw: &str) -> bool {
 /// Lexically normalizes a POSIX or Windows path into forward-slash canonical form, stripping
 /// verbatim `\\?\` / `\??\` prefixes and rejecting NUL bytes, empty inputs, and `..` underflow.
 pub fn normalize_sandbox_path_str(raw: &str) -> Result<String, SandboxError> {
-    let trimmed = raw.trim();
+    normalize_sandbox_path_str_inner(raw, true)
+}
+
+fn normalize_sandbox_path_str_inner(
+    raw: &str,
+    trim_outer_whitespace: bool,
+) -> Result<String, SandboxError> {
+    let trimmed = if trim_outer_whitespace {
+        raw.trim()
+    } else {
+        raw
+    };
     if trimmed.is_empty() {
         return Err(SandboxError::InvalidPath {
             path: raw.to_string(),
@@ -861,6 +872,55 @@ pub fn path_starts_with_os(path: &Path, prefix: &Path, target_os: SandboxOs) -> 
 #[must_use]
 pub fn paths_equal_os(a: &Path, b: &Path, target_os: SandboxOs) -> bool {
     path_starts_with_os(a, b, target_os) && path_starts_with_os(b, a, target_os)
+}
+
+/// Cross-platform component-aware prefix stripping supporting POSIX paths, Windows `C:\...`
+/// drive paths, verbatim `\\?\...` / `\??\...` prefixes, UNC paths, and OS-appropriate case
+/// folding while preserving original casing of the returned relative suffix.
+///
+/// Always prefer this over raw `Path::strip_prefix` on user, vault, or temp paths.
+#[must_use]
+pub fn path_strip_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    path_strip_prefix_os(path, prefix, SandboxOs::current())
+}
+
+/// Component-aware [`path_strip_prefix`] parameterized by `target_os` (for cross-OS unit tests).
+#[must_use]
+pub fn path_strip_prefix_os(path: &Path, prefix: &Path, target_os: SandboxOs) -> Option<PathBuf> {
+    let raw_path = path.to_string_lossy();
+    let raw_prefix = prefix.to_string_lossy();
+    let norm_path = normalize_sandbox_path_str_inner(&raw_path, false).ok()?;
+    let norm_prefix = normalize_sandbox_path_str_inner(&raw_prefix, false).ok()?;
+    if norm_path.is_empty() || norm_prefix.is_empty() {
+        return None;
+    }
+
+    let case_insensitive = target_os != SandboxOs::Linux
+        || is_windows_style_path_str(&raw_path)
+        || is_windows_style_path_str(&raw_prefix);
+    let cmp_path = if case_insensitive {
+        norm_path.to_ascii_lowercase()
+    } else {
+        norm_path.clone()
+    };
+    let cmp_prefix = if case_insensitive {
+        norm_prefix.to_ascii_lowercase()
+    } else {
+        norm_prefix
+    };
+
+    let rel_len = if cmp_prefix.ends_with('/') {
+        cmp_path.strip_prefix(&cmp_prefix)?.len()
+    } else if cmp_path == cmp_prefix {
+        0
+    } else {
+        let rest = cmp_path.strip_prefix(&cmp_prefix)?;
+        rest.strip_prefix('/')?.len()
+    };
+    // `to_ascii_lowercase()` preserves UTF-8 byte lengths, so slicing from the end of `norm_path`
+    // stays on a char boundary and keeps the original relative suffix casing.
+    let rel = &norm_path[norm_path.len() - rel_len..];
+    Some(PathBuf::from(rel))
 }
 
 /// Returns `true` when `path` is a Windows drive root (e.g. `C:\`, `D:/`, `\\?\C:\`).
@@ -3939,5 +3999,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn path_strip_prefix_handles_posix_windows_verbatim_and_preserves_case() {
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data/vault/Item.bin"),
+                Path::new("/var/data/vault"),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from("Item.bin"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data/vault"),
+                Path::new("/var/data/vault"),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from(""))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data/vault2/item.bin"),
+                Path::new("/var/data/vault"),
+                SandboxOs::Linux,
+            ),
+            None
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"\\?\C:\Users\Alice\Repo\Src\Main.rs"),
+                Path::new(r"c:\users\alice\repo"),
+                SandboxOs::Windows,
+            ),
+            Some(PathBuf::from("Src/Main.rs"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"\\?\C:\Users\Alice\Repo\File.txt"),
+                Path::new(r"C:\Users\Alice\Repo"),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from("File.txt"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"C:\Users\Alice\Repo2\File.txt"),
+                Path::new(r"C:\Users\Alice\Repo"),
+                SandboxOs::Windows,
+            ),
+            None
+        );
+        // Preserve exact trailing spaces in Unix path components.
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data/file "),
+                Path::new("/var/data"),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from("file "))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data /file"),
+                Path::new("/var/data"),
+                SandboxOs::Linux,
+            ),
+            None
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data /file"),
+                Path::new("/var/data "),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from("file"))
+        );
+        // POSIX root `/`, Windows drive root `C:\`, and UNC `\\server\share\...` prefixes.
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new("/var/data/file.txt"),
+                Path::new("/"),
+                SandboxOs::Linux,
+            ),
+            Some(PathBuf::from("var/data/file.txt"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(Path::new("/"), Path::new("/"), SandboxOs::Linux),
+            Some(PathBuf::from(""))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"C:\Users\Alice\File.txt"),
+                Path::new(r"c:\"),
+                SandboxOs::Windows,
+            ),
+            Some(PathBuf::from("Users/Alice/File.txt"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(Path::new(r"C:\"), Path::new(r"c:\"), SandboxOs::Windows),
+            Some(PathBuf::from(""))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"\\server\share\proj\Src\Lib.rs"),
+                Path::new(r"\\SERVER\SHARE"),
+                SandboxOs::Windows,
+            ),
+            Some(PathBuf::from("proj/Src/Lib.rs"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"\\?\UNC\server\share\proj\File.txt"),
+                Path::new(r"\\server\share\"),
+                SandboxOs::Windows,
+            ),
+            Some(PathBuf::from("proj/File.txt"))
+        );
+        assert_eq!(
+            path_strip_prefix_os(
+                Path::new(r"\\server\share2\proj\File.txt"),
+                Path::new(r"\\server\share"),
+                SandboxOs::Windows,
+            ),
+            None
+        );
     }
 }

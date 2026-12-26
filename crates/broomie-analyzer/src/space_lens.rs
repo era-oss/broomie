@@ -2551,19 +2551,20 @@ impl CollectorBasket {
             return BasketAddOutcome::AlreadyPresent;
         }
 
-        if self
-            .items
-            .iter()
-            .any(|item| item.is_dir && path != item.path && path.starts_with(&item.path))
-        {
+        if self.items.iter().any(|item| {
+            item.is_dir
+                && path != item.path
+                && broomie_platform::path_starts_with(&path, &item.path)
+        }) {
             return BasketAddOutcome::AlreadyCoveredByAncestor;
         }
 
         let mut replaced = 0usize;
         if is_dir {
             let before = self.items.len();
-            self.items
-                .retain(|item| !(item.path != path && item.path.starts_with(&path)));
+            self.items.retain(|item| {
+                !(item.path != path && broomie_platform::path_starts_with(&item.path, &path))
+            });
             replaced = before.saturating_sub(self.items.len());
         }
 

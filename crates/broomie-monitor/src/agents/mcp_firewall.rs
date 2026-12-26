@@ -1847,6 +1847,8 @@ fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservatio
     let mut file_type_index: Option<u16> = None;
     let mut handles_by_pid: HashMap<u32, Vec<(usize, u16, u32)>> = HashMap::new();
 
+    // First pass: discover `file_type_index` so non-file handles cannot fill per-PID caps
+    // and evict genuine file handles during the collection pass below.
     for idx in 0..entry_count {
         let offset = header_size + idx * entry_size;
         // SAFETY: `offset + entry_size <= buf.len()` by `entry_count` bound above.
@@ -1857,11 +1859,26 @@ fn collect_windows_handle_observations(pids: &[u32]) -> Vec<McpRuntimeObservatio
                     .cast::<SystemHandleTableEntryInfoEx>(),
             )
         };
-        if file_type_index.is_none()
-            && entry.unique_process_id == self_pid
-            && probe_handle_val == Some(entry.handle_value)
-        {
+        if entry.unique_process_id == self_pid && probe_handle_val == Some(entry.handle_value) {
             file_type_index = Some(entry.object_type_index);
+            break;
+        }
+    }
+
+    for idx in 0..entry_count {
+        let offset = header_size + idx * entry_size;
+        // SAFETY: `offset + entry_size <= buf.len()` by `entry_count` bound above.
+        let entry = unsafe {
+            std::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(offset)
+                    .cast::<SystemHandleTableEntryInfoEx>(),
+            )
+        };
+        if let Some(ft) = file_type_index
+            && entry.object_type_index != ft
+        {
+            continue;
         }
         if let Ok(pid_u32) = u32::try_from(entry.unique_process_id)
             && target_pids.contains(&pid_u32)

@@ -1224,7 +1224,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         | GuiAction::SetProBalanceTargetNice(_)
         | GuiAction::ToggleProBalanceFgPressure => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::RunProBalancePass { dry_run } => {
             if !dry_run && s.gui.backend_read_only {
@@ -1271,7 +1271,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ToggleNetworkSilentMode => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             let _ = s.try_spawn_scan_cmd(
                 TaskSlot::MonitorProbe,
                 CoreCommand::SampleNetworkAnomalies,
@@ -1324,7 +1324,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ApplyPrometheusBindSetting => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::RenderPrometheusMetrics => {
             s.gui.busy = true;

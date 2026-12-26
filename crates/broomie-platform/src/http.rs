@@ -181,6 +181,10 @@ pub struct SsrfPolicy {
     /// Block link-local and cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`,
     /// `100.100.100.200`). Default: `true`.
     pub block_link_local: bool,
+    /// Restrict resolved destinations strictly to loopback addresses (`127.0.0.0/8`, `::1`),
+    /// enforced at connect time inside [`SsrfSafeResolver`] to defeat DNS rebinding.
+    /// Default: `false`.
+    pub loopback_only: bool,
     /// Explicit private/loopback CIDRs opted into by callers (for example homelab LAN servers).
     /// Link-local metadata, unspecified, and multicast addresses remain blocked regardless.
     pub allowed_private_cidrs: Vec<IpCidr>,
@@ -199,6 +203,7 @@ impl SsrfPolicy {
             block_loopback: true,
             block_private: true,
             block_link_local: true,
+            loopback_only: false,
             allowed_private_cidrs: Vec::new(),
         }
     }
@@ -218,6 +223,19 @@ impl SsrfPolicy {
             block_loopback: false,
             block_private: false,
             block_link_local: true,
+            loopback_only: false,
+            allowed_private_cidrs: Vec::new(),
+        }
+    }
+
+    /// Strict loopback-only policy (`127.0.0.0/8`, `::1`) enforced at connect time to prevent
+    /// DNS rebinding from reaching public, LAN, or metadata endpoints.
+    pub fn loopback_only() -> Self {
+        Self {
+            block_loopback: false,
+            block_private: true,
+            block_link_local: true,
+            loopback_only: true,
             allowed_private_cidrs: Vec::new(),
         }
     }
@@ -232,6 +250,9 @@ impl SsrfPolicy {
         }
         if is_link_local_ip(normalized) && self.block_link_local {
             return Err("link-local IP blocked by SSRF policy");
+        }
+        if self.loopback_only && !is_loopback_ip(normalized) {
+            return Err("non-loopback IP blocked by loopback-only SSRF policy");
         }
 
         let explicitly_allowed = self
@@ -2082,5 +2103,31 @@ mod tests {
         assert!(matches!(second_res, Ok(ref r) if r.status == 200 && r.body == b"ok"));
 
         drop(server_handle.join());
+    }
+
+    #[test]
+    fn ssrf_policy_loopback_only_blocks_rebinding_targets() {
+        let policy = SsrfPolicy::loopback_only();
+        for allowed in ["127.0.0.1", "127.42.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = allowed.parse().expect("valid ip");
+            assert!(policy.check_ip(ip).is_ok(), "expected {allowed} allowed");
+        }
+        for blocked in [
+            "93.184.216.34",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "fd00:ec2::254",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid ip");
+            assert!(policy.check_ip(ip).is_err(), "expected {blocked} blocked");
+        }
+        // Public-only policy still has loopback_only = false.
+        assert!(!SsrfPolicy::public_only().loopback_only);
+        assert!(!SsrfPolicy::allow_local_and_private_lan().loopback_only);
     }
 }

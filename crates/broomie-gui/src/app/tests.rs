@@ -8688,7 +8688,17 @@ async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutatio
             submitting: true,
         });
 
+        // SaveSettings uses TaskSlot::ConfigSave so it must NOT cancel an active Mutation task.
         dispatch_live(s, tx, GuiAction::SaveSettings);
+        assert!(
+            !prior_cancel_check.is_cancelled(),
+            "SaveSettings (ConfigSave slot) must not cancel an active Mutation task"
+        );
+        // Replacing TaskSlot::Mutation directly still cancels the prior task and clears pending auth.
+        s.spawn_command(
+            TaskSlot::Mutation,
+            CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
+        );
 
         assert!(
             prior_cancel_check.is_cancelled(),
@@ -16415,4 +16425,73 @@ fn gui_m4_wave4b_space_query_quick_look_rclone_media_and_updater_polish() {
     let plan = rt.state.universal_upgrade_plan.as_ref().expect("plan");
     assert_eq!(plan.skipped_version_count, 1);
     assert_eq!(plan.ready_count, 0);
+}
+
+#[tokio::test]
+async fn tray_overlay_smart_care_and_kill_hide_popover() {
+    use std::time::Instant;
+
+    use rune::{Env, Runtime};
+
+    use super::tray_overlay::{TrayOverlayAction, handle_tray_overlay_action};
+    use super::tray_poll::RuneAppState;
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+    gui.tray_popover_open = true;
+    let spec = AppSpec::new(
+        "test-overlay-hide",
+        (800.0, 600.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: tokio::runtime::Handle::current(),
+        tasks: GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: PathBuf::from("/tmp/home"),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.update(|s, tx| {
+        assert!(s.gui.tray_popover_open);
+        handle_tray_overlay_action(s, tx, TrayOverlayAction::SmartCareScan);
+        assert!(!s.gui.tray_popover_open);
+        assert!(s.window_visible);
+    });
+
+    rt.update(|s, tx| {
+        s.gui.tray_popover_open = true;
+        handle_tray_overlay_action(s, tx, TrayOverlayAction::KillProcess(4242));
+        assert!(!s.gui.tray_popover_open);
+        assert!(s.window_visible);
+    });
 }

@@ -381,12 +381,17 @@ pub fn build_readonly_dd_command_aligned(
 }
 
 /// Builds the strictly read-only allowlisted remote size probe command.
+///
+/// Assumes the remote login shell is POSIX-compatible (`sh`, `bash`, `dash`, `zsh`) for
+/// `2>/dev/null || ...` redirection and fallback chaining.
 pub fn build_readonly_size_command(remote_path: &str) -> Result<String, RecoveryError> {
     validate_remote_path(remote_path)?;
     if remote_path.starts_with("/dev/") {
         Ok(format!("blockdev --getsize64 {remote_path}"))
     } else {
-        Ok(format!("stat -c %s {remote_path}"))
+        Ok(format!(
+            "stat -c %s {remote_path} 2>/dev/null || stat -f %z {remote_path}"
+        ))
     }
 }
 
@@ -412,6 +417,9 @@ struct BoundedCmdOutput {
     stderr: Vec<u8>,
 }
 
+const MAX_SSH_REAPER_THREADS: usize = 8;
+static ACTIVE_SSH_REAPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn reap_ssh_child_bounded(mut child: Child) {
     let deadline = Instant::now() + SSH_REAP_GRACE;
     loop {
@@ -430,12 +438,23 @@ fn reap_ssh_child_bounded(mut child: Child) {
             }
         }
     }
+    let prev = ACTIVE_SSH_REAPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev >= MAX_SSH_REAPER_THREADS {
+        ACTIVE_SSH_REAPERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            active = prev,
+            "SSH reaper thread cap reached; skipping detached wait thread"
+        );
+        return;
+    }
     if let Err(err) = std::thread::Builder::new()
         .name("broomie-ssh-reap".into())
         .spawn(move || {
             drop(child.wait());
+            ACTIVE_SSH_REAPERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         })
     {
+        ACTIVE_SSH_REAPERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(%err, "failed to spawn background ssh reaper thread");
     }
 }
@@ -633,6 +652,8 @@ struct PooledSshTransport {
     _socket_dir: Option<tempfile::TempDir>,
     #[cfg(unix)]
     control_path: Option<PathBuf>,
+    #[cfg(unix)]
+    control_target: Mutex<Option<SshSourceSpec>>,
 }
 
 impl PooledSshTransport {
@@ -642,12 +663,9 @@ impl PooledSshTransport {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::Builder::new()
                 .prefix("bssh-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir()
-                .ok()
-                .filter(|d| {
-                    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))
-                        .is_ok()
-                });
+                .ok();
             let control_path = dir.as_ref().map(|d| d.path().join("c")).filter(|p| {
                 let s = p.to_string_lossy();
                 s.len() < 100
@@ -655,12 +673,25 @@ impl PooledSshTransport {
             Self {
                 _socket_dir: dir,
                 control_path,
+                control_target: Mutex::new(None),
             }
         }
         #[cfg(not(unix))]
         {
             Self {}
         }
+    }
+
+    fn record_target(&self, spec: &SshSourceSpec) {
+        #[cfg(unix)]
+        if self.control_path.is_some()
+            && let Ok(mut guard) = self.control_target.lock()
+            && guard.is_none()
+        {
+            *guard = Some(spec.clone());
+        }
+        #[cfg(not(unix))]
+        let _ = spec;
     }
 
     fn control_path(&self) -> Option<&Path> {
@@ -675,8 +706,49 @@ impl PooledSshTransport {
     }
 }
 
+#[cfg(unix)]
+impl Drop for PooledSshTransport {
+    fn drop(&mut self) {
+        let Some(ref ctrl_path) = self.control_path else {
+            return;
+        };
+        if !ctrl_path.exists() {
+            return;
+        }
+        let Ok(guard) = self.control_target.lock() else {
+            return;
+        };
+        let Some(ref spec) = *guard else {
+            return;
+        };
+        let target = spec.target();
+        let mut args = vec![
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "ClearAllForwardings=yes".to_string(),
+            "-o".to_string(),
+            "ForwardAgent=no".to_string(),
+            "-o".to_string(),
+            "ForwardX11=no".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={}", ctrl_path.to_string_lossy()),
+            "-O".to_string(),
+            "exit".to_string(),
+        ];
+        if let Some(port) = spec.port {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
+        args.push("--".to_string());
+        args.push(target);
+        drop(run_ssh_command_bounded(&args, Duration::from_secs(2), 1024));
+    }
+}
+
 impl SshTransport for PooledSshTransport {
     fn probe_remote_size(&self, spec: &SshSourceSpec) -> Result<u64, RecoveryError> {
+        self.record_target(spec);
         exec_ssh_size_probe(spec, self.control_path())
     }
 
@@ -686,6 +758,7 @@ impl SshTransport for PooledSshTransport {
         sector_offset: u64,
         sector_count: u64,
     ) -> Result<Vec<u8>, RecoveryError> {
+        self.record_target(spec);
         exec_ssh_read_sectors(spec, sector_offset, sector_count, self.control_path())
     }
 }

@@ -217,13 +217,24 @@ pub fn strip_linux_deleted_suffix(path: &Path) -> (PathBuf, bool) {
 /// Returns `true` when `candidate` is equal to `target` or resides underneath directory `target`
 /// using component-aware [`Path::starts_with`].
 pub fn path_matches_target(candidate: &Path, targets: &[PathBuf]) -> bool {
+    let precomputed: Vec<(&Path, PathBuf)> = targets
+        .iter()
+        .map(|t| (t.as_path(), strip_linux_deleted_suffix(t).0))
+        .collect();
     let (clean, _) = strip_linux_deleted_suffix(candidate);
-    targets.iter().any(|t| {
-        let (clean_t, _) = strip_linux_deleted_suffix(t);
-        clean == clean_t
-            || clean.starts_with(&clean_t)
-            || candidate == t
-            || candidate.starts_with(t)
+    candidate_matches_precomputed(candidate, &clean, &precomputed)
+}
+
+fn candidate_matches_precomputed(
+    candidate: &Path,
+    clean_candidate: &Path,
+    precomputed_targets: &[(&Path, PathBuf)],
+) -> bool {
+    precomputed_targets.iter().any(|(raw_t, clean_t)| {
+        clean_candidate == clean_t.as_path()
+            || clean_candidate.starts_with(clean_t)
+            || candidate == *raw_t
+            || candidate.starts_with(*raw_t)
     })
 }
 
@@ -237,6 +248,11 @@ pub fn parse_proc_locks_and_fds(
     if target_paths.is_empty() {
         return Vec::new();
     }
+
+    let precomputed_targets: Vec<(&Path, PathBuf)> = target_paths
+        .iter()
+        .map(|t| (t.as_path(), strip_linux_deleted_suffix(t).0))
+        .collect();
 
     let lock_entries = parse_proc_locks_full(proc_locks_content);
     let mut locks_by_pid_dev_inode: LockMap<'_> = HashMap::new();
@@ -254,10 +270,10 @@ pub fn parse_proc_locks_and_fds(
         let mut matched_inodes_for_pid: HashMap<(Option<DevPair>, u64), PathBuf> = HashMap::new();
 
         for (fd_name, link_target, opt_mode) in &proc_input.fds {
-            if !path_matches_target(link_target, target_paths) {
+            let (clean_path, is_deleted) = strip_linux_deleted_suffix(link_target);
+            if !candidate_matches_precomputed(link_target, &clean_path, &precomputed_targets) {
                 continue;
             }
-            let (clean_path, is_deleted) = strip_linux_deleted_suffix(link_target);
             let fd_label = format!("fd:{fd_name}");
             let access_mode = opt_mode.clone().unwrap_or_else(|| {
                 if is_deleted {
@@ -290,10 +306,10 @@ pub fn parse_proc_locks_and_fds(
                 else {
                     continue;
                 };
-                if !path_matches_target(&mapped_path, target_paths) {
+                let (clean_path, _) = strip_linux_deleted_suffix(&mapped_path);
+                if !candidate_matches_precomputed(&mapped_path, &clean_path, &precomputed_targets) {
                     continue;
                 }
-                let (clean_path, _) = strip_linux_deleted_suffix(&mapped_path);
                 if inode > 0 {
                     matched_inodes_for_pid
                         .entry((dev, inode))

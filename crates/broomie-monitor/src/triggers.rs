@@ -487,8 +487,10 @@ fn execute_validated_trigger_hook_with_timeout(
                     None => {
                         let now = std::time::Instant::now();
                         if now >= deadline {
-                            drop(child.kill());
-                            drop(child.wait());
+                            crate::cmd::kill_and_reap_bounded(
+                                child,
+                                std::time::Duration::from_millis(200),
+                            );
                             return Err(MonitorError::InvalidAction(format!(
                                 "trigger hook '{}' timed out after {:?}",
                                 executable.display(),

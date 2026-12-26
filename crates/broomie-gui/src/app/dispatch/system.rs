@@ -1518,6 +1518,7 @@ pub(super) fn try_dispatch_live(
                 TaskSlot::RecoveryImage,
                 TaskSlot::RecoveryExport,
                 TaskSlot::Mutation,
+                TaskSlot::ConfigSave,
             ] {
                 on_slot_cancelled(&mut s.gui, slot);
             }
@@ -1804,8 +1805,9 @@ pub(super) fn try_dispatch_live(
         GuiAction::SaveSettings => {
             let cfg = s.gui.settings_draft.clone();
             s.gui.widgets.clear_vt_api_key();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             s.gui.settings_save_pending = true;
+            s.gui.settings_save_gen = s.tasks.slot_gen(TaskSlot::ConfigSave);
         }
         GuiAction::SetDeletionMode(DeletionMode::Shred) => {
             if s.gui.volume_sanitization.is_none() {
@@ -1821,7 +1823,7 @@ pub(super) fn try_dispatch_live(
         | GuiAction::ResetSkippedUpdateVersion
         | GuiAction::ToggleAutoCheckUpdates => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::OpenUpdateReleaseUrl => {
             let url = resolve_safe_update_release_url(&s.gui);
@@ -2106,7 +2108,7 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::CompleteOnboarding | GuiAction::SkipOnboarding => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::CopyPathToClipboard(path) => {
             let value = path.display().to_string();
@@ -2142,23 +2144,29 @@ pub(super) fn try_dispatch_live(
             } else {
                 s.tray_overlays.hide_popover(&mut s.gui);
             }
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
         }
         GuiAction::ShowTrayPopover => {
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.show_popover(&mut s.gui);
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
         }
         GuiAction::HideTrayPopover => {
             s.tray_overlays.hide_popover(&mut s.gui);
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
         }
         GuiAction::ToggleTrayPopoverEnabled | GuiAction::ToggleTrayFloatingWidget => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);
             s.tray_overlays.sync_from_gui(&s.gui);
         }
         GuiAction::ToggleMenuBarVisible => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             s.ensure_tray();
             s.tray_overlays.sync_from_gui(&s.gui);
             s.sync_tray_menu();
@@ -2178,7 +2186,7 @@ pub(super) fn try_dispatch_live(
         | GuiAction::RemoveWorldClock(_)
         | GuiAction::ToggleMenuBarAlerts => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             s.tray_overlays.sync_from_gui(&s.gui);
             s.sync_tray_menu();
             crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());

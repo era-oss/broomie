@@ -183,13 +183,11 @@ fn write_helper_status_human(
     .into_diagnostic()?;
 
     if let Some(ref caps) = status.capabilities {
+        let formatted = format_helper_capabilities(caps);
         writeln!(
             out,
             "{}",
-            cli_tr_fmt(
-                "cli.helper.capabilities",
-                &[("value", &format!("{caps:?}"))],
-            )
+            cli_tr_fmt("cli.helper.capabilities", &[("value", &formatted)])
         )
         .into_diagnostic()?;
     }
@@ -209,4 +207,23 @@ fn write_helper_status_human(
     }
 
     Ok(())
+}
+
+fn format_helper_capabilities(caps: &broomie_core::HelperServiceCapabilities) -> String {
+    let mut enabled = Vec::new();
+    if caps.priority_adjust_supported {
+        enabled.push("priority");
+    }
+    if caps.lock_inspection_supported {
+        enabled.push("locks");
+    }
+    if caps.sensor_read_supported {
+        enabled.push("sensors");
+    }
+    let features = if enabled.is_empty() {
+        "none".to_string()
+    } else {
+        enabled.join(", ")
+    };
+    format!("{} ({features})", caps.platform)
 }

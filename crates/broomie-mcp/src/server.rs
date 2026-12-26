@@ -583,17 +583,25 @@ where
         Ok::<(), McpError>(())
     };
 
+    let mut worker_handle = worker_handle;
     let io_res = tokio::try_join!(read_fut, write_fut);
-    if io_res.is_err()
-        && let Ok(guard) = in_flight.lock()
-    {
-        for entries in guard.values() {
-            for entry in entries {
-                entry.token.cancel();
+    if io_res.is_err() {
+        if let Ok(guard) = in_flight.lock() {
+            for entries in guard.values() {
+                for entry in entries {
+                    entry.token.cancel();
+                }
             }
         }
+        if tokio::time::timeout(std::time::Duration::from_millis(200), &mut worker_handle)
+            .await
+            .is_err()
+        {
+            worker_handle.abort();
+            drop(worker_handle.await);
+        }
+        return io_res.map(|_| ());
     }
-    io_res?;
     if let Err(err) = worker_handle.await {
         tracing::warn!(%err, "MCP worker task terminated unexpectedly");
     }

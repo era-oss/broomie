@@ -176,20 +176,87 @@ pub(super) fn is_live_poll_section(section: GuiSection) -> bool {
     )
 }
 
+fn menubar_extra_refresh_due_enabled(gui: &GuiState) -> bool {
+    let mb = &gui.config.menubar_stats;
+    !mb.paused
+        && broomie_core::should_show_tray_icon(gui.active_minimize_to_tray(), mb)
+        && (mb.is_module_enabled(MenuBarModule::Battery)
+            || mb.is_module_enabled(MenuBarModule::Bluetooth)
+            || mb.is_module_enabled(MenuBarModule::Sensors))
+}
+
+#[cfg(test)]
+pub(crate) fn effective_live_poll_plan(
+    gui: &GuiState,
+    window_visible: bool,
+    daemon_pubsub_active: bool,
+) -> Option<(Duration, Vec<CoreCommand>)> {
+    let section_plan = (window_visible && gui.monitor_live && is_live_poll_section(gui.section))
+        .then(|| {
+            (
+                live_section_poll_interval(gui),
+                live_section_poll_commands(gui),
+            )
+        });
+    let overlay_plan = overlay_poll_plan_with_pubsub(gui, daemon_pubsub_active);
+    match (section_plan, overlay_plan) {
+        (Some((sec_int, mut cmds)), Some((ov_int, ov_cmd))) => {
+            let wants_full = matches!(ov_cmd, CoreCommand::SampleResources);
+            if let Some(pos) = cmds.iter().position(|c| {
+                matches!(
+                    c,
+                    CoreCommand::SampleResources | CoreCommand::SampleResourcesLite
+                )
+            }) {
+                if wants_full {
+                    cmds[pos] = CoreCommand::SampleResources;
+                }
+            } else {
+                cmds.push(ov_cmd);
+            }
+            Some((sec_int.min(ov_int), cmds))
+        }
+        (Some(plan), None) => Some(plan),
+        (None, Some((ov_int, ov_cmd))) => Some((ov_int, vec![ov_cmd])),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instant) {
-    if s.window_visible && s.gui.monitor_live && is_live_poll_section(s.gui.section) {
-        let interval = live_section_poll_interval(&s.gui);
-        let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
-        tx.wake_after_key(WAKE_LIVE_POLL, remaining);
-        tx.cancel_wake(WAKE_TRAY_POLL);
-    } else if let Some((interval, _)) =
-        overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active)
-    {
-        let remaining = remaining_poll_delay(s.last_live_poll, interval, now);
+    let live_rem = (s.window_visible && s.gui.monitor_live && is_live_poll_section(s.gui.section))
+        .then(|| {
+            let interval = live_section_poll_interval(&s.gui);
+            remaining_poll_delay(s.last_live_poll, interval, now)
+        });
+    let overlay_rem = overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active)
+        .map(|(interval, _)| {
+            s.tray_overlays
+                .last_overlay_poll
+                .map_or(Duration::ZERO, |prev| {
+                    remaining_poll_delay(prev, interval, now)
+                })
+        });
+    let combined_live_rem = match (live_rem, overlay_rem) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(remaining) = combined_live_rem {
         tx.wake_after_key(WAKE_LIVE_POLL, remaining);
         tx.cancel_wake(WAKE_TRAY_POLL);
     } else if !s.window_visible && s.tray.is_some() && !s.tray_overlays.daemon_pubsub_active {
         let remaining = remaining_poll_delay(s.last_tray_poll, TRAY_POLL_INTERVAL, now);
+        tx.wake_after_key(WAKE_TRAY_POLL, remaining);
+        tx.cancel_wake(WAKE_LIVE_POLL);
+    } else if s.tray.is_some()
+        && !s.gui.tray_popover_open
+        && menubar_extra_refresh_due_enabled(&s.gui)
+    {
+        let remaining = s
+            .tray_overlays
+            .last_menubar_extra_poll
+            .map_or(Duration::ZERO, |prev| {
+                remaining_poll_delay(prev, TRAY_EXTRA_POLL_INTERVAL, now)
+            });
         tx.wake_after_key(WAKE_TRAY_POLL, remaining);
         tx.cancel_wake(WAKE_LIVE_POLL);
     } else {
@@ -443,15 +510,13 @@ impl TrayFingerprint {
             menubar_paused: gui.config.menubar_stats.paused,
             menubar_style: gui.config.menubar_stats.widget_style,
             menubar_modules: gui.config.menubar_stats.enabled_modules.clone(),
-            cpu_bucket: gui
-                .resources
-                .as_ref()
-                .map_or(0, |r| r.cpu_total_percent.round().clamp(0.0, 100.0) as u8),
+            cpu_bucket: gui.resources.as_ref().map_or(0, |r| {
+                (((r.cpu_total_percent.clamp(0.0, 100.0) / 5.0).round() as u8) * 5).min(100)
+            }),
             ram_bucket: gui.resources.as_ref().map_or(0, |r| {
                 if r.mem_total_bytes > 0 {
-                    ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0)
-                        .round()
-                        .clamp(0.0, 100.0) as u8
+                    let pct = ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0) as f32;
+                    (((pct.clamp(0.0, 100.0) / 5.0).round() as u8) * 5).min(100)
                 } else {
                     0
                 }
@@ -678,6 +743,10 @@ impl RuneAppState {
         if self.tasks.cancel_slot(slot) {
             on_slot_cancelled(&mut self.gui, slot);
         }
+        if slot == TaskSlot::ConfigSave {
+            self.gui.settings_save_pending = false;
+            self.gui.settings_save_gen = None;
+        }
         self.gui.last_completed_job = None;
         let _ = self
             .tasks
@@ -691,6 +760,10 @@ impl RuneAppState {
         self.tasks.set_lang(self.gui.active_lang());
         if self.tasks.cancel_slot(slot) {
             on_slot_cancelled(&mut self.gui, slot);
+        }
+        if slot == TaskSlot::ConfigSave {
+            self.gui.settings_save_pending = false;
+            self.gui.settings_save_gen = None;
         }
         self.gui.last_completed_job = None;
         self.tasks.spawn_local_command(slot, cmd);
@@ -906,6 +979,7 @@ impl RuneAppState {
             self.tray_rx = None;
             self.last_tray_fingerprint = None;
             self.tray_overlays.last_menubar_icon_fp = None;
+            self.tray_overlays.last_highlighted = None;
             self.tray_overlays.menubar_icon_is_custom = false;
             return;
         }
@@ -914,19 +988,21 @@ impl RuneAppState {
             return;
         }
 
+        let now = chrono::Local::now();
         let mut icon = load_tray_icon();
         let live_sample = build_menubar_live_sample(&self.gui, menubar_dark_bar(&self.gui));
         let wide_strip = cfg!(target_os = "macos");
         let mut custom = false;
-        if let Some(live_icon) = super::menubar_icon::render_menubar_tray_icon(
+        if let Some(live_icon) = super::menubar_icon::render_menubar_tray_icon_at(
             &self.gui.config.menubar_stats,
             &live_sample,
             wide_strip,
+            now,
         ) {
             icon = live_icon;
             custom = true;
         }
-        let menu = build_tray_menu(&self.gui);
+        let menu = build_tray_menu(&self.gui, &live_sample);
         let tooltip = build_tray_tooltip(&self.gui);
         let spec = TraySpec::new("dev.broomie.app", "Broomie", icon)
             .tooltip(tooltip)
@@ -942,24 +1018,29 @@ impl RuneAppState {
             wake_handle.wake();
         }) {
             Ok(tray) => {
-                let title = super::menubar_icon::format_menubar_title_for_platform(
+                let title = super::menubar_icon::format_menubar_title_for_platform_at(
                     &self.gui.config.menubar_stats,
                     &live_sample,
                     wide_strip,
+                    now,
                 );
                 if !title.is_empty() {
                     tray.set_title(title);
                 }
-                let a11y = super::menubar_icon::format_menubar_accessibility_label(
+                let a11y = super::menubar_icon::format_menubar_accessibility_label_at(
                     &self.gui.config.menubar_stats,
                     &live_sample,
+                    now,
                 );
                 tray.set_accessibility_label(a11y);
                 self.tray_overlays.menubar_icon_is_custom = custom;
                 self.tray_overlays.last_menubar_dark_bar = Some(live_sample.dark_bar);
-                self.tray_overlays.last_menubar_icon_fp = Some(
-                    live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip),
-                );
+                self.tray_overlays.last_highlighted = None;
+                self.tray_overlays.last_menubar_icon_fp = Some(live_sample.visual_fingerprint_at(
+                    &self.gui.config.menubar_stats,
+                    wide_strip,
+                    now,
+                ));
                 self.tray = Some(tray);
                 self.tray_rx = Some(rx);
                 self.last_tray_fingerprint =
@@ -977,21 +1058,25 @@ impl RuneAppState {
             self.last_tray_fingerprint = None;
             self.tray_overlays.last_menubar_icon_fp = None;
             self.tray_overlays.last_menubar_dark_bar = None;
+            self.tray_overlays.last_highlighted = None;
             return overlay_changed;
         };
 
         // 1. Update live menu bar icon & title (fingerprint-gated for <1% idle CPU).
+        let now = chrono::Local::now();
         let wide_strip = cfg!(target_os = "macos");
         let live_sample = build_menubar_live_sample(&self.gui, menubar_dark_bar(&self.gui));
-        let icon_fp = live_sample.visual_fingerprint(&self.gui.config.menubar_stats, wide_strip);
+        let icon_fp =
+            live_sample.visual_fingerprint_at(&self.gui.config.menubar_stats, wide_strip, now);
         let mut updated = overlay_changed;
         if self.tray_overlays.last_menubar_icon_fp != Some(icon_fp) {
             self.tray_overlays.last_menubar_icon_fp = Some(icon_fp);
             self.tray_overlays.last_menubar_dark_bar = Some(live_sample.dark_bar);
-            match super::menubar_icon::render_menubar_tray_icon(
+            match super::menubar_icon::render_menubar_tray_icon_at(
                 &self.gui.config.menubar_stats,
                 &live_sample,
                 wide_strip,
+                now,
             ) {
                 Some(live_icon) => {
                     if let Err(err) = tray.set_icon(live_icon) {
@@ -1007,27 +1092,33 @@ impl RuneAppState {
                 }
                 None => {}
             }
-            let title = super::menubar_icon::format_menubar_title_for_platform(
+            let title = super::menubar_icon::format_menubar_title_for_platform_at(
                 &self.gui.config.menubar_stats,
                 &live_sample,
                 wide_strip,
+                now,
             );
             tray.set_title(title);
-            let a11y = super::menubar_icon::format_menubar_accessibility_label(
+            let a11y = super::menubar_icon::format_menubar_accessibility_label_at(
                 &self.gui.config.menubar_stats,
                 &live_sample,
+                now,
             );
             tray.set_accessibility_label(a11y);
             updated = true;
         }
-        tray.set_highlighted(self.gui.tray_popover_open);
+        if self.tray_overlays.last_highlighted != Some(self.gui.tray_popover_open) {
+            self.tray_overlays.last_highlighted = Some(self.gui.tray_popover_open);
+            tray.set_highlighted(self.gui.tray_popover_open);
+            updated = true;
+        }
 
         // 2. Update context menu & tooltip only when TrayFingerprint changes.
         let next = TrayFingerprint::from_gui(&self.gui, self.window_visible);
         if !should_sync_tray(&mut self.last_tray_fingerprint, next) {
             return updated;
         }
-        tray.set_menu(build_tray_menu(&self.gui));
+        tray.set_menu(build_tray_menu(&self.gui, &live_sample));
         tray.set_tooltip(build_tray_tooltip(&self.gui));
         true
     }
@@ -1326,7 +1417,11 @@ pub(super) fn build_menubar_live_sample(
             .map(|p| p.min(100))
     });
 
+    let needs_histories = gui.config.menubar_stats.widget_style == MenuBarWidgetStyle::Sparkline;
     let tail = |src: &std::collections::VecDeque<f32>| -> Vec<f32> {
+        if !needs_histories {
+            return Vec::new();
+        }
         let skip = src.len().saturating_sub(16);
         src.iter().skip(skip).copied().collect()
     };
@@ -1377,7 +1472,10 @@ fn build_tray_tooltip(gui: &GuiState) -> String {
     format_tray_tooltip(gui)
 }
 
-fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
+fn build_tray_menu(
+    gui: &GuiState,
+    sample: &super::menubar_icon::MenuBarLiveSample,
+) -> Vec<TrayItem> {
     let summary = format_tray_menu_summary(gui);
     let lang = gui.active_lang();
     let mb = &gui.config.menubar_stats;
@@ -1407,7 +1505,6 @@ fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
         items.push(TrayItem::Separator);
     }
 
-    let sample = build_menubar_live_sample(gui, menubar_dark_bar(gui));
     let live_line = format!(
         "CPU {:.0}% · RAM {:.0}% · ↓{} ↑{}",
         sample.cpu_percent,
@@ -1531,16 +1628,84 @@ fn is_bare_question_mark(ev: &KeyEvent) -> bool {
         && matches!(&ev.key, rune::Key::Text(s) if s == "?")
 }
 
+struct ParsedChords {
+    mod_p: Option<Chord>,
+    mod_k: Option<Chord>,
+    mod_f: Option<Chord>,
+    mod_shift_r: Option<Chord>,
+    mod_comma: Option<Chord>,
+    mod_r: Option<Chord>,
+    mod_eq: Option<Chord>,
+    mod_plus: Option<Chord>,
+    mod_minus: Option<Chord>,
+    mod_0: Option<Chord>,
+    up: Option<Chord>,
+    down: Option<Chord>,
+    left: Option<Chord>,
+    right: Option<Chord>,
+    enter: Option<Chord>,
+    escape: Option<Chord>,
+    space: Option<Chord>,
+    backspace: Option<Chord>,
+    key_j: Option<Chord>,
+    key_k: Option<Chord>,
+    mod_digits: [Option<Chord>; 9],
+}
+
+fn chord_matches(chord: &Option<Chord>, ev: &KeyEvent, tx: &Tx) -> bool {
+    chord.as_ref().is_some_and(|c| c.matches_tx(ev, tx))
+}
+
+fn parsed_chords() -> &'static ParsedChords {
+    static CHORDS: std::sync::LazyLock<ParsedChords> = std::sync::LazyLock::new(|| {
+        let p = |spec: &str| Chord::parse(spec).ok();
+        ParsedChords {
+            mod_p: p("mod+p"),
+            mod_k: p("mod+k"),
+            mod_f: p("mod+f"),
+            mod_shift_r: p("mod+shift+r"),
+            mod_comma: p("mod+,"),
+            mod_r: p("mod+r"),
+            mod_eq: p("mod+="),
+            mod_plus: p("mod++"),
+            mod_minus: p("mod+-"),
+            mod_0: p("mod+0"),
+            up: p("up"),
+            down: p("down"),
+            left: p("left"),
+            right: p("right"),
+            enter: p("enter"),
+            escape: p("escape"),
+            space: p("space"),
+            backspace: p("backspace"),
+            key_j: p("j"),
+            key_k: p("k"),
+            mod_digits: [
+                p("mod+1"),
+                p("mod+2"),
+                p("mod+3"),
+                p("mod+4"),
+                p("mod+5"),
+                p("mod+6"),
+                p("mod+7"),
+                p("mod+8"),
+                p("mod+9"),
+            ],
+        }
+    });
+    &CHORDS
+}
+
 pub(crate) fn handle_key_capture<S: GuiHost>(
     host: &mut S,
     ev: &KeyEvent,
     tx: &mut Tx,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> bool {
+    let chords = parsed_chords();
     let blocking_modal_or_drawer = has_blocking_modal_or_drawer(host.gui());
     if !blocking_modal_or_drawer
-        && (Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx))
-            || Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx)))
+        && (chord_matches(&chords.mod_p, ev, tx) || chord_matches(&chords.mod_k, ev, tx))
     {
         dispatch(host, tx, GuiAction::ToggleCommandPalette);
         return true;
@@ -1557,7 +1722,7 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         && !host.gui().command_palette.open
         && !host.gui().shortcuts_modal_open
     {
-        if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_f, ev, tx) {
             if let Some(target_key) = contextual_search_focus_key(host.gui()) {
                 tx.focus(target_key, true);
             } else {
@@ -1565,50 +1730,48 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             }
             return true;
         }
-        if Chord::parse("mod+shift+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_shift_r, ev, tx) {
             dispatch(host, tx, GuiAction::Navigate(GuiSection::Recovery));
             return true;
         }
-        if Chord::parse("mod+,").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_comma, ev, tx) {
             dispatch(host, tx, GuiAction::Navigate(GuiSection::Settings));
             return true;
         }
-        if Chord::parse("mod+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_r, ev, tx) {
             dispatch(host, tx, GuiAction::RefreshActiveSection);
             return true;
         }
-        if Chord::parse("mod+=").is_ok_and(|c| c.matches_tx(ev, tx))
-            || Chord::parse("mod++").is_ok_and(|c| c.matches_tx(ev, tx))
-        {
+        if chord_matches(&chords.mod_eq, ev, tx) || chord_matches(&chords.mod_plus, ev, tx) {
             dispatch(host, tx, GuiAction::StepUiFontScale(1));
             return true;
         }
-        if Chord::parse("mod+-").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_minus, ev, tx) {
             dispatch(host, tx, GuiAction::StepUiFontScale(-1));
             return true;
         }
-        if Chord::parse("mod+0").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.mod_0, ev, tx) {
             dispatch(host, tx, GuiAction::ResetUiFontScale);
             return true;
         }
     }
 
     if host.gui().command_palette.open {
-        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.up, ev, tx) {
             dispatch(host, tx, GuiAction::CommandPaletteMove(-1));
             return true;
         }
-        if Chord::parse("down").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.down, ev, tx) {
             dispatch(host, tx, GuiAction::CommandPaletteMove(1));
             return true;
         }
-        if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.enter, ev, tx) {
             dispatch(host, tx, GuiAction::CommandPaletteActivate);
             return true;
         }
     }
 
-    if Chord::parse("escape").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if chord_matches(&chords.escape, ev, tx) {
         let g = host.gui();
         if g.confirm_modal.is_some() {
             dispatch(host, tx, GuiAction::ConfirmModalCancel);
@@ -1688,8 +1851,9 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         && !host.gui().shortcuts_modal_open
     {
         for (idx, &section) in GuiSection::PRIMARY_SHORTCUT_SECTIONS.iter().enumerate() {
-            let spec = format!("mod+{}", idx + 1);
-            if Chord::parse(&spec).is_ok_and(|c| c.matches_tx(ev, tx)) {
+            if let Some(chord) = chords.mod_digits.get(idx)
+                && chord_matches(chord, ev, tx)
+            {
                 dispatch(host, tx, GuiAction::Navigate(section));
                 return true;
             }
@@ -1713,15 +1877,15 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         return false;
     }
 
-    if Chord::parse("j").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if chord_matches(&chords.key_j, ev, tx) {
         dispatch(host, tx, GuiAction::KeyboardNavMove(1));
         return true;
     }
-    if Chord::parse("k").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if chord_matches(&chords.key_k, ev, tx) {
         dispatch(host, tx, GuiAction::KeyboardNavMove(-1));
         return true;
     }
-    if Chord::parse("space").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if chord_matches(&chords.space, ev, tx) {
         if g.section == GuiSection::Disk
             && (matches!(
                 g.disk_subview,
@@ -1735,11 +1899,11 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         }
         return true;
     }
-    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if chord_matches(&chords.enter, ev, tx) {
         dispatch(host, tx, GuiAction::KeyboardNavActivate);
         return true;
     }
-    if Chord::parse("backspace").is_ok_and(|c| c.matches_tx(ev, tx))
+    if chord_matches(&chords.backspace, ev, tx)
         && g.section == GuiSection::Disk
         && g.disk_subview == DiskSubView::SpaceLens
         && !g.disk_breadcrumb.is_empty()
@@ -1752,19 +1916,19 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         && g.disk_subview == DiskSubView::SpaceLens
         && g.disk_view_mode == SpaceLensViewMode::MillerColumns
     {
-        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.up, ev, tx) {
             dispatch(host, tx, GuiAction::MillerMoveRow(-1));
             return true;
         }
-        if Chord::parse("down").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.down, ev, tx) {
             dispatch(host, tx, GuiAction::MillerMoveRow(1));
             return true;
         }
-        if Chord::parse("left").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.left, ev, tx) {
             dispatch(host, tx, GuiAction::MillerMoveColumn(-1));
             return true;
         }
-        if Chord::parse("right").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if chord_matches(&chords.right, ev, tx) {
             dispatch(host, tx, GuiAction::MillerMoveColumn(1));
             return true;
         }
@@ -1832,11 +1996,45 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
 
     let now = Instant::now();
     let is_live_section = is_live_poll_section(s.gui.section);
+    let overlay_plan = overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active);
+    let mut overlay_satisfied_by_live = false;
+    let mut extra_satisfied = false;
+    let mut live_ran = false;
     if s.window_visible && s.gui.monitor_live && is_live_section {
+        live_ran = true;
         let poll_interval = live_section_poll_interval(&s.gui);
         if now.duration_since(s.last_live_poll) >= poll_interval {
-            s.last_live_poll = now;
             let mut cmds = live_section_poll_commands(&s.gui);
+            let mut satisfied_overlay = false;
+            if let Some((_, ref ov_cmd)) = overlay_plan {
+                let wants_full = matches!(ov_cmd, CoreCommand::SampleResources);
+                if let Some(pos) = cmds.iter().position(|c| {
+                    matches!(
+                        c,
+                        CoreCommand::SampleResources | CoreCommand::SampleResourcesLite
+                    )
+                }) {
+                    if wants_full {
+                        cmds[pos] = CoreCommand::SampleResources;
+                    }
+                    satisfied_overlay = true;
+                } else {
+                    cmds.push(ov_cmd.clone());
+                    satisfied_overlay = true;
+                }
+            }
+            let mut added_extra = false;
+            if !s.gui.tray_popover_open && s.tray.is_some() {
+                let extra = menubar_extra_refresh_commands(
+                    &s.gui,
+                    s.tray_overlays.last_menubar_extra_poll,
+                    now,
+                );
+                if !extra.is_empty() {
+                    added_extra = true;
+                    cmds.extend(extra);
+                }
+            }
             let wants_net = s.gui.section == GuiSection::Monitor
                 && s.gui.monitor_subview == MonitorSubView::Network;
             if wants_net
@@ -1853,8 +2051,19 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
-            if spawned_net && outcome == SpawnOutcome::Spawned {
-                s.tasks.last_network_poll = Some(now);
+            if outcome == SpawnOutcome::Spawned {
+                s.last_live_poll = now;
+                if satisfied_overlay {
+                    s.tray_overlays.last_overlay_poll = Some(now);
+                    overlay_satisfied_by_live = true;
+                }
+                if added_extra {
+                    s.tray_overlays.last_menubar_extra_poll = Some(now);
+                    extra_satisfied = true;
+                }
+                if spawned_net {
+                    s.tasks.last_network_poll = Some(now);
+                }
             }
             if s.gui.section == GuiSection::Monitor
                 && s.gui.monitor_subview == MonitorSubView::Processes
@@ -1870,55 +2079,81 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             }
             s.sync_task_state();
         }
-    } else if let Some((poll_interval, poll_cmd)) =
-        overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active)
-    {
-        if now.duration_since(s.last_live_poll) >= poll_interval {
-            s.last_live_poll = now;
+    }
+    if !overlay_satisfied_by_live && let Some((poll_interval, poll_cmd)) = overlay_plan {
+        let due = s
+            .tray_overlays
+            .last_overlay_poll
+            .is_none_or(|prev| now.duration_since(prev) >= poll_interval);
+        if due {
             let mut cmds = vec![poll_cmd];
-            if !s.gui.tray_popover_open {
+            let mut added_extra = false;
+            if !s.gui.tray_popover_open && s.tray.is_some() {
                 let extra = menubar_extra_refresh_commands(
                     &s.gui,
                     s.tray_overlays.last_menubar_extra_poll,
                     now,
                 );
                 if !extra.is_empty() {
-                    s.tray_overlays.last_menubar_extra_poll = Some(now);
+                    added_extra = true;
                     cmds.extend(extra);
                 }
             }
-            let _ = s.tasks.try_spawn_commands(
+            let outcome = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 cmds,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if outcome == SpawnOutcome::Spawned {
+                s.tray_overlays.last_overlay_poll = Some(now);
+                if !live_ran {
+                    s.last_live_poll = now;
+                }
+                if added_extra {
+                    s.tray_overlays.last_menubar_extra_poll = Some(now);
+                    extra_satisfied = true;
+                }
+            }
             s.sync_task_state();
         }
-    } else if !s.window_visible
+    } else if !live_ran
+        && !s.window_visible
         && s.tray.is_some()
         && !s.tray_overlays.daemon_pubsub_active
         && now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL
     {
-        s.last_tray_poll = now;
         let include_analytics = should_fetch_tray_analytics(&s.gui, now);
         let mut cmds = hidden_tray_poll_commands(include_analytics);
-        let extra =
-            menubar_extra_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
-        if !extra.is_empty() {
-            s.tray_overlays.last_menubar_extra_poll = Some(now);
-            cmds.extend(extra);
+        let mut added_extra = false;
+        if !s.gui.tray_popover_open {
+            let extra = menubar_extra_refresh_commands(
+                &s.gui,
+                s.tray_overlays.last_menubar_extra_poll,
+                now,
+            );
+            if !extra.is_empty() {
+                added_extra = true;
+                cmds.extend(extra);
+            }
         }
-        if include_analytics {
-            s.gui.last_space_reclaimed_fetch = Some(now);
-            s.gui.tray_analytics_dirty = false;
-        }
-        let _ = s.tasks.try_spawn_commands(
+        let outcome = s.tasks.try_spawn_commands(
             TaskSlot::MonitorTick,
             cmds,
             SpawnPolicy::IgnoreIfRunning,
             &[],
         );
+        if outcome == SpawnOutcome::Spawned {
+            s.last_tray_poll = now;
+            if added_extra {
+                s.tray_overlays.last_menubar_extra_poll = Some(now);
+                extra_satisfied = true;
+            }
+            if include_analytics {
+                s.gui.last_space_reclaimed_fetch = Some(now);
+                s.gui.tray_analytics_dirty = false;
+            }
+        }
         if s.gui.section == GuiSection::Monitor
             && s.gui.monitor_subview == MonitorSubView::Processes
             && s.gui.widgets.inspector_pane.is_open()
@@ -1932,17 +2167,20 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             );
         }
         s.sync_task_state();
-    } else if !s.gui.tray_popover_open && s.tray.is_some() {
+    }
+    if !extra_satisfied && !s.gui.tray_popover_open && s.tray.is_some() {
         let extra =
             menubar_extra_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
         if !extra.is_empty() {
-            s.tray_overlays.last_menubar_extra_poll = Some(now);
-            let _ = s.tasks.try_spawn_commands(
+            let outcome = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 extra,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if outcome == SpawnOutcome::Spawned {
+                s.tray_overlays.last_menubar_extra_poll = Some(now);
+            }
             s.sync_task_state();
         }
     }
@@ -2975,5 +3213,63 @@ mod tests {
             menubar_extra_refresh_commands(&gui, Some(now), now + TRAY_EXTRA_POLL_INTERVAL).len(),
             2
         );
+    }
+
+    #[test]
+    fn effective_live_poll_plan_merges_overlay_on_agents_and_dashboard() {
+        use std::time::Duration;
+
+        use super::{AGENTS_IDLE_POLL_INTERVAL, effective_live_poll_plan};
+        use crate::state::GuiSection;
+        use broomie_core::CoreCommand;
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.monitor_live = true;
+        gui.section = GuiSection::Agents;
+        gui.config.menubar_stats.show_in_menu_bar = true;
+        gui.config.menubar_stats.paused = false;
+        gui.config.menubar_stats.update_interval_secs = 2;
+
+        // Visible on Agents with active menu bar: merges SampleResourcesLite at min interval.
+        let (int_agents, cmds_agents) =
+            effective_live_poll_plan(&gui, true, false).expect("agents merged plan");
+        assert!(int_agents <= Duration::from_secs(2));
+        assert!(int_agents < AGENTS_IDLE_POLL_INTERVAL);
+        assert!(
+            cmds_agents
+                .iter()
+                .any(|c| matches!(c, CoreCommand::ScanAgents))
+        );
+        assert!(
+            cmds_agents
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleResourcesLite))
+        );
+
+        // Popover open on Dashboard upgrades SampleResourcesLite -> SampleResources.
+        gui.section = GuiSection::Dashboard;
+        gui.tray_popover_open = true;
+        let (_int_dash, cmds_dash) =
+            effective_live_poll_plan(&gui, true, false).expect("dashboard merged plan");
+        assert!(
+            cmds_dash
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleResources))
+        );
+        assert!(
+            !cmds_dash
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleResourcesLite))
+        );
+
+        // Daemon pub/sub suppresses overlay polling while Agents keeps its own ScanAgents poll.
+        gui.section = GuiSection::Agents;
+        let (int_ps, cmds_ps) =
+            effective_live_poll_plan(&gui, true, true).expect("agents pubsub plan");
+        assert_eq!(int_ps, AGENTS_IDLE_POLL_INTERVAL);
+        assert!(cmds_ps.iter().all(|c| !matches!(
+            c,
+            CoreCommand::SampleResources | CoreCommand::SampleResourcesLite
+        )));
     }
 }

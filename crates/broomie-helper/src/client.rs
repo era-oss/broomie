@@ -12,7 +12,7 @@ use crate::peer_auth::resolve_helper_socket_endpoint;
 use crate::protocol::{
     EbpfEventFilter, EbpfProbeMode, EbpfRuntimeEvent, HelperCapabilities, HelperError,
     HelperRequest, HelperResponse, MAX_EBPF_TIMEOUT_MS, PrivilegedSensorReading, SafeIoPriority,
-    SystemFileLock, read_bounded_frame,
+    SystemFileLock, read_bounded_frame_into,
 };
 
 /// Default client-side RPC read timeout (exceeds `MAX_EBPF_TIMEOUT_MS = 30s` with headroom).
@@ -142,6 +142,7 @@ impl HelperClient {
         frame.push(b'\n');
 
         let mut guard = self.conn.lock().await;
+        let mut frame_buf = Vec::with_capacity(4096);
         for attempt in 0..2u8 {
             let had_cached = guard.is_some();
             if had_cached {
@@ -158,11 +159,18 @@ impl HelperClient {
             let Some(reader) = guard.as_mut() else {
                 break;
             };
-            let io_res = async {
+            let io_res: Result<Option<HelperResponse>, HelperError> = async {
                 reader.get_mut().write_all(&frame).await?;
                 reader.get_mut().flush().await?;
-                match tokio::time::timeout(self.read_timeout, read_bounded_frame(reader)).await {
-                    Ok(res) => res,
+                match tokio::time::timeout(
+                    self.read_timeout,
+                    read_bounded_frame_into(reader, &mut frame_buf),
+                )
+                .await
+                {
+                    Ok(Ok(Some(line))) => Ok(Some(serde_json::from_str::<HelperResponse>(line)?)),
+                    Ok(Ok(None)) => Ok(None),
+                    Ok(Err(err)) => Err(err),
                     Err(_elapsed) => Err(HelperError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "helper RPC timed out waiting for response",
@@ -172,8 +180,7 @@ impl HelperClient {
             .await;
 
             match io_res {
-                Ok(Some(line)) => {
-                    let resp: HelperResponse = serde_json::from_str(&line)?;
+                Ok(Some(resp)) => {
                     return Ok(resp);
                 }
                 Ok(None) => {

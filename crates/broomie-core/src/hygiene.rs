@@ -1405,7 +1405,7 @@ fn resolve_env_dir_if_scoped(var: &str, subpath: &str, paths: &StandardPaths) ->
     if !candidate.is_absolute() {
         return None;
     }
-    if !paths.is_real_home() && !candidate.starts_with(&paths.home) {
+    if !paths.is_real_home() && !broomie_platform::path_starts_with(&candidate, &paths.home) {
         return None;
     }
     std::fs::symlink_metadata(&candidate)
@@ -1413,14 +1413,78 @@ fn resolve_env_dir_if_scoped(var: &str, subpath: &str, paths: &StandardPaths) ->
         .map(|_| candidate)
 }
 
+fn dev_sweep_pattern_matches_os(
+    path: &Path,
+    trimmed_pattern: &str,
+    target_os: broomie_platform::SandboxOs,
+) -> bool {
+    use broomie_platform::{SandboxOs, is_windows_style_path_str, normalize_sandbox_path_str};
+
+    let pat_path = Path::new(trimmed_pattern);
+    if broomie_platform::path_starts_with_os(path, pat_path, target_os) {
+        return true;
+    }
+
+    let raw_path = path.to_string_lossy();
+    let pat_for_norm = if target_os == SandboxOs::Windows {
+        trimmed_pattern.replace('\\', "/")
+    } else {
+        trimmed_pattern.to_string()
+    };
+    let Ok(norm_pat) = normalize_sandbox_path_str(&pat_for_norm) else {
+        return false;
+    };
+    // Absolute patterns must match as a path prefix only (handled above), never as an interior
+    // segment window.
+    if norm_pat.starts_with('/') || is_windows_style_path_str(&norm_pat) {
+        return false;
+    }
+
+    let path_for_norm = if target_os == SandboxOs::Windows {
+        raw_path.replace('\\', "/")
+    } else {
+        raw_path.into_owned()
+    };
+    let Ok(norm_path) = normalize_sandbox_path_str(&path_for_norm) else {
+        return false;
+    };
+
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+    let path_segs: Vec<&str> = norm_path
+        .split('/')
+        .filter(|s| {
+            !s.is_empty()
+                && !(s.len() == 2
+                    && s.as_bytes()[0].is_ascii_alphabetic()
+                    && s.as_bytes()[1] == b':')
+        })
+        .collect();
+    let case_insensitive = target_os != SandboxOs::Linux
+        || is_windows_style_path_str(&norm_path)
+        || is_windows_style_path_str(trimmed_pattern);
+
+    path_segs.windows(pat_segs.len()).any(|window| {
+        window.iter().zip(&pat_segs).all(|(seg, pat)| {
+            if case_insensitive {
+                seg.eq_ignore_ascii_case(pat)
+            } else {
+                seg == pat
+            }
+        })
+    })
+}
+
 fn is_dev_sweep_excluded(path: &Path, excludes: &[String]) -> bool {
     if is_excluded(path, excludes) {
         return true;
     }
-    let path_str = path.to_string_lossy();
+    let target_os = broomie_platform::SandboxOs::current();
     excludes.iter().any(|pattern| {
         let trimmed = pattern.trim();
-        !trimmed.is_empty() && (path.starts_with(Path::new(trimmed)) || path_str.contains(trimmed))
+        !trimmed.is_empty() && dev_sweep_pattern_matches_os(path, trimmed, target_os)
     })
 }
 
@@ -2159,5 +2223,78 @@ dry_run_only = false
             Some("on battery (62%)")
         );
         assert!(rec.last_deferred_at.is_some());
+    }
+
+    #[test]
+    fn is_dev_sweep_excluded_uses_component_matching_not_substring() {
+        let excludes = vec!["keep".to_string(), r"C:\Work\Pinned".to_string()];
+        assert!(is_dev_sweep_excluded(
+            Path::new("/work/keep/target"),
+            &excludes
+        ));
+        assert!(
+            !is_dev_sweep_excluded(Path::new("/work/bookkeeper/target"), &excludes),
+            "exclude pattern must match component boundary, not arbitrary substring"
+        );
+        assert!(is_dev_sweep_excluded(
+            Path::new(r"\\?\c:\work\pinned\node_modules"),
+            &excludes
+        ));
+
+        use broomie_platform::SandboxOs;
+        // Case folding follows OS semantics.
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new("/work/keep/target"),
+            "Keep",
+            SandboxOs::Macos
+        ));
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new(r"C:\Work\keep\target"),
+            "Keep",
+            SandboxOs::Windows
+        ));
+        assert!(!dev_sweep_pattern_matches_os(
+            Path::new("/work/keep/target"),
+            "Keep",
+            SandboxOs::Linux
+        ));
+
+        // Multi-component relative patterns match on component boundaries.
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new("/home/dev/work/keep/target"),
+            "work/keep",
+            SandboxOs::Linux
+        ));
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new(r"C:\Users\dev\Work\Keep\target"),
+            "work/keep",
+            SandboxOs::Windows
+        ));
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new(r"C:\Users\dev\Work\Keep\target"),
+            r"work\keep",
+            SandboxOs::Windows
+        ));
+        assert!(!dev_sweep_pattern_matches_os(
+            Path::new("/home/dev/work/other/keep/target"),
+            "work/keep",
+            SandboxOs::Linux
+        ));
+        assert!(!dev_sweep_pattern_matches_os(
+            Path::new("/home/dev/work/keeper/target"),
+            "work/keep",
+            SandboxOs::Linux
+        ));
+        // Absolute patterns match only from root prefix, not interior component windows.
+        assert!(dev_sweep_pattern_matches_os(
+            Path::new("/work/keep/target"),
+            "/work/keep",
+            SandboxOs::Linux
+        ));
+        assert!(!dev_sweep_pattern_matches_os(
+            Path::new("/other/work/keep/target"),
+            "/work/keep",
+            SandboxOs::Linux
+        ));
     }
 }

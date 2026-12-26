@@ -353,8 +353,11 @@ pub fn find_executable_in_dirs(program: &str, dirs: &[PathBuf]) -> Option<PathBu
     }
 }
 
-/// Resolves `program` across current `PATH` followed by [`extra_toolchain_bin_dirs`].
-pub fn find_executable_in_enriched_path(program: &str) -> Option<PathBuf> {
+/// Resolves `program` across current `PATH` followed by `extra_dirs`.
+fn find_executable_in_enriched_path_with_extra(
+    program: &str,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     if let Some(raw) = std::env::var_os("PATH") {
@@ -364,12 +367,18 @@ pub fn find_executable_in_enriched_path(program: &str) -> Option<PathBuf> {
             }
         }
     }
-    for dir in extra_toolchain_bin_dirs() {
+    for dir in extra_dirs {
         if seen.insert(dir.clone()) {
-            dirs.push(dir);
+            dirs.push(dir.clone());
         }
     }
     find_executable_in_dirs(program, &dirs)
+}
+
+/// Resolves `program` across current `PATH` followed by [`extra_toolchain_bin_dirs`].
+pub fn find_executable_in_enriched_path(program: &str) -> Option<PathBuf> {
+    let extra = extra_toolchain_bin_dirs();
+    find_executable_in_enriched_path_with_extra(program, &extra)
 }
 
 /// Output captured from a bounded subprocess execution.
@@ -483,10 +492,13 @@ pub fn run_command_bounded_os_with_cancel(
     }
 
     let has_explicit_path_env = envs.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH"));
-    let resolved_program = if has_explicit_path_env {
-        None
+    let (resolved_program, enriched_path) = if has_explicit_path_env {
+        (None, None)
     } else {
-        find_executable_in_enriched_path(program)
+        let extra = extra_toolchain_bin_dirs();
+        let resolved = find_executable_in_enriched_path_with_extra(program, &extra);
+        let merged = merge_path_dirs(std::env::var_os("PATH").as_deref(), extra);
+        (resolved, merged)
     };
     let mut cmd = match resolved_program.as_deref() {
         Some(exe) => Command::new(exe),
@@ -496,14 +508,21 @@ pub fn run_command_bounded_os_with_cancel(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !has_explicit_path_env {
-        apply_enriched_path(&mut cmd);
+    if let Some(path) = enriched_path {
+        cmd.env("PATH", path);
     }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     for &(k, v) in envs {
         cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Place the child in its own process group so timeout/cancel can kill descendants too.
+        cmd.process_group(0);
     }
 
     #[cfg(target_os = "windows")]
@@ -522,20 +541,33 @@ pub fn run_command_bounded_os_with_cancel(
     let stdout_rx = child.stdout.take().map(|s| spawn_pipe_reader(s, max_bytes));
     let stderr_rx = child.stderr.take().map(|s| spawn_pipe_reader(s, max_bytes));
 
+    let kill_child_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if let Ok(pgid) = i32::try_from(child.id())
+            && pgid > 0
+        {
+            nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+            .ok();
+        }
+        drop(child.kill());
+        drop(child.wait());
+    };
+
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if should_cancel.is_some_and(|cancel| cancel()) {
-                    drop(child.kill());
-                    drop(child.wait());
+                    kill_child_group(&mut child);
                     return Err(BoundedCommandError::Cancelled);
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
+                    kill_child_group(&mut child);
                     return Err(BoundedCommandError::TimedOut);
                 }
                 let sleep_for = deadline
@@ -544,8 +576,7 @@ pub fn run_command_bounded_os_with_cancel(
                 std::thread::sleep(sleep_for);
             }
             Err(err) => {
-                drop(child.kill());
-                drop(child.wait());
+                kill_child_group(&mut child);
                 return Err(BoundedCommandError::Wait(err));
             }
         }

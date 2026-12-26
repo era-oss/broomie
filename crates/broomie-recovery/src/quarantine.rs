@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomie_platform::StandardPaths;
+use broomie_platform::sandbox::path_starts_with;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
@@ -449,14 +450,14 @@ fn reject_protected_or_vault_source(
     path: &Path,
     quarantine_dir: &Path,
 ) -> Result<(), RecoveryError> {
-    if path.starts_with(quarantine_dir) {
+    if path_starts_with(path, quarantine_dir) {
         return Err(RecoveryError::UnsafeTargetPath {
             path: path.to_path_buf(),
             reason: "refusing to quarantine file inside quarantine vault directory".to_string(),
         });
     }
     if let Ok(canon_q) = fs::canonicalize(quarantine_dir)
-        && path.starts_with(&canon_q)
+        && path_starts_with(path, &canon_q)
     {
         return Err(RecoveryError::UnsafeTargetPath {
             path: path.to_path_buf(),
@@ -468,7 +469,7 @@ fn reject_protected_or_vault_source(
         let Ok(norm_prefix) = lexical_normalize(&prefix) else {
             continue;
         };
-        if path_starts_with_os(path, &norm_prefix) {
+        if path_starts_with(path, &norm_prefix) {
             return Err(RecoveryError::UnsafeTargetPath {
                 path: path.to_path_buf(),
                 reason: format!(
@@ -478,7 +479,7 @@ fn reject_protected_or_vault_source(
             });
         }
         if let Ok(canon_prefix) = fs::canonicalize(&norm_prefix)
-            && path_starts_with_os(path, &canon_prefix)
+            && path_starts_with(path, &canon_prefix)
         {
             return Err(RecoveryError::UnsafeTargetPath {
                 path: path.to_path_buf(),
@@ -490,16 +491,6 @@ fn reject_protected_or_vault_source(
         }
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn path_starts_with_os(path: &Path, prefix: &Path) -> bool {
-    crate::safety::windows_path_starts_with_ci(&path.to_string_lossy(), &prefix.to_string_lossy())
-}
-
-#[cfg(not(windows))]
-fn path_starts_with_os(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix)
 }
 
 fn resolve_entry_id(raw_id: &str, now_ms: i64) -> Result<String, RecoveryError> {
@@ -634,8 +625,9 @@ fn load_existing_master_key(
 fn read_master_key_file(
     key_path: &Path,
 ) -> Result<Zeroizing<[u8; CHACHA20_KEY_LEN]>, RecoveryError> {
-    let meta = fs::symlink_metadata(key_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let mut file = open_readonly_nofollow(key_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(RecoveryError::UnsafeTargetPath {
             path: key_path.to_path_buf(),
             reason: "quarantine master.key must be a regular non-symlink file".to_string(),
@@ -645,7 +637,7 @@ fn read_master_key_file(
     {
         use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o777) != 0o600 {
-            fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
     if meta.len() != CHACHA20_KEY_LEN as u64 {
@@ -655,7 +647,6 @@ fn read_master_key_file(
         )));
     }
 
-    let mut file = open_readonly_nofollow(key_path)?;
     let mut key = Zeroizing::new([0u8; CHACHA20_KEY_LEN]);
     file.read_exact(&mut *key)?;
     let mut extra = [0u8; 1];
@@ -779,7 +770,7 @@ fn stream_decrypt_and_verify_bqv<W: Write>(
     entry: &QuarantineRestoreRequest,
     mut out: Option<&mut W>,
 ) -> Result<u64, RecoveryError> {
-    let file = File::open(blob_path)?;
+    let file = open_readonly_nofollow(blob_path)?;
     let mut reader = BufReader::new(file);
 
     let mut magic = [0u8; 4];
@@ -797,6 +788,7 @@ fn stream_decrypt_and_verify_bqv<W: Write>(
     let mut chunk_idx = 0u64;
     let mut total_decrypted = 0u64;
     let mut saw_final = false;
+    let mut ct_and_tag = Vec::with_capacity(BQV_CHUNK_SIZE + POLY1305_TAG_LEN);
 
     loop {
         let buf = reader.fill_buf()?;
@@ -818,7 +810,7 @@ fn stream_decrypt_and_verify_bqv<W: Write>(
             )));
         }
 
-        let mut ct_and_tag = vec![0u8; chunk_len];
+        ct_and_tag.resize(chunk_len, 0);
         read_exact_fmt(
             &mut reader,
             &mut ct_and_tag,

@@ -7392,7 +7392,18 @@ menubar.ram.wired	確保済み
 menubar.ram.compressed	圧縮
 menubar.ram.cached	キャッシュ
 menubar.ram.swap	スワップ
+menubar.ram.swap_rate	スワップ速度
 menubar.ram.pressure	メモリプレッシャー
+menubar.disk.smart_ok	正常
+menubar.disk.smart_fail	異常
+menubar.disk.smart_wear	摩耗 {0}
+menubar.clock.wd_mon	月
+menubar.clock.wd_tue	火
+menubar.clock.wd_wed	水
+menubar.clock.wd_thu	木
+menubar.clock.wd_fri	金
+menubar.clock.wd_sat	土
+menubar.clock.wd_sun	日
 menubar.ram.paging	ページング
 menubar.disk.none	ボリューム情報がまだありません。
 menubar.disk.io	読込 / 書込

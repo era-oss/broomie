@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 use crate::dev::{DevTargetSpec, resolve_env_override_paths};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
-    expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    list_processes_blocking_safe, make_item_id, matching_process_pids,
+    PreparedServiceWorkingDirs, active_service_working_dir_or_cloud_mount_reason_prepared,
+    collect_active_service_working_dirs, expand_glob_path_with_cancel, is_excluded,
+    is_protected_cleaner_target, list_processes_blocking_safe, make_item_id, matching_process_pids,
     measure_dir_if_safe_for_clean_with_progress, merge_whitelist_excludes, run_blocking_scan,
     shared_protected_scan_context,
 };
@@ -210,7 +210,8 @@ impl CleanerModule for NodeDevCleaner {
 
         let paths = ctx.paths.clone();
         let excludes = merge_whitelist_excludes(ctx.paths, ctx.excludes);
-        let active_service_dirs = collect_active_service_working_dirs(ctx.paths);
+        let active_service_dirs =
+            PreparedServiceWorkingDirs::new(&collect_active_service_working_dirs(ctx.paths));
         let progress_tx = ctx.progress_tx.clone();
         let cancel_bg = cancel.clone();
 
@@ -324,7 +325,7 @@ impl CleanerModule for NodeDevCleaner {
                         continue;
                     }
 
-                    let mole_guard_note = active_service_working_dir_or_cloud_mount_reason(
+                    let mole_guard_note = active_service_working_dir_or_cloud_mount_reason_prepared(
                         &path,
                         &active_service_dirs,
                     );

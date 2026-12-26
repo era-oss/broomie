@@ -7393,7 +7393,18 @@ menubar.ram.wired	联动
 menubar.ram.compressed	压缩
 menubar.ram.cached	缓存
 menubar.ram.swap	交换空间
+menubar.ram.swap_rate	交换速率
 menubar.ram.pressure	内存压力
+menubar.disk.smart_ok	正常
+menubar.disk.smart_fail	故障
+menubar.disk.smart_wear	磨损 {0}
+menubar.clock.wd_mon	一
+menubar.clock.wd_tue	二
+menubar.clock.wd_wed	三
+menubar.clock.wd_thu	四
+menubar.clock.wd_fri	五
+menubar.clock.wd_sat	六
+menubar.clock.wd_sun	日
 menubar.ram.paging	换页速率
 menubar.disk.none	暂未采集到挂载卷信息。
 menubar.disk.io	读取 / 写入

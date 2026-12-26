@@ -14,7 +14,7 @@ pub(super) enum FontPreset {
     Label,
     /// Tabular metric readouts (`42%`, `100%`, `61°`, `14:32`).
     Value,
-    /// Compact 2-row stacked Network lines (`1.5M`, `250K`).
+    /// Compact 2-row stacked Network lines (`1.5MB/s`, `250KB/s`).
     NetLine,
     /// Centered single-letter initial inside unlabeled `Rings` mode.
     MiniRing,
@@ -23,17 +23,17 @@ pub(super) enum FontPreset {
 impl FontPreset {
     pub(super) const fn cap_height(self) -> f32 {
         match self {
-            Self::Label => 10.0,
-            Self::Value => 14.0,
-            Self::NetLine => 11.0,
+            Self::Label => 9.0,
+            Self::Value => 18.0,
+            Self::NetLine => 13.0,
             Self::MiniRing => 8.0,
         }
     }
 
     pub(super) const fn stroke(self) -> f32 {
         match self {
-            Self::Label => 1.85,
-            Self::Value => 2.1,
+            Self::Label => 1.65,
+            Self::Value => 2.45,
             Self::NetLine => 1.85,
             Self::MiniRing => 1.5,
         }
@@ -41,7 +41,7 @@ impl FontPreset {
 
     pub(super) const fn tracking(self) -> f32 {
         match self {
-            Self::Label => 2.0,
+            Self::Label => 1.6,
             Self::Value => 0.0,
             Self::NetLine => 0.0,
             Self::MiniRing => 0.0,
@@ -50,39 +50,48 @@ impl FontPreset {
 
     /// Returns `(glyph_box_width, total_advance)` for `ch` under this preset.
     pub(super) fn char_metrics(self, ch: char) -> (f32, f32) {
+        if ch == 's' && self == Self::NetLine {
+            return (5.5, 6.0);
+        }
+        if ch == 'b' && self == Self::NetLine {
+            return (6.0, 6.8);
+        }
         let c = ch.to_ascii_uppercase();
         match self {
             Self::Label => {
                 let w = match c {
                     'I' => 3.0,
-                    'M' | 'W' => 9.0,
+                    'M' | 'W' => 8.5,
                     '.' => 3.0,
                     ':' => 3.0,
                     '°' => 4.0,
                     ' ' => 4.0,
-                    '%' => 8.0,
-                    _ => 7.0,
+                    '%' => 7.5,
+                    _ => 6.5,
                 };
                 (w, w + self.tracking())
             }
             Self::Value => match c {
-                '0'..='9' => (7.5, 9.0),
-                '%' => (8.5, 10.0),
-                '°' => (4.5, 6.0),
-                ':' => (3.0, 5.0),
-                '.' => (2.5, 4.0),
-                'I' => (3.0, 4.5),
-                'M' | 'W' => (8.5, 10.0),
+                '0'..='9' => (8.5, 10.0),
+                '%' => (10.5, 11.5),
+                '°' => (5.0, 6.5),
+                ':' => (3.5, 5.5),
+                '.' => (3.0, 4.5),
+                '/' => (5.5, 6.5),
+                'I' => (3.5, 5.0),
+                'M' | 'W' => (10.0, 11.5),
                 ' ' => (4.0, 4.0),
-                '+' | '-' | '—' => (6.0, 7.5),
-                _ => (7.0, 8.0),
+                '+' | '-' | '—' => (7.0, 8.5),
+                _ => (8.5, 9.5),
             },
             Self::NetLine => match c {
-                '0'..='9' => (6.5, 8.0),
-                '.' => (2.5, 4.0),
-                ' ' => (3.0, 3.0),
-                'I' => (3.0, 4.0),
-                _ => (6.5, 8.0),
+                '0'..='9' => (6.8, 7.8),
+                '.' => (2.4, 3.2),
+                '/' => (4.4, 5.0),
+                ' ' => (2.2, 2.2),
+                'I' => (3.0, 3.8),
+                'M' | 'W' => (8.4, 9.4),
+                _ => (6.6, 7.5),
             },
             Self::MiniRing => {
                 let w = match c {
@@ -128,7 +137,7 @@ pub(super) fn draw_text(
     for ch in text.chars() {
         let (box_w, adv) = preset.char_metrics(ch);
         if ch != ' ' {
-            draw_glyph(canvas, ch, cursor_x, top_y, box_w, h, stroke, color);
+            draw_glyph(canvas, preset, ch, cursor_x, top_y, box_w, h, stroke, color);
         }
         cursor_x += adv;
     }
@@ -370,6 +379,7 @@ impl GlyphBuilder {
 #[allow(clippy::too_many_arguments)]
 fn draw_glyph(
     canvas: &mut RgbaCanvas,
+    preset: FontPreset,
     ch: char,
     x: f32,
     y: f32,
@@ -385,12 +395,52 @@ fn draw_glyph(
     let cap_v = ((rx * 0.5) / ry).clamp(0.22, 0.42);
     let half_stroke = stroke * 0.5;
 
-    // Preserve lowercase 'b' so NetLine clearly distinguishes bit/s (`0b`) from B/s (`0B`).
-    if ch == 'b' {
+    // Preserve lowercase 'b' and 's' only in NetLine so `char_metrics` and glyph shapes stay aligned.
+    if preset == FontPreset::NetLine && ch == 'b' {
         let bowl_v = 1.0 - cap_v;
         b.line(0.0, 0.0, 0.0, 1.0);
         b.arc(0.5, bowl_v, 0.5, cap_v, 0.0, 359.9);
         rasterize_prims(canvas, b.slice(), x, y, w, h, stroke, color);
+        return;
+    }
+    if preset == FontPreset::NetLine && ch == 's' {
+        let s_stroke = (stroke * 0.9).max(1.5);
+        let mut sb = GlyphBuilder::new(x, y, w, h, s_stroke);
+        let s_rx = (sb.right - sb.left).max(1.0);
+        let s_ry = (sb.bot - sb.top).max(1.0);
+        let r_top = (0.45 * s_rx).min(0.19 * s_ry).max(0.5);
+        let r_bot = (0.47 * s_rx).min(0.20 * s_ry).max(0.5);
+        // Sit the lower arc flush on the baseline and join the diagonal at actual arc endpoints.
+        let cy_bot = 1.0 - r_bot / s_ry;
+        let cy_top = (cy_bot - (r_top + r_bot + 0.5) / s_ry).clamp(r_top / s_ry, cy_bot);
+        let top_start = 145.0_f32;
+        let bot_start = -35.0_f32;
+        let cx_px = sb.mx(0.5);
+        let cy_top_px = sb.my(cy_top);
+        let cy_bot_px = sb.my(cy_bot);
+        sb.push(GlyphPrim::Arc {
+            cx: cx_px,
+            cy: cy_top_px,
+            r: r_top,
+            start_deg: top_start,
+            sweep_deg: 210.0,
+        });
+        sb.push(GlyphPrim::Arc {
+            cx: cx_px,
+            cy: cy_bot_px,
+            r: r_bot,
+            start_deg: bot_start,
+            sweep_deg: 215.0,
+        });
+        let ts = top_start.to_radians();
+        let bs = bot_start.to_radians();
+        sb.push(GlyphPrim::Line(
+            cx_px + r_top * ts.cos(),
+            cy_top_px + r_top * ts.sin(),
+            cx_px + r_bot * bs.cos(),
+            cy_bot_px + r_bot * bs.sin(),
+        ));
+        rasterize_prims(canvas, sb.slice(), x, y, w, h, s_stroke, color);
         return;
     }
     let c = ch.to_ascii_uppercase();
@@ -589,8 +639,8 @@ fn draw_glyph(
         '%' => {
             // Render diagonal slash and two crisp hollow circles with thinner stroke so the
             // interior holes remain open and legible at 2× Retina.
-            let ring_stroke = (stroke * 0.6).clamp(1.1, 1.35);
-            let ring_r = 1.9_f32;
+            let ring_stroke = (stroke * 0.58).clamp(1.1, 1.5);
+            let ring_r = (h * 0.14).clamp(1.9, 2.65);
             let slash = [GlyphPrim::Line(
                 b.mx(0.92),
                 b.my(0.05),
@@ -617,6 +667,16 @@ fn draw_glyph(
             rasterize_prims(canvas, &rings, x, y, w, h, ring_stroke, color);
             return;
         }
+        '/' => {
+            let slash = [GlyphPrim::Line(
+                b.mx(0.88),
+                b.my(0.06),
+                b.mx(0.12),
+                b.my(0.94),
+            )];
+            rasterize_prims(canvas, &slash, x, y, w, h, (stroke * 0.82).max(1.4), color);
+            return;
+        }
         '.' => {
             b.dot(0.5, 0.94, (half_stroke * 0.98).max(1.0));
         }
@@ -626,10 +686,10 @@ fn draw_glyph(
             b.dot(0.5, 0.78, r);
         }
         '°' => {
-            let r = (w * 0.38).clamp(1.4, 2.2);
+            let r = (w * 0.36).clamp(1.4, 2.5);
             b.push(GlyphPrim::Arc {
                 cx: x + w * 0.5,
-                cy: y + r + half_stroke * 0.65,
+                cy: y + r + half_stroke * 0.6,
                 r,
                 start_deg: 0.0,
                 sweep_deg: 360.0,
@@ -642,7 +702,7 @@ fn draw_glyph(
                 y,
                 w,
                 h,
-                (stroke * 0.72).max(1.2),
+                (stroke * 0.68).max(1.2),
                 color,
             );
             return;
@@ -752,4 +812,69 @@ fn arc_dist(
     let d0 = (px - (cx + radius * sr.cos())).hypot(py - (cy + radius * sr.sin()));
     let d1 = (px - (cx + radius * er.cos())).hypot(py - (cy + radius * er.sin()));
     d0.min(d1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netline_lowercase_s_and_b_align_metrics_and_baseline() {
+        // Non-NetLine presets keep uppercase metrics for 's'/'b' while NetLine narrows them.
+        assert_ne!(
+            FontPreset::NetLine.char_metrics('s'),
+            FontPreset::NetLine.char_metrics('S')
+        );
+        assert_eq!(
+            FontPreset::Label.char_metrics('s'),
+            FontPreset::Label.char_metrics('S')
+        );
+        assert_eq!(
+            FontPreset::Value.char_metrics('b'),
+            FontPreset::Value.char_metrics('B')
+        );
+
+        // Render lowercase 's' in NetLine and verify ink reaches the bottom baseline row.
+        let mut canvas = RgbaCanvas::new(16, 24);
+        let top_y = 4.0_f32;
+        let h = FontPreset::NetLine.cap_height();
+        draw_text(
+            &mut canvas,
+            "s",
+            2.0,
+            top_y,
+            FontPreset::NetLine,
+            [255, 255, 255, 255],
+        );
+        let baseline_y = (top_y + h - 1.0) as usize;
+        let row_has_ink = (0..canvas.w as usize).any(|x| {
+            let idx = (baseline_y * canvas.w as usize + x) * 4 + 3;
+            canvas.pixels[idx] > 64
+        });
+        assert!(
+            row_has_ink,
+            "lowercase 's' must touch baseline y={baseline_y}"
+        );
+
+        // Non-NetLine 's' renders identically to uppercase 'S'.
+        let mut c_lower = RgbaCanvas::new(16, 24);
+        let mut c_upper = RgbaCanvas::new(16, 24);
+        draw_text(
+            &mut c_lower,
+            "s",
+            2.0,
+            4.0,
+            FontPreset::Label,
+            [255, 255, 255, 255],
+        );
+        draw_text(
+            &mut c_upper,
+            "S",
+            2.0,
+            4.0,
+            FontPreset::Label,
+            [255, 255, 255, 255],
+        );
+        assert_eq!(c_lower.pixels, c_upper.pixels);
+    }
 }

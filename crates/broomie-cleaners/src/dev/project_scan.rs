@@ -20,9 +20,11 @@ use crate::dev::go::has_go_cache_readme_signature;
 use crate::dev::rust::{DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, measure_target_and_sweep_items};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
-    is_excluded, is_protected_cleaner_target, list_processes_blocking_safe, make_item_id,
+    PreparedServiceWorkingDirs, active_service_working_dir_or_cloud_mount_reason_prepared,
+    collect_active_service_working_dirs, is_excluded, is_protected_cleaner_target,
+    list_processes_blocking_safe, make_item_id, measure_dir_if_safe_for_clean_with_progress,
     measure_path_with_progress, merge_whitelist_excludes, normalize_proc_token, run_blocking_scan,
+    shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,
@@ -166,6 +168,7 @@ struct DetectedArtifact {
     risk: RiskLevel,
     manifest_paths: Vec<PathBuf>,
     is_rust_target: bool,
+    is_cachedir_tag: bool,
 }
 
 /// Single-pass parallel `$HOME` project artifact scanner (`jwalk` + `rayon`).
@@ -236,7 +239,9 @@ impl CleanerModule for HomeProjectScanner {
         let home_dir = ctx.paths.home.clone();
         let processes = list_processes_blocking_safe(ctx.inspector)?;
         let excludes = merge_whitelist_excludes(ctx.paths, ctx.excludes);
-        let active_service_dirs = collect_active_service_working_dirs(ctx.paths);
+        let active_service_dirs =
+            PreparedServiceWorkingDirs::new(&collect_active_service_working_dirs(ctx.paths));
+        let protected_ctx = shared_protected_scan_context(ctx.paths);
         let idle_threshold = ctx.idle_days_threshold;
         let include_recent = ctx.include_recent_projects;
         let sweep_days_override = crate::registry::current_sweep_days_override();
@@ -329,7 +334,7 @@ impl CleanerModule for HomeProjectScanner {
 
                     let active_pids =
                         find_active_build_pids(&processes, &art.project_dir, &scan_root);
-                    let idle_days = compute_idle_days(
+                    let idle_days_opt = compute_idle_days(
                         now,
                         &art.project_dir,
                         &art.artifact_path,
@@ -348,21 +353,32 @@ impl CleanerModule for HomeProjectScanner {
                                 active_pids
                             )),
                         )
-                    } else if idle_days > idle_threshold {
-                        (
-                            ProjectActivityStatus::Stale { idle_days },
-                            true,
-                            Some(format!(
-                                "Stale project artifact (idle {idle_days}d > {idle_threshold}d threshold)"
-                            )),
-                        )
+                    } else if let Some(idle_days) = idle_days_opt {
+                        if idle_days > idle_threshold {
+                            (
+                                ProjectActivityStatus::Stale { idle_days },
+                                true,
+                                Some(format!(
+                                    "Stale project artifact (idle {idle_days}d > {idle_threshold}d threshold)"
+                                )),
+                            )
+                        } else {
+                            (
+                                ProjectActivityStatus::Recent { idle_days },
+                                include_recent,
+                                Some(format!(
+                                    "Recent project artifact (idle {idle_days}d <= {idle_threshold}d threshold)"
+                                )),
+                            )
+                        }
                     } else {
                         (
-                            ProjectActivityStatus::Recent { idle_days },
-                            include_recent,
-                            Some(format!(
-                                "Recent project artifact (idle {idle_days}d <= {idle_threshold}d threshold)"
-                            )),
+                            ProjectActivityStatus::Recent { idle_days: 0 },
+                            false,
+                            Some(
+                                "Idle age indeterminate (traversal hit entry or permission limit); protected from auto-selection"
+                                    .to_string(),
+                            ),
                         )
                     };
 
@@ -397,12 +413,12 @@ impl CleanerModule for HomeProjectScanner {
                         });
                     }
 
-                    let mole_guard_note = active_service_working_dir_or_cloud_mount_reason(
+                    let mole_guard_note = active_service_working_dir_or_cloud_mount_reason_prepared(
                         &art.project_dir,
                         &active_service_dirs,
                     )
                     .or_else(|| {
-                        active_service_working_dir_or_cloud_mount_reason(
+                        active_service_working_dir_or_cloud_mount_reason_prepared(
                             &art.artifact_path,
                             &active_service_dirs,
                         )
@@ -467,6 +483,44 @@ impl CleanerModule for HomeProjectScanner {
                             }
                         }
                         (sb, fc, sweep)
+                    } else if art.is_cachedir_tag {
+                        let Some((sb, fc)) = measure_dir_if_safe_for_clean_with_progress(
+                            &art.artifact_path,
+                            &protected_ctx,
+                            &cancel_bg,
+                            |df, db| {
+                                if df == 0 && db == 0 {
+                                    return;
+                                }
+                                let total_files = scanned_files_counter
+                                    .fetch_add(df, Ordering::Relaxed)
+                                    .saturating_add(df);
+                                let total_bytes = found_bytes_counter
+                                    .fetch_add(db, Ordering::Relaxed)
+                                    .saturating_add(db);
+                                if let Some(tx) = &progress_tx {
+                                    match tx.try_send(CleanerProgress {
+                                        module_id: "dev.projects".to_string(),
+                                        scanned_files: total_files,
+                                        found_bytes: total_bytes,
+                                    }) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                            tracing::trace!(
+                                                "dropped dev.projects progress: queue full"
+                                            );
+                                        }
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                            tracing::trace!("progress receiver dropped");
+                                        }
+                                    }
+                                }
+                            },
+                        )?
+                        else {
+                            return Ok(Vec::new());
+                        };
+                        (sb, fc, Vec::new())
                     } else {
                         let (sb, fc) =
                             measure_path_with_progress(&art.artifact_path, &cancel_bg, |df, db| {
@@ -838,6 +892,7 @@ fn collect_project_artifacts_with_parallelism(
                         risk: RiskLevel::Safe,
                         manifest_paths: manifests,
                         is_rust_target: false,
+                        is_cachedir_tag: true,
                     });
                 }
                 for child in children.iter_mut().flatten() {
@@ -967,6 +1022,7 @@ fn collect_project_artifacts_with_parallelism(
                                 risk: RiskLevel::Safe,
                                 manifest_paths: manifests.clone(),
                                 is_rust_target: false,
+                                is_cachedir_tag: false,
                             });
                         }
                     }
@@ -1070,6 +1126,7 @@ fn collect_project_artifacts_with_parallelism(
                             risk: artifact_risk,
                             manifest_paths: manifests.clone(),
                             is_rust_target,
+                            is_cachedir_tag: label == "Standard Cache Directory (CACHEDIR.TAG)",
                         });
                     }
                     // Skip recursion inside matched artifact directories.
@@ -1077,7 +1134,7 @@ fn collect_project_artifacts_with_parallelism(
                     continue;
                 }
 
-                if should_prune_dir(&child_path, &name, home_owned.as_deref()) {
+                if should_prune_dir(&child_path, &name, home_owned.as_deref(), &root_owned) {
                     child.read_children = None;
                 }
             }
@@ -1114,7 +1171,10 @@ fn collect_project_artifacts_with_parallelism(
         }
     }
 
-    let mut out = collected.lock().map(|v| v.clone()).unwrap_or_default();
+    let mut out = collected
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert(a.artifact_path.clone()));
 
@@ -1195,8 +1255,11 @@ fn is_safe_subartifact_dir(
     !is_read_only_filesystem(path)
 }
 
-fn should_prune_dir(path: &Path, name: &str, home: Option<&Path>) -> bool {
-    if path == Path::new("/mnt") || path.starts_with("/mnt/") {
+fn should_prune_dir(path: &Path, name: &str, home: Option<&Path>, scan_root: &Path) -> bool {
+    let mnt_root = Path::new("/mnt");
+    if !broomie_platform::path_starts_with(scan_root, mnt_root)
+        && broomie_platform::path_starts_with(path, mnt_root)
+    {
         return true;
     }
     if name.starts_with('.') {
@@ -1263,8 +1326,8 @@ fn find_active_build_pids(
         }
         let cwd_match = proc_info.cwd.as_deref().is_some_and(|cwd| {
             cwd == project_dir
-                || cwd.starts_with(project_dir)
-                || (project_dir.starts_with(cwd)
+                || broomie_platform::path_starts_with(cwd, project_dir)
+                || (broomie_platform::path_starts_with(project_dir, cwd)
                     && cwd != scan_root
                     && cwd.parent().is_some()
                     && is_workspace_root_dir(cwd))
@@ -1272,10 +1335,10 @@ fn find_active_build_pids(
         let exe_match = proc_info
             .exe
             .as_deref()
-            .is_some_and(|exe| exe.starts_with(project_dir));
+            .is_some_and(|exe| broomie_platform::path_starts_with(exe, project_dir));
         let cmd_match = proc_info.cmd.iter().any(|arg| {
             let p = Path::new(arg);
-            p.is_absolute() && p.starts_with(project_dir)
+            p.is_absolute() && broomie_platform::path_starts_with(p, project_dir)
         });
         if cwd_match || exe_match || cmd_match {
             pids.push(proc_info.pid);
@@ -1383,7 +1446,7 @@ fn compute_idle_days(
     project_dir: &Path,
     artifact_path: &Path,
     manifest_paths: &[PathBuf],
-) -> u64 {
+) -> Option<u64> {
     let mut latest: Option<SystemTime> = std::fs::symlink_metadata(artifact_path)
         .and_then(|m| m.modified())
         .ok();
@@ -1417,13 +1480,83 @@ fn compute_idle_days(
     }
     if scan_recent_mtime_bounded(project_dir, artifact_path, 3, 256, &mut latest) {
         // Fail closed when traversal hits entry/permission limits so large active repos are
-        // never misclassified as stale/idle.
-        return 0;
+        // never misclassified as stale/idle or conflated with 0 days old.
+        return None;
     }
 
-    let Some(latest_mtime) = latest else {
-        return 0;
-    };
+    let latest_mtime = latest?;
     let latest_dt: DateTime<Utc> = latest_mtime.into();
-    now.signed_duration_since(latest_dt).num_days().max(0) as u64
+    Some(now.signed_duration_since(latest_dt).num_days().max(0) as u64)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_prune_dir_respects_scan_root_under_mnt() {
+        let mnt_proj = Path::new("/mnt/data/projects");
+        assert!(should_prune_dir(
+            mnt_proj,
+            "projects",
+            None,
+            Path::new("/home/user")
+        ));
+        assert!(!should_prune_dir(
+            mnt_proj,
+            "projects",
+            None,
+            Path::new("/mnt/data")
+        ));
+    }
+
+    #[tokio::test]
+    async fn cachedir_tag_with_secret_or_env_is_not_emitted() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let bad_cache = root.join("code/bad-cache");
+        let good_cache = root.join("code/good-cache");
+        std::fs::create_dir_all(&bad_cache).expect("mkdir bad");
+        std::fs::create_dir_all(&good_cache).expect("mkdir good");
+
+        std::fs::write(
+            bad_cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .expect("write bad tag");
+        std::fs::write(bad_cache.join(".env"), b"SECRET=1\n").expect("write .env");
+        std::fs::write(bad_cache.join("blob.bin"), vec![1u8; 4096]).expect("write bad blob");
+
+        std::fs::write(
+            good_cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .expect("write good tag");
+        std::fs::write(good_cache.join("blob.bin"), vec![2u8; 4096]).expect("write good blob");
+
+        let paths = broomie_platform::StandardPaths::for_home(root.to_path_buf());
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            paths: &paths,
+            profile: &broomie_platform::PlatformProfile::detect(),
+            inspector: &inspector,
+            idle_days_threshold: 0,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: true,
+            include_recent_projects: true,
+            progress_tx: None,
+        };
+        let items = HomeProjectScanner::new()
+            .scan(&ctx, &CancellationToken::new())
+            .await
+            .expect("scan");
+
+        assert!(
+            !items.iter().any(|i| i.path == bad_cache),
+            "CACHEDIR.TAG dir containing .env must fail closed and not be emitted"
+        );
+        assert!(items.iter().any(|i| i.path == good_cache));
+    }
 }

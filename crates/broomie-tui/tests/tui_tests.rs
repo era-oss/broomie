@@ -5624,7 +5624,7 @@ async fn idle_tui_poll_interval_drops_when_idle() {
     );
 
     state.is_busy = true;
-    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(250));
 
     state.is_busy = false;
     state.push_toast(StatusLevel::Info, "test", "hello");

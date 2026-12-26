@@ -727,14 +727,22 @@ fn helper_locks_canonical_validation_prefix_matching_and_parsers() {
         "component boundary must prevent /var/tmp/broomie_dir from matching /var/tmp/broomie_dir_other"
     );
 
-    // /proc/locks normal & blocked waiter lines.
+    // /proc/locks normal & blocked waiter lines (keyed by (pid, dev, inode)).
+    let dev_08_01 = broomie_helper::locks::parse_hex_major_minor_dev("08:01").expect("08:01");
+    let dev_08_02 = broomie_helper::locks::parse_hex_major_minor_dev("08:02").expect("08:02");
+    assert_ne!(dev_08_01, dev_08_02);
     assert_eq!(
         parse_proc_locks_line("1: POSIX  ADVISORY  WRITE 1234 08:01:567890 0 EOF"),
-        Some((1234, 567890))
+        Some((1234, dev_08_01, 567890))
     );
     assert_eq!(
         parse_proc_locks_line("2: -> FLOCK  ADVISORY  READ 5678 08:01:998877 0 EOF"),
-        Some((5678, 998877))
+        Some((5678, dev_08_01, 998877))
+    );
+    assert_ne!(
+        parse_proc_locks_line("1: POSIX  ADVISORY  WRITE 1234 08:01:567890 0 EOF"),
+        parse_proc_locks_line("1: POSIX  ADVISORY  WRITE 1234 08:02:567890 0 EOF"),
+        "same PID and inode on different devices must not collide"
     );
 
     // lsof -F pcfanl & pcn parsing.

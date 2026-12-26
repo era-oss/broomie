@@ -585,7 +585,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         | GuiAction::ToggleMcpFirewallEnabled
         | GuiAction::ToggleHelperOptIn => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::ProposeSignedCleanupPlan { profile, summary } => {
             s.gui.busy = true;

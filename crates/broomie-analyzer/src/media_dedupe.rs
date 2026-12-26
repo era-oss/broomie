@@ -522,7 +522,10 @@ pub fn find_media_duplicates(
             }
         };
 
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink()
+            || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
+            || !meta.is_file()
+        {
             continue;
         }
 

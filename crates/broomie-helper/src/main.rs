@@ -198,6 +198,11 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     {
+        if !opts.foreground && config.allowed_sid.is_none() {
+            tracing::warn!(
+                "running broomie-helper Windows service without --allowed-sid; named pipe access will fall back to the service account SID (e.g., S-1-5-19 LOCAL SERVICE)"
+            );
+        }
         if opts.foreground {
             run_foreground_server(config)
         } else {

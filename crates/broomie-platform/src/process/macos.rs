@@ -55,41 +55,58 @@ fn wait_child_status_with_timeout(
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
+fn kill_child_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .ok();
+    }
+    drop(child.kill());
+    drop(child.wait());
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+
+    const POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // Place the child in its own process group so timeout/error kills descendants too.
+        .process_group(0);
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
 
-    let reader_handle = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut limited = stdout.take(MAX_LSOF_STDOUT_BYTES);
         drop(limited.read_to_end(&mut buf));
-        buf
+        drop(tx.send(buf));
     });
 
     let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
-                let bytes = reader_handle.join().ok()?;
+                let bytes = rx.recv_timeout(POST_EXIT_DRAIN_TIMEOUT).ok()?;
                 return Some(String::from_utf8_lossy(&bytes).into_owned());
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    drop(child.kill());
-                    drop(child.wait());
-                    // Detach reader without blocking in case a descendant inherited stdout.
-                    drop(reader_handle);
+                    kill_child_group(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
-                drop(reader_handle);
+                kill_child_group(&mut child);
                 return None;
             }
         }
@@ -528,6 +545,12 @@ mod native {
             pid,
             reason: "PID exceeds i32::MAX".to_string(),
         })?;
+        if raw_pid <= 0 {
+            return Err(PlatformError::SignalFailed {
+                pid,
+                reason: "PID must be positive".to_string(),
+            });
+        }
         kill(Pid::from_raw(raw_pid), to_nix_signal(signal)).map_err(|e| {
             PlatformError::SignalFailed {
                 pid,
@@ -557,6 +580,12 @@ mod native {
             pid: pgid,
             reason: "PGID exceeds i32::MAX".to_string(),
         })?;
+        if raw_pgid <= 0 {
+            return Err(PlatformError::SignalFailed {
+                pid: pgid,
+                reason: "PGID must be positive".to_string(),
+            });
+        }
         killpg(Pid::from_raw(raw_pgid), to_nix_signal(signal)).map_err(|e| {
             PlatformError::SignalFailed {
                 pid: pgid,

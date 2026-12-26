@@ -23,12 +23,13 @@ use broomie_recovery::{
     RecoveryError, RecoveryScanConfig, RecoverySourceKind, RecoveryTier, RecoveryTimestamps,
     ScanCategories, ScanMode, SnapperChangeKind, SourceFile, ValidationLevel,
     analyze_bad_sector_impact, build_macb_timeline, carve_source_with_external_matcher,
-    create_ddrescue_image_with_thermal, diff_snapshot_trees_pure, fill_bad_sectors_in_image,
-    filter_known_good_candidates, format_gnu_mapfile, format_mactime_csv,
-    generate_domain_mapfile_from_free_map, intersect_domain_mapfile, load_external_carving_rules,
-    loaded_external_carving_rule_count, parse_external_carving_rules, parse_gnu_mapfile,
-    parse_isobmff_atoms, parse_snapper_status_output, repair_mp4_streaming,
-    rollback_snapper_snapshot, search_unallocated_keywords, supported_carving_format_count,
+    create_ddrescue_image_with_thermal, create_ddrescue_image_with_thermal_and_interval,
+    diff_snapshot_trees_pure, fill_bad_sectors_in_image, filter_known_good_candidates,
+    format_gnu_mapfile, format_mactime_csv, generate_domain_mapfile_from_free_map,
+    intersect_domain_mapfile, load_external_carving_rules, loaded_external_carving_rule_count,
+    parse_external_carving_rules, parse_gnu_mapfile, parse_isobmff_atoms,
+    parse_snapper_status_output, repair_mp4_streaming, rollback_snapper_snapshot,
+    search_unallocated_keywords, supported_carving_format_count,
 };
 use chrono::{TimeZone, Utc};
 use tempfile::TempDir;
@@ -310,7 +311,7 @@ fn ddrescue_with_domain_and_thermal_pause_never_mutates_readonly_source() -> Tes
     let saw_thermal_pause = AtomicBool::new(false);
     let cancel = CancellationToken::new();
 
-    let summary = create_ddrescue_image_with_thermal(
+    let summary = create_ddrescue_image_with_thermal_and_interval(
         &src_reader,
         512,
         &src_path,
@@ -318,6 +319,7 @@ fn ddrescue_with_domain_and_thermal_pause_never_mutates_readonly_source() -> Tes
         &map_path,
         &options,
         &cancel,
+        std::time::Duration::ZERO,
         || {
             let n = probe_calls.fetch_add(1, Ordering::SeqCst);
             match n {

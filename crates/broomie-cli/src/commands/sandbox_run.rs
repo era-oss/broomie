@@ -14,7 +14,7 @@ use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 
 use crate::cli::SandboxRunArgs;
-use crate::output::{cli_tr, cli_tr_fmt};
+use crate::output::{cli_tr, cli_tr_fmt, write_json};
 
 /// Machine-readable `--dry-run --json` report emitted by `broomie sandbox-run --dry-run`.
 #[derive(Debug, Clone, Serialize)]
@@ -97,8 +97,7 @@ pub fn run_sandbox_run(
             plan,
         };
         if json {
-            let rendered = serde_json::to_string_pretty(&report).into_diagnostic()?;
-            writeln!(out, "{rendered}").into_diagnostic()?;
+            write_json(out, &report)?;
         } else {
             render_dry_run_human(&report, out)?;
         }
@@ -252,7 +251,7 @@ pub(crate) fn run_sandboxed_child_with_signals_and_redactor(
         .build()
         .into_diagnostic()?;
 
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         #[cfg(unix)]
         let (mut sigterm, mut sigint) = {
             use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
@@ -266,18 +265,19 @@ pub(crate) fn run_sandboxed_child_with_signals_and_redactor(
         let mut child = spawn_fn()?;
         let child_pid = child.id();
         let (stdout_pump, stderr_pump) = if let Some(red) = redactor.as_ref() {
+            let backend_name = child.backend();
             let Some(stdout) = child.take_stdout_reader() else {
-                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+                terminate_sandbox_child_on_missing_pipe(&signaler, child_pid, child, "stdout")
+                    .await;
                 return Err(miette!(
-                    "sandbox backend '{}' did not provide a piped stdout reader for --redact-output; refusing to leak unredacted output",
-                    child.backend()
+                    "sandbox backend '{backend_name}' did not provide a piped stdout reader for --redact-output; refusing to leak unredacted output"
                 ));
             };
             let Some(stderr) = child.take_stderr_reader() else {
-                drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+                terminate_sandbox_child_on_missing_pipe(&signaler, child_pid, child, "stderr")
+                    .await;
                 return Err(miette!(
-                    "sandbox backend '{}' did not provide a piped stderr reader for --redact-output; refusing to leak unredacted output",
-                    child.backend()
+                    "sandbox backend '{backend_name}' did not provide a piped stderr reader for --redact-output; refusing to leak unredacted output"
                 ));
             };
             let red_out = Arc::clone(red);
@@ -342,12 +342,76 @@ pub(crate) fn run_sandboxed_child_with_signals_and_redactor(
             }
         };
 
-        if let Some(pump) = stdout_pump {
-            drop(pump.await);
-        }
-        if let Some(pump) = stderr_pump {
-            drop(pump.await);
-        }
+        let out_res = match stdout_pump {
+            Some(pump) => await_redaction_pump("stdout", pump).await,
+            None => Ok(()),
+        };
+        let err_res = match stderr_pump {
+            Some(pump) => await_redaction_pump("stderr", pump).await,
+            None => Ok(()),
+        };
+        out_res?;
+        err_res?;
         Ok(status)
-    })
+    });
+    // Avoid blocking `Runtime::drop` indefinitely if a timed-out child `wait()` is still wedged.
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    result
+}
+
+async fn terminate_sandbox_child_on_missing_pipe(
+    signaler: &SysProcessBackend,
+    child_pid: u32,
+    mut child: SandboxedChild,
+    stream_name: &str,
+) {
+    drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+    let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
+    if let Err(err) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut wait_handle).await
+    {
+        tracing::debug!(
+            pid = child_pid,
+            stream = stream_name,
+            %err,
+            "timed out waiting for sandbox child after missing pipe; sending SIGKILL"
+        );
+        drop(signaler.send_signal(child_pid, SignalKind::SigKill));
+        if let Err(kill_err) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait_handle).await
+        {
+            tracing::warn!(
+                pid = child_pid,
+                stream = stream_name,
+                %kill_err,
+                "sandbox child did not exit within 1s after SIGKILL"
+            );
+        }
+    }
+}
+
+/// Awaits a `--redact-output` stream pump task, ignoring benign `BrokenPipe` write errors while
+/// logging and propagating task panics and unexpected I/O failures.
+pub(crate) async fn await_redaction_pump(
+    stream_name: &str,
+    pump: tokio::task::JoinHandle<std::io::Result<()>>,
+) -> miette::Result<()> {
+    match pump.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            tracing::debug!(
+                stream = stream_name,
+                "redacted output pump closed with BrokenPipe"
+            );
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(stream = stream_name, %err, "redacted output pump failed");
+            Err(miette!("failed to pump redacted {stream_name}: {err}"))
+        }
+        Err(join_err) => {
+            tracing::warn!(stream = stream_name, %join_err, "redacted output pump panicked");
+            Err(miette!("redacted {stream_name} pump panicked: {join_err}"))
+        }
+    }
 }

@@ -111,9 +111,10 @@ pub use hex_inspector::{
 pub use io_engine::{
     MemorySource, ReadAt, ResilientReader, SliceReadAt, SourceFile, SourceReader,
     analyze_bad_sector_impact, build_bad_sector_heatmap, create_ddrescue_image,
-    create_ddrescue_image_from_reader, create_ddrescue_image_with_thermal, create_disk_image,
-    fill_bad_sectors_in_image, format_gnu_mapfile, generate_domain_mapfile_from_free_map,
-    intersect_domain_mapfile, parse_gnu_mapfile,
+    create_ddrescue_image_from_reader, create_ddrescue_image_with_thermal,
+    create_ddrescue_image_with_thermal_and_interval, create_disk_image, fill_bad_sectors_in_image,
+    format_gnu_mapfile, generate_domain_mapfile_from_free_map, intersect_domain_mapfile,
+    parse_gnu_mapfile,
 };
 pub use model::*;
 pub use mp4_repair::{

@@ -27,6 +27,7 @@ use broomie_core::monitor::{
     SmartTrendDelta, SocketConnectionRow, SocketInspectionSnapshot, SystemHealthScore,
     UsageTokenTotals, compute_health_score_with_hardware,
 };
+use broomie_core::platform::sandbox::path_starts_with;
 use broomie_core::platform::{FileLockReport, PlatformProfile};
 use broomie_core::recovery::{
     AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem, TrashPermissionNotice,
@@ -3314,20 +3315,60 @@ const SENSITIVE_UNIX_ROOTS: &[&str] = &[
     "/Library/Keychains",
 ];
 
-/// Returns `true` when `resolved` matches `root` only through a macOS firmlink.
-///
-/// macOS exposes `/home`, `/tmp`, `/var`, `/Users` and `/Volumes` as firmlinks onto the data
-/// volume, so their canonical form starts with `/System/Volumes/Data`. Treating that prefix as
-/// the protected `/System` root would reject every legitimate user path.
-// Only the POSIX sensitive-root walk consults this; Windows has no firmlinks.
-#[cfg(all(unix, target_os = "macos"))]
-fn is_macos_firmlink_target(resolved: &Path, root: &str) -> bool {
-    resolved.starts_with("/System/Volumes/Data") && root == "/System"
+/// Strips macOS's `/System/Volumes/Data` firmlink overlay prefix so sensitive-root matching
+/// evaluates the logical volume path (`/Users/alice`, `/etc/passwd`) rather than falsely
+/// classifying every data-volume path as belonging to `/System`.
+#[cfg(any(unix, test))]
+fn strip_macos_data_volume_prefix(path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix("/System/Volumes/Data").ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(Path::new("/").join(rel))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn is_macos_firmlink_target(_resolved: &Path, _root: &str) -> bool {
-    false
+#[cfg(any(unix, test))]
+fn effective_unix_resolved_path(resolved: &Path, is_macos: bool) -> std::borrow::Cow<'_, Path> {
+    if is_macos && let Some(stripped) = strip_macos_data_volume_prefix(resolved) {
+        return std::borrow::Cow::Owned(stripped);
+    }
+    std::borrow::Cow::Borrowed(resolved)
+}
+
+#[cfg(any(windows, test))]
+fn is_sensitive_windows_path_str(raw: &str) -> bool {
+    let lowered = raw.replace('/', "\\").to_ascii_lowercase();
+    if lowered.starts_with("\\\\.\\")
+        || lowered.starts_with("\\\\?\\globalroot")
+        || lowered.starts_with("\\\\?\\physicaldrive")
+        || lowered.starts_with("\\\\?\\volume{")
+        || lowered.starts_with("\\??\\")
+    {
+        return true;
+    }
+    let mut collapsed = String::with_capacity(lowered.len());
+    let mut prev_sep = false;
+    for ch in lowered.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+    if collapsed.starts_with("\\.\\")
+        || collapsed.starts_with("\\?\\globalroot")
+        || collapsed.starts_with("\\?\\physicaldrive")
+        || collapsed.starts_with("\\?\\volume{")
+        || collapsed.starts_with("\\??\\")
+    {
+        return true;
+    }
+    collapsed.contains("\\windows\\system32\\config")
+        || collapsed.contains("\\windows\\system32\\drivers\\etc")
 }
 
 /// Absolute, `.`/`..`-collapsed form of `raw` without touching the filesystem.
@@ -3401,6 +3442,36 @@ fn resolve_with_symlink_depth(raw: &Path, depth: u8) -> Result<PathBuf, McpError
     Ok(current)
 }
 
+#[cfg(unix)]
+fn is_sensitive_unix_path(
+    requested: &Path,
+    resolved: &Path,
+    home_path: &Path,
+    is_explicit: bool,
+    is_macos: bool,
+) -> bool {
+    let effective_requested = effective_unix_resolved_path(requested, is_macos);
+    let effective_resolved = effective_unix_resolved_path(resolved, is_macos);
+    if effective_requested.parent().is_none() || effective_resolved.parent().is_none() {
+        return true;
+    }
+    for root in SENSITIVE_UNIX_ROOTS {
+        if *root == "/root"
+            && !is_explicit
+            && let Ok(canon_home) = resolve_with_symlink_depth(home_path, 0)
+            && canon_home == resolved
+        {
+            continue;
+        }
+        if path_starts_with(&effective_requested, Path::new(root))
+            || path_starts_with(&effective_resolved, Path::new(root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `requested` targets an OS-protected location.
 ///
 /// The comparison runs on the *lexical* path the caller asked for, not on its canonical form:
@@ -3413,43 +3484,27 @@ fn is_sensitive_resolved_path(
     home_path: &Path,
     is_explicit: bool,
 ) -> bool {
-    // Only the POSIX sensitive-root walk below inspects the canonical form.
-    #[cfg(not(unix))]
-    let _ = resolved;
-    if requested.parent().is_none() {
+    if requested.parent().is_none() || resolved.parent().is_none() {
         return true;
     }
     #[cfg(unix)]
     {
-        for root in SENSITIVE_UNIX_ROOTS {
-            if *root == "/root"
-                && !is_explicit
-                && let Ok(canon_home) = resolve_with_symlink_depth(home_path, 0)
-                && canon_home == resolved
-            {
-                continue;
-            }
-            if requested.starts_with(root) {
-                return true;
-            }
-            // A symlink may resolve into a protected root even when the requested path looks
-            // benign (`sandbox/link_to_etc/...`), so the canonical form still counts — unless the
-            // only reason it matches is macOS's firmlink overlay (`/System/Volumes/Data/...`).
-            if resolved.starts_with(root) && !is_macos_firmlink_target(resolved, root) {
-                return true;
-            }
+        if is_sensitive_unix_path(
+            requested,
+            resolved,
+            home_path,
+            is_explicit,
+            cfg!(target_os = "macos"),
+        ) {
+            return true;
         }
     }
     #[cfg(windows)]
     {
         // Unused on this branch; both are `Copy`, so `drop` would be a no-op lint error.
         let _ = (home_path, is_explicit);
-        let lower = requested.to_string_lossy().to_ascii_lowercase();
-        if lower.starts_with("\\\\.\\") || lower.starts_with("\\\\?\\globalroot") {
-            return true;
-        }
-        if lower.contains("\\windows\\system32\\config")
-            || lower.contains("\\windows\\system32\\drivers\\etc")
+        if is_sensitive_windows_path_str(&requested.to_string_lossy())
+            || is_sensitive_windows_path_str(&resolved.to_string_lossy())
         {
             return true;
         }
@@ -3481,7 +3536,7 @@ fn validate_read_only_path_with_config(
         if !normalized_allowed.is_empty() {
             let matching_root = normalized_allowed
                 .iter()
-                .find(|allowed| resolved.starts_with(allowed));
+                .find(|allowed| path_starts_with(&resolved, allowed));
             let Some(allowed_root) = matching_root else {
                 return Err(McpError::InvalidParams(format!(
                     "Invalid arguments for {tool_name}: '{field}' path '{}' is outside configured BROOMIE_MCP_ALLOWED_ROOTS",
@@ -3504,7 +3559,7 @@ fn validate_read_only_path_with_config(
         }
     }
 
-    Ok(raw.to_path_buf())
+    Ok(resolved)
 }
 
 async fn validate_read_only_path_async(
@@ -5031,7 +5086,17 @@ async fn handle_search_lost_partitions(
         path_jail,
     )
     .await?;
-    if !source_path.exists() {
+    let exists = {
+        let probe_path = source_path.clone();
+        tokio::task::spawn_blocking(move || probe_path.exists())
+            .await
+            .map_err(|err| {
+                McpError::Core(BroomieError::Other(format!(
+                    "source path existence check task failed: {err}"
+                )))
+            })?
+    };
+    if !exists {
         return Err(McpError::InvalidParams(format!(
             "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' does not exist: {}",
             source_path.display()
@@ -7409,5 +7474,111 @@ mod tests {
             forwarded += 1;
         }
         assert_eq!(forwarded, 3);
+    }
+
+    #[test]
+    fn windows_sensitive_path_normalizes_slashes_and_case() {
+        assert!(is_sensitive_windows_path_str(
+            r"C:\Windows\System32\config\SAM"
+        ));
+        assert!(is_sensitive_windows_path_str(
+            "c:/windows/system32/drivers/etc/hosts"
+        ));
+        assert!(is_sensitive_windows_path_str(
+            r"C:\\Windows\\System32\\config\\SAM"
+        ));
+        assert!(is_sensitive_windows_path_str(
+            r"C:\\Windows\\\System32\\drivers\\etc\\hosts"
+        ));
+        assert!(is_sensitive_windows_path_str(r"\\.\PhysicalDrive0"));
+        assert!(is_sensitive_windows_path_str("//./PhysicalDrive0"));
+        assert!(is_sensitive_windows_path_str(
+            r"\\?\GLOBALROOT\Device\Harddisk0"
+        ));
+        assert!(is_sensitive_windows_path_str(
+            r"\\?\\GLOBALROOT\Device\Harddisk0"
+        ));
+        assert!(is_sensitive_windows_path_str(r"\\?\PhysicalDrive0"));
+        assert!(is_sensitive_windows_path_str(
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\"
+        ));
+        assert!(is_sensitive_windows_path_str(
+            r"\??\GLOBALROOT\Device\Harddisk0"
+        ));
+        assert!(is_sensitive_windows_path_str(r"\??\PhysicalDrive0"));
+        assert!(is_sensitive_windows_path_str(r"\??\\C:\Windows\System32"));
+        assert!(!is_sensitive_windows_path_str(r"C:\Users\alice\Documents"));
+    }
+
+    #[test]
+    fn macos_data_volume_prefix_is_stripped_before_sensitive_root_match() {
+        let user_path = Path::new("/System/Volumes/Data/Users/alice/Documents");
+        let eff_user = effective_unix_resolved_path(user_path, true);
+        assert_eq!(eff_user.as_ref(), Path::new("/Users/alice/Documents"));
+        assert!(!eff_user.starts_with("/System"));
+
+        let etc_path = Path::new("/System/Volumes/Data/etc/passwd");
+        let eff_etc = effective_unix_resolved_path(etc_path, true);
+        assert_eq!(eff_etc.as_ref(), Path::new("/etc/passwd"));
+        assert!(eff_etc.starts_with("/etc"));
+
+        let bare_data = Path::new("/System/Volumes/Data");
+        assert_eq!(strip_macos_data_volume_prefix(bare_data), None);
+        assert_eq!(
+            strip_macos_data_volume_prefix(Path::new("/System/Volumes/Data/")),
+            None
+        );
+        assert!(effective_unix_resolved_path(bare_data, true).starts_with("/System"));
+
+        let sys_path = Path::new("/System/Library/CoreServices");
+        let eff_sys = effective_unix_resolved_path(sys_path, true);
+        assert!(eff_sys.starts_with("/System"));
+
+        let linux_path = Path::new("/System/Volumes/Data/Users/alice");
+        assert!(effective_unix_resolved_path(linux_path, false).starts_with("/System"));
+
+        #[cfg(unix)]
+        {
+            let tmp = Path::new("/tmp");
+            assert!(is_sensitive_unix_path(
+                Path::new("/tmp/link-to-data"),
+                bare_data,
+                tmp,
+                true,
+                true,
+            ));
+            assert!(!is_sensitive_unix_path(
+                Path::new("/System/Volumes/Data/Users/alice/doc"),
+                Path::new("/System/Volumes/Data/Users/alice/doc"),
+                tmp,
+                true,
+                true,
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_read_only_path_returns_canonicalized_resolved_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let link_dir = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+
+        let cfg = McpPathJailConfig {
+            allow_sensitive_paths: false,
+            allowed_roots: vec![tmp.path().to_path_buf()],
+        };
+        let resolved = validate_read_only_path_with_config(
+            &link_dir,
+            true,
+            tmp.path(),
+            "path",
+            "test_tool",
+            &cfg,
+        )
+        .expect("should allow symlink resolving within allowed_roots");
+        assert_eq!(resolved, std::fs::canonicalize(&real_dir).expect("canon"));
     }
 }

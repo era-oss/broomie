@@ -1668,59 +1668,158 @@ pub fn evaluate_ebpf_probe(
     }
 }
 
+/// Returns `true` when `candidate` may replace `existing` in the cached eBPF probe slot.
+///
+/// Refuses to downgrade an already-active [`EbpfProbeMode::CoreEbpfActive`] result to a fallback
+/// so a slower transient failure can never clobber an active session for the backoff window.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn should_replace_cached_probe(
+    existing: Option<&EbpfProbeMode>,
+    candidate: &EbpfProbeMode,
+) -> bool {
+    !(matches!(existing, Some(EbpfProbeMode::CoreEbpfActive))
+        && !matches!(candidate, EbpfProbeMode::CoreEbpfActive))
+}
+
+/// Applies a PID-filter map transition using injectable delete/update callbacks.
+///
+/// When widening to wildcard (`desired.is_none()`), deletes [`BPF_PID_FILTER_SENTINEL_KEY`]
+/// **first** so the kernel immediately stops filtering before old PID entries are removed.
+/// When narrowing to a PID set, inserts new PIDs, prunes stale PIDs, and activates the sentinel
+/// last. Returns `Err` on the first syscall failure so callers do not commit `applied_pid_filter`.
+#[cfg(any(target_os = "linux", test))]
+fn apply_pid_filter_transition(
+    applied: Option<&[u32]>,
+    desired: Option<&[u32]>,
+    mut delete_key: impl FnMut(u32) -> Result<(), String>,
+    mut update_key: impl FnMut(u32, u8) -> Result<(), String>,
+) -> Result<(), String> {
+    match desired {
+        None => {
+            delete_key(BPF_PID_FILTER_SENTINEL_KEY)?;
+            let mut first_err = None;
+            if let Some(old_pids) = applied {
+                for &old_pid in old_pids {
+                    if let Err(err) = delete_key(old_pid)
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
+        }
+        Some(pids) => {
+            for &pid in pids {
+                update_key(pid, 1)?;
+            }
+            let mut first_err = None;
+            if let Some(old_pids) = applied {
+                for &old_pid in old_pids {
+                    if !pids.contains(&old_pid)
+                        && let Err(err) = delete_key(old_pid)
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            update_key(BPF_PID_FILTER_SENTINEL_KEY, 1)
+        }
+    }
+}
+
 /// Probes the local host for CO-RE eBPF (Linux) or real-time ETW (Windows) readiness,
 /// starting the live read-only kernel telemetry session when privileges allow and cleanly
 /// degrading to [`EbpfProbeMode::UserSpaceFallback`] otherwise.
+///
+/// Static host limitations (kernel version, missing BTF, missing capabilities) are cached
+/// permanently, while transient session-start failures are retried after a short backoff.
 pub fn probe_ebpf_support() -> EbpfCapabilityReport {
     #[cfg(target_os = "linux")]
     {
-        static CACHED_PROBE: OnceLock<EbpfCapabilityReport> = OnceLock::new();
-        CACHED_PROBE
-            .get_or_init(|| {
-                let release = linux_kernel_release();
-                let btf_present = Path::new(KERNEL_BTF_PATH).is_file();
-                let cap_eff = std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .and_then(|s| parse_cap_eff_from_proc_status(&s));
-                let mut report =
-                    evaluate_ebpf_probe("linux", release.as_deref(), btf_present, cap_eff);
-                if matches!(report.mode, EbpfProbeMode::CoreEbpfActive) {
-                    match ensure_linux_ebpf_session() {
-                        Ok(()) => {
-                            report.mode = EbpfProbeMode::CoreEbpfActive;
-                        }
-                        Err(reason) => {
-                            report.mode = EbpfProbeMode::UserSpaceFallback {
-                                reason: format!(
-                                    "{reason}; using /proc + NETLINK_SOCK_DIAG fallback"
-                                ),
-                            };
-                        }
-                    }
+        type CachedProbe = Option<(EbpfCapabilityReport, Option<Instant>)>;
+        const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+        static CACHED_PROBE: OnceLock<Mutex<CachedProbe>> = OnceLock::new();
+        let cell = CACHED_PROBE.get_or_init(|| Mutex::new(None));
+        let mut guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((ref report, retry_at)) = *guard
+            && retry_at.is_none_or(|deadline| Instant::now() < deadline)
+        {
+            return report.clone();
+        }
+
+        let release = linux_kernel_release();
+        let btf_present = Path::new(KERNEL_BTF_PATH).is_file();
+        let cap_eff = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_cap_eff_from_proc_status(&s));
+        let mut report = evaluate_ebpf_probe("linux", release.as_deref(), btf_present, cap_eff);
+        let retry_at = if matches!(report.mode, EbpfProbeMode::CoreEbpfActive) {
+            match ensure_linux_ebpf_session() {
+                Ok(()) => {
+                    report.mode = EbpfProbeMode::CoreEbpfActive;
+                    None
                 }
-                report
-            })
-            .clone()
+                Err(reason) => {
+                    report.mode = EbpfProbeMode::UserSpaceFallback {
+                        reason: format!("{reason}; using /proc + NETLINK_SOCK_DIAG fallback"),
+                    };
+                    Some(Instant::now() + TRANSIENT_RETRY_BACKOFF)
+                }
+            }
+        } else {
+            None
+        };
+        if should_replace_cached_probe(guard.as_ref().map(|(r, _)| &r.mode), &report.mode) {
+            *guard = Some((report.clone(), retry_at));
+        } else if let Some((ref existing, _)) = *guard {
+            return existing.clone();
+        }
+        report
     }
 
     #[cfg(target_os = "windows")]
     {
-        static CACHED_PROBE: OnceLock<EbpfCapabilityReport> = OnceLock::new();
-        CACHED_PROBE
-            .get_or_init(|| {
-                let _ = Path::new(KERNEL_BTF_PATH);
-                let mut report = evaluate_ebpf_probe("windows", None, false, None);
-                match ensure_windows_etw_session() {
-                    Ok(()) => {
-                        report.mode = evaluate_windows_etw_probe(true, true, None);
-                    }
-                    Err(reason) => {
-                        report.mode = evaluate_windows_etw_probe(false, false, Some(&reason));
-                    }
-                }
-                report
-            })
-            .clone()
+        type CachedProbe = Option<(EbpfCapabilityReport, Option<Instant>)>;
+        const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+        static CACHED_PROBE: OnceLock<Mutex<CachedProbe>> = OnceLock::new();
+        let cell = CACHED_PROBE.get_or_init(|| Mutex::new(None));
+        let mut guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((ref report, retry_at)) = *guard
+            && retry_at.is_none_or(|deadline| Instant::now() < deadline)
+        {
+            return report.clone();
+        }
+
+        let _ = Path::new(KERNEL_BTF_PATH);
+        let mut report = evaluate_ebpf_probe("windows", None, false, None);
+        let retry_at = match ensure_windows_etw_session() {
+            Ok(()) => {
+                report.mode = evaluate_windows_etw_probe(true, true, None);
+                None
+            }
+            Err(reason) => {
+                report.mode = evaluate_windows_etw_probe(false, false, Some(&reason));
+                Some(Instant::now() + TRANSIENT_RETRY_BACKOFF)
+            }
+        };
+        if should_replace_cached_probe(guard.as_ref().map(|(r, _)| &r.mode), &report.mode) {
+            *guard = Some((report.clone(), retry_at));
+        } else if let Some((ref existing, _)) = *guard {
+            return existing.clone();
+        }
+        report
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1972,7 +2071,7 @@ mod linux_bpf {
         Ok(())
     }
 
-    fn bpf_map_delete_pid(map_fd: i32, key: u32) {
+    fn bpf_map_delete_pid(map_fd: i32, key: u32) -> Result<(), String> {
         let mut attr = BpfAttrMapElem {
             map_fd: map_fd as u32,
             _pad: 0,
@@ -1981,14 +2080,26 @@ mod linux_bpf {
             flags: 0,
         };
         // SAFETY: `attr` points to stack-owned `key` alive for the syscall duration.
-        unsafe {
+        let rc = unsafe {
             libc::syscall(
                 libc::SYS_bpf,
                 BPF_MAP_DELETE_ELEM,
                 (&raw mut attr).cast::<libc::c_void>(),
                 std::mem::size_of::<BpfAttrMapElem>(),
-            );
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(format!("BPF_MAP_DELETE_ELEM failed ({err})"));
         }
+        Ok(())
+    }
+
+    pub(super) fn poll_revents_is_fatal(revents: libc::c_short) -> bool {
+        (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
     }
 
     pub fn bpf_prog_load_tracepoint(prog_name: &str, insns: &[BpfInsn]) -> Result<i32, String> {
@@ -2181,12 +2292,34 @@ mod linux_bpf {
         }
     }
 
+    fn event_matches_filter(ev: &EbpfRuntimeEvent, filter: &EbpfEventFilter) -> bool {
+        let pid_ok = filter.pids.is_empty() || filter.pids.contains(&ev.pid);
+        let kind_ok = filter.kinds.is_empty() || filter.kinds.contains(&ev.kind);
+        pid_ok && kind_ok
+    }
+
+    struct LinuxEbpfRingbufState {
+        active_pid_filters: HashMap<u64, Vec<u32>>,
+        /// `None` means wildcard (sentinel deleted, capture all PIDs); `Some(pids)` is the
+        /// sorted deduplicated union of active client PID filters.
+        applied_pid_filter: Option<Vec<u32>>,
+        next_client_id: u64,
+        fanout: std::collections::VecDeque<(u64, EbpfRuntimeEvent)>,
+        next_seq: u64,
+    }
+
+    const FANOUT_RING_CAP: usize = MAX_EBPF_EVENTS_PER_CALL * 2;
+
     /// Active Linux CO-RE eBPF ringbuf session owning the ringbuf map, bounded PID filter map,
     /// mmap'd pages, and attached tracepoint links/perf FDs (cleanly torn down on drop).
+    ///
+    /// Blocking `libc::poll()` runs completely outside `state` so concurrent clients never
+    /// serialize on a 30s wait, never clobber each other's PID filters, and receive independent
+    /// views via the bounded fanout queue.
     pub struct LinuxEbpfRingbufSession {
         ringbuf_fd: OwnedFd,
         pid_filter_fd: OwnedFd,
-        active_pid_filter: Vec<u32>,
+        state: Mutex<LinuxEbpfRingbufState>,
         _attached: Vec<AttachedTracepoint>,
         consumer_ptr: *mut libc::c_void,
         producer_ptr: *mut libc::c_void,
@@ -2195,9 +2328,12 @@ mod linux_bpf {
         boot_epoch_ms: u64,
     }
 
-    // SAFETY: `LinuxEbpfRingbufSession` is exclusively accessed behind a `Mutex`, and all raw
-    // pointers refer to kernel-backed `mmap` regions owned solely by this struct.
+    // SAFETY: `consumer_ptr` and `producer_ptr` refer to kernel-backed `mmap` regions owned
+    // solely by this struct and accessed exclusively while holding `self.state`.
     unsafe impl Send for LinuxEbpfRingbufSession {}
+    // SAFETY: All interior mutation (`consumer_pos`, PID filter map, fanout buffer) is serialized
+    // by `self.state`; `ringbuf_fd` is only read concurrently by `libc::poll()`.
+    unsafe impl Sync for LinuxEbpfRingbufSession {}
 
     impl Drop for LinuxEbpfRingbufSession {
         fn drop(&mut self) {
@@ -2289,7 +2425,13 @@ mod linux_bpf {
             Ok(Self {
                 ringbuf_fd,
                 pid_filter_fd,
-                active_pid_filter: Vec::new(),
+                state: Mutex::new(LinuxEbpfRingbufState {
+                    active_pid_filters: HashMap::new(),
+                    applied_pid_filter: None,
+                    next_client_id: 1,
+                    fanout: std::collections::VecDeque::new(),
+                    next_seq: 1,
+                }),
                 _attached: attached,
                 consumer_ptr,
                 producer_ptr,
@@ -2299,8 +2441,70 @@ mod linux_bpf {
             })
         }
 
-        fn sync_pid_filter_map(&mut self, requested_pids: &[u32]) {
-            let mut normalized: Vec<u32> = requested_pids
+        fn sync_pid_filter_locked(&self, state: &mut LinuxEbpfRingbufState) {
+            let any_wildcard = state.active_pid_filters.is_empty()
+                || state.active_pid_filters.values().any(Vec::is_empty);
+            let desired: Option<Vec<u32>> = if any_wildcard {
+                None
+            } else {
+                let mut union: Vec<u32> = state
+                    .active_pid_filters
+                    .values()
+                    .flat_map(|pids| pids.iter().copied())
+                    .filter(|&pid| pid != BPF_PID_FILTER_SENTINEL_KEY)
+                    .collect();
+                union.sort_unstable();
+                union.dedup();
+                if union.len() > MAX_EBPF_WATCHED_PIDS as usize {
+                    // Too many combined PIDs to fit in the bounded BPF hash map; widen to all PIDs
+                    // and rely on per-client user-space filtering.
+                    None
+                } else {
+                    Some(union)
+                }
+            };
+            if desired == state.applied_pid_filter {
+                return;
+            }
+            match apply_pid_filter_transition(
+                state.applied_pid_filter.as_deref(),
+                desired.as_deref(),
+                |key| bpf_map_delete_pid(self.pid_filter_fd.0, key),
+                |key, val| bpf_map_update_pid(self.pid_filter_fd.0, key, val),
+            ) {
+                Ok(()) => {
+                    state.applied_pid_filter = desired;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "failed to sync eBPF PID filter map; retaining previous applied state"
+                    );
+                }
+            }
+        }
+
+        pub fn poll_events(
+            &self,
+            filter: &EbpfEventFilter,
+            max_events: usize,
+            deadline: Instant,
+        ) -> Vec<EbpfRuntimeEvent> {
+            struct FilterGuard<'a> {
+                session: &'a LinuxEbpfRingbufSession,
+                client_id: u64,
+            }
+            impl Drop for FilterGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut state) = self.session.state.lock() {
+                        state.active_pid_filters.remove(&self.client_id);
+                        self.session.sync_pid_filter_locked(&mut state);
+                    }
+                }
+            }
+
+            let mut normalized: Vec<u32> = filter
+                .pids
                 .iter()
                 .copied()
                 .filter(|&pid| pid != BPF_PID_FILTER_SENTINEL_KEY)
@@ -2308,46 +2512,54 @@ mod linux_bpf {
                 .collect();
             normalized.sort_unstable();
             normalized.dedup();
-            if normalized == self.active_pid_filter {
-                return;
-            }
-            // Remove stale PIDs no longer watched.
-            for &old_pid in &self.active_pid_filter {
-                if !normalized.contains(&old_pid) {
-                    bpf_map_delete_pid(self.pid_filter_fd.0, old_pid);
-                }
-            }
-            if normalized.is_empty() {
-                bpf_map_delete_pid(self.pid_filter_fd.0, BPF_PID_FILTER_SENTINEL_KEY);
-            } else {
-                for &pid in &normalized {
-                    if let Err(err) = bpf_map_update_pid(self.pid_filter_fd.0, pid, 1) {
-                        tracing::debug!(pid, error = %err, "failed to update eBPF PID filter map");
-                    }
-                }
-                if let Err(err) =
-                    bpf_map_update_pid(self.pid_filter_fd.0, BPF_PID_FILTER_SENTINEL_KEY, 1)
-                {
-                    tracing::debug!(error = %err, "failed to activate eBPF PID filter sentinel");
-                }
-            }
-            self.active_pid_filter = normalized;
-        }
 
-        pub fn poll_events(
-            &mut self,
-            filter: &EbpfEventFilter,
-            max_events: usize,
-            deadline: Instant,
-        ) -> Vec<EbpfRuntimeEvent> {
-            self.sync_pid_filter_map(&filter.pids);
+            let (client_id, mut cursor_seq) = {
+                let Ok(mut state) = self.state.lock() else {
+                    return Vec::new();
+                };
+                let id = state.next_client_id;
+                state.next_client_id = state.next_client_id.wrapping_add(1).max(1);
+                state.active_pid_filters.insert(id, normalized);
+                self.sync_pid_filter_locked(&mut state);
+                let start_seq = state.next_seq;
+                (id, start_seq)
+            };
+            let _guard = FilterGuard {
+                session: self,
+                client_id,
+            };
+
+            let all_filter = EbpfEventFilter::default();
             let mut collected = Vec::new();
             loop {
                 let remaining = max_events.saturating_sub(collected.len());
                 if remaining == 0 {
                     break;
                 }
-                self.drain_available(filter, remaining, &mut collected);
+                if let Ok(mut state) = self.state.lock() {
+                    let mut drained = Vec::new();
+                    self.drain_available(&all_filter, MAX_EBPF_EVENTS_PER_CALL, &mut drained);
+                    for ev in drained {
+                        let seq = state.next_seq;
+                        state.next_seq = state.next_seq.saturating_add(1);
+                        state.fanout.push_back((seq, ev));
+                        while state.fanout.len() > FANOUT_RING_CAP {
+                            state.fanout.pop_front();
+                        }
+                    }
+                    for (seq, ev) in &state.fanout {
+                        if *seq < cursor_seq {
+                            continue;
+                        }
+                        cursor_seq = seq.saturating_add(1);
+                        if event_matches_filter(ev, filter) {
+                            collected.push(ev.clone());
+                            if collected.len() >= max_events {
+                                break;
+                            }
+                        }
+                    }
+                }
                 if collected.len() >= max_events {
                     break;
                 }
@@ -2374,12 +2586,19 @@ mod linux_bpf {
                     }
                     break;
                 }
+                if rc > 0 && poll_revents_is_fatal(pfd.revents) {
+                    tracing::debug!(
+                        revents = pfd.revents,
+                        "eBPF ringbuf poll returned terminal revents; stopping poll"
+                    );
+                    break;
+                }
             }
             collected
         }
 
         fn drain_available(
-            &mut self,
+            &self,
             filter: &EbpfEventFilter,
             limit: usize,
             out: &mut Vec<EbpfRuntimeEvent>,
@@ -2428,7 +2647,8 @@ mod linux_bpf {
         }
     }
 
-    static LINUX_EBPF_SESSION: OnceLock<Mutex<Option<LinuxEbpfRingbufSession>>> = OnceLock::new();
+    static LINUX_EBPF_SESSION: OnceLock<Mutex<Option<std::sync::Arc<LinuxEbpfRingbufSession>>>> =
+        OnceLock::new();
 
     pub fn ensure_session() -> Result<(), String> {
         let cell = LINUX_EBPF_SESSION.get_or_init(|| Mutex::new(None));
@@ -2438,7 +2658,7 @@ mod linux_bpf {
         if guard.is_some() {
             return Ok(());
         }
-        let session = LinuxEbpfRingbufSession::start()?;
+        let session = std::sync::Arc::new(LinuxEbpfRingbufSession::start()?);
         *guard = Some(session);
         Ok(())
     }
@@ -2448,9 +2668,11 @@ mod linux_bpf {
         max_events: usize,
         deadline: Instant,
     ) -> Option<Vec<EbpfRuntimeEvent>> {
-        let cell = LINUX_EBPF_SESSION.get()?;
-        let mut guard = cell.lock().ok()?;
-        let session = guard.as_mut()?;
+        let session = {
+            let cell = LINUX_EBPF_SESSION.get()?;
+            let guard = cell.lock().ok()?;
+            std::sync::Arc::clone(guard.as_ref()?)
+        };
         Some(session.poll_events(filter, max_events, deadline))
     }
 
@@ -3048,6 +3270,27 @@ fn ensure_windows_etw_session() -> Result<(), String> {
     windows_etw::ensure_session()
 }
 
+/// Resolves the effective [`EbpfProbeMode`] after attempting to poll an active kernel telemetry
+/// session, guaranteeing `UserSpaceFallback` is reported when the active session is unavailable.
+pub fn resolve_ebpf_poll_mode(
+    probe_mode: EbpfProbeMode,
+    polled: Option<Vec<EbpfRuntimeEvent>>,
+) -> (EbpfProbeMode, Option<Vec<EbpfRuntimeEvent>>) {
+    match (probe_mode, polled) {
+        (EbpfProbeMode::CoreEbpfActive, Some(events)) => {
+            (EbpfProbeMode::CoreEbpfActive, Some(events))
+        }
+        (EbpfProbeMode::CoreEbpfActive, None) => (
+            EbpfProbeMode::UserSpaceFallback {
+                reason: "active kernel telemetry session unavailable; using user-space fallback"
+                    .to_string(),
+            },
+            None,
+        ),
+        (fallback, _) => (fallback, None),
+    }
+}
+
 /// Collects bounded runtime events from the live Linux CO-RE eBPF ringbuf or Windows read-only
 /// ETW session when active, transparently falling back to `/proc` + `NETLINK_SOCK_DIAG` +
 /// `ProcessInspector` user-space inspection when unprivileged or unsupported.
@@ -3075,20 +3318,30 @@ pub fn stream_ebpf_events(
     let mode = report.mode;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
 
-    if matches!(mode, EbpfProbeMode::CoreEbpfActive) {
+    let polled = if matches!(mode, EbpfProbeMode::CoreEbpfActive) {
         #[cfg(target_os = "linux")]
-        if let Some(events) = linux_bpf::poll_active_session(filter, max_events, deadline) {
-            return Ok((EbpfProbeMode::CoreEbpfActive, events));
+        {
+            linux_bpf::poll_active_session(filter, max_events, deadline)
         }
-
         #[cfg(target_os = "windows")]
-        if let Some(events) = windows_etw::poll_active_session(filter, max_events, deadline) {
-            return Ok((EbpfProbeMode::CoreEbpfActive, events));
+        {
+            windows_etw::poll_active_session(filter, max_events, deadline)
         }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (effective_mode, events_opt) = resolve_ebpf_poll_mode(mode, polled);
+    if let Some(events) = events_opt {
+        return Ok((effective_mode, events));
     }
 
     let events = collect_userspace_runtime_events(filter, max_events, deadline);
-    Ok((mode, events))
+    Ok((effective_mode, events))
 }
 
 fn collect_userspace_runtime_events(
@@ -3973,5 +4226,136 @@ format:
         assert_eq!(drained[0].detail, "/home/alice/.ssh/id_ed25519");
         assert_eq!(drained[1].kind, EbpfEventKind::ProcessExec);
         assert_eq!(cons_pos, prod_pos);
+    }
+
+    #[test]
+    fn resolve_ebpf_poll_mode_falls_back_when_active_session_unavailable() {
+        let (mode_none, events_none) = resolve_ebpf_poll_mode(EbpfProbeMode::CoreEbpfActive, None);
+        assert!(
+            matches!(mode_none, EbpfProbeMode::UserSpaceFallback { .. }),
+            "None polled result must degrade mode to UserSpaceFallback"
+        );
+        assert!(events_none.is_none());
+
+        let (mode_ok, events_ok) =
+            resolve_ebpf_poll_mode(EbpfProbeMode::CoreEbpfActive, Some(Vec::new()));
+        assert_eq!(mode_ok, EbpfProbeMode::CoreEbpfActive);
+        assert_eq!(events_ok, Some(Vec::new()));
+
+        let fallback = EbpfProbeMode::UserSpaceFallback {
+            reason: "unprivileged".to_string(),
+        };
+        let (mode_fb, events_fb) = resolve_ebpf_poll_mode(fallback.clone(), Some(Vec::new()));
+        assert_eq!(mode_fb, fallback);
+        assert!(events_fb.is_none());
+    }
+
+    #[test]
+    fn pid_filter_transition_deletes_sentinel_first_and_preserves_state_on_error() {
+        let ops = std::cell::RefCell::new(Vec::new());
+        apply_pid_filter_transition(
+            Some(&[100, 200]),
+            None,
+            |key| {
+                ops.borrow_mut().push(("del", key));
+                Ok(())
+            },
+            |key, _val| {
+                ops.borrow_mut().push(("upd", key));
+                Ok(())
+            },
+        )
+        .expect("widening to wildcard must succeed");
+        assert_eq!(
+            ops.into_inner(),
+            vec![
+                ("del", BPF_PID_FILTER_SENTINEL_KEY),
+                ("del", 100),
+                ("del", 200),
+            ],
+            "sentinel must be deleted before old PIDs when widening to wildcard"
+        );
+
+        let mut ops_err = Vec::new();
+        let err = apply_pid_filter_transition(
+            Some(&[100]),
+            None,
+            |key| {
+                ops_err.push(("del", key));
+                if key == BPF_PID_FILTER_SENTINEL_KEY {
+                    Err("sentinel delete failed".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_k, _v| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            ops_err,
+            vec![("del", BPF_PID_FILTER_SENTINEL_KEY)],
+            "must not delete old PIDs if sentinel delete fails"
+        );
+
+        let ops_narrow = std::cell::RefCell::new(Vec::new());
+        let narrow_err = apply_pid_filter_transition(
+            Some(&[100]),
+            Some(&[200, 300]),
+            |key| {
+                ops_narrow.borrow_mut().push(("del", key));
+                Ok(())
+            },
+            |key, _val| {
+                ops_narrow.borrow_mut().push(("upd", key));
+                if key == BPF_PID_FILTER_SENTINEL_KEY {
+                    Err("sentinel update failed".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(narrow_err.is_err());
+        assert_eq!(
+            ops_narrow.into_inner(),
+            vec![
+                ("upd", 200),
+                ("upd", 300),
+                ("del", 100),
+                ("upd", BPF_PID_FILTER_SENTINEL_KEY),
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_probe_refuses_to_downgrade_active_session_to_fallback() {
+        let fallback = EbpfProbeMode::UserSpaceFallback {
+            reason: "transient".to_string(),
+        };
+        assert!(!should_replace_cached_probe(
+            Some(&EbpfProbeMode::CoreEbpfActive),
+            &fallback
+        ));
+        assert!(should_replace_cached_probe(
+            Some(&fallback),
+            &EbpfProbeMode::CoreEbpfActive
+        ));
+        assert!(should_replace_cached_probe(None, &fallback));
+        assert!(should_replace_cached_probe(
+            Some(&EbpfProbeMode::CoreEbpfActive),
+            &EbpfProbeMode::CoreEbpfActive
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_poll_revents_is_fatal_detects_error_hup_and_nval() {
+        assert!(!linux_bpf::poll_revents_is_fatal(0));
+        assert!(!linux_bpf::poll_revents_is_fatal(libc::POLLIN));
+        assert!(linux_bpf::poll_revents_is_fatal(libc::POLLERR));
+        assert!(linux_bpf::poll_revents_is_fatal(libc::POLLHUP));
+        assert!(linux_bpf::poll_revents_is_fatal(libc::POLLNVAL));
+        assert!(linux_bpf::poll_revents_is_fatal(
+            libc::POLLIN | libc::POLLERR
+        ));
     }
 }

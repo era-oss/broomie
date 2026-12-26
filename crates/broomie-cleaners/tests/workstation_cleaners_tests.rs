@@ -1408,10 +1408,20 @@ async fn antigravity_cli_conversations_delegate_to_native_cli_pruner() {
             .as_deref()
             .is_some_and(|n| n.contains("agy conversations clean"))
     );
-    assert_eq!(
-        conv_item.size_bytes,
-        std::fs::metadata(&stale).expect("stale meta").len()
-    );
+    let stale_meta = std::fs::metadata(&stale).expect("stale meta");
+    let expected_stale_bytes = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let alloc = stale_meta.blocks().saturating_mul(512);
+            if alloc > 0 { alloc } else { stale_meta.len() }
+        }
+        #[cfg(not(unix))]
+        {
+            stale_meta.len()
+        }
+    };
+    assert_eq!(conv_item.size_bytes, expected_stale_bytes);
 
     // Never emitted as FileDelete, and the per-conversation DBs stay protected from direct deletion.
     for forbidden in [

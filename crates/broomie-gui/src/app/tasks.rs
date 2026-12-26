@@ -275,6 +275,10 @@ impl GuiTaskManager {
         out
     }
 
+    pub(super) fn slot_gen(&self, slot: TaskSlot) -> Option<u64> {
+        self.slots.get(&slot).map(|active| active.gen_id)
+    }
+
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) -> bool {
         self.cancel_slot_returning_info(slot).is_some()
     }
@@ -516,15 +520,22 @@ impl GuiTaskManager {
                     })
                 };
 
-                if wants_fan_sample {
+                let fan_task = if wants_fan_sample {
                     let sampled_fan_out = Arc::clone(&sampled_fan_rpm);
-                    tokio::spawn(async move {
-                        let rpm = sample_host_fan_rpm().await;
-                        if let Ok(mut slot) = sampled_fan_out.lock() {
-                            *slot = Some(rpm);
+                    let cancel_fan = cancel.clone();
+                    Some(tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel_fan.cancelled() => {}
+                            rpm = sample_host_fan_rpm() => {
+                                if let Ok(mut slot) = sampled_fan_out.lock() {
+                                    *slot = Some(rpm);
+                                }
+                            }
                         }
-                    });
-                }
+                    }))
+                } else {
+                    None
+                };
 
                 let handle_ref = handle.clone();
                 let saw_auth_failed = Arc::new(AtomicBool::new(false));
@@ -678,10 +689,17 @@ impl GuiTaskManager {
                                     s.gui.apply_task_slot_error(slot, msg.clone());
                                 }
                                 crate::app::notifications::notify_core_event_if_minimized(s, &ev);
-                                s.gui.apply_event(reconcile_live_update_event(
-                                    ev,
-                                    env!("CARGO_PKG_VERSION"),
-                                ));
+                                if let CoreEvent::ConfigUpdated(config) = ev {
+                                    let from_settings_save = s.gui.settings_save_pending
+                                        && slot == TaskSlot::ConfigSave
+                                        && s.gui.settings_save_gen == Some(gen_id);
+                                    s.gui.apply_config_updated(config, from_settings_save);
+                                } else {
+                                    s.gui.apply_event(reconcile_live_update_event(
+                                        ev,
+                                        env!("CARGO_PKG_VERSION"),
+                                    ));
+                                }
                                 if !media_quality_paths.is_empty() {
                                     let expected_gen = s.gui.media_quality_gen;
                                     let q_handle = s.app_handle.clone();
@@ -827,6 +845,23 @@ impl GuiTaskManager {
                     });
                 })
                 .await;
+
+                if let Some(fan_handle) = fan_task {
+                    fan_handle.abort();
+                }
+                if let Some(final_fan_rpm) = sampled_fan_rpm.lock().ok().and_then(|mut g| g.take()) {
+                    let fan_update_handle = handle.clone();
+                    fan_update_handle.update_if(move |s: &mut RuneAppState, _tx: &mut Tx| {
+                        if !s.tasks.is_current(slot, gen_id) {
+                            return false;
+                        }
+                        if s.gui.fan_rpm == final_fan_rpm {
+                            return false;
+                        }
+                        s.gui.fan_rpm = final_fan_rpm;
+                        s.window_visible
+                    });
+                }
 
                 match exec_fut.await {
                     Ok(Ok(())) => {}
@@ -1474,10 +1509,13 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::MediaThumbnails => {
             gui.media_thumbnails_requested.clear();
         }
+        TaskSlot::ConfigSave => {
+            gui.settings_save_pending = false;
+            gui.settings_save_gen = None;
+        }
         TaskSlot::Mutation => {
             gui.apps_reload_needed = false;
             gui.dev_clean_rescan_needed = None;
-            gui.settings_save_pending = false;
             gui.smart_care_applying = false;
             gui.disk_hook_running = false;
             gui.wsl_compacting = false;
@@ -2150,6 +2188,68 @@ mod tests {
         sync_task_state(&mut gui, &mgr);
         assert!(gui.running_tasks.is_empty());
         assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_save_slot_does_not_cancel_mutation() -> Result<(), String> {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let spec = AppSpec::new(
+            "test-config-save-slot",
+            (800.0, 600.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let mut mgr = GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&backend),
+            app.handle(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+
+        mgr.spawn_command(
+            TaskSlot::Mutation,
+            CoreCommand::CleanItems {
+                items: Vec::new(),
+                mode: broomie_core::DeletionMode::DryRun,
+                allow_active: false,
+            },
+        );
+        let mut_gen = mgr
+            .slots
+            .get(&TaskSlot::Mutation)
+            .ok_or_else(|| "missing Mutation slot".to_string())?
+            .gen_id;
+        let mut_cancel = mgr
+            .slots
+            .get(&TaskSlot::Mutation)
+            .ok_or_else(|| "missing Mutation slot".to_string())?
+            .cancel
+            .clone();
+
+        mgr.spawn_command(
+            TaskSlot::ConfigSave,
+            CoreCommand::SaveConfig(Box::new(gui.config.clone())),
+        );
+        assert!(mgr.is_current(TaskSlot::Mutation, mut_gen));
+        assert!(!mut_cancel.is_cancelled());
+        assert!(mgr.is_slot_active(TaskSlot::ConfigSave));
+        sync_task_state(&mut gui, &mgr);
+        // ConfigSave is silent on the bottom progress bar.
+        assert!(
+            gui.running_tasks
+                .iter()
+                .all(|t| t.slot != TaskSlot::ConfigSave)
+        );
+        assert!(
+            gui.running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::Mutation)
+        );
+        mgr.cancel_slot(TaskSlot::ConfigSave);
+        mgr.cancel_slot(TaskSlot::Mutation);
         Ok(())
     }
 

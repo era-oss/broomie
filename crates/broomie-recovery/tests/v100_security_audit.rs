@@ -35,7 +35,7 @@ use broomie_recovery::{
     ScanCategories, ScanMode, SecretRecoveryKey, SourceFile, SynologyShrLayer, SynologyShrMember,
     UnlockCredential, VirtualRaidConfig, VirtualRaidLayout, VirtualRaidLevel,
     VirtualRaidMemberSpec, VirtualRaidReader, check_destination, compute_raid6_pq_into,
-    create_ddrescue_image_with_thermal, export_candidates, fill_bad_sectors_in_image,
+    create_ddrescue_image_with_thermal_and_interval, export_candidates, fill_bad_sectors_in_image,
     format_gnu_mapfile, generate_domain_mapfile_from_free_map, intersect_domain_mapfile,
     quarantine_file, restore_quarantined_file, scan_source_reader, stitch_camera_video_acr,
     stitch_camera_video_acr_from_reader, unlock_encrypted_source_in_ram,
@@ -727,7 +727,7 @@ fn v100_strict_readonly_stage_a_ddrescue_fill_mode_and_thermal_pause() -> TestRe
     let probe_idx = AtomicUsize::new(0);
     let mut paused_temps = Vec::new();
     let mut resumed = false;
-    let summary = create_ddrescue_image_with_thermal(
+    let summary = create_ddrescue_image_with_thermal_and_interval(
         &src_reader,
         512,
         &guard.path,
@@ -735,6 +735,7 @@ fn v100_strict_readonly_stage_a_ddrescue_fill_mode_and_thermal_pause() -> TestRe
         &out_map,
         &opts,
         &CancellationToken::new(),
+        std::time::Duration::ZERO,
         || match probe_idx.fetch_add(1, Ordering::SeqCst) {
             0 => Some(55),
             1 => Some(56),

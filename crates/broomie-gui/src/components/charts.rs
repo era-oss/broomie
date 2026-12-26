@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use broomie_core::Language;
 use broomie_core::analyzer::{
@@ -12,6 +13,7 @@ use broomie_core::analyzer::{
     classify_file_visual_category,
 };
 use broomie_core::monitor::{HealthGrade, SystemHealthScore};
+use broomie_core::platform::sandbox::path_starts_with;
 use broomie_i18n::{tr, tr_fmt};
 use chrono::Utc;
 use rune::{Align, Color, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
@@ -1222,14 +1224,13 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         a: if theme.dark { 0.24 } else { 0.30 },
     };
 
-    let rects_owned = rects.to_vec();
+    let rects_owned: Arc<[TreemapRect]> = Arc::from(rects);
     let staged_flags: Vec<bool> = rects
         .iter()
         .map(|r| {
-            basket
-                .items()
-                .iter()
-                .any(|item| item.path == r.path || (item.is_dir && r.path.starts_with(&item.path)))
+            basket.items().iter().any(|item| {
+                item.path == r.path || (item.is_dir && path_starts_with(&r.path, &item.path))
+            })
         })
         .collect();
     let max_bytes = rects.iter().map(|r| r.size_bytes).max().unwrap_or(1).max(1);
@@ -1261,7 +1262,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
     let bg_fill = k.c.bg_base;
     let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
         let mut shape = Shape::new();
-        for r in &rects_owned {
+        for r in rects_owned.iter() {
             let pad = 1.5;
             let rw = (r.w - pad * 2.0).max(2.0);
             let rh = (r.h - pad * 2.0).max(2.0);
@@ -1771,7 +1772,7 @@ pub fn provenance_short_tag(flags: NodeProvenanceFlags) -> Option<&'static str> 
 pub fn interactive_treemap_v3<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
-    nested_rects: &[NestedTreemapRect],
+    nested_rects: &Arc<[NestedTreemapRect]>,
     tile_colors_rgba: Option<&[[f32; 4]]>,
     hovered_meta: Option<(u64, Option<chrono::DateTime<Utc>>)>,
     width: f32,
@@ -1800,14 +1801,14 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         a: if theme.dark { 0.24 } else { 0.30 },
     };
 
-    let rects_owned: Vec<NestedTreemapRect> = nested_rects.to_vec();
+    let rects_owned: Arc<[NestedTreemapRect]> = Arc::clone(nested_rects);
     let staged_flags: Vec<bool> = nested_rects
         .iter()
         .map(|nr| {
             !nr.is_other
                 && basket.items().iter().any(|item| {
                     item.path == nr.rect.path
-                        || (item.is_dir && nr.rect.path.starts_with(&item.path))
+                        || (item.is_dir && path_starts_with(&nr.rect.path, &item.path))
                 })
         })
         .collect();
@@ -1892,7 +1893,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         .collect();
     let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
         let mut shape = Shape::new();
-        for nr in &rects_owned {
+        for nr in rects_owned.iter() {
             let r = &nr.rect;
             let pad = 1.5;
             let rw = (r.w - pad * 2.0).max(2.0);
@@ -2448,7 +2449,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
 pub fn interactive_sunburst<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
-    arcs: &[SunburstArc],
+    arcs: &Arc<Vec<SunburstArc>>,
     active_node: &DiskTreeNode,
     basis: DiskSizeBasis,
     width: f32,
@@ -2461,7 +2462,7 @@ pub fn interactive_sunburst<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let ring_size = width.min(height).clamp(200.0, 320.0);
-    let arcs_owned = arcs.to_vec();
+    let arcs_owned = Arc::clone(arcs);
     let palette = theme.chart_palette;
     let track_bg = k.c.layer_03;
     let hovered_owned = hovered_path.cloned();

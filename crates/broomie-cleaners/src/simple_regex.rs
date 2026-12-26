@@ -251,17 +251,16 @@ impl SimpleRegex {
         stamp_gen: u32,
     ) -> bool {
         let mut sp = 0usize;
-        if let Ok(entry_u16) = u16::try_from(entry) {
+        if let Ok(entry_u16) = u16::try_from(entry)
+            && stamps[entry] != stamp_gen
+        {
+            stamps[entry] = stamp_gen;
             stack[sp] = entry_u16;
             sp += 1;
         }
         while sp > 0 {
             sp -= 1;
             let idx = usize::from(stack[sp]);
-            if stamps[idx] == stamp_gen {
-                continue;
-            }
-            stamps[idx] = stamp_gen;
             match self.states[idx] {
                 State::Accept => return true,
                 State::Match(_, _) => {
@@ -269,18 +268,27 @@ impl SimpleRegex {
                     *out_len += 1;
                 }
                 State::Split(a, b) => {
-                    stack[sp] = a as u16;
-                    stack[sp + 1] = b as u16;
-                    sp += 2;
+                    if stamps[a] != stamp_gen {
+                        stamps[a] = stamp_gen;
+                        stack[sp] = a as u16;
+                        sp += 1;
+                    }
+                    if stamps[b] != stamp_gen {
+                        stamps[b] = stamp_gen;
+                        stack[sp] = b as u16;
+                        sp += 1;
+                    }
                 }
                 State::AnchorStart(next) => {
-                    if at_start {
+                    if at_start && stamps[next] != stamp_gen {
+                        stamps[next] = stamp_gen;
                         stack[sp] = next as u16;
                         sp += 1;
                     }
                 }
                 State::AnchorEnd(next) => {
-                    if at_end {
+                    if at_end && stamps[next] != stamp_gen {
+                        stamps[next] = stamp_gen;
                         stack[sp] = next as u16;
                         sp += 1;
                     }

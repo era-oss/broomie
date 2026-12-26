@@ -67,6 +67,7 @@ pub enum TaskSlot {
     Plan,
     Update,
     DaemonJobs,
+    ConfigSave,
     Mutation,
 }
 
@@ -119,6 +120,7 @@ impl TaskSlot {
             Self::Plan => "plan",
             Self::Update => "update",
             Self::DaemonJobs => "daemon-jobs",
+            Self::ConfigSave => "config-save",
             Self::Mutation => "mutation",
         }
     }
@@ -171,6 +173,7 @@ impl TaskSlot {
             Self::Plan => tr(lang, "gui.state.cleanup_plan_evaluation"),
             Self::Update => tr(lang, "gui.state.update_check_apply"),
             Self::DaemonJobs => tr(lang, "gui.state.logs_daemon_query"),
+            Self::ConfigSave => tr(lang, "settings.save"),
             Self::Mutation => tr(lang, "gui.state.cleanup_system_action"),
         }
     }
@@ -219,7 +222,8 @@ impl TaskSlot {
     pub const fn is_mutation_priority(self) -> bool {
         matches!(
             self,
-            Self::Mutation
+            Self::ConfigSave
+                | Self::Mutation
                 | Self::Update
                 | Self::RecoveryExport
                 | Self::RecoveryEmptyTrash
@@ -292,6 +296,7 @@ impl TaskSlot {
             | Self::Hygiene
             | Self::Plan
             | Self::Update
+            | Self::ConfigSave
             | Self::Mutation => None,
         }
     }
@@ -301,7 +306,10 @@ impl TaskSlot {
     pub const fn is_silent_on_bottom_bar(self) -> bool {
         matches!(
             self,
-            Self::MonitorTick | Self::MonitorProcessInspect | Self::MediaThumbnails
+            Self::MonitorTick
+                | Self::MonitorProcessInspect
+                | Self::MediaThumbnails
+                | Self::ConfigSave
         )
     }
 }

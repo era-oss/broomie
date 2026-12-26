@@ -7393,7 +7393,18 @@ menubar.ram.wired	Résidente
 menubar.ram.compressed	Compressée
 menubar.ram.cached	Cache
 menubar.ram.swap	Swap
+menubar.ram.swap_rate	Débit swap
 menubar.ram.pressure	Pression mémoire
+menubar.disk.smart_ok	OK
+menubar.disk.smart_fail	ÉCHEC
+menubar.disk.smart_wear	usure {0}
+menubar.clock.wd_mon	Lu
+menubar.clock.wd_tue	Ma
+menubar.clock.wd_wed	Me
+menubar.clock.wd_thu	Je
+menubar.clock.wd_fri	Ve
+menubar.clock.wd_sat	Sa
+menubar.clock.wd_sun	Di
 menubar.ram.paging	Pagination
 menubar.disk.none	Aucun volume analysé pour l'instant.
 menubar.disk.io	Lecture / Écriture

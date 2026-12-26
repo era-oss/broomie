@@ -420,7 +420,7 @@ pub(super) fn try_dispatch_live(
         match &action {
             GuiAction::SetUpdateChannel(_) => {
                 let cfg = s.gui.settings_draft.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+                s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
                 if s.try_spawn_scan_cmd(TaskSlot::Update, build_manual_update_check_cmd(), true)
                     == SpawnOutcome::Spawned
                 {
@@ -430,14 +430,14 @@ pub(super) fn try_dispatch_live(
             GuiAction::SelectLlmProfile(id) => {
                 refresh_keychain_presence_for_id(&mut s.gui, id);
                 let cfg = s.gui.settings_draft.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+                s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             GuiAction::AddLlmPresetProfile(_) => {
                 if let Some(id) = s.gui.llm_selected_profile_id.clone() {
                     refresh_keychain_presence_for_id(&mut s.gui, &id);
                 }
                 let cfg = s.gui.settings_draft.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+                s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             GuiAction::DeleteLlmProfile(id) => {
                 let keychain = OsKeychainBackend::new();
@@ -445,7 +445,7 @@ pub(super) fn try_dispatch_live(
                     tracing::debug!(%err, "failed removing LLM API key from OS keychain");
                 }
                 let cfg = s.gui.settings_draft.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+                s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             GuiAction::SetLlmProfileProtocol { .. }
             | GuiAction::ApplyLlmProfileBaseUrl
@@ -455,7 +455,7 @@ pub(super) fn try_dispatch_live(
             | GuiAction::ToggleLlmProfileZeroRetention(_)
             | GuiAction::SetPreMutationMode(_) => {
                 let cfg = s.gui.settings_draft.clone();
-                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+                s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             }
             _ => {}
         }

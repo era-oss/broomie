@@ -807,6 +807,7 @@ impl GuiState {
                     &[("gpus", &gpus), ("procs", &procs)],
                 );
                 self.deep_sensors = Some(*snap);
+                self.deep_sensors_version = self.deep_sensors_version.wrapping_add(1);
                 self.busy = false;
             }
             CoreEvent::BootProfileReady(report) => {

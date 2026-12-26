@@ -62,7 +62,7 @@ fn tui_reduced_motion_toggle_persists_and_freezes_spinner_ticks() {
     state.apply_action(Action::SelectTab(TabId::Cleaner));
     let _eff = state.apply_action(Action::TriggerScan);
     assert!(state.is_busy);
-    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(250));
 
     // Toggle setting #46 (Reduce Motion) inside Settings
     state.apply_action(Action::SelectTab(TabId::Settings));

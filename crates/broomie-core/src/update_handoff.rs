@@ -839,9 +839,11 @@ fn run_windows_msi_direct(msi: &Path) -> Result<(), BroomieError> {
 #[cfg(windows)]
 fn stop_windows_helper_service_if_running() -> bool {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+        SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     };
 
     let wide_name: Vec<u16> = std::ffi::OsStr::new(HELPER_SERVICE_NAME)
@@ -863,7 +865,36 @@ fn stop_windows_helper_service_if_running() -> bool {
     // SAFETY: `SERVICE_STATUS` is a plain C struct of integers, for which an all-zero value is valid.
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: `svc` has SERVICE_STOP access and `status` is valid out-pointer.
-    let stopped = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) != 0 };
+    let control_ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) != 0 };
+    let (mut stopped, should_poll) = if control_ok {
+        let is_stopped = status.dwCurrentState == SERVICE_STOPPED;
+        (is_stopped, !is_stopped)
+    } else {
+        // SAFETY: `svc` has SERVICE_QUERY_STATUS access and `status` is a valid out-pointer.
+        let queried = unsafe { QueryServiceStatus(svc, &mut status) != 0 };
+        if queried {
+            (
+                status.dwCurrentState == SERVICE_STOPPED,
+                status.dwCurrentState == SERVICE_STOP_PENDING,
+            )
+        } else {
+            (false, false)
+        }
+    };
+    if !stopped && should_poll {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: `svc` has SERVICE_QUERY_STATUS access and `status` is a valid out-pointer.
+            if unsafe { QueryServiceStatus(svc, &mut status) == 0 } {
+                break;
+            }
+            if status.dwCurrentState == SERVICE_STOPPED {
+                stopped = true;
+                break;
+            }
+        }
+    }
     // SAFETY: Close both service and SCM handles cleanly.
     unsafe {
         CloseServiceHandle(svc);

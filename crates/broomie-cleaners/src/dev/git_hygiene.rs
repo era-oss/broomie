@@ -2378,7 +2378,7 @@ fn cow_seed_dependency_dir(src_dir: &Path, dst_dir: &Path) -> (u64, u64) {
                     };
                     let resolved_norm = std::fs::canonicalize(&resolved_link)
                         .unwrap_or_else(|_| normalize_lexical_path(&resolved_link));
-                    if !resolved_norm.starts_with(&src_canon) {
+                    if !broomie_platform::path_starts_with(&resolved_norm, &src_canon) {
                         continue;
                     }
                     if let Some(parent) = target_path.parent()

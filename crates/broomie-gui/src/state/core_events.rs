@@ -11,6 +11,74 @@ use super::formatting::format_os;
 use super::*;
 
 impl GuiState {
+    /// Applies a [`CoreEvent::ConfigUpdated`] event, clearing `settings_save_pending` and
+    /// overwriting a dirty `settings_draft` only when `from_settings_save` is true.
+    pub fn apply_config_updated(&mut self, config: Box<BroomieConfig>, from_settings_save: bool) {
+        if from_settings_save {
+            self.settings_save_pending = false;
+            self.settings_save_gen = None;
+            let lang = config.lang;
+            self.status_message = tr_fmt(
+                lang,
+                "gui_m.core.config_saved",
+                &[
+                    ("days", &config.idle_days.to_string()),
+                    (
+                        "profile",
+                        format_scan_profile_localized(lang, config.default_profile),
+                    ),
+                ],
+            );
+        }
+        let mut config = *config;
+        config.ensure_builtin_hygiene_profiles();
+        if let Some(learned) = config
+            .media_selection_learning
+            .preferred_strategy
+            .as_deref()
+            .and_then(disk::parse_smart_select_strategy)
+        {
+            self.media_smart_strategy = learned;
+        }
+        self.ui_mode = GuiUiMode::from(config.ui_mode);
+        self.config = config.clone();
+        if from_settings_save || !self.settings_dirty {
+            self.dev_idle_days = config.idle_days;
+            self.settings_draft = config;
+            self.settings_dirty = false;
+        } else {
+            self.settings_draft.ui_mode = config.ui_mode;
+            self.settings_draft.pinned_packages = config.pinned_packages.clone();
+            self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
+            self.settings_draft.onboarding_completed = config.onboarding_completed;
+            self.settings_draft.gui_onboarding_completed = config.gui_onboarding_completed;
+            self.settings_draft.onboarding_persona = config.onboarding_persona;
+            self.settings_draft.skipped_update_version = config.skipped_update_version.clone();
+            for builtin in &config.hygiene_profiles {
+                if let Some(existing) = self
+                    .settings_draft
+                    .hygiene_profiles
+                    .iter_mut()
+                    .find(|p| p.name == builtin.name)
+                {
+                    *existing = builtin.clone();
+                } else {
+                    self.settings_draft.hygiene_profiles.push(builtin.clone());
+                }
+            }
+        }
+        self.refresh_dev_sweep_steps();
+        for entry in &mut self.browser_domains {
+            entry.is_allowlisted = self
+                .config
+                .whitelist_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&entry.domain));
+        }
+        self.bump_cleaner_data_version();
+        self.busy = false;
+    }
+
     /// Applies a single [`CoreEvent`] emitted by [`broomie_core::CoreBackend::execute`] to this state.
     pub fn apply_event(&mut self, event: CoreEvent) {
         match event {
@@ -282,69 +350,9 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::ConfigUpdated(config) => {
-                let from_settings_save = std::mem::take(&mut self.settings_save_pending);
-                if from_settings_save {
-                    let lang = config.lang;
-                    self.status_message = tr_fmt(
-                        lang,
-                        "gui_m.core.config_saved",
-                        &[
-                            ("days", &config.idle_days.to_string()),
-                            (
-                                "profile",
-                                format_scan_profile_localized(lang, config.default_profile),
-                            ),
-                        ],
-                    );
-                }
-                let mut config = *config;
-                config.ensure_builtin_hygiene_profiles();
-                if let Some(learned) = config
-                    .media_selection_learning
-                    .preferred_strategy
-                    .as_deref()
-                    .and_then(disk::parse_smart_select_strategy)
-                {
-                    self.media_smart_strategy = learned;
-                }
-                self.ui_mode = GuiUiMode::from(config.ui_mode);
-                self.config = config.clone();
-                if from_settings_save || !self.settings_dirty {
-                    self.dev_idle_days = config.idle_days;
-                    self.settings_draft = config;
-                    self.settings_dirty = false;
-                } else {
-                    self.settings_draft.ui_mode = config.ui_mode;
-                    self.settings_draft.pinned_packages = config.pinned_packages.clone();
-                    self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
-                    self.settings_draft.onboarding_completed = config.onboarding_completed;
-                    self.settings_draft.gui_onboarding_completed = config.gui_onboarding_completed;
-                    self.settings_draft.onboarding_persona = config.onboarding_persona;
-                    self.settings_draft.skipped_update_version =
-                        config.skipped_update_version.clone();
-                    for builtin in &config.hygiene_profiles {
-                        if let Some(existing) = self
-                            .settings_draft
-                            .hygiene_profiles
-                            .iter_mut()
-                            .find(|p| p.name == builtin.name)
-                        {
-                            *existing = builtin.clone();
-                        } else {
-                            self.settings_draft.hygiene_profiles.push(builtin.clone());
-                        }
-                    }
-                }
-                self.refresh_dev_sweep_steps();
-                for entry in &mut self.browser_domains {
-                    entry.is_allowlisted = self
-                        .config
-                        .whitelist_domains
-                        .iter()
-                        .any(|d| d.eq_ignore_ascii_case(&entry.domain));
-                }
-                self.bump_cleaner_data_version();
-                self.busy = false;
+                let from_settings_save =
+                    self.settings_save_pending && self.settings_save_gen.is_none();
+                self.apply_config_updated(config, from_settings_save);
             }
             CoreEvent::AutoStartStatusReady(status) => {
                 let lang = self.active_lang();
@@ -2458,5 +2466,66 @@ impl GuiState {
             }
         }
         self.maybe_flush_pending_update_popup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_core::platform::PlatformProfile;
+
+    #[test]
+    fn settings_save_gen_protects_pending_save_and_dirty_draft() {
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.settings_draft.idle_days = 45;
+        gui.settings_dirty = true;
+        gui.settings_save_pending = true;
+        gui.settings_save_gen = Some(42);
+
+        // External / unrelated ConfigUpdated must NOT clear pending state or overwrite dirty draft.
+        let mut quick_cfg = gui.config.clone();
+        quick_cfg.idle_days = 14;
+        quick_cfg.menubar_stats.paused = true;
+        gui.apply_event(CoreEvent::ConfigUpdated(Box::new(quick_cfg)));
+        assert!(gui.settings_save_pending);
+        assert_eq!(gui.settings_save_gen, Some(42));
+        assert!(gui.settings_dirty);
+        assert_eq!(gui.settings_draft.idle_days, 45);
+        assert!(gui.config.menubar_stats.paused);
+
+        // Matching save clears pending state/gen and syncs draft cleanly.
+        let mut saved_cfg = gui.settings_draft.clone();
+        saved_cfg.idle_days = 45;
+        gui.apply_config_updated(Box::new(saved_cfg), true);
+        assert!(!gui.settings_save_pending);
+        assert_eq!(gui.settings_save_gen, None);
+        assert!(!gui.settings_dirty);
+        assert_eq!(gui.config.idle_days, 45);
+    }
+
+    #[test]
+    fn deep_sensors_ready_bumps_monotonic_version_even_with_same_timestamp() {
+        use broomie_core::monitor::{DeepSensorsSnapshot, ThermalThrottleState};
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        let ts = chrono::Utc::now();
+        let make_snap = || DeepSensorsSnapshot {
+            captured_at: ts,
+            platform: "linux".to_string(),
+            apple_silicon: None,
+            linux_psi: None,
+            gpus: Vec::new(),
+            process_gpu_usage: Vec::new(),
+            npu: None,
+            notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: ThermalThrottleState::Unknown,
+            fanless_hint: false,
+        };
+        assert_eq!(gui.deep_sensors_version, 0);
+        gui.apply_event(CoreEvent::DeepSensorsReady(Box::new(make_snap())));
+        assert_eq!(gui.deep_sensors_version, 1);
+        gui.apply_event(CoreEvent::DeepSensorsReady(Box::new(make_snap())));
+        assert_eq!(gui.deep_sensors_version, 2);
     }
 }

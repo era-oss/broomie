@@ -7392,7 +7392,18 @@ menubar.ram.wired	Reserviert
 menubar.ram.compressed	Komprimiert
 menubar.ram.cached	Cache
 menubar.ram.swap	Swap
+menubar.ram.swap_rate	Swap-Rate
 menubar.ram.pressure	Speicherdruck
+menubar.disk.smart_ok	OK
+menubar.disk.smart_fail	FEHLER
+menubar.disk.smart_wear	Verschleiß {0}
+menubar.clock.wd_mon	Mo
+menubar.clock.wd_tue	Di
+menubar.clock.wd_wed	Mi
+menubar.clock.wd_thu	Do
+menubar.clock.wd_fri	Fr
+menubar.clock.wd_sat	Sa
+menubar.clock.wd_sun	So
 menubar.ram.paging	Paging-Rate
 menubar.disk.none	Noch keine Laufwerke erfasst.
 menubar.disk.io	Lesen / Schreiben

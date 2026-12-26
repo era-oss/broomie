@@ -1,4 +1,6 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::app::{
     AgentStorageAgeFilter, AgentStorageSortBy, AgentsSubView, AppState, CleanerCategoryFilter,
@@ -1981,7 +1983,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
 /// Maps a crossterm [`MouseEvent`] into a semantic [`Action`].
 pub fn map_mouse_event(mouse: MouseEvent) -> Action {
     match mouse.kind {
-        MouseEventKind::Down(_) => Action::MouseClick(mouse.column, mouse.row),
+        MouseEventKind::Down(MouseButton::Left) => Action::MouseClick(mouse.column, mouse.row),
         MouseEventKind::ScrollUp => Action::MouseScrollAt {
             delta: -1,
             col: mouse.column,
@@ -1993,5 +1995,36 @@ pub fn map_mouse_event(mouse: MouseEvent) -> Action {
             row: mouse.row,
         },
         _ => Action::Noop,
+    }
+}
+
+#[cfg(test)]
+mod mouse_action_tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn map_mouse_event_ignores_right_and_middle_clicks() {
+        let left = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let middle = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(map_mouse_event(left), Action::MouseClick(10, 5));
+        assert_eq!(map_mouse_event(right), Action::Noop);
+        assert_eq!(map_mouse_event(middle), Action::Noop);
     }
 }

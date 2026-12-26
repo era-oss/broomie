@@ -675,8 +675,27 @@ impl ResourceMonitor {
         } else {
             Self::system_lite_refresh_kind()
         };
-        let system = System::new_with_specifics(refresh)
+        let mut system = System::new_with_specifics(refresh)
             .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
+        let cpu_brand = {
+            let existing = system
+                .cpus()
+                .first()
+                .map(|c| c.brand().trim().to_string())
+                .filter(|b| !b.is_empty());
+            if let Some(brand) = existing {
+                brand
+            } else {
+                // Populate brand metadata once before capturing `baseline_at` so the initial
+                // `sample()` retains its full CPU delta window.
+                system.refresh_cpu_specifics(CpuRefreshKind::everything());
+                system
+                    .cpus()
+                    .first()
+                    .map(|c| c.brand().trim().to_string())
+                    .unwrap_or_default()
+            }
+        };
         let disks =
             Disks::new_with_refreshed_list().map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
         let networks = Networks::new_with_refreshed_list()
@@ -713,19 +732,6 @@ impl ResourceMonitor {
             .iter()
             .filter(|c| **c == CoreClusterKind::Efficiency)
             .count();
-        let cpu_brand = system
-            .cpus()
-            .first()
-            .map(|c| c.brand().trim().to_string())
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| {
-                System::new_with_specifics(
-                    RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()),
-                )
-                .ok()
-                .and_then(|s| s.cpus().first().map(|c| c.brand().trim().to_string()))
-                .unwrap_or_default()
-            });
         let cached_static_spec = SystemHardwareSpec {
             cpu_brand,
             logical_cores,
@@ -4381,5 +4387,19 @@ Pages occupied by compressor:              5000.
             ring.resolve_by_timestamp_ms(replay.captured_at_ms)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn resource_monitor_populates_cpu_brand_and_preserves_baseline_window() {
+        let mut monitor =
+            ResourceMonitor::new_lite_with_options(ResourceSampleCadence::default(), true)
+                .expect("new_lite_with_options");
+        assert!(monitor.cached_static_spec.logical_cores > 0);
+        assert!(
+            monitor.last_sample_at.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL,
+            "baseline window must remain at least MINIMUM_CPU_UPDATE_INTERVAL"
+        );
+        let snap = monitor.sample();
+        assert!(snap.cpu_total_percent.is_finite());
     }
 }
