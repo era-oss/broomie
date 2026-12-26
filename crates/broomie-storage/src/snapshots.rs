@@ -366,13 +366,63 @@ pub struct ProcessWriteBatchStats {
     pub pending_samples: usize,
 }
 
+#[derive(Debug, Clone)]
+enum FlushErrorSnapshot {
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    Sqlite {
+        ffi: rusqlite::ffi::Error,
+        message: String,
+    },
+    Lock(String),
+    DataCorruption(String),
+}
+
+impl FlushErrorSnapshot {
+    fn from_storage_error(err: &StorageError) -> Self {
+        match err {
+            StorageError::Io(io_err) => Self::Io {
+                kind: io_err.kind(),
+                message: io_err.to_string(),
+            },
+            StorageError::Sqlite(sql_err) => {
+                let ffi = match sql_err {
+                    rusqlite::Error::SqliteFailure(ffi_err, _) => *ffi_err,
+                    _ => rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                };
+                Self::Sqlite {
+                    ffi,
+                    message: sql_err.to_string(),
+                }
+            }
+            StorageError::Lock(msg) => Self::Lock(msg.clone()),
+            StorageError::DataCorruption(msg) => Self::DataCorruption(msg.clone()),
+        }
+    }
+
+    fn to_storage_error(&self) -> StorageError {
+        match self {
+            Self::Io { kind, message } => {
+                StorageError::Io(std::io::Error::new(*kind, message.clone()))
+            }
+            Self::Sqlite { ffi, message } => {
+                StorageError::Sqlite(rusqlite::Error::SqliteFailure(*ffi, Some(message.clone())))
+            }
+            Self::Lock(msg) => StorageError::Lock(msg.clone()),
+            Self::DataCorruption(msg) => StorageError::DataCorruption(msg.clone()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BatchState {
     queue: VecDeque<ProcessWriteSample>,
     flush_seq: u64,
     completed_seq: u64,
     last_flush_count: usize,
-    last_flush_error: Option<String>,
+    last_flush_error: Option<FlushErrorSnapshot>,
     stopped: bool,
     worker_exited: bool,
     stats: ProcessWriteBatchStats,
@@ -519,8 +569,8 @@ impl ProcessWriteBatcher {
                 .unwrap_or_else(PoisonError::into_inner);
         }
 
-        if let Some(ref err_msg) = guard.last_flush_error {
-            return Err(StorageError::DataCorruption(err_msg.clone()));
+        if let Some(ref err) = guard.last_flush_error {
+            return Err(err.to_storage_error());
         }
         Ok(guard.last_flush_count)
     }
@@ -571,8 +621,8 @@ impl ProcessWriteBatcher {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(ref err_msg) = guard.last_flush_error {
-            return Err(StorageError::DataCorruption(err_msg.clone()));
+        if let Some(ref err) = guard.last_flush_error {
+            return Err(err.to_storage_error());
         }
         let delta = guard.stats.flushed_samples.saturating_sub(before_flushed);
         Ok(usize::try_from(delta).unwrap_or(usize::MAX))
@@ -656,7 +706,7 @@ fn batcher_worker_loop(
                 Err(err) => {
                     guard.stats.flush_errors = guard.stats.flush_errors.saturating_add(1);
                     guard.last_flush_count = 0;
-                    guard.last_flush_error = Some(err.to_string());
+                    guard.last_flush_error = Some(FlushErrorSnapshot::from_storage_error(&err));
                     tracing::warn!(%err, batch_len = batch.len(), "failed to flush process write batch");
                 }
             }
@@ -763,5 +813,33 @@ mod tests {
         assert_eq!(top[0].app_group, "heavy");
         assert_eq!(top[0].sample_count, 2);
         assert!(top[0].total_written_bytes > i64::MAX as u64);
+    }
+
+    #[test]
+    fn flush_error_snapshot_preserves_storage_error_classification() {
+        let busy = StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".to_string()),
+        ));
+        let snap = FlushErrorSnapshot::from_storage_error(&busy);
+        match snap.to_storage_error() {
+            StorageError::Sqlite(err) => {
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            }
+            other => panic!("expected Sqlite error, got {other:?}"),
+        }
+
+        let io_err = StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "disk full",
+        ));
+        let io_snap = FlushErrorSnapshot::from_storage_error(&io_err);
+        match io_snap.to_storage_error() {
+            StorageError::Io(err) => assert_eq!(err.kind(), std::io::ErrorKind::StorageFull),
+            other => panic!("expected Io error, got {other:?}"),
+        }
     }
 }

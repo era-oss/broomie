@@ -146,6 +146,19 @@ impl NodeProvenanceFlags {
     /// File is a cloud-only dataless placeholder (`SF_DATALESS` / Cloud Filter) occupying `0 B` locally.
     pub const CLOUD_PLACEHOLDER: Self = Self(1 << 7);
 
+    const HIGH_PRIORITY_MASK: u16 = Self::PERMISSION_DENIED.0
+        | Self::SKIPPED_MOUNT.0
+        | Self::FIRMLINK_TWIN.0
+        | Self::CLOUD_PLACEHOLDER.0
+        | Self::REFLINK_RECLAIMABLE.0;
+
+    /// Returns `true` if any set flag is a high-priority structural or safety caveat that must
+    /// not be dropped by eager leaf-provenance capping during traversal.
+    #[must_use]
+    pub(crate) const fn is_high_priority(self) -> bool {
+        (self.0 & Self::HIGH_PRIORITY_MASK) != 0
+    }
+
     /// Returns the raw bitmask value.
     #[must_use]
     pub const fn bits(self) -> u16 {
@@ -249,7 +262,13 @@ impl DiskTreeScanExtras {
         if flag.is_empty() {
             return;
         }
-        *self.provenance_by_path.entry(path).or_default() |= flag;
+        if let Some(existing) = self.provenance_by_path.get_mut(&path) {
+            *existing |= flag;
+        } else if flag.is_high_priority()
+            || self.provenance_by_path.len() < aggregation::MAX_IPC_PROVENANCE_ENTRIES
+        {
+            self.provenance_by_path.insert(path, flag);
+        }
     }
 
     pub(crate) fn record_permission_denied(&mut self, path: PathBuf) {
@@ -261,6 +280,10 @@ impl DiskTreeScanExtras {
         }
         self.record_provenance(path, NodeProvenanceFlags::PERMISSION_DENIED);
     }
+}
+
+pub(crate) fn physical_allocated_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    aggregation::physical_size(meta, || path.to_path_buf(), 4096)
 }
 
 /// Returns `true` if `name` ends with a sparse VM/container disk image extension.

@@ -447,9 +447,11 @@ fn handle_password_key_event(
             Ok(PromptStep::Continue)
         }
         crossterm::event::KeyCode::Char(c)
-            if !key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            if !key.modifiers.intersects(
+                crossterm::event::KeyModifiers::CONTROL
+                    | crossterm::event::KeyModifiers::ALT
+                    | crossterm::event::KeyModifiers::SUPER,
+            ) =>
         {
             buf.push(c);
             write!(err, "*").into_diagnostic()?;
@@ -530,12 +532,29 @@ fn trim_trailing_line_endings(buf: &mut Zeroizing<String>) {
     }
 }
 
-fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
+const MAX_STDIN_PASSWORD_BYTES: u64 = 64 * 1024;
+
+fn read_password_from_reader<R: std::io::BufRead>(reader: R) -> miette::Result<ElevationPassword> {
+    use std::io::BufRead as _;
     let mut raw = Zeroizing::new(String::with_capacity(256));
-    std::io::stdin().read_line(&mut raw).into_diagnostic()?;
+    // Allow up to 2 trailing line-ending bytes (`\r\n`) so an exact 64 KiB password fits.
+    let mut limited = reader.take(MAX_STDIN_PASSWORD_BYTES + 3);
+    limited.read_line(&mut raw).into_diagnostic()?;
     trim_trailing_line_endings(&mut raw);
+    if raw.len() as u64 > MAX_STDIN_PASSWORD_BYTES {
+        return Err(CliExitError::usage(
+            "password_too_long",
+            "elevation password from stdin exceeds 64 KiB limit",
+        )
+        .into());
+    }
     let password = std::mem::take(&mut *raw);
     Ok(ElevationPassword::new(password))
+}
+
+fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
+    let stdin = std::io::stdin();
+    read_password_from_reader(stdin.lock())
 }
 
 /// Returns `true` when `cli` is a human-readable interactive CLI invocation eligible for
@@ -1469,6 +1488,46 @@ mod tests {
             .expect("ctrl+c"),
             PromptStep::Cancel
         );
+
+        // Alt+x and Super+x must be ignored so shortcuts never leak into passwords
+        buf.zeroize();
+        stderr.clear();
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Char('x'), KeyModifiers::ALT),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("alt+x"),
+            PromptStep::Continue
+        );
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Char('v'), KeyModifiers::SUPER),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("super+v"),
+            PromptStep::Continue
+        );
+        assert!(buf.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn read_password_from_reader_enforces_64kib_cap() {
+        let ok_input = format!("{}\n", "a".repeat(MAX_STDIN_PASSWORD_BYTES as usize));
+        let pw = read_password_from_reader(std::io::Cursor::new(ok_input.as_bytes()))
+            .expect("exact 64 KiB password must be accepted");
+        assert_eq!(pw.expose().len(), MAX_STDIN_PASSWORD_BYTES as usize);
+
+        let too_big = format!("{}\n", "b".repeat(MAX_STDIN_PASSWORD_BYTES as usize + 1));
+        let err = read_password_from_reader(std::io::Cursor::new(too_big.as_bytes()))
+            .expect_err("password >64 KiB must be rejected");
+        let cli_err = err
+            .downcast_ref::<crate::output::CliExitError>()
+            .expect("expected CliExitError");
+        assert_eq!(cli_err.code, "password_too_long");
     }
 
     #[test]

@@ -33,14 +33,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    ProtectedTargetException, antigravity_cli_active_conversation_ids, emit_progress,
-    expand_glob_path_with_cancel, is_antigravity_cli_conversations_dir,
-    is_antigravity_cli_scratch_path, is_claude_unreferenced_plugin_cache_path,
-    is_devin_cli_old_version_path, is_excluded, is_protected_cleaner_target,
-    is_protected_cleaner_target_with_exception, is_protected_credential_or_env_component_name,
-    is_real_dir, jwalk_busy_to_timed_out, list_processes_blocking_safe, make_item_id,
-    matching_process_pids, measure_path, run_blocking_scan, run_walk_with_serial_fallback,
-    serial_walk_dir,
+    ProtectedTargetException, allocated_regular_file_bytes,
+    antigravity_cli_active_conversation_ids, emit_progress, expand_glob_path_with_cancel,
+    is_antigravity_cli_conversations_dir, is_antigravity_cli_scratch_path,
+    is_claude_unreferenced_plugin_cache_path, is_devin_cli_old_version_path, is_excluded,
+    is_protected_cleaner_target, is_protected_cleaner_target_with_exception,
+    is_protected_credential_or_env_component_name, is_real_dir, is_symlink_or_reparse_point,
+    jwalk_busy_to_timed_out, list_processes_blocking_safe, make_item_id, matching_process_pids,
+    measure_path, run_blocking_scan, run_walk_with_serial_fallback, serial_walk_dir,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, ProjectActivityStatus,
@@ -542,7 +542,7 @@ fn scan_ide_state_dbs_and_workspaces(
                         && let Ok((size_bytes, item_count)) = measure_path(&ws_dir, cancel)
                         && (size_bytes > 0 || item_count > 0)
                     {
-                        let age_days = latest_dir_age_days(&ws_dir, now);
+                        let age_days = latest_dir_age_days_or_dir_mtime(&ws_dir, now);
                         entries.push(AgentStorageEntry {
                             id: make_item_id("agent.storage", &ws_dir.to_string_lossy()),
                             agent_name: format!("{} Orphan Workspace", spec.agent_name),
@@ -1027,13 +1027,22 @@ fn scan_claude_storage(
     advisories: &mut Vec<String>,
     seen_paths: &mut HashSet<PathBuf>,
 ) {
+    let processes_known = processes.is_some();
     let claude_running = processes.is_some_and(|procs| {
         !matching_process_pids(procs, &["claude".to_string(), "claude-code".to_string()]).is_empty()
     });
     let now = SystemTime::now();
 
     // Native Claude Code versions GC (`~/.local/share/claude/versions/*`)
-    scan_claude_native_versions(paths, claude_running, now, cancel, entries, seen_paths);
+    scan_claude_native_versions(
+        paths,
+        processes_known,
+        claude_running,
+        now,
+        cancel,
+        entries,
+        seen_paths,
+    );
     if cancel.is_cancelled() {
         return;
     }
@@ -1044,6 +1053,7 @@ fn scan_claude_storage(
         }
         scan_single_claude_config_dir(
             &claude_dir,
+            processes_known,
             claude_running,
             now,
             cancel,
@@ -1054,8 +1064,10 @@ fn scan_claude_storage(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_single_claude_config_dir(
     claude_dir: &Path,
+    processes_known: bool,
     claude_running: bool,
     now: SystemTime,
     cancel: &CancellationToken,
@@ -1165,9 +1177,11 @@ fn scan_single_claude_config_dir(
         && let Ok((size_bytes, item_count)) = measure_path(&file_history_dir, cancel)
         && size_bytes > 0
     {
-        let age_days = latest_dir_age_days(&file_history_dir, now);
-        let is_selected_by_default =
-            !claude_running && age_days > DEFAULT_SAFE_AUTO_SELECT_AGE_DAYS;
+        let age_days_opt = latest_dir_age_days(&file_history_dir, now);
+        let age_days = age_days_opt.unwrap_or_else(|| dir_mtime_age_days(&file_history_dir, now));
+        let is_selected_by_default = processes_known
+            && !claude_running
+            && age_days_opt.is_some_and(|a| a > DEFAULT_SAFE_AUTO_SELECT_AGE_DAYS);
         entries.push(AgentStorageEntry {
             id: make_item_id("agent.storage", &file_history_dir.to_string_lossy()),
             agent_name: "Claude Code".to_string(),
@@ -1194,8 +1208,10 @@ fn scan_single_claude_config_dir(
         && let Ok((size_bytes, item_count)) = measure_path(&debug_dir, cancel)
         && size_bytes > 0
     {
-        let age_days = latest_dir_age_days(&debug_dir, now);
-        let is_selected_by_default = !claude_running && age_days > 7;
+        let age_days_opt = latest_dir_age_days(&debug_dir, now);
+        let age_days = age_days_opt.unwrap_or_else(|| dir_mtime_age_days(&debug_dir, now));
+        let is_selected_by_default =
+            processes_known && !claude_running && age_days_opt.is_some_and(|a| a > 7);
         entries.push(AgentStorageEntry {
             id: make_item_id("agent.storage", &debug_dir.to_string_lossy()),
             agent_name: "Claude Code".to_string(),
@@ -1215,6 +1231,7 @@ fn scan_single_claude_config_dir(
     // 4. Unreferenced <claude_dir>/plugins/cache/*
     scan_claude_unreferenced_plugin_cache(
         claude_dir,
+        processes_known,
         claude_running,
         now,
         cancel,
@@ -1251,6 +1268,7 @@ fn scan_single_claude_config_dir(
 
 fn scan_claude_native_versions(
     paths: &StandardPaths,
+    processes_known: bool,
     claude_running: bool,
     now: SystemTime,
     cancel: &CancellationToken,
@@ -1357,7 +1375,7 @@ fn scan_claude_native_versions(
                 continue;
             }
             let age_days = if is_real_dir(&cand.path) {
-                latest_dir_age_days(&cand.path, now)
+                latest_dir_age_days_or_dir_mtime(&cand.path, now)
             } else {
                 modified_age_days(
                     now,
@@ -1380,7 +1398,7 @@ fn scan_claude_native_versions(
                     cand.name
                 ),
                 can_vacuum: false,
-                is_selected_by_default: !claude_running,
+                is_selected_by_default: processes_known && !claude_running,
                 active_pids: Vec::new(),
                 guard_process_names: Vec::new(),
             });
@@ -1450,6 +1468,7 @@ fn plugin_path_is_same_or_under(candidate: &str, ancestor: &str) -> bool {
 
 fn scan_claude_unreferenced_plugin_cache(
     claude_dir: &Path,
+    processes_known: bool,
     claude_running: bool,
     now: SystemTime,
     cancel: &CancellationToken,
@@ -1496,6 +1515,7 @@ fn scan_claude_unreferenced_plugin_cache(
         0,
         &referenced_paths,
         &referenced_tokens,
+        processes_known,
         claude_running,
         now,
         cancel,
@@ -1546,6 +1566,7 @@ fn collect_unreferenced_plugin_cache_entries(
     depth: usize,
     referenced_paths: &HashSet<String>,
     referenced_tokens: &HashSet<String>,
+    processes_known: bool,
     claude_running: bool,
     now: SystemTime,
     cancel: &CancellationToken,
@@ -1590,6 +1611,7 @@ fn collect_unreferenced_plugin_cache_entries(
                 depth + 1,
                 referenced_paths,
                 referenced_tokens,
+                processes_known,
                 claude_running,
                 now,
                 cancel,
@@ -1603,7 +1625,7 @@ fn collect_unreferenced_plugin_cache_entries(
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if referenced_paths.is_empty() && referenced_tokens.contains(&name_lower) {
+        if referenced_tokens.contains(&name_lower) {
             continue;
         }
 
@@ -1617,7 +1639,7 @@ fn collect_unreferenced_plugin_cache_entries(
             continue;
         }
         let age_days = if meta.is_dir() {
-            latest_dir_age_days(&child, now)
+            latest_dir_age_days_or_dir_mtime(&child, now)
         } else {
             modified_age_days(now, meta.modified().ok())
         };
@@ -1632,7 +1654,7 @@ fn collect_unreferenced_plugin_cache_entries(
             age_days,
             safe_action_hint: "Unreferenced Claude Code plugin cache entry (not listed in installed_plugins.json); safe to move to Trash".to_string(),
             can_vacuum: false,
-            is_selected_by_default: !claude_running,
+            is_selected_by_default: processes_known && !claude_running,
             active_pids: Vec::new(),
             guard_process_names: Vec::new(),
         });
@@ -1675,7 +1697,10 @@ fn scan_antigravity_recordings(
             continue;
         }
         let age_days = if meta.is_dir() {
-            latest_dir_age_days(&rec_path, now)
+            let Some(age) = latest_dir_age_days(&rec_path, now) else {
+                continue;
+            };
+            age
         } else {
             modified_age_days(now, meta.modified().ok())
         };
@@ -1745,6 +1770,13 @@ fn scan_antigravity_cli_scratch(
 
     let now = SystemTime::now();
     let min_age = Duration::from_secs(ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS * 3_600);
+    let store_root = paths.home.join(".gemini/antigravity-cli");
+    let presence_exists = is_real_dir(&store_root.join("presence"));
+    let active_ids_opt = if is_running && presence_exists {
+        antigravity_cli_active_conversation_ids(&store_root)
+    } else {
+        Some(HashSet::new())
+    };
 
     for conv_dir in conv_dirs {
         if cancel.is_cancelled() {
@@ -1767,8 +1799,6 @@ fn scan_antigravity_cli_scratch(
         }
         let age_days = age_secs / 86_400;
         let age_hours = age_secs / 3_600;
-        let store_root = paths.home.join(".gemini/antigravity-cli");
-        let presence_exists = is_real_dir(&store_root.join("presence"));
         let conv_id = conv_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1776,7 +1806,9 @@ fn scan_antigravity_cli_scratch(
         let locked_by_presence = is_running
             && (!presence_exists
                 || conv_id.is_empty()
-                || antigravity_cli_active_conversation_ids(&store_root).contains(conv_id));
+                || active_ids_opt
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(conv_id)));
 
         entries.push(AgentStorageEntry {
             id: make_item_id("agent.storage", &scratch_dir.to_string_lossy()),
@@ -1790,7 +1822,7 @@ fn scan_antigravity_cli_scratch(
                 "Stale Antigravity CLI scratch directory ({age_hours}h > {ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS}h); preserves brain artifacts and conversation DBs"
             ),
             can_vacuum: false,
-            is_selected_by_default: !locked_by_presence,
+            is_selected_by_default: processes.is_some() && !locked_by_presence,
             active_pids: Vec::new(),
             guard_process_names: Vec::new(),
         });
@@ -1821,68 +1853,50 @@ fn is_antigravity_cli_scratch_unheld_by_presence(entry: &AgentStorageEntry) -> b
     if conv_id.is_empty() {
         return false;
     }
-    !antigravity_cli_active_conversation_ids(store_root).contains(conv_id)
+    antigravity_cli_active_conversation_ids(store_root).is_some_and(|ids| !ids.contains(conv_id))
 }
 
-/// Surfaces the Antigravity CLI conversation store as a native-CLI cleanup target.
-///
-/// Antigravity owns the conversation lifecycle (SQLite DB + `brain/<id>` artifacts + subagent
-/// workspaces + presence records), so Broomie never unlinks these files itself: the emitted item
-/// runs `agy conversations clean` and lets the CLI decide what is safe to drop. Conversations whose
-/// presence lock is currently held by a live `agy` are reported and skipped by the CLI.
-fn scan_antigravity_cli_conversations(
-    paths: &StandardPaths,
-    processes: Option<&[ProcessInfo]>,
+fn sqlite_db_with_sidecars_allocated_bytes(db_path: &Path, db_meta: &std::fs::Metadata) -> u64 {
+    let mut total = allocated_regular_file_bytes(db_path, db_meta);
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if let Ok(sm) = std::fs::symlink_metadata(&sidecar)
+            && !is_symlink_or_reparse_point(&sm)
+            && sm.is_file()
+        {
+            total = total.saturating_add(allocated_regular_file_bytes(&sidecar, &sm));
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_antigravity_cli_conversations_clean(
+    conversations_dir: &Path,
+    active_ids_opt: Option<&HashSet<String>>,
+    probe_real_agy: bool,
+    now: SystemTime,
     cancel: &CancellationToken,
     entries: &mut Vec<AgentStorageEntry>,
-    advisories: &mut Vec<String>,
     seen_paths: &mut HashSet<PathBuf>,
-) {
-    let store_root = paths.home.join(".gemini/antigravity-cli");
-    let conversations_dir = store_root.join("conversations");
-    if !is_real_dir(&conversations_dir) {
-        return;
+) -> Option<u64> {
+    if !is_real_dir(conversations_dir) {
+        return None;
     }
-
-    let is_running = processes.is_some_and(|procs| {
-        !matching_process_pids(
-            procs,
-            &[
-                "antigravity".to_string(),
-                "Antigravity".to_string(),
-                "Antigravity.exe".to_string(),
-                "antigravity-cli".to_string(),
-                "agy".to_string(),
-            ],
-        )
-        .is_empty()
-    });
-    let active_ids = if is_running {
-        antigravity_cli_active_conversation_ids(&store_root)
-    } else {
-        HashSet::new()
+    let Ok(read_dir) = std::fs::read_dir(conversations_dir) else {
+        return None;
     };
-    if is_running {
-        advisories.push(format!(
-            "Antigravity CLI is running ({} conversation(s) open); `agy conversations clean` skips open sessions automatically",
-            active_ids.len()
-        ));
-    }
-
-    let Ok(read_dir) = std::fs::read_dir(&conversations_dir) else {
-        return;
-    };
-    let mut total_bytes = 0u64;
     let mut item_count = 0u64;
     let mut oldest_mtime: Option<SystemTime> = None;
     let mut stale_bytes = 0u64;
     let mut stale_count = 0u64;
-    let mut open_bytes = 0u64;
+    let mut open_stale_bytes = 0u64;
 
-    let now = SystemTime::now();
     for entry in read_dir.flatten() {
         if cancel.is_cancelled() {
-            return;
+            return None;
         }
         let path = entry.path();
         let is_conversation_db = path
@@ -1898,42 +1912,46 @@ fn scan_antigravity_cli_conversations(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             continue;
         }
-        total_bytes = total_bytes.saturating_add(meta.len());
+        let db_bytes = sqlite_db_with_sidecars_allocated_bytes(&path, &meta);
         item_count += 1;
         let mtime = meta.modified().ok();
         if let Some(mtime) = mtime {
             oldest_mtime = Some(oldest_mtime.map_or(mtime, |cur| cur.min(mtime)));
         }
-        let is_open = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| active_ids.contains(stem));
-        if is_open {
-            open_bytes = open_bytes.saturating_add(meta.len());
-        }
-        if modified_age_days(now, mtime) >= ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS {
-            stale_bytes = stale_bytes.saturating_add(meta.len());
+        let is_open = match active_ids_opt {
+            None => true,
+            Some(active_ids) => path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| active_ids.contains(stem)),
+        };
+        let is_stale = modified_age_days(now, mtime) >= ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS;
+        if is_stale {
+            stale_bytes = stale_bytes.saturating_add(db_bytes);
             stale_count += 1;
+            if is_open {
+                open_stale_bytes = open_stale_bytes.saturating_add(db_bytes);
+            }
         }
     }
+
+    let age_days = oldest_mtime.map_or(0, |m| modified_age_days(now, Some(m)));
 
     // Only surface the store when the native pruner has something to delete; reporting the whole
     // store would overstate what `--older-than` + `--keep-recent` actually removes.
     if stale_bytes == 0 {
-        return;
+        return Some(age_days);
     }
-    if !seen_paths.insert(conversations_dir.clone()) {
-        return;
+    if !seen_paths.insert(conversations_dir.to_path_buf()) {
+        return Some(age_days);
     }
-    let age_days = oldest_mtime.map_or(0, |m| modified_age_days(now, Some(m)));
-    let fallback_reclaimable = stale_bytes.saturating_sub(open_bytes.min(stale_bytes));
+    let fallback_reclaimable = stale_bytes.saturating_sub(open_stale_bytes);
 
     // When scanning the real user home with `agy` available, query `agy ... --dry-run` so the
     // preview size & matched count reflect Antigravity's exact main+subagent pruning rules.
-    let probe_real_agy = processes.is_some() && broomie_platform::is_real_home_dir(&paths.home);
     let clean_dry_run = if probe_real_agy {
         probe_agy_dry_run(&[
             "conversations",
@@ -1952,7 +1970,7 @@ fn scan_antigravity_cli_conversations(
     let (display_bytes, display_count, hint) = match clean_dry_run {
         Some((0, 0)) => {
             // `agy` explicitly reported zero matching conversations; do not fall back to raw mtime.
-            return;
+            return Some(age_days);
         }
         Some((matched_count, matched_bytes)) if matched_bytes > 0 => (
             matched_bytes,
@@ -1962,6 +1980,9 @@ fn scan_antigravity_cli_conversations(
                 ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS, ANTIGRAVITY_CLI_CONVERSATIONS_KEEP_RECENT,
             ),
         ),
+        _ if fallback_reclaimable == 0 => {
+            return Some(age_days);
+        }
         _ => (
             fallback_reclaimable,
             item_count,
@@ -1979,7 +2000,7 @@ fn scan_antigravity_cli_conversations(
         id: make_item_id("agent.storage", &conversations_dir.to_string_lossy()),
         agent_name: "Antigravity CLI Conversations".to_string(),
         kind: AgentStorageKind::Other,
-        path: conversations_dir.clone(),
+        path: conversations_dir.to_path_buf(),
         size_bytes: display_bytes,
         item_count: display_count,
         age_days,
@@ -1989,10 +2010,77 @@ fn scan_antigravity_cli_conversations(
         active_pids: Vec::new(),
         guard_process_names: Vec::new(),
     });
+    Some(age_days)
+}
+
+/// Surfaces the Antigravity CLI conversation store as a native-CLI cleanup target.
+///
+/// Antigravity owns the conversation lifecycle (SQLite DB + `brain/<id>` artifacts + subagent
+/// workspaces + presence records), so Broomie never unlinks these files itself: the emitted item
+/// runs `agy conversations clean` and lets the CLI decide what is safe to drop. Conversations whose
+/// presence lock is currently held by a live `agy` are reported and skipped by the CLI.
+fn scan_antigravity_cli_conversations(
+    paths: &StandardPaths,
+    processes: Option<&[ProcessInfo]>,
+    cancel: &CancellationToken,
+    entries: &mut Vec<AgentStorageEntry>,
+    advisories: &mut Vec<String>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
+    let store_root = paths.home.join(".gemini/antigravity-cli");
+    let conversations_dir = store_root.join("conversations");
+    let now = SystemTime::now();
+
+    let is_running = processes.is_some_and(|procs| {
+        !matching_process_pids(
+            procs,
+            &[
+                "antigravity".to_string(),
+                "Antigravity".to_string(),
+                "Antigravity.exe".to_string(),
+                "antigravity-cli".to_string(),
+                "agy".to_string(),
+            ],
+        )
+        .is_empty()
+    });
+    let active_ids_opt = if is_running {
+        antigravity_cli_active_conversation_ids(&store_root)
+    } else {
+        Some(HashSet::new())
+    };
+    if is_running {
+        match &active_ids_opt {
+            Some(active_ids) => advisories.push(format!(
+                "Antigravity CLI is running ({} conversation(s) open); `agy conversations clean` skips open sessions automatically",
+                active_ids.len()
+            )),
+            None => advisories.push(
+                "Antigravity CLI is running (presence locks unreadable; failing closed); `agy conversations clean` skips open sessions automatically"
+                    .to_string(),
+            ),
+        }
+    }
+
+    let probe_real_agy = processes.is_some() && broomie_platform::is_real_home_dir(&paths.home);
+    let age_days = scan_antigravity_cli_conversations_clean(
+        &conversations_dir,
+        active_ids_opt.as_ref(),
+        probe_real_agy,
+        now,
+        cancel,
+        entries,
+        seen_paths,
+    )
+    .unwrap_or_else(|| dir_mtime_age_days(&conversations_dir, now));
+    if cancel.is_cancelled() {
+        return;
+    }
 
     // Also surface idle conversation compaction (`agy conversations compact --yes`), which shrinks
     // bloated SQLite conversation DBs while preserving pre-compact backups (`--undo` restores).
     if probe_real_agy
+        && is_real_dir(&conversations_dir)
         && let Some((compact_count, compact_bytes)) =
             probe_agy_dry_run(&["conversations", "compact", "--dry-run"])
         && compact_bytes > 0
@@ -2041,8 +2129,9 @@ fn scan_antigravity_cli_conversations(
             && let Ok((bytes, count)) = measure_path(&p, cancel)
             && bytes > 0
         {
-            let age = latest_dir_age_days(&p, now);
-            if age >= min_days || sub_rel == "crashes" {
+            let age_opt = latest_dir_age_days(&p, now);
+            let age = age_opt.unwrap_or_else(|| dir_mtime_age_days(&p, now));
+            if sub_rel == "crashes" || age_opt.is_some_and(|a| a >= min_days) {
                 seen_paths.insert(p.clone());
                 entries.push(AgentStorageEntry {
                     id: make_item_id("agent.storage", &p.to_string_lossy()),
@@ -2073,28 +2162,29 @@ fn scan_antigravity_cli_conversations(
             if name.starts_with("jetbox_summaries_proto.pb.")
                 && name.ends_with(".tmp")
                 && let Ok(m) = std::fs::symlink_metadata(&p)
-                && !m.file_type().is_symlink()
+                && !is_symlink_or_reparse_point(&m)
                 && m.is_file()
-                && m.len() > 0
-                && seen_paths.insert(p.clone())
             {
-                let age = modified_age_days(now, m.modified().ok());
-                entries.push(AgentStorageEntry {
-                    id: make_item_id("agent.storage", &p.to_string_lossy()),
-                    agent_name: "Antigravity CLI Temp Snapshot".to_string(),
-                    kind: AgentStorageKind::Other,
-                    path: p,
-                    size_bytes: m.len(),
-                    item_count: 1,
-                    age_days: age,
-                    safe_action_hint:
-                        "Interrupted temporary summary snapshot (*.pb.*.tmp); safe to move to Trash"
-                            .to_string(),
-                    can_vacuum: false,
-                    is_selected_by_default: false,
-                    active_pids: Vec::new(),
-                    guard_process_names: Vec::new(),
-                });
+                let bytes = allocated_regular_file_bytes(&p, &m);
+                if bytes > 0 && seen_paths.insert(p.clone()) {
+                    let age = modified_age_days(now, m.modified().ok());
+                    entries.push(AgentStorageEntry {
+                        id: make_item_id("agent.storage", &p.to_string_lossy()),
+                        agent_name: "Antigravity CLI Temp Snapshot".to_string(),
+                        kind: AgentStorageKind::Other,
+                        path: p,
+                        size_bytes: bytes,
+                        item_count: 1,
+                        age_days: age,
+                        safe_action_hint:
+                            "Interrupted temporary summary snapshot (*.pb.*.tmp); safe to move to Trash"
+                                .to_string(),
+                        can_vacuum: false,
+                        is_selected_by_default: false,
+                        active_pids: Vec::new(),
+                        guard_process_names: Vec::new(),
+                    });
+                }
             }
         }
     }
@@ -2119,8 +2209,10 @@ fn scan_antigravity_cli_conversations(
         && let Ok((bytes, count)) = measure_path(&copilot_logs, cancel)
         && bytes > 0
     {
-        let age = latest_dir_age_days(&copilot_logs, now);
-        if age >= 7 {
+        let age_opt = latest_dir_age_days(&copilot_logs, now);
+        if let Some(age) = age_opt
+            && age >= 7
+        {
             seen_paths.insert(copilot_logs.clone());
             entries.push(AgentStorageEntry {
                 id: make_item_id("agent.storage", &copilot_logs.to_string_lossy()),
@@ -2153,8 +2245,15 @@ fn probe_agy_dry_run(args: &[&str]) -> Option<(u64, u64)> {
         512 * 1024,
     )
     .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_agy_dry_run_summary(&stdout)
+    parse_agy_dry_run_output(out.status.success(), &out.stdout)
+}
+
+fn parse_agy_dry_run_output(status_success: bool, stdout: &[u8]) -> Option<(u64, u64)> {
+    if !status_success {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stdout);
+    parse_agy_dry_run_summary(&text)
 }
 
 /// Parses `agy conversations {clean,compact} --dry-run` summary lines such as:
@@ -2202,7 +2301,7 @@ fn inspect_stale_scratch_dir(
     cancel: &CancellationToken,
 ) -> Option<(u64, u64, u64)> {
     let root_meta = std::fs::symlink_metadata(scratch_dir).ok()?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
         return None;
     }
     let root_mtime = root_meta.modified().ok()?;
@@ -2250,6 +2349,9 @@ fn inspect_stale_scratch_dir(
             let Ok(meta) = entry.metadata() else {
                 return Ok(None);
             };
+            if is_symlink_or_reparse_point(&meta) {
+                return Ok(None);
+            }
             let Ok(mtime) = meta.modified() else {
                 return Ok(None);
             };
@@ -2262,7 +2364,8 @@ fn inspect_stale_scratch_dir(
             local_min_age = local_min_age.min(age);
             if ft.is_file() {
                 item_count += 1;
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes =
+                    total_bytes.saturating_add(allocated_regular_file_bytes(&entry.path(), &meta));
             }
         }
 
@@ -2351,11 +2454,10 @@ fn scan_devin_cli_versions(
                     proc_info
                         .exe
                         .as_deref()
-                        .is_some_and(|exe| exe.starts_with(&p))
-                        || proc_info
-                            .cmd
-                            .first()
-                            .is_some_and(|cmd0| Path::new(cmd0).starts_with(&p))
+                        .is_some_and(|exe| broomie_platform::path_starts_with(exe, &p))
+                        || proc_info.cmd.first().is_some_and(|cmd0| {
+                            broomie_platform::path_starts_with(Path::new(cmd0), &p)
+                        })
                 })
             });
             candidates.push(DevinVersionCandidate {
@@ -2391,7 +2493,7 @@ fn scan_devin_cli_versions(
             if size_bytes == 0 && item_count == 0 {
                 continue;
             }
-            let age_days = latest_dir_age_days(&cand.path, now);
+            let age_days = latest_dir_age_days_or_dir_mtime(&cand.path, now);
 
             entries.push(AgentStorageEntry {
                 id: make_item_id("agent.storage", &cand.path.to_string_lossy()),
@@ -2406,7 +2508,7 @@ fn scan_devin_cli_versions(
                     cand.name
                 ),
                 can_vacuum: false,
-                is_selected_by_default: !devin_running,
+                is_selected_by_default: processes.is_some() && !devin_running,
                 active_pids: Vec::new(),
                 guard_process_names: Vec::new(),
             });
@@ -2573,9 +2675,11 @@ fn scan_shadow_checkpoints_and_snapshots(
                 if size_bytes == 0 && apparent_bytes == 0 && item_count == 0 {
                     continue;
                 }
-                let age_days = latest_dir_age_days(&cp_dir, now);
-                let is_selected_by_default =
-                    !is_running && age_days > DEFAULT_SAFE_AUTO_SELECT_AGE_DAYS;
+                let age_days_opt = latest_dir_age_days(&cp_dir, now);
+                let age_days = age_days_opt.unwrap_or_else(|| dir_mtime_age_days(&cp_dir, now));
+                let is_selected_by_default = processes.is_some()
+                    && !is_running
+                    && age_days_opt.is_some_and(|a| a > DEFAULT_SAFE_AUTO_SELECT_AGE_DAYS);
 
                 let mut hint = format!(
                     "{} {} ({age_days}d old); move to Trash only if task restore points are no longer needed",
@@ -2711,7 +2815,7 @@ fn scan_playwright_revisions(
                 if size_bytes == 0 && item_count == 0 {
                     continue;
                 }
-                let age_days = latest_dir_age_days(&rev_path, now);
+                let age_days = latest_dir_age_days_or_dir_mtime(&rev_path, now);
                 entries.push(AgentStorageEntry {
                     id: make_item_id("agent.storage", &rev_path.to_string_lossy()),
                     agent_name: "Playwright Superseded Browser".to_string(),
@@ -2724,7 +2828,7 @@ fn scan_playwright_revisions(
                         "Superseded Playwright revision {prefix}{rev} (newest kept: {prefix}{newest_rev}); safe to move to Trash"
                     ),
                     can_vacuum: false,
-                    is_selected_by_default: !playwright_running,
+                    is_selected_by_default: processes.is_some() && !playwright_running,
                     active_pids: Vec::new(),
                     guard_process_names: Vec::new(),
                 });
@@ -2826,15 +2930,19 @@ fn scan_codex_opencode_aider(
                 if size_bytes == 0 && item_count == 0 {
                     continue;
                 }
-                let age_days = if meta.is_dir() {
+                let age_days_opt = if meta.is_dir() {
                     latest_dir_age_days(&target_path, now)
                 } else {
-                    modified_age_days(now, meta.modified().ok())
+                    Some(modified_age_days(now, meta.modified().ok()))
                 };
+                let age_days =
+                    age_days_opt.unwrap_or_else(|| dir_mtime_age_days(&target_path, now));
                 let has_active_lock =
                     *template == "~/.codex/tmp" && has_active_codex_arg0_lock(&target_path);
-                let is_selected_by_default =
-                    !is_running && !has_active_lock && age_days >= spec.min_auto_age_days;
+                let is_selected_by_default = processes.is_some()
+                    && !is_running
+                    && !has_active_lock
+                    && age_days_opt.is_some_and(|a| a >= spec.min_auto_age_days);
 
                 entries.push(AgentStorageEntry {
                     id: make_item_id("agent.storage", &target_path.to_string_lossy()),
@@ -3328,7 +3436,22 @@ fn modified_age_days(now: SystemTime, mtime: Option<SystemTime>) -> u64 {
     now.duration_since(t).unwrap_or(Duration::ZERO).as_secs() / 86_400
 }
 
-fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
+fn dir_mtime_age_days(dir: &Path, now: SystemTime) -> u64 {
+    modified_age_days(
+        now,
+        std::fs::symlink_metadata(dir)
+            .ok()
+            .and_then(|m| m.modified().ok()),
+    )
+}
+
+fn latest_dir_age_days_or_dir_mtime(dir: &Path, now: SystemTime) -> u64 {
+    latest_dir_age_days(dir, now).unwrap_or_else(|| dir_mtime_age_days(dir, now))
+}
+
+/// Returns `Some(age_days)` when the walk finishes within 256 entries with no read errors, or
+/// `None` when the entry cap or a read error prevented verifying the full directory age.
+fn latest_dir_age_days(dir: &Path, now: SystemTime) -> Option<u64> {
     let mut latest = std::fs::symlink_metadata(dir)
         .ok()
         .and_then(|m| m.modified().ok());
@@ -3336,10 +3459,10 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
     for entry_res in serial_walk_dir(dir) {
         count += 1;
         if count > 256 {
-            return 0;
+            return None;
         }
         let Ok(entry) = entry_res else {
-            return 0;
+            return None;
         };
         if entry.file_type().is_symlink() {
             continue;
@@ -3353,7 +3476,7 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
             });
         }
     }
-    modified_age_days(now, latest)
+    Some(modified_age_days(now, latest))
 }
 
 #[cfg(test)]
@@ -3560,5 +3683,245 @@ mod tests {
             hint.contains(" B)") && hint.contains("% fragmented"),
             "expected raw bytes and fragmentation % in hint: {hint}"
         );
+    }
+
+    #[test]
+    fn parse_agy_dry_run_output_rejects_nonzero_exit() {
+        let valid_stdout =
+            b"Matched 3 main conversation(s) and 1 subagent(s) to delete (12.5 MB on disk):\n";
+        assert!(parse_agy_dry_run_output(false, valid_stdout).is_none());
+        let (cnt, bytes) = parse_agy_dry_run_output(true, valid_stdout).expect("ok on exit 0");
+        assert_eq!(cnt, 4);
+        assert_eq!(bytes, 12_500_000);
+    }
+
+    #[test]
+    fn scan_antigravity_cli_conversations_early_return_keeps_crashes_and_advisories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let store = paths.home.join(".gemini/antigravity-cli");
+        let tmp_snap = store.join("jetbox_summaries_proto.pb.12345.tmp");
+        std::fs::create_dir_all(&store).expect("mkdir store");
+        std::fs::write(&tmp_snap, vec![2u8; 2048]).expect("write tmp");
+        // No `conversations/` directory at all, yet Codex and OpenCode dirs exist.
+        std::fs::create_dir_all(paths.home.join(".codex")).expect("mkdir codex");
+        std::fs::create_dir_all(paths.home.join(".local/share/opencode")).expect("mkdir opencode");
+
+        let mut entries = Vec::new();
+        let mut advisories = Vec::new();
+        let mut seen = HashSet::new();
+        let cancel = CancellationToken::new();
+        scan_antigravity_cli_conversations(
+            &paths,
+            Some(&[]),
+            &cancel,
+            &mut entries,
+            &mut advisories,
+            &mut seen,
+        );
+
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.agent_name == "Antigravity CLI Temp Snapshot")
+        );
+        assert!(advisories.iter().any(|a| a.contains("Codex CLI")));
+        assert!(advisories.iter().any(|a| a.contains("OpenCode")));
+    }
+
+    #[test]
+    fn claude_plugin_cache_protects_tokens_even_when_paths_nonempty() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = claude_dir.join("plugins/cache");
+        let keep_dir = cache_dir.join("my-plugin");
+        let drop_dir = cache_dir.join("stale-plugin");
+        let installed_path = tmp.path().join("other-install/plugin-a");
+        std::fs::create_dir_all(&keep_dir).expect("mkdir keep");
+        std::fs::create_dir_all(&drop_dir).expect("mkdir drop");
+        std::fs::create_dir_all(&installed_path).expect("mkdir installed");
+        std::fs::write(keep_dir.join("index.js"), vec![0u8; 1024]).expect("write keep");
+        std::fs::write(drop_dir.join("index.js"), vec![0u8; 1024]).expect("write drop");
+
+        let json = serde_json::json!({
+            "plugins": {
+                "my-plugin@marketplace": {
+                    "installPath": installed_path.to_string_lossy()
+                }
+            }
+        });
+        std::fs::write(
+            claude_dir.join("plugins/installed_plugins.json"),
+            serde_json::to_vec(&json).expect("serialize"),
+        )
+        .expect("write installed_plugins.json");
+
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let cancel = CancellationToken::new();
+        scan_claude_unreferenced_plugin_cache(
+            &claude_dir,
+            true,
+            false,
+            SystemTime::now(),
+            &cancel,
+            &mut entries,
+            &mut seen,
+        );
+
+        assert!(
+            !entries.iter().any(|e| e.path == keep_dir),
+            "plugin matching referenced token must remain protected even when installPath is non-empty"
+        );
+        assert!(entries.iter().any(|e| e.path == drop_dir));
+    }
+
+    #[test]
+    fn latest_dir_age_days_returns_none_when_exceeding_entry_cap() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        for i in 0..260 {
+            std::fs::write(tmp.path().join(format!("f{i}.txt")), b"x").expect("write");
+        }
+        assert_eq!(latest_dir_age_days(tmp.path(), SystemTime::now()), None);
+    }
+
+    #[test]
+    fn scan_antigravity_cli_conversations_clean_only_subtracts_open_stale_bytes() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let convs = tmp.path().join("conversations");
+        std::fs::create_dir_all(&convs).expect("mkdir convs");
+
+        let now = SystemTime::now();
+        let stale_mtime =
+            now - Duration::from_secs((ANTIGRAVITY_CLI_CONVERSATIONS_STALE_DAYS + 3) * 86_400);
+
+        let stale_closed = convs.join("stale-closed.db");
+        let fresh_open = convs.join("fresh-open.db");
+        let stale_open = convs.join("stale-open.db");
+
+        let stale_closed_file = std::fs::File::create(&stale_closed).expect("create stale_closed");
+        std::io::Write::write_all(&mut &stale_closed_file, &vec![1u8; 8192]).expect("write");
+        stale_closed_file
+            .set_modified(stale_mtime)
+            .expect("set mtime");
+        drop(stale_closed_file);
+
+        std::fs::write(&fresh_open, vec![2u8; 65_536]).expect("write fresh_open");
+
+        let stale_closed_meta = std::fs::symlink_metadata(&stale_closed).expect("meta");
+        let expected_stale_closed =
+            sqlite_db_with_sidecars_allocated_bytes(&stale_closed, &stale_closed_meta);
+
+        // Fresh open DB must NOT reduce stale closed DB reclaimable bytes.
+        let mut active_ids = HashSet::from(["fresh-open".to_string()]);
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let cancel = CancellationToken::new();
+        scan_antigravity_cli_conversations_clean(
+            &convs,
+            Some(&active_ids),
+            false,
+            now,
+            &cancel,
+            &mut entries,
+            &mut seen,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].size_bytes, expected_stale_closed);
+
+        // When all stale DBs are open (fallback_reclaimable == 0) and dry-run is None, omit entry.
+        let stale_open_file = std::fs::File::create(&stale_open).expect("create stale_open");
+        std::io::Write::write_all(&mut &stale_open_file, &vec![3u8; 8192]).expect("write");
+        stale_open_file
+            .set_modified(stale_mtime)
+            .expect("set mtime");
+        drop(stale_open_file);
+        std::fs::remove_file(&stale_closed).expect("remove stale_closed");
+
+        active_ids.insert("stale-open".to_string());
+        entries.clear();
+        seen.clear();
+        scan_antigravity_cli_conversations_clean(
+            &convs,
+            Some(&active_ids),
+            false,
+            now,
+            &cancel,
+            &mut entries,
+            &mut seen,
+        );
+        assert!(
+            entries.is_empty(),
+            "must not emit 0-byte fallback entry when all stale DBs are open"
+        );
+    }
+
+    #[test]
+    fn scan_antigravity_cli_conversations_stops_when_cancelled() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let store = paths.home.join(".gemini/antigravity-cli");
+        let crashes = store.join("crashes");
+        let tmp_snap = store.join("jetbox_summaries_proto.pb.999.tmp");
+        std::fs::create_dir_all(&crashes).expect("mkdir crashes");
+        std::fs::write(crashes.join("dump.log"), vec![1u8; 4096]).expect("write dump");
+        std::fs::write(&tmp_snap, vec![2u8; 4096]).expect("write tmp");
+        std::fs::create_dir_all(paths.home.join(".codex")).expect("mkdir codex");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut entries = Vec::new();
+        let mut advisories = Vec::new();
+        let mut seen = HashSet::new();
+        scan_antigravity_cli_conversations(
+            &paths,
+            Some(&[]),
+            &cancel,
+            &mut entries,
+            &mut advisories,
+            &mut seen,
+        );
+        assert!(entries.is_empty());
+        assert!(advisories.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_antigravity_cli_temp_snapshot_skips_symlinks_and_uses_allocated_bytes() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let store = paths.home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&store).expect("mkdir store");
+
+        let target = tmp.path().join("real.pb");
+        std::fs::write(&target, vec![9u8; 4096]).expect("write target");
+        let symlink_snap = store.join("jetbox_summaries_proto.pb.link.tmp");
+        std::os::unix::fs::symlink(&target, &symlink_snap).expect("symlink");
+
+        let real_snap = store.join("jetbox_summaries_proto.pb.real.tmp");
+        std::fs::write(&real_snap, vec![7u8; 4096]).expect("write real");
+        let real_meta = std::fs::symlink_metadata(&real_snap).expect("meta");
+        let expected_bytes = allocated_regular_file_bytes(&real_snap, &real_meta);
+
+        let mut entries = Vec::new();
+        let mut advisories = Vec::new();
+        let mut seen = HashSet::new();
+        let cancel = CancellationToken::new();
+        scan_antigravity_cli_conversations(
+            &paths,
+            Some(&[]),
+            &cancel,
+            &mut entries,
+            &mut advisories,
+            &mut seen,
+        );
+
+        let tmp_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.agent_name == "Antigravity CLI Temp Snapshot")
+            .collect();
+        assert_eq!(tmp_entries.len(), 1);
+        assert_eq!(tmp_entries[0].path, real_snap);
+        assert_eq!(tmp_entries[0].size_bytes, expected_bytes);
     }
 }

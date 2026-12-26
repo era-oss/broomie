@@ -22,8 +22,8 @@ use tracing_subscriber::prelude::*;
 use crate::cli::{Cli, Commands, DaemonSubcommand, RecoverSubcommand};
 use crate::commands::{command_supports_update_notice, execute_cli, execute_detached_scan};
 use crate::output::{
-    CLI_LANG, CliExitCode, CliRuntimeOptions, classify_error_report, cli_lang_needs_config,
-    effective_no_color, resolve_cli_language, write_json_error_envelope,
+    CLI_LANG, CliExitCode, CliExitError, CliRuntimeOptions, classify_error_report,
+    cli_lang_needs_config, effective_no_color, resolve_cli_language, write_json_error_envelope,
 };
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool, opts: CliRuntimeOptions) {
@@ -529,6 +529,31 @@ async fn async_main(
             .await
             .map_err(|e| (e, active_lang))?;
         return Ok(());
+    }
+
+    if cli.json {
+        if cli.command.is_none() {
+            let active_lang = resolve_lang_with_optional_config();
+            return Err((
+                CliExitError::usage(
+                    "json_requires_subcommand",
+                    broomie_i18n::tr(active_lang, "cli.mod.json_requires_subcommand"),
+                )
+                .into(),
+                active_lang,
+            ));
+        }
+        if matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty()) {
+            let active_lang = resolve_lang_with_optional_config();
+            return Err((
+                CliExitError::usage(
+                    "monitor_json_requires_locks",
+                    broomie_i18n::tr(active_lang, "cli.mod.monitor_json_requires_locks"),
+                )
+                .into(),
+                active_lang,
+            ));
+        }
     }
 
     let client_kind = if cli.command.is_none()

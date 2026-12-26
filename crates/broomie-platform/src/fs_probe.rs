@@ -855,6 +855,19 @@ pub fn is_read_only_filesystem(path: &Path) -> bool {
     }
 }
 
+/// Non-mutating check returning `true` when the current process lacks write access to `dir`
+/// (`EACCES` or `EROFS`) according to `access(dir, W_OK)`.
+#[cfg(unix)]
+pub fn probe_dir_not_writable_unix(dir: &Path) -> bool {
+    use nix::errno::Errno;
+    use nix::unistd::{AccessFlags, access};
+
+    matches!(
+        access(dir, AccessFlags::W_OK),
+        Err(Errno::EACCES | Errno::EROFS | Errno::EPERM)
+    )
+}
+
 /// Returns `true` if the open file descriptor `fd` resides on a mounted read-only filesystem.
 #[cfg(unix)]
 #[must_use]

@@ -1,11 +1,14 @@
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(unix))]
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const POST_KILL_REAP_GRACE: Duration = Duration::from_millis(200);
 const POST_KILL_POLL_STEP: Duration = Duration::from_millis(10);
+const MAX_REAPER_THREADS: usize = 8;
+static ACTIVE_REAPERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Polls `child.try_wait()` up to `grace` so normally exiting processes are reaped inline.
 /// If the process remains stuck past `grace` (e.g., macOS/Linux uninterruptible `U`/`D` sleep),
@@ -32,12 +35,23 @@ pub(crate) fn reap_child_bounded(mut child: Child, grace: Duration) -> bool {
         }
     }
 
+    let prev = ACTIVE_REAPERS.fetch_add(1, Ordering::Relaxed);
+    if prev >= MAX_REAPER_THREADS {
+        ACTIVE_REAPERS.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!(
+            active = prev,
+            "child reaper thread cap reached; skipping detached wait thread"
+        );
+        return false;
+    }
     if let Err(err) = std::thread::Builder::new()
         .name("broomie-reap".into())
         .spawn(move || {
             drop(child.wait());
+            ACTIVE_REAPERS.fetch_sub(1, Ordering::Relaxed);
         })
     {
+        ACTIVE_REAPERS.fetch_sub(1, Ordering::Relaxed);
         tracing::debug!(%err, "failed to spawn background child reaper thread");
     }
     false

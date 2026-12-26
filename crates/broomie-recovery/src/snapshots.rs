@@ -329,9 +329,14 @@ fn prefer_apfs_data_snapshots(snapshots: &mut Vec<SnapshotInfo>) {
 
 #[cfg(target_os = "windows")]
 fn list_windows_vss_snapshots() -> Result<Vec<SnapshotInfo>, RecoveryError> {
-    let output = std::process::Command::new("vssadmin")
-        .args(["list", "shadows"])
-        .output()?;
+    let output = broomie_platform::cmd::run_command_bounded(
+        "vssadmin",
+        &["list", "shadows"],
+        &[],
+        std::time::Duration::from_secs(10),
+        4 * 1024 * 1024,
+    )
+    .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
     if !output.status.success() {
         return Ok(Vec::new());
     }
@@ -1312,18 +1317,23 @@ pub fn diff_snapper_snapshots(
 ) -> Result<SnapperDiffReport, RecoveryError> {
     let valid_cfg = validate_snapper_config_name(config_name)?;
     let range_arg = format!("{pre_id}..{post_id}");
-    let output = std::process::Command::new("snapper")
-        .args(["-c", valid_cfg, "status", &range_arg])
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                RecoveryError::NotFound(
-                    "snapper binary not found in PATH for live snapshot diff".to_string(),
-                )
-            } else {
-                RecoveryError::Io(err)
-            }
-        })?;
+    let output = broomie_platform::cmd::run_command_bounded(
+        "snapper",
+        &["-c", valid_cfg, "status", &range_arg],
+        &[],
+        std::time::Duration::from_secs(30),
+        16 * 1024 * 1024,
+    )
+    .map_err(|err| match err {
+        broomie_platform::cmd::BoundedCommandError::Spawn(io_err)
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            RecoveryError::NotFound(
+                "snapper binary not found in PATH for live snapshot diff".to_string(),
+            )
+        }
+        other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1381,16 +1391,21 @@ pub fn rollback_snapper_snapshot(
         });
     }
 
-    let output = std::process::Command::new("snapper")
-        .args(["-c", valid_cfg, "rollback", &id_str])
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                RecoveryError::NotFound("snapper binary not found in PATH for rollback".to_string())
-            } else {
-                RecoveryError::Io(err)
-            }
-        })?;
+    let output = broomie_platform::cmd::run_command_bounded(
+        "snapper",
+        &["-c", valid_cfg, "rollback", &id_str],
+        &[],
+        std::time::Duration::from_secs(60),
+        4 * 1024 * 1024,
+    )
+    .map_err(|err| match err {
+        broomie_platform::cmd::BoundedCommandError::Spawn(io_err)
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            RecoveryError::NotFound("snapper binary not found in PATH for rollback".to_string())
+        }
+        other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+    })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -4153,7 +4168,14 @@ fn detect_system_target_fs(target_root: &Path) -> Result<DetectedTargetFs, Recov
         target_os = "dragonfly"
     ))]
     {
-        let output = std::process::Command::new("mount").output()?;
+        let output = broomie_platform::cmd::run_command_bounded(
+            "mount",
+            &[],
+            &[],
+            std::time::Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
         if !output.status.success() {
             return Err(RecoveryError::Io(std::io::Error::other(format!(
                 "`mount` failed with {}",

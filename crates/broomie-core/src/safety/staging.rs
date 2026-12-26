@@ -239,7 +239,9 @@ pub(super) fn try_stage_and_schedule_drain_unix(
         return StageAttempt::FallbackDirect;
     }
     let state_dir = &guard.paths.state_dir;
-    if state_dir.starts_with(resolved_leaf) || resolved_leaf.starts_with(state_dir) {
+    if broomie_platform::path_starts_with(state_dir, resolved_leaf)
+        || broomie_platform::path_starts_with(resolved_leaf, state_dir)
+    {
         return StageAttempt::FallbackDirect;
     }
     if !has_sufficient_disk_space_for_async_staging(state_dir, item_bytes_hint) {
@@ -556,7 +558,9 @@ pub(super) fn try_stage_and_schedule_drain_fallback(
         return StageAttempt::FallbackDirect;
     };
     let state_dir = &guard.paths.state_dir;
-    if state_dir.starts_with(clean_target) || clean_target.starts_with(state_dir) {
+    if broomie_platform::path_starts_with(state_dir, clean_target)
+        || broomie_platform::path_starts_with(clean_target, state_dir)
+    {
         return StageAttempt::FallbackDirect;
     }
     if !has_sufficient_disk_space_for_async_staging(state_dir, item_bytes_hint) {

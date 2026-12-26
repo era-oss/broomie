@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
@@ -18,7 +19,72 @@ const IMMUTABLE_MMAP_SIZE_BYTES: i64 = 64 * 1024 * 1024;
 const OPEN_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
-static OPEN_MUTEX: Mutex<()> = Mutex::new(());
+static OPEN_MUTEXES: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn path_open_key(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else {
+        let base = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut cur = base.as_path();
+        let mut tail = Vec::new();
+        let mut found = None;
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(cur) {
+                let mut joined = canon;
+                for component in tail.into_iter().rev() {
+                    joined.push(component);
+                }
+                found = Some(joined);
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if let Some(comp) = cur.components().next_back()
+                && matches!(
+                    comp,
+                    std::path::Component::Normal(_)
+                        | std::path::Component::ParentDir
+                        | std::path::Component::CurDir
+                )
+            {
+                tail.push(comp.as_os_str().to_os_string());
+            }
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        found.unwrap_or(base)
+    };
+
+    let raw = resolved.to_string_lossy();
+    if let Ok(mut norm) = broomie_platform::normalize_sandbox_path_str(&raw) {
+        let case_insensitive = broomie_platform::SandboxOs::current()
+            != broomie_platform::SandboxOs::Linux
+            || broomie_platform::is_windows_style_path_str(&raw);
+        if case_insensitive {
+            norm.make_ascii_lowercase();
+        }
+        PathBuf::from(norm)
+    } else {
+        resolved
+    }
+}
+
+fn path_open_mutex(path: &Path) -> Arc<Mutex<()>> {
+    let key = path_open_key(path);
+    let map = OPEN_MUTEXES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let mutex = Arc::new(Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&mutex));
+    mutex
+}
 
 #[derive(Debug)]
 struct ReaderPoolState {
@@ -182,7 +248,8 @@ impl StorageDb {
     }
 
     fn open_inner(path: &Path, with_reader_pool: bool) -> Result<Self, StorageError> {
-        let _open_guard = OPEN_MUTEX
+        let open_mutex = path_open_mutex(path);
+        let _open_guard = open_mutex
             .lock()
             .map_err(|_| StorageError::Lock("storage open mutex poisoned".to_string()))?;
         if let Some(parent) = path.parent()
@@ -468,36 +535,7 @@ pub(crate) fn can_safely_fallback_to_immutable(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn probe_dir_not_writable_unix(dir: &Path) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let pid = std::process::id();
-    for _ in 0..8 {
-        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let probe = dir.join(format!(".broomie-ro-probe.{pid}.{seq}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(file) => {
-                drop(file);
-                std::fs::remove_file(&probe).ok();
-                return false;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                return true;
-            }
-            Err(_) => return false,
-        }
-    }
-    false
+    broomie_platform::fs_probe::probe_dir_not_writable_unix(dir)
 }
 
 fn open_read_only_connection(
@@ -639,8 +677,9 @@ pub(crate) fn push_filter_clause(
     condition: &str,
     value: rusqlite::types::Value,
 ) {
+    use std::fmt::Write as _;
     let idx = bind_values.len() + 1;
-    sql.push_str(&format!(" AND {condition} ?{idx}"));
+    write!(sql, " AND {condition} ?{idx}").ok();
     bind_values.push(value);
 }
 
@@ -761,5 +800,106 @@ mod tests {
         } else {
             assert_eq!(imm_mmap, 0);
         }
+    }
+
+    #[test]
+    fn schema_includes_four_new_retention_and_query_indexes() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("indexes.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+        let indexes: std::collections::HashSet<String> = db
+            .with_reader(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut out = std::collections::HashSet::new();
+                for row in rows {
+                    out.insert(row?);
+                }
+                Ok(out)
+            })
+            .expect("query indexes");
+        for expected in [
+            "idx_agent_usage_offsets_updated_at",
+            "idx_disk_snapshots_captured_at",
+            "idx_smart_samples_sampled_at",
+            "idx_privacy_rollback_reverted_at",
+        ] {
+            assert!(indexes.contains(expected), "missing index {expected}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_dir_not_writable_unix_does_not_create_probe_files() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        assert!(!probe_dir_not_writable_unix(tmp.path()));
+        let entries: Vec<_> = std::fs::read_dir(tmp.path()).expect("read_dir").collect();
+        assert!(entries.is_empty(), "must not leave probe files behind");
+    }
+
+    #[test]
+    fn path_open_key_and_concurrent_first_open_handle_nonexistent_nested_dirs() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let real_root = tmp.path().join("real");
+        std::fs::create_dir_all(&real_root).expect("create real root");
+        let target_db = real_root
+            .join("nested")
+            .join("deeper")
+            .join("concurrent.db");
+        let dotted_db = real_root
+            .join("nested")
+            .join("tmp")
+            .join("..")
+            .join("deeper")
+            .join("concurrent.db");
+        assert_eq!(
+            path_open_key(&target_db),
+            path_open_key(&dotted_db),
+            "canonicalized ancestor + lexical normalization must unify nested non-existent paths"
+        );
+
+        #[cfg(unix)]
+        let alias_db = {
+            let link_root = tmp.path().join("link");
+            std::os::unix::fs::symlink(&real_root, &link_root).expect("create symlink");
+            let linked = link_root
+                .join("nested")
+                .join("deeper")
+                .join("concurrent.db");
+            assert_eq!(
+                path_open_key(&target_db),
+                path_open_key(&linked),
+                "symlinked ancestor must resolve to the same open mutex key"
+            );
+            linked
+        };
+        #[cfg(not(unix))]
+        let alias_db = dotted_db.clone();
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let b = Arc::clone(&barrier);
+            let p = match i % 3 {
+                0 => target_db.clone(),
+                1 => dotted_db.clone(),
+                _ => alias_db.clone(),
+            };
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let db = StorageDb::open(&p).expect("concurrent first open should succeed");
+                db.with_reader(|conn| {
+                    let v: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+                    assert_eq!(v, 1);
+                    Ok(())
+                })
+                .expect("reader query should succeed");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+        assert!(target_db.exists());
     }
 }

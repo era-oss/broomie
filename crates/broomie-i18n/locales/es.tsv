@@ -7393,7 +7393,18 @@ menubar.ram.wired	Fija
 menubar.ram.compressed	Comprimida
 menubar.ram.cached	Caché
 menubar.ram.swap	Swap
+menubar.ram.swap_rate	Tasa de swap
 menubar.ram.pressure	Presión de memoria
+menubar.disk.smart_ok	OK
+menubar.disk.smart_fail	FALLO
+menubar.disk.smart_wear	desgaste {0}
+menubar.clock.wd_mon	Lu
+menubar.clock.wd_tue	Ma
+menubar.clock.wd_wed	Mi
+menubar.clock.wd_thu	Ju
+menubar.clock.wd_fri	Vi
+menubar.clock.wd_sat	Sá
+menubar.clock.wd_sun	Do
 menubar.ram.paging	Tasa de paginación
 menubar.disk.none	Aún no hay volúmenes analizados.
 menubar.disk.io	Lectura / Escritura

@@ -823,3 +823,154 @@ fn compact_disk_tree_and_extras_enforce_ipc_entry_and_byte_budgets() {
     assert_eq!(actual_ext_total_files, expected_ext_total_files);
     assert!(serde_json::to_vec(&extras).unwrap().len() <= 64 * 1024);
 }
+
+#[test]
+fn high_priority_provenance_survives_leaf_flood_and_ipc_trimming() {
+    let mut extras = DiskTreeScanExtras::default();
+
+    // Flood past MAX_IPC_PROVENANCE_ENTRIES (32_000) with leaf flags.
+    let mut leaf_children = Vec::new();
+    for i in 0..(MAX_IPC_PROVENANCE_ENTRIES + 500) {
+        let flag = if i % 2 == 0 {
+            NodeProvenanceFlags::HARDLINK_DUPLICATE
+        } else {
+            NodeProvenanceFlags::SPARSE_FILE
+        };
+        let path = PathBuf::from(format!("/scan/leaf_{i:06}.bin"));
+        extras.record_provenance(path.clone(), flag);
+        if i < 64 {
+            leaf_children.push(DiskTreeNode {
+                name: format!("leaf_{i:06}.bin"),
+                path,
+                size_bytes: 4096,
+                apparent_bytes: 4096,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: None,
+                children: Vec::new(),
+            });
+        }
+    }
+    assert_eq!(extras.provenance_by_path.len(), MAX_IPC_PROVENANCE_ENTRIES);
+
+    // High-priority entries added AFTER the leaf cap is reached must never be dropped.
+    let denied_path = PathBuf::from("/scan/nested/denied_dir");
+    let skipped_mount_path = PathBuf::from("/scan/nested/mnt_other");
+    let cloud_path = PathBuf::from("/scan/nested/cloud.bin");
+    let reflink_path = PathBuf::from("/scan/nested/worktree_nm");
+    extras.record_provenance(denied_path.clone(), NodeProvenanceFlags::PERMISSION_DENIED);
+    extras.record_provenance(
+        skipped_mount_path.clone(),
+        NodeProvenanceFlags::SKIPPED_MOUNT,
+    );
+    extras.record_provenance(cloud_path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+    extras.record_provenance(
+        reflink_path.clone(),
+        NodeProvenanceFlags::REFLINK_RECLAIMABLE,
+    );
+
+    assert_eq!(
+        extras.provenance_by_path.get(&denied_path),
+        Some(&NodeProvenanceFlags::PERMISSION_DENIED)
+    );
+    assert_eq!(
+        extras.provenance_by_path.get(&skipped_mount_path),
+        Some(&NodeProvenanceFlags::SKIPPED_MOUNT)
+    );
+    assert_eq!(
+        extras.provenance_by_path.get(&cloud_path),
+        Some(&NodeProvenanceFlags::CLOUD_PLACEHOLDER)
+    );
+    assert_eq!(
+        extras.provenance_by_path.get(&reflink_path),
+        Some(&NodeProvenanceFlags::REFLINK_RECLAIMABLE)
+    );
+
+    // Merging a worker accumulator with high-priority entries into a saturated destination must
+    // also retain them.
+    let mut merged = DiskTreeScanExtras::default();
+    for i in 0..(MAX_IPC_PROVENANCE_ENTRIES + 10) {
+        merged.record_provenance(
+            PathBuf::from(format!("/scan/dst_leaf_{i:06}.bin")),
+            NodeProvenanceFlags::HARDLINK_DUPLICATE,
+        );
+    }
+    let mut src = DiskTreeScanExtras::default();
+    let merged_mount = PathBuf::from("/scan/nested/merged_mount");
+    src.record_provenance(merged_mount.clone(), NodeProvenanceFlags::SKIPPED_MOUNT);
+    super::aggregation::merge_scan_extras(&mut merged, src);
+    assert_eq!(
+        merged.provenance_by_path.get(&merged_mount),
+        Some(&NodeProvenanceFlags::SKIPPED_MOUNT)
+    );
+
+    // Priority-ordered trimming in `compact_disk_extras_for_ipc` must keep deeper high-priority
+    // nodes even when shallow leaf nodes exceed the limit.
+    let nested_dir = DiskTreeNode {
+        name: "nested".to_string(),
+        path: PathBuf::from("/scan/nested"),
+        size_bytes: 0,
+        apparent_bytes: 0,
+        file_count: 0,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: [
+            denied_path.clone(),
+            skipped_mount_path.clone(),
+            cloud_path.clone(),
+            reflink_path.clone(),
+        ]
+        .into_iter()
+        .map(|p| DiskTreeNode {
+            name: p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: p,
+            size_bytes: 0,
+            apparent_bytes: 0,
+            file_count: 0,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: Vec::new(),
+        })
+        .collect(),
+    };
+    leaf_children.push(nested_dir);
+    let tree = DiskTreeNode {
+        name: "scan".to_string(),
+        path: PathBuf::from("/scan"),
+        size_bytes: 0,
+        apparent_bytes: 0,
+        file_count: 64,
+        dir_count: 2,
+        is_dir: true,
+        modified_at: None,
+        children: leaf_children,
+    };
+
+    assert!(compact_disk_extras_for_ipc(
+        &tree,
+        &mut extras,
+        6,
+        128,
+        128 * 1024
+    ));
+    assert_eq!(extras.provenance_by_path.len(), 6);
+    for (path, expected) in [
+        (&denied_path, NodeProvenanceFlags::PERMISSION_DENIED),
+        (&skipped_mount_path, NodeProvenanceFlags::SKIPPED_MOUNT),
+        (&cloud_path, NodeProvenanceFlags::CLOUD_PLACEHOLDER),
+        (&reflink_path, NodeProvenanceFlags::REFLINK_RECLAIMABLE),
+    ] {
+        assert_eq!(
+            extras.provenance_by_path.get(path),
+            Some(&expected),
+            "expected high-priority flag {expected:?} for {}",
+            path.display()
+        );
+    }
+}

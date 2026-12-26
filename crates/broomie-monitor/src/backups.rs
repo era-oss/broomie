@@ -2164,15 +2164,21 @@ fn is_git_repo_dirty_readonly(repo_dir: &Path) -> bool {
     if fs::symlink_metadata(&git_entry).is_err() {
         return false;
     }
-    // Check `git -c safe.directory=* status --porcelain` with `GIT_OPTIONAL_LOCKS=0`
+    // Check `git status --porcelain` with `GIT_OPTIONAL_LOCKS=0`
     // so read-only inspection never acquires `.git/index.lock`.
-    let Ok(out) = std::process::Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-C"])
-        .arg(repo_dir)
-        .args(["status", "--porcelain"])
-        .output()
-    else {
+    let args = [
+        std::ffi::OsStr::new("-C"),
+        repo_dir.as_os_str(),
+        std::ffi::OsStr::new("status"),
+        std::ffi::OsStr::new("--porcelain"),
+    ];
+    let Ok(out) = broomie_platform::cmd::run_command_bounded_os(
+        "git",
+        &args,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        std::time::Duration::from_secs(5),
+        256 * 1024,
+    ) else {
         return false;
     };
     out.status.success() && !out.stdout.is_empty()

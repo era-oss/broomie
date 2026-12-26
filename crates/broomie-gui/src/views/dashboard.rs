@@ -1955,27 +1955,28 @@ fn render_storage_card<S: GuiHost>(
                         .min_w(0.0),
                     )
                     .child({
-                        let mut share = row()
-                            .h(18.0)
-                            .px(6.0)
-                            .center_y()
-                            .shrink_by(0.0)
-                            .radius(k.radius.sm)
-                            .continuous_corners()
-                            .fill(k.c.layer_02)
-                            .border(1.0, k.c.border_weak);
-                        if !junk_pct_of_volume.is_empty() {
-                            share = share.child(
-                                text(tr_fmt(
-                                    lang,
-                                    "gui.dash.volume_share",
-                                    &[("pct", &junk_pct_of_volume)],
-                                ))
-                                .font(theme.ty_mono_num)
-                                .color(k.c.text_muted),
-                            );
+                        if junk_pct_of_volume.is_empty() {
+                            el().size(0.0, 0.0).a11y_hidden()
+                        } else {
+                            row()
+                                .h(18.0)
+                                .px(6.0)
+                                .center_y()
+                                .shrink_by(0.0)
+                                .radius(k.radius.sm)
+                                .continuous_corners()
+                                .fill(k.c.layer_02)
+                                .border(1.0, k.c.border_weak)
+                                .child(
+                                    text(tr_fmt(
+                                        lang,
+                                        "gui.dash.volume_share",
+                                        &[("pct", &junk_pct_of_volume)],
+                                    ))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted),
+                                )
                         }
-                        share
                     }),
             )
             .child(junk_bar)

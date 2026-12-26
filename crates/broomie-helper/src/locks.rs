@@ -136,11 +136,11 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
     let may_need_canonical_match = has_dir_target || !all_targets_have_inodes;
     let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
-    let locked_pids_by_inode: HashSet<(u32, u64)> = std::fs::read_to_string("/proc/locks")
+    let locked_pids_by_dev_inode: HashSet<(u32, u64, u64)> = std::fs::read_to_string("/proc/locks")
         .map(|txt| {
             txt.lines()
                 .filter_map(parse_proc_locks_line)
-                .collect::<HashSet<(u32, u64)>>()
+                .collect::<HashSet<(u32, u64, u64)>>()
         })
         .unwrap_or_default();
 
@@ -226,7 +226,7 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 let resolved_path = canon_link.unwrap_or(clean_link);
                 let is_advisory_locked = fd_meta
                     .as_ref()
-                    .is_some_and(|m| locked_pids_by_inode.contains(&(pid, m.ino())));
+                    .is_some_and(|m| locked_pids_by_dev_inode.contains(&(pid, m.dev(), m.ino())));
                 let mode = if is_advisory_locked {
                     LockAccessMode::AdvisoryLock
                 } else {
@@ -287,15 +287,16 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 }
 
                 let resolved_path = canon_path.unwrap_or(clean_path);
-                let mode = if inode > 0 && locked_pids_by_inode.contains(&(pid, inode)) {
-                    LockAccessMode::AdvisoryLock
-                } else if perms.contains('w') {
-                    LockAccessMode::ReadWrite
-                } else if perms.contains('r') {
-                    LockAccessMode::Read
-                } else {
-                    LockAccessMode::Unknown
-                };
+                let mode =
+                    if inode > 0 && locked_pids_by_dev_inode.contains(&(pid, maps_dev, inode)) {
+                        LockAccessMode::AdvisoryLock
+                    } else if perms.contains('w') {
+                        LockAccessMode::ReadWrite
+                    } else if perms.contains('r') {
+                        LockAccessMode::Read
+                    } else {
+                        LockAccessMode::Unknown
+                    };
 
                 if seen.insert((pid, resolved_path.clone())) {
                     results.push(SystemFileLock {
@@ -315,14 +316,14 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
     results
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_maps_line(line: &str) -> Option<(&str, u64, u64, PathBuf)> {
     let mut parts = line.splitn(6, char::is_whitespace);
     let _addr = parts.next()?;
     let perms = parts.next()?;
     let _offset = parts.next()?;
     let dev_str = parts.next()?;
-    let dev = parse_hex_major_minor_dev(dev_str);
+    let dev = parse_hex_major_minor_dev(dev_str)?;
     let inode_str = parts.next()?;
     let inode = inode_str.parse::<u64>().ok()?;
     let rest = parts.next()?.trim();
@@ -332,19 +333,35 @@ fn parse_proc_maps_line(line: &str) -> Option<(&str, u64, u64, PathBuf)> {
     Some((perms, dev, inode, PathBuf::from(rest)))
 }
 
-#[cfg(target_os = "linux")]
-fn parse_hex_major_minor_dev(raw: &str) -> u64 {
-    let Some((maj_s, min_s)) = raw.split_once(':') else {
-        return 0;
-    };
-    let (Ok(maj), Ok(min)) = (
-        u32::from_str_radix(maj_s, 16),
-        u32::from_str_radix(min_s, 16),
-    ) else {
-        return 0;
-    };
-    #[allow(clippy::useless_conversion)]
-    u64::from(libc::makedev(maj, min))
+/// Parses a hex `maj:min` Linux device specifier into a `dev_t` matching `stat.st_dev`.
+pub fn parse_hex_major_minor_dev(raw: &str) -> Option<u64> {
+    let (maj_s, min_s) = raw.split_once(':')?;
+    if maj_s.is_empty()
+        || min_s.is_empty()
+        || !maj_s.bytes().all(|b| b.is_ascii_hexdigit())
+        || !min_s.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let maj = u32::from_str_radix(maj_s, 16).ok()?;
+    let min = u32::from_str_radix(min_s, 16).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        #[allow(clippy::useless_conversion)]
+        Some(u64::from(libc::makedev(maj, min)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Linux glibc `gnu_dev_makedev(maj, min)` encoding for cross-OS unit tests.
+        let maj = u64::from(maj);
+        let min = u64::from(min);
+        Some(
+            ((maj & 0x0000_0fff) << 8)
+                | ((maj & 0xffff_f000) << 32)
+                | (min & 0x0000_00ff)
+                | ((min & 0xffff_ff00) << 12),
+        )
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -369,8 +386,11 @@ fn read_linux_fd_mode(proc_dir: &Path, fd_name: &str) -> LockAccessMode {
     LockAccessMode::Unknown
 }
 
-/// Parses `(pid, inode)` from a Linux `/proc/locks` line (including `->` blocked waiters).
-pub fn parse_proc_locks_line(line: &str) -> Option<(u32, u64)> {
+/// Parses `(pid, dev, inode)` from a Linux `/proc/locks` line (including `->` blocked waiters).
+///
+/// Including `dev` (encoded from `maj:min`) prevents false-positive advisory-lock matches across
+/// separate filesystems that reuse the same inode number.
+pub fn parse_proc_locks_line(line: &str) -> Option<(u32, u64, u64)> {
     // Format: "1: POSIX  ADVISORY  WRITE 1234 08:01:567890 0 EOF"
     // or:     "1: -> POSIX  ADVISORY  WRITE 1235 08:01:567890 0 EOF"
     let cols: Vec<&str> = line.split_whitespace().collect();
@@ -382,8 +402,10 @@ pub fn parse_proc_locks_line(line: &str) -> Option<(u32, u64)> {
         return None;
     }
     let pid = cols[4 + offset].parse::<u32>().ok()?;
-    let inode = cols[5 + offset].rsplit(':').next()?.parse::<u64>().ok()?;
-    Some((pid, inode))
+    let (maj_min, inode_str) = cols[5 + offset].rsplit_once(':')?;
+    let dev = parse_hex_major_minor_dev(maj_min)?;
+    let inode = inode_str.parse::<u64>().ok()?;
+    Some((pid, dev, inode))
 }
 
 /// Builds argument vector for macOS `lsof`, emitting `+D <dir>` per directory before
@@ -584,6 +606,33 @@ pub fn parse_lsof_lock_output(output: &str) -> Vec<SystemFileLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_hex_major_minor_dev_rejects_malformed_tokens() {
+        assert!(parse_hex_major_minor_dev("08:01").is_some());
+        assert!(parse_hex_major_minor_dev("00:00").is_some());
+        assert_ne!(
+            parse_hex_major_minor_dev("08:01"),
+            parse_hex_major_minor_dev("08:02")
+        );
+        for bad in [
+            "", "08", ":01", "08:", "zz:01", "08:zz", "+8:01", "08:-1", "08:01:02",
+        ] {
+            assert_eq!(
+                parse_hex_major_minor_dev(bad),
+                None,
+                "malformed dev token {bad:?} must return None"
+            );
+        }
+        assert_eq!(
+            parse_proc_locks_line("1: POSIX  ADVISORY  WRITE 1234 zz:01:567890 0 EOF"),
+            None
+        );
+        assert_eq!(
+            parse_proc_maps_line("00400000-00452000 r-xp 00000000 zz:01 1234 /bin/true"),
+            None
+        );
+    }
 
     #[test]
     fn macos_lsof_args_place_plus_d_before_double_dash() {

@@ -453,59 +453,56 @@ fn prune_audit_logs_before(conn: &Connection, cutoff_ms: i64) -> Result<usize, S
         );
     }
 
-    let first_kept_id: Option<i64> = conn.query_row(
-        "SELECT MIN(id) FROM audit_logs WHERE timestamp_ms >= ?1",
-        params![cutoff_ms],
-        |row| row.get(0),
-    )?;
+    let first_kept_id: Option<i64> = conn
+        .prepare_cached("SELECT MIN(id) FROM audit_logs WHERE timestamp_ms >= ?1")?
+        .query_row(params![cutoff_ms], |row| row.get(0))?;
 
     let (max_deleted_id, hashed_deleted_count, last_hashed): (
         Option<i64>,
         i64,
         Option<(i64, String)>,
     ) = if let Some(kept_id) = first_kept_id {
-        let max_id: Option<i64> = conn.query_row(
-            "SELECT MAX(id) FROM audit_logs WHERE id < ?1",
-            params![kept_id],
-            |row| row.get(0),
-        )?;
+        let max_id: Option<i64> = conn
+            .prepare_cached("SELECT MAX(id) FROM audit_logs WHERE id < ?1")?
+            .query_row(params![kept_id], |row| row.get(0))?;
         if max_id.is_none() {
             return Ok(0);
         }
-        let hashed_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM audit_logs WHERE id < ?1 AND entry_hash IS NOT NULL",
-            params![kept_id],
-            |row| row.get(0),
-        )?;
+        let hashed_count: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM audit_logs WHERE id < ?1 AND entry_hash IS NOT NULL",
+            )?
+            .query_row(params![kept_id], |row| row.get(0))?;
         let last_hashed_row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, entry_hash FROM audit_logs
                  WHERE id < ?1 AND entry_hash IS NOT NULL
                  ORDER BY id DESC LIMIT 1",
-                params![kept_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
+            )?
+            .query_row(params![kept_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
             .optional()?;
         (max_id, hashed_count, last_hashed_row)
     } else {
-        let max_id: Option<i64> =
-            conn.query_row("SELECT MAX(id) FROM audit_logs", [], |row| row.get(0))?;
+        let max_id: Option<i64> = conn
+            .prepare_cached("SELECT MAX(id) FROM audit_logs")?
+            .query_row([], |row| row.get(0))?;
         if max_id.is_none() {
             return Ok(0);
         }
-        let hashed_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM audit_logs WHERE entry_hash IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
+        let hashed_count: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM audit_logs WHERE entry_hash IS NOT NULL")?
+            .query_row([], |row| row.get(0))?;
         let last_hashed_row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, entry_hash FROM audit_logs
                  WHERE entry_hash IS NOT NULL
                  ORDER BY id DESC LIMIT 1",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
+            )?
+            .query_row([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
             .optional()?;
         (max_id, hashed_count, last_hashed_row)
     };
@@ -514,28 +511,29 @@ fn prune_audit_logs_before(conn: &Connection, cutoff_ms: i64) -> Result<usize, S
     if !state_cols.is_empty() {
         ensure_chain_state_row(conn)?;
         if let Some((last_id, last_hash)) = last_hashed {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE audit_chain_state
                  SET anchor_after_id = MAX(anchor_after_id, ?1),
                      anchor_hash = ?2,
                      pruned_hashed_rows = pruned_hashed_rows + ?3
                  WHERE id = 1",
-                params![last_id, last_hash, hashed_deleted_count],
-            )?;
+            )?
+            .execute(params![last_id, last_hash, hashed_deleted_count])?;
         } else if let Some(max_id) = max_deleted_id {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE audit_chain_state
                  SET anchor_after_id = MAX(anchor_after_id, ?1)
                  WHERE id = 1",
-                params![max_id],
-            )?;
+            )?
+            .execute(params![max_id])?;
         }
     }
 
     let deleted = if let Some(kept_id) = first_kept_id {
-        conn.execute("DELETE FROM audit_logs WHERE id < ?1", params![kept_id])?
+        conn.prepare_cached("DELETE FROM audit_logs WHERE id < ?1")?
+            .execute(params![kept_id])?
     } else {
-        conn.execute("DELETE FROM audit_logs", [])?
+        conn.prepare_cached("DELETE FROM audit_logs")?.execute([])?
     };
     Ok(deleted)
 }

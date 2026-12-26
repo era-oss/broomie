@@ -2025,7 +2025,7 @@ pub async fn maybe_emit_cli_update_notice(
         eligible,
         stderr_is_tty,
         no_update_check,
-        Duration::from_secs(2),
+        Duration::from_millis(800),
         || {
             let paths_owned = paths.clone();
             let profile_owned = profile.clone();

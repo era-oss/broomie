@@ -52,8 +52,8 @@ pub const MAX_IN_FLIGHT_PER_CLIENT: usize = 128;
 /// Maximum number of simultaneously running detached background jobs.
 pub const MAX_ACTIVE_BACKGROUND_JOBS: usize = 16;
 
-/// Broadcast payload for live job events: `(sequence number, event)`.
-type JobBroadcast = (u64, CoreEvent);
+/// Broadcast payload for live job events: `(sequence number, shared event)`.
+type JobBroadcast = (u64, Arc<CoreEvent>);
 
 /// Configuration for [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -70,15 +70,14 @@ struct JobEntry {
     /// Retained `(seq, event)` ring; `seq` is the 1-based index of the event in the job stream.
     events: VecDeque<JobBroadcast>,
     /// Highest event sequence number evicted from `events` due to ring overflow or finished-job
-    /// buffer pruning (never incremented by `trim_finished_job_events`, which only drops
-    /// redundant transient progress updates).
+    /// buffer pruning (never incremented by dropping redundant transient progress updates).
     evicted_before_seq: u64,
     tx: Option<broadcast::Sender<JobBroadcast>>,
     cancel: CancellationToken,
 }
 
 impl JobEntry {
-    fn push_retained_event(&mut self, seq: u64, ev: CoreEvent) {
+    fn push_retained_event(&mut self, seq: u64, ev: Arc<CoreEvent>) {
         if self.events.len() >= MAX_BUFFERED_JOB_EVENTS
             && let Some((evicted_seq, _)) = self.events.pop_front()
         {
@@ -272,6 +271,7 @@ impl JobManager {
                 tokio::spawn(async move { exec_backend.execute(cmd, ev_tx, exec_cancel).await });
 
             while let Some(ev) = ev_rx.recv().await {
+                let shared_ev = Arc::new(ev);
                 let mut guard = manager.inner.lock().await;
                 if let Some(entry) = guard.jobs.get_mut(&job_id) {
                     entry.info.event_count = entry.info.event_count.saturating_add(1);
@@ -279,9 +279,9 @@ impl JobManager {
                     if let Some(ref sender) = entry.tx
                         && sender.receiver_count() > 0
                     {
-                        drop(sender.send((seq, ev.clone())));
+                        drop(sender.send((seq, Arc::clone(&shared_ev))));
                     }
-                    entry.push_retained_event(seq, ev);
+                    entry.push_retained_event(seq, shared_ev);
                 }
             }
 
@@ -329,7 +329,7 @@ impl JobManager {
                     }
                     // Drop the broadcast sender so attached receivers drain remaining events and observe Closed.
                     entry.tx = None;
-                    trim_finished_job_events(&mut entry.events);
+                    trim_finished_job_events(&mut entry.events, &mut entry.evicted_before_seq);
                 }
                 prune_finished_jobs_locked(&mut guard);
             }
@@ -348,6 +348,7 @@ impl JobManager {
         (
             BackgroundJobInfo,
             Vec<JobBroadcast>,
+            u64,
             Option<broadcast::Receiver<JobBroadcast>>,
         ),
         BroomieError,
@@ -359,8 +360,9 @@ impl JobManager {
             .ok_or_else(|| BroomieError::NotFound(format!("background job '{job_id}'")))?;
         let info = entry.info.clone();
         let replay: Vec<JobBroadcast> = entry.events.iter().cloned().collect();
+        let evicted_before_seq = entry.evicted_before_seq;
         let rx = entry.tx.as_ref().map(broadcast::Sender::subscribe);
-        Ok((info, replay, rx))
+        Ok((info, replay, evicted_before_seq, rx))
     }
 
     /// Returns retained events with `seq > after_seq` plus the number of events that were
@@ -406,7 +408,7 @@ fn is_transient_job_progress_event(ev: &CoreEvent) -> bool {
     )
 }
 
-fn trim_finished_job_events(events: &mut VecDeque<JobBroadcast>) {
+fn trim_finished_job_events(events: &mut VecDeque<JobBroadcast>, evicted_before_seq: &mut u64) {
     if events.len() > MAX_RETAINED_FINISHED_JOB_EVENTS {
         let non_progress_count = events
             .iter()
@@ -423,6 +425,13 @@ fn trim_finished_job_events(events: &mut VecDeque<JobBroadcast>) {
                 true
             }
         });
+    }
+    // Cap total retained non-progress events for finished jobs as well, bumping
+    // `evicted_before_seq` so late replay callers observe the gap explicitly.
+    while events.len() > MAX_RETAINED_FINISHED_JOB_EVENTS {
+        if let Some((evicted_seq, _)) = events.pop_front() {
+            *evicted_before_seq = (*evicted_before_seq).max(evicted_seq);
+        }
     }
     events.shrink_to_fit();
 }
@@ -2742,7 +2751,7 @@ async fn forward_job_replay_events(
             .send(ServerFrame::JobEvent {
                 req_id,
                 job_id: job_id.to_string(),
-                event: Box::new(event),
+                event: Box::new(Arc::unwrap_or_clone(event)),
             })
             .await
             .is_err()
@@ -2765,23 +2774,34 @@ async fn stream_attached_job(
         panic!("simulated daemon attach panic for req_id {req_id}");
     }
 
-    let (info, replay, maybe_rx) = match state.jobs.snapshot_for_attach(job_id).await {
-        Ok(tuple) => tuple,
-        Err(err) => {
-            drop(
-                out_tx
-                    .send(ServerFrame::Error {
-                        req_id: Some(req_id),
-                        message: err.to_string(),
-                    })
-                    .await,
-            );
-            return;
-        }
-    };
+    let (info, replay, evicted_before_seq, maybe_rx) =
+        match state.jobs.snapshot_for_attach(job_id).await {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                drop(
+                    out_tx
+                        .send(ServerFrame::Error {
+                            req_id: Some(req_id),
+                            message: err.to_string(),
+                        })
+                        .await,
+                );
+                return;
+            }
+        };
 
     let mut last_seq: u64 = 0;
-    if !forward_job_replay_events(req_id, job_id, replay, 0, &mut last_seq, out_tx, cancel).await {
+    if !forward_job_replay_events(
+        req_id,
+        job_id,
+        replay,
+        evicted_before_seq,
+        &mut last_seq,
+        out_tx,
+        cancel,
+    )
+    .await
+    {
         return;
     }
 
@@ -2829,7 +2849,7 @@ async fn stream_attached_job(
                             .send(ServerFrame::JobEvent {
                                 req_id,
                                 job_id: job_id.to_string(),
-                                event: Box::new(event),
+                                event: Box::new(Arc::unwrap_or_clone(event)),
                             })
                             .await
                             .is_err()
@@ -3247,16 +3267,16 @@ mod tests {
             seq: u64,
             prefix: &str,
         ) {
-            let ev = CoreEvent::ScanProgress {
+            let ev = Arc::new(CoreEvent::ScanProgress {
                 module_id: format!("{prefix}-{seq}"),
                 scanned_files: seq,
                 found_bytes: seq * 10,
-            };
+            });
             {
                 let mut guard = state.jobs.inner.lock().await;
                 let entry = guard.jobs.get_mut(job_id).expect("entry");
                 entry.info.event_count = seq as usize;
-                entry.push_retained_event(seq, ev.clone());
+                entry.push_retained_event(seq, Arc::clone(&ev));
             }
             drop(tx.send((seq, ev)));
         }
@@ -3342,6 +3362,91 @@ mod tests {
         attach_task_b.await.expect("attach task b");
         assert!(saw_lag_notice, "expected eviction lag notice on >4096 lag");
         assert!(saw_done_b);
+    }
+
+    #[test]
+    fn trim_finished_job_events_caps_non_progress_events_and_bumps_evicted_before_seq() {
+        let mut events = VecDeque::new();
+        let total = (MAX_RETAINED_FINISHED_JOB_EVENTS as u64) + 25;
+        for seq in 1u64..=total {
+            events.push_back((seq, Arc::new(CoreEvent::Error(format!("err-{seq}")))));
+        }
+        let mut evicted_before_seq = 0u64;
+        trim_finished_job_events(&mut events, &mut evicted_before_seq);
+        assert_eq!(events.len(), MAX_RETAINED_FINISHED_JOB_EVENTS);
+        assert_eq!(evicted_before_seq, 25);
+        assert_eq!(events.front().map(|(seq, _)| *seq), Some(26));
+        assert_eq!(events.back().map(|(seq, _)| *seq), Some(total));
+    }
+
+    #[tokio::test]
+    async fn attach_after_trim_evicts_non_progress_events_emits_lag_notice() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 2, 4);
+        let job_id = "job-evicted-attach";
+        let total = (MAX_RETAINED_FINISHED_JOB_EVENTS as u64) + 17;
+        {
+            let mut guard = state.jobs.inner.lock().await;
+            let mut events = VecDeque::new();
+            for seq in 1u64..=total {
+                events.push_back((seq, Arc::new(CoreEvent::Error(format!("err-{seq}")))));
+            }
+            let mut evicted_before_seq = 0u64;
+            trim_finished_job_events(&mut events, &mut evicted_before_seq);
+            assert_eq!(evicted_before_seq, 17);
+            let entry = JobEntry {
+                info: BackgroundJobInfo {
+                    job_id: job_id.to_string(),
+                    label: "evicted attach".to_string(),
+                    state: BackgroundJobState::Completed,
+                    event_count: total as usize,
+                    started_at: Utc::now(),
+                    finished_at: Some(Utc::now()),
+                    error: None,
+                    dedup_key: None,
+                },
+                cancel: CancellationToken::new(),
+                tx: None,
+                events,
+                evicted_before_seq,
+            };
+            guard.order.push_back(job_id.to_string());
+            guard.jobs.insert(job_id.to_string(), entry);
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel(MAX_RETAINED_FINISHED_JOB_EVENTS + 16);
+        let cancel = CancellationToken::new();
+        stream_attached_job(&state, 42, job_id, &out_tx, &cancel).await;
+        drop(out_tx);
+
+        let mut saw_lag_notice = false;
+        let mut saw_first_retained = false;
+        let mut saw_done = false;
+        while let Some(frame) = out_rx.recv().await {
+            match frame {
+                ServerFrame::JobEvent { event, .. } => match *event {
+                    CoreEvent::Error(msg)
+                        if msg.contains("event stream lagged")
+                            && msg.contains("17 older event(s)") =>
+                    {
+                        saw_lag_notice = true;
+                    }
+                    CoreEvent::Error(msg) if msg == "err-18" => {
+                        assert!(saw_lag_notice, "lag notice must precede replayed events");
+                        saw_first_retained = true;
+                    }
+                    _ => {}
+                },
+                ServerFrame::JobDone { .. } => saw_done = true,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(
+            saw_lag_notice,
+            "attaching after non-progress eviction must emit a lag notice"
+        );
+        assert!(saw_first_retained, "expected first retained event err-18");
+        assert!(saw_done, "expected JobDone frame");
     }
 
     #[tokio::test]
@@ -3702,21 +3807,23 @@ mod tests {
         for seq in 1u64..=200 {
             events.push_back((
                 seq,
-                CoreEvent::ScanProgress {
+                Arc::new(CoreEvent::ScanProgress {
                     module_id: format!("m-{seq}"),
                     scanned_files: seq,
                     found_bytes: seq * 10,
-                },
+                }),
             ));
         }
-        events.push_back((201, CoreEvent::Error("terminal note".to_string())));
+        events.push_back((201, Arc::new(CoreEvent::Error("terminal note".to_string()))));
 
-        trim_finished_job_events(&mut events);
+        let mut evicted_before_seq = 0u64;
+        trim_finished_job_events(&mut events, &mut evicted_before_seq);
+        assert_eq!(evicted_before_seq, 0);
         assert!(events.len() <= MAX_RETAINED_FINISHED_JOB_EVENTS);
         assert!(
             events
                 .iter()
-                .any(|(seq, ev)| *seq == 201 && matches!(ev, CoreEvent::Error(_))),
+                .any(|(seq, ev)| *seq == 201 && matches!(ev.as_ref(), CoreEvent::Error(_))),
             "non-progress terminal event must be preserved"
         );
 
@@ -3725,7 +3832,7 @@ mod tests {
         for idx in 1..=8usize {
             let job_id = format!("job-{idx}");
             let mut evs = VecDeque::new();
-            evs.push_back((1, CoreEvent::Error(format!("done-{idx}"))));
+            evs.push_back((1, Arc::new(CoreEvent::Error(format!("done-{idx}")))));
             // `job-1` started earliest (`order_idx = 0`) but finished LAST (simulating a long
             // scan finishing after 7 shorter jobs); it must retain its replay events while the
             // earliest-finished short jobs release theirs.
@@ -3801,29 +3908,29 @@ mod tests {
         // Emit 300 transient ScanProgress events (> 256 broadcast capacity, < 4096 ring cap)
         // followed by a non-progress terminal event, then finish and trim progress noise.
         for seq in 1u64..=300 {
-            let ev = CoreEvent::ScanProgress {
+            let ev = Arc::new(CoreEvent::ScanProgress {
                 module_id: format!("m-{seq}"),
                 scanned_files: seq,
                 found_bytes: seq * 10,
-            };
+            });
             {
                 let mut guard = state.jobs.inner.lock().await;
                 let entry = guard.jobs.get_mut("job-trimmed-replay").expect("entry");
                 entry.info.event_count = seq as usize;
-                entry.push_retained_event(seq, ev.clone());
+                entry.push_retained_event(seq, Arc::clone(&ev));
             }
             drop(tx.send((seq, ev)));
         }
-        let terminal_ev = CoreEvent::HiddenSpaceInsightsReady(Vec::new());
+        let terminal_ev = Arc::new(CoreEvent::HiddenSpaceInsightsReady(Vec::new()));
         {
             let mut guard = state.jobs.inner.lock().await;
             let entry = guard.jobs.get_mut("job-trimmed-replay").expect("entry");
             entry.info.event_count = 301;
-            entry.push_retained_event(301, terminal_ev.clone());
+            entry.push_retained_event(301, Arc::clone(&terminal_ev));
             entry.info.state = BackgroundJobState::Completed;
             entry.info.finished_at = Some(Utc::now());
             entry.tx = None;
-            trim_finished_job_events(&mut entry.events);
+            trim_finished_job_events(&mut entry.events, &mut entry.evicted_before_seq);
         }
         drop(tx.send((301, terminal_ev)));
         drop(tx);
@@ -3839,9 +3946,9 @@ mod tests {
             "trimmed progress noise must NOT report an eviction gap"
         );
         assert!(
-            missed.iter().any(
-                |(seq, ev)| *seq == 301 && matches!(ev, CoreEvent::HiddenSpaceInsightsReady(_))
-            ),
+            missed.iter().any(|(seq, ev)| {
+                *seq == 301 && matches!(ev.as_ref(), CoreEvent::HiddenSpaceInsightsReady(_))
+            }),
             "non-progress terminal event must remain replayable after trim"
         );
 

@@ -8,9 +8,10 @@ use broomie_platform::sha256_bytes;
 use broomie_recovery::fs_meta::FreeExtentMap;
 use broomie_recovery::{
     DdrescueMapRange, DdrescueMapfile, DdrescueOptions, DdrescuePhase, DdrescueRangeStatus, Extent,
-    MdatStrategy, NsrlBloomFilter, RecoveryError, SourceFile, create_ddrescue_image_with_thermal,
-    fill_bad_sectors_in_image, format_gnu_mapfile, generate_domain_mapfile_from_free_map,
-    intersect_domain_mapfile, parse_isobmff_atoms, repair_mp4_streaming,
+    MdatStrategy, NsrlBloomFilter, RecoveryError, SourceFile,
+    create_ddrescue_image_with_thermal_and_interval, fill_bad_sectors_in_image, format_gnu_mapfile,
+    generate_domain_mapfile_from_free_map, intersect_domain_mapfile, parse_isobmff_atoms,
+    repair_mp4_streaming,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -151,7 +152,7 @@ fn challenger_v14_ddrescue_domain_polarity_fill_mode_symlinks_and_thermal_hyster
     let mut paused_temps = Vec::new();
     let mut resumed_at_48 = false;
     let cancel = CancellationToken::new();
-    let summary = create_ddrescue_image_with_thermal(
+    let summary = create_ddrescue_image_with_thermal_and_interval(
         &src_reader,
         512,
         &src_path,
@@ -159,6 +160,7 @@ fn challenger_v14_ddrescue_domain_polarity_fill_mode_symlinks_and_thermal_hyster
         &out_map,
         &opts,
         &cancel,
+        std::time::Duration::ZERO,
         || {
             let n = probe_idx.fetch_add(1, Ordering::SeqCst);
             match n {

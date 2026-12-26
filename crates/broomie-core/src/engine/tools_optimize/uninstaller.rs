@@ -515,7 +515,7 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
     {
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = std::fs::metadata(bundle_path) else {
-            return !bundle_path.starts_with("/Applications");
+            return false;
         };
         let euid = nix::unistd::geteuid().as_raw();
         if meta.uid() != euid {
@@ -544,7 +544,8 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
     }
     #[cfg(not(unix))]
     {
-        !bundle_path.starts_with("/Applications")
+        std::fs::metadata(bundle_path).is_ok()
+            && !broomie_platform::sandbox::path_starts_with(bundle_path, Path::new("/Applications"))
     }
 }
 
@@ -682,7 +683,7 @@ fn build_app_uninstall_item(
         }
         AppSource::Other => {
             let install_path = app.install_path.as_ref()?;
-            if !install_path.starts_with(&paths.home) {
+            if !broomie_platform::path_starts_with(install_path, &paths.home) {
                 return None;
             }
             Some(CleanItem {
@@ -950,7 +951,7 @@ pub(crate) fn build_windows_uninstall_item(
         let is_user_local = app
             .install_path
             .as_ref()
-            .is_some_and(|p| p.starts_with(&paths.home))
+            .is_some_and(|p| broomie_platform::path_starts_with(p, &paths.home))
             && plan
                 .reg_backup_key
                 .as_deref()

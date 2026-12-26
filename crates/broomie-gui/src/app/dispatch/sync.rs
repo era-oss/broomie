@@ -353,6 +353,7 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 TaskSlot::RecoveryImage,
                 TaskSlot::RecoveryExport,
                 TaskSlot::Mutation,
+                TaskSlot::ConfigSave,
                 TaskSlot::MediaThumbnails,
             ] {
                 on_slot_cancelled(gui, slot);

@@ -111,7 +111,7 @@ pub(in crate::app) fn apply_tagged_core_msg(
     }
 }
 
-pub(in crate::app) const FAST_UI_TICK: Duration = Duration::from_millis(150);
+pub(in crate::app) const FAST_UI_TICK: Duration = Duration::from_millis(250);
 pub(in crate::app) const IDLE_UI_TICK: Duration = Duration::from_millis(750);
 pub(super) const DAEMON_JOBS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 

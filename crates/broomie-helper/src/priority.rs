@@ -402,6 +402,7 @@ fn apply_linux_ecore_affinity(pid: u32, e_core_ids: &[usize]) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 fn apply_windows_default_cpu_sets(
     handle: windows_sys::Win32::Foundation::HANDLE,
     cpu_set_ids: &[u32],
@@ -826,6 +827,12 @@ fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     if rc == 0 {
         io_class
     } else {
+        tracing::debug!(
+            pid,
+            ioprio,
+            error = %std::io::Error::last_os_error(),
+            "SYS_ioprio_set failed; leaving I/O priority unchanged"
+        );
         SafeIoPriority::Unchanged
     }
 }
@@ -866,8 +873,11 @@ fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     }
 
     // For a target PID other than self, `setiopolicy_np` only accepts current process/thread scope.
-    // XNU's `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` applies strictly lower-only
-    // background throttling (including `IOPOL_THROTTLE` disk I/O) to the target process.
+    // XNU's `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` is strictly lower-only and
+    // places the target process into Darwin background state: in addition to `IOPOL_THROTTLE` disk
+    // I/O, the kernel also throttles CPU scheduling (efficiency cores), timer coalescing, and
+    // memory/network activity. Note that `broomie-helper` never clears `PRIO_DARWIN_BG`, so this
+    // transition is one-way for the lifetime of the target process (or until the process resets it).
     set_errno(0);
     // SAFETY: Queries whether `pid` is already in Darwin background state.
     let current_bg = unsafe { libc::getpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t) };
@@ -880,6 +890,11 @@ fn apply_unix_ioprio(pid: u32, io_class: SafeIoPriority) -> SafeIoPriority {
     if rc == 0 {
         io_class
     } else {
+        tracing::debug!(
+            pid,
+            error = %std::io::Error::last_os_error(),
+            "setpriority(PRIO_DARWIN_BG) failed; leaving I/O priority unchanged"
+        );
         SafeIoPriority::Unchanged
     }
 }
@@ -985,11 +1000,6 @@ fn apply_priority_os(
             applied_any = true;
         }
     }
-    if cpu_nice >= 10 && matches!(io_class, SafeIoPriority::Idle) {
-        // Best-effort efficiency CPU-set hint (empty list safely skips when topology is uniform).
-        let _ = apply_windows_default_cpu_sets(handle, &[]);
-    }
-
     let applied_io = if applied_any {
         plan.applied_class
     } else {

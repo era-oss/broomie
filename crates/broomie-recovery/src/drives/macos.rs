@@ -108,6 +108,12 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
             c_str: *const libc::c_char,
             encoding: u32,
         ) -> CFStringRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFStringGetLength(the_string: CFStringRef) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
         fn CFStringGetCString(
             the_string: CFStringRef,
             buffer: *mut libc::c_char,
@@ -132,11 +138,45 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
         if s.is_null() {
             return None;
         }
-        let mut buf = [0i8; 512];
-        // SAFETY: `s` is a valid CFStringRef and `buf` is 512 bytes.
-        if unsafe { CFStringGetCString(s, buf.as_mut_ptr(), 512, K_CF_STRING_ENCODING_UTF8) } != 0 {
+        // SAFETY: `s` is non-null; guard against non-CFString dictionary values.
+        if unsafe { CFGetTypeID(s) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut stack_buf = [0i8; 512];
+        // SAFETY: `s` is a valid CFStringRef and `stack_buf` is 512 bytes.
+        if unsafe { CFStringGetCString(s, stack_buf.as_mut_ptr(), 512, K_CF_STRING_ENCODING_UTF8) }
+            != 0
+        {
             // SAFETY: `CFStringGetCString` writes null-terminated UTF-8.
-            let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            let text = unsafe { CStr::from_ptr(stack_buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            return (!text.is_empty()).then_some(text);
+        }
+        // Fall back to a dynamically sized buffer for strings exceeding 511 UTF-8 bytes.
+        // SAFETY: `s` is verified to be a CFStringRef.
+        let utf16_len = unsafe { CFStringGetLength(s) };
+        let max_bytes =
+            // SAFETY: `utf16_len` was queried from valid CFString `s` for UTF-8 encoding.
+            unsafe { CFStringGetMaximumSizeForEncoding(utf16_len, K_CF_STRING_ENCODING_UTF8) }
+                .saturating_add(1);
+        if max_bytes <= 0 || max_bytes > 1024 * 1024 {
+            return None;
+        }
+        let mut dyn_buf = vec![0i8; max_bytes as usize];
+        // SAFETY: `dyn_buf` has `max_bytes` writable bytes.
+        if unsafe {
+            CFStringGetCString(
+                s,
+                dyn_buf.as_mut_ptr(),
+                max_bytes,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        } != 0
+        {
+            // SAFETY: `CFStringGetCString` writes null-terminated UTF-8.
+            let text = unsafe { CStr::from_ptr(dyn_buf.as_ptr()) }
                 .to_string_lossy()
                 .trim()
                 .to_string();
@@ -155,6 +195,9 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
             }
             let val = CFDictionaryGetValue(dict, k);
             CFRelease(k);
+            if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
+                return None;
+            }
             cf_string_to_rust(val)
         }
     }
@@ -168,7 +211,7 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
             }
             let val = CFDictionaryGetValue(dict, k);
             CFRelease(k);
-            if val.is_null() {
+            if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
                 return None;
             }
             let mut out = 0i64;
@@ -190,7 +233,7 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
             }
             let val = CFDictionaryGetValue(dict, k);
             CFRelease(k);
-            if val.is_null() {
+            if val.is_null() || CFGetTypeID(val) != CFBooleanGetTypeID() {
                 None
             } else {
                 Some(CFBooleanGetValue(val) != 0)
@@ -270,11 +313,20 @@ fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescriptio
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_DRIVE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const MACOS_DRIVE_CMD_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
 fn query_fdesetup_filevault_on() -> Option<bool> {
-    let out = std::process::Command::new("fdesetup")
-        .args(["status"])
-        .output()
-        .ok()?;
+    let out = broomie_platform::cmd::run_command_bounded(
+        "fdesetup",
+        &["status"],
+        &[],
+        MACOS_DRIVE_CMD_TIMEOUT,
+        MACOS_DRIVE_CMD_MAX_BYTES,
+    )
+    .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     parse_fdesetup_status(&text)
 }
@@ -285,18 +337,26 @@ pub fn list_drives() -> Result<Vec<DriveEntry>, RecoveryError> {
     use std::path::PathBuf;
 
     let mut disk_ids: Vec<String> = Vec::new();
-    if let Ok(out) = std::process::Command::new("diskutil")
-        .args(["list", "-plist"])
-        .output()
-        && out.status.success()
+    if let Ok(out) = broomie_platform::cmd::run_command_bounded(
+        "diskutil",
+        &["list", "-plist"],
+        &[],
+        MACOS_DRIVE_CMD_TIMEOUT,
+        MACOS_DRIVE_CMD_MAX_BYTES,
+    ) && out.status.success()
     {
         disk_ids = parse_diskutil_list_plist(&String::from_utf8_lossy(&out.stdout));
     }
 
     if disk_ids.is_empty() {
-        let output = std::process::Command::new("diskutil")
-            .args(["list"])
-            .output()?;
+        let output = broomie_platform::cmd::run_command_bounded(
+            "diskutil",
+            &["list"],
+            &[],
+            MACOS_DRIVE_CMD_TIMEOUT,
+            MACOS_DRIVE_CMD_MAX_BYTES,
+        )
+        .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
@@ -324,12 +384,16 @@ pub fn list_drives() -> Result<Vec<DriveEntry>, RecoveryError> {
 
         let da = query_disk_arbitration_description(&id);
         let (ioctl_sec, ioctl_total, ioctl_ssd) = query_macos_bsd_ioctl(&rdev_path);
-        let plist_rich = std::process::Command::new("diskutil")
-            .args(["info", "-plist", &id])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_diskutil_rich_info_plist(&String::from_utf8_lossy(&o.stdout)));
+        let plist_rich = broomie_platform::cmd::run_command_bounded(
+            "diskutil",
+            &["info", "-plist", &id],
+            &[],
+            MACOS_DRIVE_CMD_TIMEOUT,
+            MACOS_DRIVE_CMD_MAX_BYTES,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_diskutil_rich_info_plist(&String::from_utf8_lossy(&o.stdout)));
 
         let mut mount_points = Vec::new();
         if let Some(mp) = da.as_ref().and_then(|d| d.mount_point.clone()) {
@@ -550,11 +614,15 @@ fn resolve_device_bsd_disk(path: &Path) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn resolve_mount_bsd_disk(path: &Path) -> Result<String, String> {
-    let out = std::process::Command::new("df")
-        .arg("-P")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to run `df -P` for {}: {e}", path.display()))?;
+    let args = [std::ffi::OsStr::new("-P"), path.as_os_str()];
+    let out = broomie_platform::cmd::run_command_bounded_os(
+        "df",
+        &args,
+        &[],
+        MACOS_DRIVE_CMD_TIMEOUT,
+        MACOS_DRIVE_CMD_MAX_BYTES,
+    )
+    .map_err(|e| format!("failed to run `df -P` for {}: {e}", path.display()))?;
     if !out.status.success() {
         return Err(format!(
             "`df -P` failed for {} with status {}",
@@ -573,10 +641,14 @@ fn resolve_mount_bsd_disk(path: &Path) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn query_diskutil_info(disk_id: &str) -> Result<DiskUtilInfo, String> {
-    let out = std::process::Command::new("diskutil")
-        .args(["info", "-plist", disk_id])
-        .output()
-        .map_err(|e| format!("failed to run `diskutil info -plist {disk_id}`: {e}"))?;
+    let out = broomie_platform::cmd::run_command_bounded(
+        "diskutil",
+        &["info", "-plist", disk_id],
+        &[],
+        MACOS_DRIVE_CMD_TIMEOUT,
+        MACOS_DRIVE_CMD_MAX_BYTES,
+    )
+    .map_err(|e| format!("failed to run `diskutil info -plist {disk_id}`: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "`diskutil info -plist {disk_id}` failed with status {}",
@@ -590,10 +662,14 @@ fn query_diskutil_info(disk_id: &str) -> Result<DiskUtilInfo, String> {
 
 #[cfg(target_os = "macos")]
 fn query_diskutil_apfs_list() -> Option<ApfsContainerMap> {
-    let out = std::process::Command::new("diskutil")
-        .args(["apfs", "list", "-plist"])
-        .output()
-        .ok()?;
+    let out = broomie_platform::cmd::run_command_bounded(
+        "diskutil",
+        &["apfs", "list", "-plist"],
+        &[],
+        MACOS_DRIVE_CMD_TIMEOUT,
+        MACOS_DRIVE_CMD_MAX_BYTES,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

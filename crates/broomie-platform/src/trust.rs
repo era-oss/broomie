@@ -32,9 +32,45 @@ struct TrustCacheKey {
     mtime_nanos: Option<u128>,
 }
 
-fn trust_cache() -> &'static Mutex<HashMap<TrustCacheKey, BinaryTrustInfo>> {
-    static CACHE: OnceLock<Mutex<HashMap<TrustCacheKey, BinaryTrustInfo>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Debug, Default)]
+struct TrustCache {
+    next_seq: u64,
+    entries: HashMap<TrustCacheKey, (u64, BinaryTrustInfo)>,
+}
+
+impl TrustCache {
+    fn get(&mut self, key: &TrustCacheKey) -> Option<BinaryTrustInfo> {
+        let next_seq = self.next_seq.saturating_add(1);
+        let (seq, info) = self.entries.get_mut(key)?;
+        self.next_seq = next_seq;
+        *seq = next_seq;
+        Some(info.clone())
+    }
+
+    fn insert(&mut self, key: TrustCacheKey, value: BinaryTrustInfo) {
+        if self.entries.len() >= TRUST_CACHE_MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.evict_oldest_half();
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(key, (self.next_seq, value));
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let target_len = TRUST_CACHE_MAX_ENTRIES / 2;
+        if self.entries.len() <= target_len {
+            return;
+        }
+        let mut seqs: Vec<u64> = self.entries.values().map(|(seq, _)| *seq).collect();
+        seqs.sort_unstable();
+        let drop_count = self.entries.len() - target_len;
+        let cutoff = seqs[drop_count - 1];
+        self.entries.retain(|_, (seq, _)| *seq > cutoff);
+    }
+}
+
+fn trust_cache() -> &'static Mutex<TrustCache> {
+    static CACHE: OnceLock<Mutex<TrustCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TrustCache::default()))
 }
 
 /// Local OS trust verification verdict for a persistence/startup executable.
@@ -157,10 +193,13 @@ pub fn verify_binary_trust_local(binary_path: &Path) -> BinaryTrustInfo {
         len: meta.len(),
         mtime_nanos,
     };
-    if let Ok(guard) = trust_cache().lock()
-        && let Some(cached) = guard.get(&cache_key)
     {
-        return cached.clone();
+        let mut guard = trust_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached;
+        }
     }
 
     // Cap local hashing at 256 MiB to keep audits responsive; hash `&cache_key.path`
@@ -192,12 +231,10 @@ pub fn verify_binary_trust_local(binary_path: &Path) -> BinaryTrustInfo {
         }
     };
 
-    if let Ok(mut guard) = trust_cache().lock() {
-        if guard.len() >= TRUST_CACHE_MAX_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(cache_key, result.clone());
-    }
+    trust_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(cache_key, result.clone());
     result
 }
 
@@ -2230,6 +2267,57 @@ mod tests {
                 "S  | Name | Summary | Type\n---+------+---------+--------\ni+ | bash | The GNU Bourne-Again SHell | package\n"
             ),
             Some("bash".to_string())
+        );
+    }
+
+    #[test]
+    fn trust_cache_evicts_oldest_half_instead_of_clearing_all() {
+        let mut cache = TrustCache::default();
+        let mk_info = |label: &str| BinaryTrustInfo {
+            status: TrustStatus::Unknown,
+            publisher: None,
+            authority: None,
+            sha256: None,
+            detail: label.to_string(),
+        };
+        let mk_key = |i: usize| TrustCacheKey {
+            path: PathBuf::from(format!("/bin/fake-{i}")),
+            len: i as u64,
+            mtime_nanos: None,
+        };
+
+        for i in 0..TRUST_CACHE_MAX_ENTRIES {
+            cache.insert(mk_key(i), mk_info(&format!("entry-{i}")));
+        }
+        assert_eq!(cache.entries.len(), TRUST_CACHE_MAX_ENTRIES);
+
+        // Touch entry 0 before overflow so LRU-half eviction keeps it and drops entry 1 instead.
+        assert!(cache.get(&mk_key(0)).is_some(), "entry 0 hit promotes seq");
+
+        // Inserting one more evicts the least-recently-used half rather than wiping all 2048 entries.
+        cache.insert(mk_key(TRUST_CACHE_MAX_ENTRIES), mk_info("entry-overflow"));
+        assert_eq!(cache.entries.len(), TRUST_CACHE_MAX_ENTRIES / 2 + 1);
+        assert!(
+            cache.get(&mk_key(0)).is_some(),
+            "recently accessed entry must survive LRU-half eviction"
+        );
+        assert!(
+            cache.get(&mk_key(1)).is_none(),
+            "oldest untouched entry evicted"
+        );
+        assert!(
+            cache.get(&mk_key(TRUST_CACHE_MAX_ENTRIES / 2)).is_none(),
+            "oldest untouched half evicted"
+        );
+        assert!(
+            cache
+                .get(&mk_key(TRUST_CACHE_MAX_ENTRIES / 2 + 1))
+                .is_some(),
+            "newest half retained"
+        );
+        assert!(
+            cache.get(&mk_key(TRUST_CACHE_MAX_ENTRIES)).is_some(),
+            "newly inserted entry retained"
         );
     }
 }

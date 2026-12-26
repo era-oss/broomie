@@ -1018,10 +1018,15 @@ pub(crate) fn is_antigravity_cli_conversations_dir(path: &Path) -> bool {
 /// fail closed instead of deleting a session another process is writing.
 pub fn antigravity_cli_presence_held(store_root: &Path) -> bool {
     let presence_dir = store_root.join("presence");
-    let Ok(entries) = std::fs::read_dir(&presence_dir) else {
-        return false;
+    let entries = match std::fs::read_dir(&presence_dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return true;
+        };
         let path = entry.path();
         if !path
             .extension()
@@ -1037,13 +1042,21 @@ pub fn antigravity_cli_presence_held(store_root: &Path) -> bool {
 }
 
 /// Returns the conversation IDs whose presence lock is currently held by a live process.
-pub fn antigravity_cli_active_conversation_ids(store_root: &Path) -> HashSet<String> {
+///
+/// Returns `Some(empty)` when `presence/` does not exist (`NotFound`), and `None` when
+/// `presence/` or any directory entry cannot be read so callers fail closed.
+pub fn antigravity_cli_active_conversation_ids(store_root: &Path) -> Option<HashSet<String>> {
     let presence_dir = store_root.join("presence");
     let mut out = HashSet::new();
-    let Ok(entries) = std::fs::read_dir(&presence_dir) else {
-        return out;
+    let entries = match std::fs::read_dir(&presence_dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(out),
+        Err(_) => return None,
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return None;
+        };
         let path = entry.path();
         if path
             .extension()
@@ -1054,7 +1067,7 @@ pub fn antigravity_cli_active_conversation_ids(store_root: &Path) -> HashSet<Str
             out.insert(stem.to_string());
         }
     }
-    out
+    Some(out)
 }
 
 fn presence_lock_is_held(lock_path: &Path) -> bool {
@@ -1138,7 +1151,19 @@ pub(crate) fn is_protected_cleaner_target_with_exception(
     path: &Path,
     exception: ProtectedTargetException,
 ) -> bool {
-    if is_container_or_vm_storage_path(path, None) || is_protected_messenger_artifact(path) {
+    is_protected_cleaner_target_with_exception_and_home(path, exception, None)
+}
+
+pub(crate) fn is_protected_cleaner_target_with_home(path: &Path, home: Option<&Path>) -> bool {
+    is_protected_cleaner_target_with_exception_and_home(path, ProtectedTargetException::None, home)
+}
+
+fn is_protected_cleaner_target_with_exception_and_home(
+    path: &Path,
+    exception: ProtectedTargetException,
+    home: Option<&Path>,
+) -> bool {
+    if is_container_or_vm_storage_path(path, home) || is_protected_messenger_artifact(path) {
         return true;
     }
 
@@ -2219,6 +2244,8 @@ pub(crate) struct ProtectedScanContext {
     home_dir: Option<PathBuf>,
     exact_protected: Vec<PathBuf>,
     prefix_protected: Vec<PathBuf>,
+    exact_protected_norm_lower: Vec<String>,
+    prefix_protected_norm_lower: Vec<String>,
     win_prefix_protected: Vec<String>,
     ephemeral_cache_roots: Vec<PathBuf>,
     ephemeral_root_segments: Vec<Vec<String>>,
@@ -2401,10 +2428,21 @@ impl ProtectedScanContext {
             }
         }
 
+        let exact_protected_norm_lower = exact_protected
+            .iter()
+            .map(|p| normalize_slashes_lower(p))
+            .collect();
+        let prefix_protected_norm_lower = prefix_protected
+            .iter()
+            .map(|p| normalize_slashes_lower(p))
+            .collect();
+
         Self {
             home_dir: home.map(Path::to_path_buf),
             exact_protected,
             prefix_protected,
+            exact_protected_norm_lower,
+            prefix_protected_norm_lower,
             win_prefix_protected,
             ephemeral_cache_roots: expanded_ephemeral_cache_roots,
             ephemeral_root_segments,
@@ -2678,17 +2716,16 @@ impl ProtectedScanContext {
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             let path_norm = normalize_slashes_lower(path);
             if self
-                .exact_protected
+                .exact_protected_norm_lower
                 .iter()
-                .any(|p| normalize_slashes_lower(p) == path_norm)
+                .any(|p| p == &path_norm)
             {
                 return true;
             }
-            return self.prefix_protected.iter().any(|prefix| {
-                let prefix_norm = normalize_slashes_lower(prefix);
-                path_norm == prefix_norm
+            return self.prefix_protected_norm_lower.iter().any(|prefix_norm| {
+                path_norm == *prefix_norm
                     || path_norm
-                        .strip_prefix(&prefix_norm)
+                        .strip_prefix(prefix_norm.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             });
         }
@@ -2732,7 +2769,7 @@ impl ProtectedScanContext {
         }
         let lex = normalize_lexical_path(path);
         self.matches_protected_roots(&lex)
-            || is_protected_cleaner_target(&lex)
+            || is_protected_cleaner_target_with_home(&lex, self.home_dir.as_deref())
             || has_disallowed_segment(&lex)
     }
 
@@ -2763,7 +2800,7 @@ impl ProtectedScanContext {
             let canon_slash = normalize_slashes_lower(&canon);
             if self.matches_windows_or_case_insensitive_roots(&canon_slash)
                 || self.matches_protected_roots(&canon)
-                || is_protected_cleaner_target(&canon)
+                || is_protected_cleaner_target_with_home(&canon, self.home_dir.as_deref())
                 || has_disallowed_segment(&canon)
             {
                 return true;
@@ -3055,9 +3092,8 @@ where
         return Ok(None);
     };
     if is_symlink_or_reparse_point(&meta)
-        || is_protected_cleaner_target(path)
+        || is_protected_cleaner_target_with_home(path, ctx.home_dir.as_deref())
         || ctx.is_protected_resolved_path(path)
-        || is_container_or_vm_storage_path(path, ctx.home_dir.as_deref())
         || is_read_only_filesystem(path)
     {
         return Ok(None);
@@ -3174,6 +3210,9 @@ where
             }
             let ft = entry.file_type();
             let entry_meta = entry.metadata().ok();
+            if ft.is_file() && entry_meta.is_none() {
+                return Ok(None);
+            }
             #[cfg(unix)]
             if let (Some(uid), Some(m)) = (effective_uid, entry_meta.as_ref())
                 && uid != 0
@@ -3265,10 +3304,7 @@ where
                     allow_root_env,
                 )
             };
-            if is_protected_cleaner_target(&entry_path)
-                || is_protected_entry
-                || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
-            {
+            if is_protected_entry {
                 return Ok(None);
             }
             if ft.is_symlink() && ctx.symlink_points_to_protected(&entry_path) {
@@ -3954,12 +3990,29 @@ pub fn is_cloud_sync_mount_path(path: &Path) -> bool {
     })
 }
 
-/// Returns a human-readable protection reason if `path` is covered by an active service
-/// `WorkingDirectory` or resides inside a cloud-sync mount/placeholder.
-#[must_use]
-pub fn active_service_working_dir_or_cloud_mount_reason(
+/// Pre-normalized and pre-canonicalized active service `WorkingDirectory` list for fast,
+/// repeated per-artifact screening during a single scan.
+pub(crate) struct PreparedServiceWorkingDirs {
+    entries: Vec<(PathBuf, PathBuf, PathBuf)>,
+}
+
+impl PreparedServiceWorkingDirs {
+    pub(crate) fn new(service_working_dirs: &[PathBuf]) -> Self {
+        let entries = service_working_dirs
+            .iter()
+            .map(|raw| {
+                let norm = normalize_lexical_path(raw);
+                let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| norm.clone());
+                (raw.clone(), norm, canon)
+            })
+            .collect();
+        Self { entries }
+    }
+}
+
+pub(crate) fn active_service_working_dir_or_cloud_mount_reason_prepared(
     path: &Path,
-    service_working_dirs: &[PathBuf],
+    prepared: &PreparedServiceWorkingDirs,
 ) -> Option<String> {
     if is_cloud_sync_mount_path(path) {
         return Some(
@@ -3971,14 +4024,14 @@ pub fn active_service_working_dir_or_cloud_mount_reason(
     let norm_path = normalize_lexical_path(path);
     let canon_path = std::fs::canonicalize(path).ok();
 
-    for svc_dir in service_working_dirs {
-        let norm_svc = normalize_lexical_path(svc_dir);
-        let matches_lex = norm_path == norm_svc
-            || norm_path.starts_with(&norm_svc)
-            || norm_svc.starts_with(&norm_path);
+    for (svc_dir, norm_svc, canon_svc) in &prepared.entries {
+        let matches_lex = norm_path == *norm_svc
+            || broomie_platform::path_starts_with(&norm_path, norm_svc)
+            || broomie_platform::path_starts_with(norm_svc, &norm_path);
         let matches_canon = canon_path.as_ref().is_some_and(|cp| {
-            let cs = std::fs::canonicalize(svc_dir).unwrap_or_else(|_| norm_svc.clone());
-            *cp == cs || cp.starts_with(&cs) || cs.starts_with(cp)
+            *cp == *canon_svc
+                || broomie_platform::path_starts_with(cp, canon_svc)
+                || broomie_platform::path_starts_with(canon_svc, cp)
         });
         if matches_lex || matches_canon {
             return Some(format!(
@@ -3989,6 +4042,17 @@ pub fn active_service_working_dir_or_cloud_mount_reason(
     }
 
     None
+}
+
+/// Returns a human-readable protection reason if `path` is covered by an active service
+/// `WorkingDirectory` or resides inside a cloud-sync mount/placeholder.
+#[must_use]
+pub fn active_service_working_dir_or_cloud_mount_reason(
+    path: &Path,
+    service_working_dirs: &[PathBuf],
+) -> Option<String> {
+    let prepared = PreparedServiceWorkingDirs::new(service_working_dirs);
+    active_service_working_dir_or_cloud_mount_reason_prepared(path, &prepared)
 }
 
 /// Returns `true` if `path` is protected by an active service `WorkingDirectory` or resides on
@@ -4470,7 +4534,11 @@ mod tests {
 
         // No presence stubs at all -> nothing is open.
         assert!(!antigravity_cli_presence_held(&store));
-        assert!(antigravity_cli_active_conversation_ids(&store).is_empty());
+        assert!(
+            antigravity_cli_active_conversation_ids(&store)
+                .expect("readable empty store")
+                .is_empty()
+        );
 
         let held_conv = "11111111-1111-1111-1111-111111111111";
         let free_conv = "22222222-2222-2222-2222-222222222222";
@@ -4481,7 +4549,11 @@ mod tests {
 
         // Unlocked stubs must not count as open (a stale stub alone is not an active session).
         assert!(!antigravity_cli_presence_held(&store));
-        assert!(antigravity_cli_active_conversation_ids(&store).is_empty());
+        assert!(
+            antigravity_cli_active_conversation_ids(&store)
+                .expect("readable unlocked store")
+                .is_empty()
+        );
 
         // An exclusive flock, mirroring `agy`'s live per-conversation hold, must be detected.
         let holder = std::fs::File::options()
@@ -4491,13 +4563,32 @@ mod tests {
             .expect("open held stub");
         holder.lock().expect("acquire exclusive lock");
         assert!(antigravity_cli_presence_held(&store));
-        let active = antigravity_cli_active_conversation_ids(&store);
+        let active = antigravity_cli_active_conversation_ids(&store).expect("readable held store");
         assert_eq!(active.len(), 1);
         assert!(active.contains(held_conv));
 
         holder.unlock().expect("release exclusive lock");
         drop(holder);
         assert!(!antigravity_cli_presence_held(&store));
+    }
+
+    #[test]
+    fn antigravity_presence_probe_fails_closed_on_non_not_found_dir_error() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = tmp.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&store).expect("mkdir store");
+
+        // Missing `presence/` directory -> NotFound -> empty active set (not an error).
+        assert!(!antigravity_cli_presence_held(&store));
+        assert_eq!(
+            antigravity_cli_active_conversation_ids(&store),
+            Some(HashSet::new())
+        );
+
+        // Making `presence` a regular file triggers NotADirectory (non-NotFound error) -> fail closed.
+        std::fs::write(store.join("presence"), b"not a directory").expect("write file");
+        assert!(antigravity_cli_presence_held(&store));
+        assert_eq!(antigravity_cli_active_conversation_ids(&store), None);
     }
 
     #[test]

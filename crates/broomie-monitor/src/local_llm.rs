@@ -6,9 +6,7 @@
 //! sanitization and a mockable [`LocalLlmCommandRunner`] trait for deterministic testing.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -209,68 +207,40 @@ impl LocalLlmCommandRunner for SystemLocalLlmCommandRunner {
     }
 
     fn run_status(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                MonitorError::Io(std::io::Error::other(format!(
-                    "failed to invoke '{program}': {err}"
-                )))
-            })?;
-
-        let deadline = Instant::now() + LLM_UNLOAD_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        drop(child.kill());
-                        drop(child.wait());
-                        return Err(MonitorError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!(
-                                "'{program}' timed out after {}s",
-                                LLM_UNLOAD_TIMEOUT.as_secs()
-                            ),
-                        )));
-                    }
-                    std::thread::sleep(
-                        deadline
-                            .saturating_duration_since(now)
-                            .min(Duration::from_millis(15)),
-                    );
-                }
-                Err(err) => {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return Err(MonitorError::Io(std::io::Error::other(format!(
-                        "failed waiting for '{program}': {err}"
-                    ))));
-                }
+        let output = broomie_platform::cmd::run_command_bounded(
+            program,
+            args,
+            &[],
+            LLM_UNLOAD_TIMEOUT,
+            64 * 1024,
+        )
+        .map_err(|err| match err {
+            broomie_platform::cmd::BoundedCommandError::TimedOut => {
+                MonitorError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "'{program}' timed out after {}s",
+                        LLM_UNLOAD_TIMEOUT.as_secs()
+                    ),
+                ))
             }
-        };
+            broomie_platform::cmd::BoundedCommandError::Spawn(io_err) => MonitorError::Io(
+                std::io::Error::other(format!("failed to invoke '{program}': {io_err}")),
+            ),
+            broomie_platform::cmd::BoundedCommandError::Cancelled => {
+                MonitorError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!("'{program}' was cancelled"),
+                ))
+            }
+            broomie_platform::cmd::BoundedCommandError::Wait(io_err) => MonitorError::Io(
+                std::io::Error::other(format!("failed waiting for '{program}': {io_err}")),
+            ),
+        })?;
 
-        let mut stdout_buf = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            drop(out.by_ref().take(64 * 1024).read_to_end(&mut stdout_buf));
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut err_pipe) = child.stderr.take() {
-            drop(
-                err_pipe
-                    .by_ref()
-                    .take(64 * 1024)
-                    .read_to_end(&mut stderr_buf),
-            );
-        }
-
-        let stdout_str = String::from_utf8_lossy(&stdout_buf).trim().to_string();
-        let stderr_str = String::from_utf8_lossy(&stderr_buf).trim().to_string();
-        if status.success() {
+        let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if output.status.success() {
             Ok(if stdout_str.is_empty() {
                 format!("{program} exited successfully")
             } else {
@@ -283,7 +253,8 @@ impl LocalLlmCommandRunner for SystemLocalLlmCommandRunner {
                 stderr_str
             };
             Err(MonitorError::Io(std::io::Error::other(format!(
-                "'{program}' failed ({status}): {msg}"
+                "'{program}' failed ({}): {msg}",
+                output.status
             ))))
         }
     }

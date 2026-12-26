@@ -558,7 +558,8 @@ pub fn write_atomic_noclobber<F>(
 where
     F: FnOnce(&mut File) -> Result<(), RecoveryError>,
 {
-    std::fs::create_dir_all(dest_dir)?;
+    let safe_dir = canonicalize_safe_restore_prefix(dest_dir)?;
+    create_dir_all_nofollow(&safe_dir)?;
     let safe_name = portable_name(filename);
 
     let mut builder = Builder::new();
@@ -569,18 +570,18 @@ where
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
 
-    let mut named_temp = builder.tempfile_in(dest_dir)?;
+    let mut named_temp = builder.tempfile_in(&safe_dir)?;
     write_fn(named_temp.as_file_mut())?;
     named_temp.as_file().flush()?;
     named_temp.as_file().sync_all()?;
 
     for attempt in 0..=MAX_NOCLOBBER_ATTEMPTS {
         let candidate_name = numbered_filename(&safe_name, attempt);
-        let candidate_path = dest_dir.join(&candidate_name);
+        let candidate_path = safe_dir.join(&candidate_name);
         match named_temp.persist_noclobber(&candidate_path) {
             Ok(_file) => {
-                sync_dir_best_effort(dest_dir);
-                return Ok(candidate_path);
+                sync_dir_best_effort(&safe_dir);
+                return Ok(dest_dir.join(&candidate_name));
             }
             Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
                 named_temp = err.file;
@@ -805,7 +806,20 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> Result<File, RecoveryError>
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "opened source descriptor is not a regular file".to_string(),
+        });
+    }
+    Ok(file)
 }
 
 /// Sanitizes ONLY the terminal normal filename component via [`portable_name`] prior to
@@ -1036,5 +1050,31 @@ mod tests {
 
         // Bare drive-relative `C:` must not match drive-absolute `C:\Users\Alice`.
         assert!(!windows_path_starts_with_ci(r"C:\Users\Alice", "C:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_noclobber_resolves_symlinked_prefix_dir() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let link_dir = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+        let target_dir = link_dir.join("sub");
+
+        let written = super::write_atomic_noclobber(&target_dir, "out.bin", |f| {
+            f.write_all(b"hello")?;
+            Ok(())
+        })
+        .expect("write_atomic_noclobber through symlinked prefix");
+        let canon_real = std::fs::canonicalize(&real_dir).expect("canon");
+        assert_eq!(written, target_dir.join("out.bin"));
+        assert_eq!(
+            std::fs::canonicalize(&written).expect("written canon"),
+            canon_real.join("sub").join("out.bin")
+        );
+        assert_eq!(std::fs::read(&written).expect("read"), b"hello");
     }
 }

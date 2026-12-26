@@ -187,6 +187,8 @@ CREATE TABLE IF NOT EXISTS disk_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
     ON disk_snapshots (root_path, captured_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_disk_snapshots_captured_at
+    ON disk_snapshots (captured_at_ms DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS smart_samples (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,6 +211,8 @@ CREATE TABLE IF NOT EXISTS smart_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
     ON smart_samples (device_id, sampled_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_smart_samples_sampled_at
+    ON smart_samples (sampled_at_ms);
 
 -- OS privacy hardening rollback log
 CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
@@ -222,6 +226,8 @@ CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
     ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_privacy_rollback_reverted_at
+    ON privacy_rollback_entries (reverted_at_ms);
 
 -- Application install traces and CoW recovery vault
 CREATE TABLE IF NOT EXISTS install_traces (
@@ -265,6 +271,8 @@ CREATE TABLE IF NOT EXISTS agent_usage_offsets (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_usage_offsets_harness
     ON agent_usage_offsets (harness_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_usage_offsets_updated_at
+    ON agent_usage_offsets (updated_at_ms);
 
 -- MCP supply-chain security BLAKE3 pinned baselines (never auto-expired)
 CREATE TABLE IF NOT EXISTS mcp_baselines (
@@ -1804,12 +1812,16 @@ pub(crate) const BASELINE_INDEXES: &[&str] = &[
     "idx_recovery_candidates_session",
     "idx_recovery_candidates_session_cat",
     "idx_disk_snapshots_root_time",
+    "idx_disk_snapshots_captured_at",
     "idx_smart_samples_device_time",
+    "idx_smart_samples_sampled_at",
     "idx_privacy_rollback_rule_time",
+    "idx_privacy_rollback_reverted_at",
     "idx_install_traces_created_at",
     "idx_vault_entries_expires_at",
     "idx_vault_entries_created_at",
     "idx_agent_usage_offsets_harness",
+    "idx_agent_usage_offsets_updated_at",
     "idx_mcp_baselines_path",
     "idx_agent_flight_sessions_started",
     "idx_signed_proposals_created",

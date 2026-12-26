@@ -295,18 +295,28 @@ impl CleanerModule for SqliteVacuumCleaner {
                         if verify_sqlite_path_and_sidecars_safe(&path).is_err() {
                             continue;
                         }
-                        if let Err(err) = std::fs::File::open(&path) {
-                            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                                tracing::debug!(
-                                    path = %path.display(),
-                                    "skipping unreadable SQLite DB (missing FDA/permissions)"
-                                );
+                        if meta.len() < 16 {
+                            continue;
+                        }
+                        let mut file = match std::fs::File::open(&path) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                    tracing::debug!(
+                                        path = %path.display(),
+                                        "skipping unreadable SQLite DB (missing FDA/permissions)"
+                                    );
+                                }
+                                continue;
                             }
+                        };
+                        let mut header = [0u8; 16];
+                        if std::io::Read::read_exact(&mut file, &mut header).is_err()
+                            || &header != b"SQLite format 3\0"
+                        {
                             continue;
                         }
-                        if !crate::dev::agent_storage::is_valid_sqlite_file(&path) {
-                            continue;
-                        }
+                        drop(file);
                         let Some(size_bytes) = query_sqlite_reclaimable_bytes(&path) else {
                             continue;
                         };

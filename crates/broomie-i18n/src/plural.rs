@@ -133,16 +133,49 @@ pub fn tr_plural_fmt(lang: Language, key: &str, count: usize, args: &[(&str, &st
     }
 }
 
+fn format_plural_args(lang: Language, tmpl: &str, count: usize, args: &[&str]) -> String {
+    if tmpl.contains("{count}") {
+        let count_str = format_number(lang, count);
+        let with_count = tmpl.replace("{count}", &count_str);
+        substitute_args(&with_count, args)
+    } else {
+        substitute_args(tmpl, args)
+    }
+}
+
 /// Looks up a pluralized template via [`tr_plural`] and substitutes `{0}`, `{1}`, ... or sequential `{}`
 /// placeholders (plus `{count}` via [`format_number`] when present).
+///
+/// `{count}` is substituted *before* positional arguments so user-supplied arguments containing
+/// literal `"{count}"` are never rewritten.
 #[must_use]
 pub fn tr_plural_args(lang: Language, key: &str, count: usize, args: &[&str]) -> String {
     let tmpl = tr_plural(lang, key, count);
-    let substituted = substitute_args(tmpl, args);
-    if substituted.contains("{count}") {
-        let count_str = format_number(lang, count);
-        substituted.replace("{count}", &count_str)
-    } else {
-        substituted
+    format_plural_args(lang, tmpl, count, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr_plural_args_does_not_rewrite_literal_count_in_user_args() {
+        assert_eq!(
+            format_plural_args(
+                Language::En,
+                "{count} items in {0}",
+                3,
+                &["dir_{count}_literal"]
+            ),
+            "3 items in dir_{count}_literal"
+        );
+        assert_eq!(
+            format_plural_args(Language::En, "{0}: {count}", 2, &["{count}"]),
+            "{count}: 2"
+        );
+        assert_eq!(
+            format_plural_args(Language::En, "{count} files ({})", 5, &["{count}.txt"]),
+            "5 files ({count}.txt)"
+        );
     }
 }

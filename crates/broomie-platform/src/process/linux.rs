@@ -212,10 +212,7 @@ fn list_processes_inner(
             .map(|g| g.as_raw().cast_unsigned());
         let status = map_sysinfo_status(proc_entry.status());
 
-        let cwd = proc_entry
-            .cwd()
-            .map(PathBuf::from)
-            .or_else(|| fs::read_link(format!("/proc/{pid}/cwd")).ok());
+        let cwd = proc_entry.cwd().map(PathBuf::from);
 
         let name = proc_entry.name().to_string_lossy().into_owned();
         let cmd: Vec<String> = proc_entry
@@ -249,16 +246,22 @@ fn list_processes_inner(
 
 /// Returns `true` if `/proc/<pid>` exists and is not a terminated zombie/dead process.
 pub fn is_process_alive(pid: u32) -> bool {
-    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    if !proc_dir.exists() {
+    if pid == 0 {
         return false;
     }
-    if let Ok(stat_raw) = fs::read_to_string(proc_dir.join("stat"))
-        && let Some(stat) = parse_proc_stat(&stat_raw)
-    {
-        return !matches!(stat.state, 'Z' | 'X' | 'x');
+    let stat_path = format!("/proc/{pid}/stat");
+    match fs::read_to_string(&stat_path) {
+        Ok(stat_raw) => {
+            parse_proc_stat(&stat_raw).is_none_or(|stat| !matches!(stat.state, 'Z' | 'X' | 'x'))
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            false
+        }
+        Err(_) => true,
     }
-    true
 }
 
 /// Sends a POSIX signal to `pid` via `nix::sys::signal::kill`.
@@ -267,6 +270,12 @@ pub fn send_signal(pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
         pid,
         reason: "PID exceeds i32::MAX".to_string(),
     })?;
+    if raw_pid <= 0 {
+        return Err(PlatformError::SignalFailed {
+            pid,
+            reason: "PID must be positive".to_string(),
+        });
+    }
     let nix_sig = to_nix_signal(signal);
     kill(Pid::from_raw(raw_pid), nix_sig).map_err(|e| PlatformError::SignalFailed {
         pid,
@@ -280,6 +289,12 @@ pub fn send_signal_pgid(pgid: u32, signal: SignalKind) -> Result<(), PlatformErr
         pid: pgid,
         reason: "PGID exceeds i32::MAX".to_string(),
     })?;
+    if raw_pgid <= 0 {
+        return Err(PlatformError::SignalFailed {
+            pid: pgid,
+            reason: "PGID must be positive".to_string(),
+        });
+    }
     let nix_sig = to_nix_signal(signal);
     killpg(Pid::from_raw(raw_pgid), nix_sig).map_err(|e| PlatformError::SignalFailed {
         pid: pgid,
@@ -433,4 +448,19 @@ fn detect_freedesktop_app_id(proc_info: &ProcessInfo) -> Option<String> {
         return Some(proc_info.name.clone());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_process_alive_returns_false_for_pid_zero_and_signals_reject_zero() {
+        assert!(!is_process_alive(0));
+        assert!(is_process_alive(std::process::id()));
+        assert!(send_signal(0, SignalKind::SigTerm).is_err());
+        assert!(send_signal_pgid(0, SignalKind::SigTerm).is_err());
+        assert!(send_signal(u32::MAX, SignalKind::SigTerm).is_err());
+        assert!(send_signal_pgid(u32::MAX, SignalKind::SigTerm).is_err());
+    }
 }

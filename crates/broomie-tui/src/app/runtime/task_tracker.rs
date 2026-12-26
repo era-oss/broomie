@@ -1133,10 +1133,17 @@ impl TaskTracker {
         !kind.is_cancellable_scan()
     }
 
-    pub(in crate::app) fn cancel_all_except_update_apply(&mut self) {
+    pub(in crate::app) fn cancel_all_except_update_apply(&mut self) -> Vec<TaskKind> {
+        let mut cancelled = Vec::new();
         for (kind, (_gen, tok)) in &self.slots {
             if *kind != TaskKind::UpdateApply {
                 tok.cancel();
+                cancelled.push(*kind);
+            }
+        }
+        for (kind, _) in &self.in_flight {
+            if *kind != TaskKind::UpdateApply && !cancelled.contains(kind) {
+                cancelled.push(*kind);
             }
         }
         self.in_flight.retain(|(k, _)| *k == TaskKind::UpdateApply);
@@ -1145,6 +1152,7 @@ impl TaskTracker {
         self.active_dedup_keys
             .retain(|_, (k, _)| *k == TaskKind::UpdateApply);
         self.resource_in_flight = false;
+        cancelled
     }
 
     pub(super) fn mark_done(&mut self, kind: TaskKind, generation: u64) {

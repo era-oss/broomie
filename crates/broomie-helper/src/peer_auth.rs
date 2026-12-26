@@ -247,10 +247,20 @@ mod unix_impl {
         Ok(())
     }
 
-    /// Validates an existing socket file is a non-symlink Unix socket with `0o600` (or stricter) permissions.
+    /// Validates an existing socket file is a non-symlink Unix socket owned by the current
+    /// effective UID (or root) with `0o600` (or stricter) permissions.
     pub fn validate_unix_socket_metadata(
         socket_path: &Path,
         meta: &std::fs::Metadata,
+    ) -> Result<(), HelperError> {
+        let euid = nix::unistd::geteuid().as_raw();
+        validate_unix_socket_metadata_for_uid(socket_path, meta, euid)
+    }
+
+    fn validate_unix_socket_metadata_for_uid(
+        socket_path: &Path,
+        meta: &std::fs::Metadata,
+        allowed_uid: u32,
     ) -> Result<(), HelperError> {
         if meta.file_type().is_symlink() {
             return Err(HelperError::UnauthorizedPeer(format!(
@@ -262,6 +272,14 @@ mod unix_impl {
             return Err(HelperError::InvalidEndpoint(format!(
                 "helper endpoint {} is not a Unix socket",
                 socket_path.display()
+            )));
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid && meta.uid() != allowed_uid && meta.uid() != 0 {
+            return Err(HelperError::UnauthorizedPeer(format!(
+                "helper socket {} is owned by UID {}, expected {euid}, {allowed_uid}, or 0",
+                socket_path.display(),
+                meta.uid()
             )));
         }
         let perm = meta.mode() & 0o777;
@@ -411,7 +429,7 @@ mod unix_impl {
             .map_err(|err| HelperError::Io(std::io::Error::from(err)))?;
         }
         let bound_meta = std::fs::symlink_metadata(socket_path)?;
-        validate_unix_socket_metadata(socket_path, &bound_meta)?;
+        validate_unix_socket_metadata_for_uid(socket_path, &bound_meta, allowed_uid)?;
         Ok(listener)
     }
 

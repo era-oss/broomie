@@ -14,7 +14,7 @@ use broomie_monitor::{
 };
 use broomie_platform::{
     ProcessInfo, ProcessInspector, ProcessStatus, StandardPaths, compute_protected_ancestors,
-    is_critical_session_process,
+    is_critical_session_process, path_starts_with, path_strip_prefix,
 };
 use broomie_recovery::{
     ConflictPolicy, VaultConfig, VaultSnapshotItem, vault_protect_file_with_total,
@@ -217,7 +217,7 @@ pub(crate) fn prune_orphaned_flight_vault_files(
     let mut removed = 0usize;
     for (path, _, _) in disk_files {
         if !referenced.contains(&path)
-            && path.starts_with(&vault_root)
+            && path_starts_with(&path, &vault_root)
             && match fs::remove_file(&path) {
                 Ok(()) => true,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -251,16 +251,13 @@ pub(crate) fn validate_flight_rewind_entry(
         ));
     }
 
-    let rel = entry
-        .original_path
-        .strip_prefix(canonical_cwd)
-        .map_err(|_| {
-            format!(
-                "refusing rewind path outside session cwd ({}): {}",
-                canonical_cwd.display(),
-                entry.original_path.display()
-            )
-        })?;
+    let rel = path_strip_prefix(&entry.original_path, canonical_cwd).ok_or_else(|| {
+        format!(
+            "refusing rewind path outside session cwd ({}): {}",
+            canonical_cwd.display(),
+            entry.original_path.display()
+        )
+    })?;
 
     let rel_comps: Vec<Component<'_>> = rel.components().collect();
     if rel_comps.is_empty() || !rel_comps.iter().all(|c| matches!(c, Component::Normal(_))) {
@@ -308,7 +305,7 @@ pub(crate) fn validate_flight_rewind_entry(
     }
 
     if let Ok(canon_existing) = fs::canonicalize(&entry.original_path)
-        && !canon_existing.starts_with(canonical_cwd)
+        && !path_starts_with(&canon_existing, canonical_cwd)
     {
         return Err(format!(
             "canonical rewind target escapes session cwd: {}",
@@ -316,7 +313,7 @@ pub(crate) fn validate_flight_rewind_entry(
         ));
     } else if let Some(parent) = entry.original_path.parent()
         && let Ok(canon_parent) = fs::canonicalize(parent)
-        && !canon_parent.starts_with(canonical_cwd)
+        && !path_starts_with(&canon_parent, canonical_cwd)
     {
         return Err(format!(
             "canonical rewind parent escapes session cwd: {}",
@@ -362,7 +359,9 @@ fn validate_flight_vault_backing_path(
             vault_path.display()
         )
     })?;
-    if !canon_vault.starts_with(canonical_flight_root) || canon_vault == canonical_flight_root {
+    if !path_starts_with(&canon_vault, canonical_flight_root)
+        || canon_vault == canonical_flight_root
+    {
         return Err(format!(
             "canonical checkpoint backing path escapes flight_vault ({}): {}",
             canonical_flight_root.display(),
@@ -651,7 +650,7 @@ pub(crate) fn discard_orphaned_flight_blobs(items: &[VaultSnapshotItem], vault_r
             continue;
         }
         let inside = match (&canonical_root, fs::canonicalize(&item.vault_path)) {
-            (Some(root), Ok(canon)) => canon.starts_with(root) && &canon != root,
+            (Some(root), Ok(canon)) => path_starts_with(&canon, root) && &canon != root,
             _ => false,
         };
         if inside && let Err(err) = fs::remove_file(&item.vault_path) {

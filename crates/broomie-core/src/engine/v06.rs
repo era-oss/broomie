@@ -10,6 +10,7 @@ use broomie_cleaners::{import_cleanerml_xml, install_validated_rule_toml};
 use broomie_monitor::{
     SmartCareContextEvaluation, SmartCareSchedulePolicy, evaluate_smart_care_context,
 };
+use broomie_platform::path_starts_with;
 use broomie_recovery::{
     ConflictPolicy, Mp4RepairReport, VaultConfig, VaultProtectOutcome, VaultPruneSummary,
     VaultRestoreOutcome, VaultSnapshotItem, VaultThinningPreview, repair_mp4_file,
@@ -94,7 +95,7 @@ fn resolve_watched_root(
         .iter()
         .filter(|dir| {
             let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| (*dir).clone());
-            canon_path.starts_with(&canon_dir) || path.starts_with(dir)
+            path_starts_with(&canon_path, &canon_dir) || path_starts_with(path, dir)
         })
         .max_by_key(|dir| dir.as_os_str().len())
         .cloned()
@@ -142,11 +143,11 @@ fn is_inside_vault_root(vault_path: &Path, vault_root: &Path) -> bool {
     let Ok(canon_parent) = std::fs::canonicalize(parent) else {
         return false;
     };
-    if !canon_parent.starts_with(&canon_root) {
+    if !path_starts_with(&canon_parent, &canon_root) {
         return false;
     }
     if let Ok(canon_path) = std::fs::canonicalize(vault_path)
-        && (!canon_path.starts_with(&canon_root) || canon_path == canon_root)
+        && (!path_starts_with(&canon_path, &canon_root) || canon_path == canon_root)
     {
         return false;
     }

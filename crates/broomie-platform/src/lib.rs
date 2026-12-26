@@ -129,10 +129,10 @@ pub use sandbox::{
     derive_protected_sensitive_paths, discover_git_worktree_root, escape_sbpl_string,
     find_bwrap_executable, is_protected_os_root, is_protected_sensitive_path,
     is_windows_style_path_str, landlock_ruleset_config_for_abi, normalize_sandbox_path_str,
-    path_starts_with, path_starts_with_os, paths_equal_os, probe_linux_landlock_abi,
-    probe_windows_appcontainer_available, quote_windows_arg, render_macos_seatbelt_profile,
-    select_sandbox_backend_for_os, spawn_sandboxed_command, truncate_path_for_error,
-    validate_sandbox_command,
+    path_starts_with, path_starts_with_os, path_strip_prefix, path_strip_prefix_os, paths_equal_os,
+    probe_linux_landlock_abi, probe_windows_appcontainer_available, quote_windows_arg,
+    render_macos_seatbelt_profile, select_sandbox_backend_for_os, spawn_sandboxed_command,
+    truncate_path_for_error, validate_sandbox_command,
 };
 pub use trust::{
     BinaryTrustInfo, Sha256, TrustStatus, VolumeSanitizationProfile, normalize_usrmerge_path,

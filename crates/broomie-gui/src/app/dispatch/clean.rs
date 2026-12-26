@@ -1432,7 +1432,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::SaveSmartCareRulesNow => {
             s.spawn_command(
-                TaskSlot::Hygiene,
+                TaskSlot::ConfigSave,
                 CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
             );
         }
@@ -1467,7 +1467,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 );
             } else {
                 s.spawn_command(
-                    TaskSlot::Hygiene,
+                    TaskSlot::ConfigSave,
                     CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
                 );
             }
@@ -1521,7 +1521,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     );
                 } else {
                     s.spawn_command(
-                        TaskSlot::Hygiene,
+                        TaskSlot::ConfigSave,
                         CoreCommand::SaveConfig(Box::new(s.gui.config.clone())),
                     );
                 }
@@ -1642,7 +1642,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::TogglePackagePin { .. } | GuiAction::SkipPackageVersion { .. } => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::TogglePackageReleaseNotes {
             manager,
@@ -2160,7 +2160,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::ToggleExplainerAiOptIn | GuiAction::ToggleWinapp2TrimInstalled => {
             let cfg = s.gui.config.clone();
-            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(Box::new(cfg)));
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::PickWindowTarget => {
             s.spawn_command(TaskSlot::Startup, CoreCommand::PickWindowTarget);

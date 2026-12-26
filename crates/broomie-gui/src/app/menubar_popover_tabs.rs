@@ -9,10 +9,10 @@ use broomie_core::{
     Language, NetworkSpeedUnit, TemperatureUnit, WorldClockEntry, build_calendar_month,
     shift_year_month,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args};
 use chrono::{Datelike, Local, Utc};
-use rune::{Color, El, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
 
 use super::tray_overlay::{TrayOverlayAction, TrayPopoverSnapshot, TrayPopoverState};
 use crate::state::format_bytes_localized;
@@ -290,17 +290,33 @@ pub fn render_tab_bar(active: TrayPopoverTab, lang: Language, theme: &BroomieThe
     bar
 }
 
+fn scrollable_tab(panel: El, theme: &BroomieTheme) -> El {
+    let k = &theme.kit;
+    el().w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar(k)
+        .child(panel)
+}
+
 /// Dispatches rendering for any non-Overview tab.
 pub fn render_module_tab(state: &TrayPopoverState, theme: &BroomieTheme) -> El {
     match state.active_tab {
         TrayPopoverTab::Overview => el().key("tray-popover-overview-empty"),
-        TrayPopoverTab::Cpu => render_cpu_tab(&state.snapshot, theme),
-        TrayPopoverTab::Gpu => render_gpu_tab(&state.snapshot, theme),
-        TrayPopoverTab::Ram => render_ram_tab(&state.snapshot, theme),
-        TrayPopoverTab::Disk => render_disk_tab(&state.snapshot, theme),
-        TrayPopoverTab::Network => render_network_tab(&state.snapshot, theme),
-        TrayPopoverTab::Power => render_power_tab(&state.snapshot, theme),
-        TrayPopoverTab::Clock => render_clock_tab(state, theme),
+        TrayPopoverTab::Cpu => scrollable_tab(render_cpu_tab(&state.snapshot, theme), theme),
+        TrayPopoverTab::Gpu => scrollable_tab(render_gpu_tab(&state.snapshot, theme), theme),
+        TrayPopoverTab::Ram => scrollable_tab(render_ram_tab(&state.snapshot, theme), theme),
+        TrayPopoverTab::Disk => scrollable_tab(render_disk_tab(&state.snapshot, theme), theme),
+        TrayPopoverTab::Network => {
+            scrollable_tab(render_network_tab(&state.snapshot, theme), theme)
+        }
+        TrayPopoverTab::Power => scrollable_tab(render_power_tab(&state.snapshot, theme), theme),
+        TrayPopoverTab::Clock => scrollable_tab(render_clock_tab(state, theme), theme),
     }
 }
 
@@ -625,12 +641,16 @@ fn render_ram_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
+                .flex_wrap()
                 .gap(6.0)
                 .center_y()
                 .child(
                     text(tr(lang, "tray.popover.ram"))
                         .font(k.ty.small_medium)
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(spacer())
                 .child(
@@ -641,7 +661,10 @@ fn render_ram_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                         snap.mem_percent
                     ))
                     .font(theme.ty_mono_num)
-                    .color(k.c.warning.fg),
+                    .color(k.c.warning.fg)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 ),
         )
         .child(Progress::new(Some(ratio)).build(k))
@@ -732,7 +755,7 @@ fn render_ram_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
         if ram.swap_ins_per_sec.is_some() || ram.swap_outs_per_sec.is_some() {
             summary = summary.child(stat_line(
                 theme,
-                tr(lang, "menubar.ram.swap"),
+                tr(lang, "menubar.ram.swap_rate"),
                 format!(
                     "in {:.0}/s · out {:.0}/s",
                     ram.swap_ins_per_sec.unwrap_or(0.0),
@@ -810,8 +833,8 @@ fn render_disk_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
         for sd in d.smart_disks.iter().take(4) {
             let label = sd.model.as_deref().unwrap_or(&sd.device);
             let health = match sd.healthy {
-                Some(true) => "OK",
-                Some(false) => "FAIL",
+                Some(true) => tr(lang, "menubar.disk.smart_ok"),
+                Some(false) => tr(lang, "menubar.disk.smart_fail"),
                 None => "?",
             };
             let temp = sd
@@ -822,7 +845,11 @@ fn render_disk_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                 .wear_pct
                 .map(|w| format!("{w}%"))
                 .unwrap_or_else(|| "—".to_string());
-            let mut summary_parts = vec![health.to_string(), temp, format!("wear {wear}")];
+            let mut summary_parts = vec![
+                health.to_string(),
+                temp,
+                tr_args(lang, "menubar.disk.smart_wear", &[&wear]),
+            ];
             if let Some(poh) = sd.power_on_hours {
                 summary_parts.push(format!("{poh}h"));
             }
@@ -1019,55 +1046,65 @@ fn render_power_tab(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
     }
 
     // Power rails, fans, thermal throttle & thermal zones
-    let mut sensors = card_box("tray-popover-sensors-card", theme).child(
-        text(tr(lang, "menubar.mod.sensors"))
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
-    );
-    if let Some(soc) = &d.power_rails.soc_model {
-        sensors = sensors.child(stat_line(theme, "SoC", soc.clone()));
+    let has_sensors_data = d.power_rails.soc_model.is_some()
+        || d.power_rails.pkg_watts.is_some()
+        || d.power_rails.cpu_watts.is_some()
+        || d.power_rails.gpu_watts.is_some()
+        || d.power_rails.ane_watts.is_some()
+        || d.power_rails.throttle_state != ThermalThrottleState::Unknown
+        || !d.fans.is_empty()
+        || !d.thermals.is_empty();
+    if has_sensors_data {
+        let mut sensors = card_box("tray-popover-sensors-card", theme).child(
+            text(tr(lang, "menubar.mod.sensors"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+        if let Some(soc) = &d.power_rails.soc_model {
+            sensors = sensors.child(stat_line(theme, "SoC", soc.clone()));
+        }
+        if let Some(w) = d.power_rails.pkg_watts {
+            sensors = sensors.child(stat_line(theme, "Package", format!("{w:.1} W")));
+        }
+        if let Some(w) = d.power_rails.cpu_watts {
+            sensors = sensors.child(stat_line(theme, "CPU Power", format!("{w:.1} W")));
+        }
+        if let Some(w) = d.power_rails.gpu_watts {
+            sensors = sensors.child(stat_line(theme, "GPU Power", format!("{w:.1} W")));
+        }
+        if let Some(w) = d.power_rails.ane_watts {
+            sensors = sensors.child(stat_line(theme, "ANE Power", format!("{w:.2} W")));
+        }
+        if d.power_rails.throttle_state != ThermalThrottleState::Unknown {
+            let throttle_label = match d.power_rails.throttle_state {
+                ThermalThrottleState::Nominal => tr(lang, "monitor.throttle.nominal"),
+                ThermalThrottleState::Fair => tr(lang, "monitor.throttle.fair"),
+                ThermalThrottleState::Serious => tr(lang, "monitor.throttle.serious"),
+                ThermalThrottleState::Critical => tr(lang, "monitor.throttle.critical"),
+                ThermalThrottleState::Unknown => tr(lang, "monitor.throttle.unknown"),
+            };
+            sensors = sensors.child(stat_line(
+                theme,
+                tr(lang, "menubar.sensors.throttle"),
+                throttle_label,
+            ));
+        }
+        for fan in d.fans.iter().take(4) {
+            let val = fan
+                .percent
+                .map(|p| format!("{} RPM ({p:.0}%)", fan.rpm))
+                .unwrap_or_else(|| format!("{} RPM", fan.rpm));
+            sensors = sensors.child(stat_line(theme, &fan.label, val));
+        }
+        for tz in d.thermals.iter().take(5) {
+            sensors = sensors.child(stat_line(
+                theme,
+                &tz.label,
+                d.temp_unit.format_celsius(tz.temp_c),
+            ));
+        }
+        root = root.child(sensors);
     }
-    if let Some(w) = d.power_rails.pkg_watts {
-        sensors = sensors.child(stat_line(theme, "Package", format!("{w:.1} W")));
-    }
-    if let Some(w) = d.power_rails.cpu_watts {
-        sensors = sensors.child(stat_line(theme, "CPU Power", format!("{w:.1} W")));
-    }
-    if let Some(w) = d.power_rails.gpu_watts {
-        sensors = sensors.child(stat_line(theme, "GPU Power", format!("{w:.1} W")));
-    }
-    if let Some(w) = d.power_rails.ane_watts {
-        sensors = sensors.child(stat_line(theme, "ANE Power", format!("{w:.2} W")));
-    }
-    if d.power_rails.throttle_state != ThermalThrottleState::Unknown {
-        let throttle_label = match d.power_rails.throttle_state {
-            ThermalThrottleState::Nominal => tr(lang, "monitor.throttle.nominal"),
-            ThermalThrottleState::Fair => tr(lang, "monitor.throttle.fair"),
-            ThermalThrottleState::Serious => tr(lang, "monitor.throttle.serious"),
-            ThermalThrottleState::Critical => tr(lang, "monitor.throttle.critical"),
-            ThermalThrottleState::Unknown => tr(lang, "monitor.throttle.unknown"),
-        };
-        sensors = sensors.child(stat_line(
-            theme,
-            tr(lang, "menubar.sensors.throttle"),
-            throttle_label,
-        ));
-    }
-    for fan in d.fans.iter().take(4) {
-        let val = fan
-            .percent
-            .map(|p| format!("{} RPM ({p:.0}%)", fan.rpm))
-            .unwrap_or_else(|| format!("{} RPM", fan.rpm));
-        sensors = sensors.child(stat_line(theme, &fan.label, val));
-    }
-    for tz in d.thermals.iter().take(5) {
-        sensors = sensors.child(stat_line(
-            theme,
-            &tz.label,
-            d.temp_unit.format_celsius(tz.temp_c),
-        ));
-    }
-    root = root.child(sensors);
 
     if !d.sleep_blockers.is_empty() {
         let mut blockers = card_box("tray-popover-sleep-blockers-card", theme).child(
@@ -1129,7 +1166,7 @@ fn render_clock_tab(state: &TrayPopoverState, theme: &BroomieTheme) -> El {
     let mut clocks_card = card_box("tray-popover-clocks-card", theme).child(stat_line(
         theme,
         tr(lang, "menubar.clock.local"),
-        now_local.format("%H:%M:%S · %Y-%m-%d").to_string(),
+        now_local.format("%H:%M · %Y-%m-%d").to_string(),
     ));
     for wc in d.world_clocks.iter().take(8) {
         let (hhmm, offset, delta) = wc.format_at(now_utc, today);
@@ -1203,11 +1240,21 @@ fn render_clock_tab(state: &TrayPopoverState, theme: &BroomieTheme) -> El {
                 .child(text("W").font(k.ty.small).color(k.c.text_faint)),
         );
     }
-    for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+    for wd_key in [
+        "menubar.clock.wd_mon",
+        "menubar.clock.wd_tue",
+        "menubar.clock.wd_wed",
+        "menubar.clock.wd_thu",
+        "menubar.clock.wd_fri",
+        "menubar.clock.wd_sat",
+        "menubar.clock.wd_sun",
+    ] {
         hdr = hdr.child(
-            el().grow(1.0)
-                .center()
-                .child(text(wd).font(k.ty.small).color(k.c.text_muted)),
+            el().grow(1.0).center().child(
+                text(tr(lang, wd_key))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
         );
     }
     cal_card = cal_card.child(hdr);
@@ -1298,7 +1345,10 @@ fn render_compact_hogs(snap: &TrayPopoverSnapshot, theme: &BroomieTheme) -> El {
                         format_bytes_localized(lang, hog.mem_bytes)
                     ))
                     .font(theme.ty_mono_num)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 )
                 .child(
                     Button::new(tr(lang, "tray.popover.safe_renice_btn"))

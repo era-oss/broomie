@@ -168,15 +168,32 @@ fn is_virtual_pseudo_fs_root(path: &Path) -> bool {
     }
 }
 
+fn allocated_wasted_unit_bytes(path: &Path, meta: &std::fs::Metadata, logical_len: u64) -> u64 {
+    // Cap at `logical_len` so normal dense files report exact logical size (never rounded up to
+    // filesystem block size) while sparse files report their true allocated on-disk bytes.
+    crate::disk_tree::physical_allocated_bytes(path, meta).min(logical_len)
+}
+
 #[derive(Default)]
 struct DupPhase1Acc {
     scanned_files: u64,
-    by_size: HashMap<u64, Vec<PathBuf>>,
+    by_size: HashMap<u64, Vec<(PathBuf, u64)>>,
     #[cfg(unix)]
-    hardlinks: Vec<(PathBuf, u64, u64, u64)>,
+    hardlinks: Vec<(PathBuf, u64, u64, u64, u64)>,
 }
 
 impl DupPhase1Acc {
+    fn is_empty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.scanned_files == 0 && self.by_size.is_empty() && self.hardlinks.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            self.scanned_files == 0 && self.by_size.is_empty()
+        }
+    }
+
     fn merge(&mut self, other: Self) {
         self.scanned_files = self.scanned_files.saturating_add(other.scanned_files);
         for (sz, paths) in other.by_size {
@@ -193,90 +210,122 @@ fn collect_dup_candidates_parallel(
     min_size_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<DupPhase1Acc, AnalyzerError> {
-    let mut acc = DupPhase1Acc::default();
-    let mut stack = vec![start_dir];
-    #[cfg(not(unix))]
-    let _ = root_dev;
+    let parts: std::sync::Mutex<Vec<DupPhase1Acc>> = std::sync::Mutex::new(Vec::new());
 
-    while let Some(dir_path) = stack.pop() {
-        if cancel.is_cancelled() {
-            return Err(AnalyzerError::Cancelled);
-        }
-        let Ok(rd) = std::fs::read_dir(&dir_path) else {
-            continue;
-        };
-        let mut subdirs = Vec::new();
-        for entry_res in rd {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.file_type().is_symlink()
-                || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
-            {
-                continue;
+    fn walk_dup_scope<'s>(
+        scope: &rayon::Scope<'s>,
+        start_dir: PathBuf,
+        root_dev: u64,
+        min_size_bytes: u64,
+        cancel: &'s CancellationToken,
+        parts: &'s std::sync::Mutex<Vec<DupPhase1Acc>>,
+    ) {
+        let mut acc = DupPhase1Acc::default();
+        let mut stack = vec![start_dir];
+        #[cfg(not(unix))]
+        let _ = root_dev;
+
+        while let Some(dir_path) = stack.pop() {
+            if cancel.is_cancelled() {
+                return;
             }
-            let path = entry.path();
-            if meta.is_dir() {
-                if is_virtual_pseudo_fs_root(&path)
-                    || broomie_platform::is_cloud_placeholder_metadata(&meta)
+            let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry_res in rd {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
                 {
                     continue;
                 }
+                let path = entry.path();
+                if meta.is_dir() {
+                    if is_virtual_pseudo_fs_root(&path)
+                        || broomie_platform::is_cloud_placeholder_metadata(&meta)
+                    {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.dev() != root_dev {
+                            continue;
+                        }
+                    }
+                    subdirs.push(path);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+                    tracing::debug!(path = %path.display(), "skipping cloud-only placeholder during duplicate scan");
+                    continue;
+                }
+                let size = meta.len();
+                let alloc_bytes = allocated_wasted_unit_bytes(&path, &meta, size);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    if meta.dev() != root_dev {
+                    if meta.nlink() > 1 {
+                        acc.hardlinks
+                            .push((path, size, alloc_bytes, meta.dev(), meta.ino()));
                         continue;
                     }
                 }
-                subdirs.push(path);
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            if broomie_platform::is_cloud_placeholder_metadata(&meta) {
-                tracing::debug!(path = %path.display(), "skipping cloud-only placeholder during duplicate scan");
-                continue;
-            }
-            let size = meta.len();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() > 1 {
-                    acc.hardlinks.push((path, size, meta.dev(), meta.ino()));
-                    continue;
+                acc.scanned_files = acc.scanned_files.saturating_add(1);
+                if size >= min_size_bytes {
+                    acc.by_size
+                        .entry(size)
+                        .or_default()
+                        .push((path, alloc_bytes));
                 }
             }
-            acc.scanned_files = acc.scanned_files.saturating_add(1);
-            if size >= min_size_bytes {
-                acc.by_size.entry(size).or_default().push(path);
+
+            if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                let mut iter = subdirs.into_iter();
+                if let Some(first) = iter.next() {
+                    stack.push(first);
+                }
+                for s in iter {
+                    scope.spawn(move |inner_scope| {
+                        walk_dup_scope(inner_scope, s, root_dev, min_size_bytes, cancel, parts);
+                    });
+                }
+            } else {
+                stack.extend(subdirs);
             }
         }
 
-        if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
-            let sub = subdirs
-                .into_par_iter()
-                .try_fold(DupPhase1Acc::default, |mut fold, s| {
-                    let part =
-                        collect_dup_candidates_parallel(s, root_dev, min_size_bytes, cancel)?;
-                    fold.merge(part);
-                    Ok::<DupPhase1Acc, AnalyzerError>(fold)
-                })
-                .try_reduce(DupPhase1Acc::default, |mut a, b| {
-                    a.merge(b);
-                    Ok(a)
-                })?;
-            acc.merge(sub);
-        } else {
-            stack.extend(subdirs);
+        if !acc.is_empty()
+            && let Ok(mut guard) = parts.lock()
+        {
+            guard.push(acc);
         }
     }
 
-    Ok(acc)
+    rayon::scope(|scope| {
+        walk_dup_scope(scope, start_dir, root_dev, min_size_bytes, cancel, &parts);
+    });
+
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+
+    let mut merged = DupPhase1Acc::default();
+    if let Ok(mut guard) = parts.lock() {
+        for part in guard.drain(..) {
+            merged.merge(part);
+        }
+    }
+    Ok(merged)
 }
 
 fn hash_prefix(
@@ -308,12 +357,13 @@ fn hash_prefix(
 fn hash_sample_3pt(
     path: &Path,
     expected_size: u64,
+    prefix_hash: blake3::Hash,
     cancel: &CancellationToken,
 ) -> Result<blake3::Hash, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
-    let file = open_file_for_hashing(path)?;
+    let mut file = open_file_for_hashing(path)?;
     if let Ok(meta) = file.metadata()
         && (!meta.is_file() || meta.len() != expected_size)
     {
@@ -321,18 +371,12 @@ fn hash_sample_3pt(
             "file size changed during duplicate scan",
         )));
     }
-    #[cfg(target_os = "linux")]
-    let mut guard = FadviseGuard::new(file, false);
-    #[cfg(target_os = "linux")]
-    let file_ref = &mut guard.file;
-    #[cfg(not(target_os = "linux"))]
-    let mut file = file;
-    #[cfg(not(target_os = "linux"))]
-    let file_ref = &mut file;
 
     let mid_offset = (expected_size / 2).saturating_sub((SAMPLE_CHUNK_BYTES / 2) as u64);
     let suffix_offset = expected_size.saturating_sub(SAMPLE_CHUNK_BYTES as u64);
-    let offsets = [0u64, mid_offset, suffix_offset];
+    // `[0..PREFIX_HASH_BYTES]` was already hashed in Phase 2a; seed with `prefix_hash` and
+    // only sample the middle and suffix windows (no `POSIX_FADV_DONTNEED` churn on small reads).
+    let offsets = [mid_offset, suffix_offset];
 
     HASH_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -340,12 +384,13 @@ fn hash_sample_3pt(
             buf.resize(SAMPLE_CHUNK_BYTES, 0);
         }
         let mut hasher = blake3::Hasher::new();
+        hasher.update(prefix_hash.as_bytes());
         for offset in offsets {
             if cancel.is_cancelled() {
                 return Err(AnalyzerError::Cancelled);
             }
-            file_ref.seek(SeekFrom::Start(offset))?;
-            let n = read_up_to(file_ref, &mut buf[..SAMPLE_CHUNK_BYTES])?;
+            file.seek(SeekFrom::Start(offset))?;
+            let n = read_up_to(&mut file, &mut buf[..SAMPLE_CHUNK_BYTES])?;
             hasher.update(&buf[..n]);
         }
         Ok(hasher.finalize())
@@ -452,13 +497,17 @@ pub fn find_duplicates(
         if !phase1.hardlinks.is_empty() {
             phase1.hardlinks.sort_by(|a, b| a.0.cmp(&b.0));
             let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
-            for (path, size, dev, ino) in std::mem::take(&mut phase1.hardlinks) {
+            for (path, size, alloc_bytes, dev, ino) in std::mem::take(&mut phase1.hardlinks) {
                 if !seen_hardlinks.insert((dev, ino)) {
                     continue;
                 }
                 phase1.scanned_files = phase1.scanned_files.saturating_add(1);
                 if size >= min_size_bytes {
-                    phase1.by_size.entry(size).or_default().push(path);
+                    phase1
+                        .by_size
+                        .entry(size)
+                        .or_default()
+                        .push((path, alloc_bytes));
                 }
             }
         }
@@ -469,24 +518,24 @@ pub fn find_duplicates(
     let phase1 = {
         let mut phase1 = phase1;
         let mut seen_win_ids: HashSet<(u32, u32, u32)> = HashSet::new();
-        for paths in phase1.by_size.values_mut() {
-            if paths.len() < 2 {
+        for entries in phase1.by_size.values_mut() {
+            if entries.len() < 2 {
                 continue;
             }
-            paths.sort();
-            let mut deduped = Vec::with_capacity(paths.len());
-            for path in std::mem::take(paths) {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut deduped = Vec::with_capacity(entries.len());
+            for (path, alloc_bytes) in std::mem::take(entries) {
                 if let Some(id) = crate::reflink::windows_file_identity(&path) {
                     if seen_win_ids.insert(id) {
-                        deduped.push(path);
+                        deduped.push((path, alloc_bytes));
                     } else {
                         phase1.scanned_files = phase1.scanned_files.saturating_sub(1);
                     }
                 } else {
-                    deduped.push(path);
+                    deduped.push((path, alloc_bytes));
                 }
             }
-            *paths = deduped;
+            *entries = deduped;
         }
         phase1
     };
@@ -495,11 +544,17 @@ pub fn find_duplicates(
     let by_size = phase1.by_size;
 
     // Phase 2a: 4 KiB prefix hash in parallel for size buckets with >= 2 files.
-    let size_candidates: Vec<(u64, PathBuf)> = by_size
-        .into_iter()
-        .filter(|(_, paths)| paths.len() >= 2)
-        .flat_map(|(size, paths)| paths.into_iter().map(move |p| (size, p)))
-        .collect();
+    let mut alloc_by_path: HashMap<PathBuf, u64> = HashMap::new();
+    let mut size_candidates: Vec<(u64, PathBuf)> = Vec::new();
+    for (size, entries) in by_size {
+        if entries.len() < 2 {
+            continue;
+        }
+        for (p, alloc_bytes) in entries {
+            alloc_by_path.insert(p.clone(), alloc_bytes);
+            size_candidates.push((size, p));
+        }
+    }
 
     let prefix_results: Vec<Option<(u64, blake3::Hash, PathBuf)>> = size_candidates
         .into_par_iter()
@@ -527,10 +582,10 @@ pub fn find_duplicates(
         by_prefix.entry((item.0, item.1)).or_default().push(item.2);
     }
 
-    // Phase 2b: 3-point sample hash (prefix + middle + suffix) for large prefix collisions,
-    // followed by full parallel BLAKE3 hash only on surviving collisions.
+    // Phase 2b: 3-point sample hash (seeded with prefix hash + middle + suffix) for large
+    // prefix collisions, followed by full parallel BLAKE3 hash only on surviving collisions.
     let mut groups: Vec<DuplicateGroup> = Vec::new();
-    let mut sample_candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let mut sample_candidates: Vec<(u64, blake3::Hash, PathBuf)> = Vec::new();
     let mut full_candidates: Vec<(u64, PathBuf)> = Vec::new();
 
     for ((size, prefix_hash), mut paths) in by_prefix {
@@ -540,7 +595,9 @@ pub fn find_duplicates(
         if size <= PREFIX_HASH_BYTES as u64 {
             // Entire file fit within the prefix window.
             paths.sort();
-            let wasted_bytes = size.saturating_mul((paths.len() - 1) as u64);
+            let wasted_bytes = paths[1..].iter().fold(0u64, |acc, p| {
+                acc.saturating_add(alloc_by_path.get(p).copied().unwrap_or(size))
+            });
             groups.push(DuplicateGroup {
                 hash_hex: prefix_hash.to_hex().to_string(),
                 file_size: size,
@@ -553,7 +610,7 @@ pub fn find_duplicates(
             }
         } else {
             for p in paths {
-                sample_candidates.push((size, p));
+                sample_candidates.push((size, prefix_hash, p));
             }
         }
     }
@@ -561,11 +618,11 @@ pub fn find_duplicates(
     if !sample_candidates.is_empty() {
         let sample_results: Vec<Option<(u64, blake3::Hash, PathBuf)>> = sample_candidates
             .into_par_iter()
-            .map(|(size, path)| {
+            .map(|(size, prefix_hash, path)| {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                match hash_sample_3pt(&path, size, cancel) {
+                match hash_sample_3pt(&path, size, prefix_hash, cancel) {
                     Ok(h) => Some((size, h, path)),
                     Err(AnalyzerError::Cancelled) => None,
                     Err(err) => {
@@ -626,7 +683,9 @@ pub fn find_duplicates(
             continue;
         }
         paths.sort();
-        let wasted_bytes = size.saturating_mul((paths.len() - 1) as u64);
+        let wasted_bytes = paths[1..].iter().fold(0u64, |acc, p| {
+            acc.saturating_add(alloc_by_path.get(p).copied().unwrap_or(size))
+        });
         groups.push(DuplicateGroup {
             hash_hex: full_hash.to_hex().to_string(),
             file_size: size,
@@ -692,6 +751,10 @@ pub fn find_empty_and_broken(
     }
 
     impl HygieneAcc {
+        fn is_empty(&self) -> bool {
+            self.empty_dirs.is_empty() && self.broken_symlinks.is_empty()
+        }
+
         fn merge(&mut self, other: Self) {
             self.empty_dirs.extend(other.empty_dirs);
             self.broken_symlinks.extend(other.broken_symlinks);
@@ -704,74 +767,108 @@ pub fn find_empty_and_broken(
         root_dev: u64,
         cancel: &CancellationToken,
     ) -> Result<HygieneAcc, AnalyzerError> {
-        let mut acc = HygieneAcc::default();
-        let mut stack = vec![(start_dir, check_self_empty)];
-        #[cfg(not(unix))]
-        let _ = root_dev;
+        let parts: std::sync::Mutex<Vec<HygieneAcc>> = std::sync::Mutex::new(Vec::new());
 
-        while let Some((dir_path, is_non_root)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err(AnalyzerError::Cancelled);
-            }
-            let Ok(rd) = std::fs::read_dir(&dir_path) else {
-                continue;
-            };
-            let mut had_any = false;
-            let mut subdirs = Vec::new();
-            for entry_res in rd {
-                had_any = true;
-                let Ok(entry) = entry_res else {
+        fn walk_hygiene_scope<'s>(
+            scope: &rayon::Scope<'s>,
+            start_dir: PathBuf,
+            check_self_empty: bool,
+            root_dev: u64,
+            cancel: &'s CancellationToken,
+            parts: &'s std::sync::Mutex<Vec<HygieneAcc>>,
+        ) {
+            let mut acc = HygieneAcc::default();
+            let mut stack = vec![(start_dir, check_self_empty)];
+            #[cfg(not(unix))]
+            let _ = root_dev;
+
+            while let Some((dir_path, is_non_root)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let Ok(rd) = std::fs::read_dir(&dir_path) else {
                     continue;
                 };
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let path = entry.path();
-                let meta_ft = meta.file_type();
-                if meta_ft.is_symlink()
-                    || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
-                {
-                    if !path.exists() {
-                        acc.broken_symlinks.push(path);
-                    }
-                } else if meta_ft.is_dir() {
-                    if is_virtual_pseudo_fs_root(&path)
-                        || broomie_platform::is_cloud_placeholder_metadata(&meta)
-                    {
+                let mut had_any = false;
+                let mut subdirs = Vec::new();
+                for entry_res in rd {
+                    had_any = true;
+                    let Ok(entry) = entry_res else {
                         continue;
-                    }
-                    #[cfg(unix)]
+                    };
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let meta_ft = meta.file_type();
+                    if meta_ft.is_symlink()
+                        || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
                     {
-                        use std::os::unix::fs::MetadataExt;
-                        if meta.dev() != root_dev {
+                        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
                             continue;
                         }
+                        if let Err(err) = std::fs::metadata(&path)
+                            && err.kind() == std::io::ErrorKind::NotFound
+                        {
+                            acc.broken_symlinks.push(path);
+                        }
+                    } else if meta_ft.is_dir() {
+                        if is_virtual_pseudo_fs_root(&path)
+                            || broomie_platform::is_cloud_placeholder_metadata(&meta)
+                        {
+                            continue;
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if meta.dev() != root_dev {
+                                continue;
+                            }
+                        }
+                        subdirs.push(path);
                     }
-                    subdirs.push(path);
+                }
+                if !had_any && is_non_root {
+                    acc.empty_dirs.push(dir_path);
+                } else if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                    let mut iter = subdirs.into_iter();
+                    if let Some(first) = iter.next() {
+                        stack.push((first, true));
+                    }
+                    for s in iter {
+                        scope.spawn(move |inner_scope| {
+                            walk_hygiene_scope(inner_scope, s, true, root_dev, cancel, parts);
+                        });
+                    }
+                } else {
+                    for s in subdirs {
+                        stack.push((s, true));
+                    }
                 }
             }
-            if !had_any && is_non_root {
-                acc.empty_dirs.push(dir_path);
-            } else if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
-                let sub = subdirs
-                    .into_par_iter()
-                    .try_fold(HygieneAcc::default, |mut fold, s| {
-                        let part = walk_hygiene_parallel(s, true, root_dev, cancel)?;
-                        fold.merge(part);
-                        Ok::<HygieneAcc, AnalyzerError>(fold)
-                    })
-                    .try_reduce(HygieneAcc::default, |mut a, b| {
-                        a.merge(b);
-                        Ok(a)
-                    })?;
-                acc.merge(sub);
-            } else {
-                for s in subdirs {
-                    stack.push((s, true));
-                }
+
+            if !acc.is_empty()
+                && let Ok(mut guard) = parts.lock()
+            {
+                guard.push(acc);
             }
         }
-        Ok(acc)
+
+        rayon::scope(|scope| {
+            walk_hygiene_scope(scope, start_dir, check_self_empty, root_dev, cancel, &parts);
+        });
+
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+
+        let mut merged = HygieneAcc::default();
+        if let Ok(mut guard) = parts.lock() {
+            for part in guard.drain(..) {
+                merged.merge(part);
+            }
+        }
+        Ok(merged)
     }
 
     let mut acc = walk_hygiene_parallel(walk_root, false, root_dev, cancel)?;
@@ -994,5 +1091,39 @@ mod tests {
             !dupes.groups[0].paths.iter().any(|p| p == &file_link),
             "symlink to duplicate file must not be counted as a third copy"
         );
+    }
+
+    #[test]
+    fn find_empty_and_broken_ignores_permission_denied_symlink_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX permission bits.
+        // SAFETY: `geteuid` takes no pointers and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let restricted = root.join("restricted");
+        std::fs::create_dir_all(&restricted).unwrap();
+        let target = restricted.join("secret.txt");
+        std::fs::write(&target, b"secret").unwrap();
+
+        let eacces_link = root.join("eacces.link");
+        let missing_link = root.join("missing.link");
+        symlink(&target, &eacces_link).unwrap();
+        symlink(root.join("does_not_exist"), &missing_link).unwrap();
+
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cancel = CancellationToken::new();
+        let report = find_empty_and_broken(root, &cancel).unwrap();
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            !report.broken_symlinks.contains(&eacces_link),
+            "PermissionDenied symlink target must not be classified as broken"
+        );
+        assert!(report.broken_symlinks.contains(&missing_link));
     }
 }

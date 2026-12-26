@@ -22,15 +22,6 @@ pub const MAX_LOCK_TARGET_PATHS: usize = 256;
 /// Environment variable overriding the `broomie-helper` Unix socket or Windows named pipe path.
 pub const BROOMIE_HELPER_SOCKET_ENV: &str = "BROOMIE_HELPER_SOCKET";
 
-/// Allowed RPC `"op"` tags accepted by `broomie-helper`.
-const ALLOWED_RPC_OPS: &[&str] = &[
-    "Ping",
-    "StreamEbpfEvents",
-    "InspectSystemLocks",
-    "AdjustPrioritySafe",
-    "ReadPrivilegedSensors",
-];
-
 /// Crate-level errors returned by `broomie-helper` transport, peer auth, and client/server APIs.
 #[derive(Debug, Error)]
 pub enum HelperError {
@@ -331,74 +322,69 @@ pub enum HelperResponse {
     },
 }
 
-/// Parses and validates an incoming JSON frame into [`HelperRequest`], mapping unknown/out-of-scope
-/// `"op"` values and disallowed extra fields deterministically to [`HelperRejectCode::OutOfScopeRpc`].
+/// Threshold above which reusable frame buffers shrink back after a large IPC frame.
+pub const REUSABLE_FRAME_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+/// Parses and validates an incoming JSON frame into [`HelperRequest`] without constructing an
+/// intermediate `serde_json::Value` DOM, mapping unknown/out-of-scope `"op"` values and
+/// disallowed extra fields deterministically to [`HelperRejectCode::OutOfScopeRpc`].
 pub fn parse_helper_request_frame(
     raw_json: &str,
 ) -> Result<HelperRequest, (HelperRejectCode, String)> {
-    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|err| {
+    let req: HelperRequest = serde_json::from_str(raw_json).map_err(|err| {
         (
             HelperRejectCode::OutOfScopeRpc,
-            format!("malformed helper JSON request: {err}"),
+            format!("invalid or out-of-scope helper RPC request: {err}"),
         )
     })?;
 
-    let Some(obj) = val.as_object() else {
-        return Err((
-            HelperRejectCode::OutOfScopeRpc,
-            "helper request frame must be a JSON object".to_string(),
-        ));
-    };
-    let op = obj
-        .get("op")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
+    // Serde's internally-tagged enum `deny_unknown_fields` does not reject extra fields on unit
+    // variants such as `Ping`, so verify `Ping` frames strictly without building a `Value` DOM.
+    if matches!(req, HelperRequest::Ping) {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StrictPingFrame {
+            #[allow(dead_code)]
+            op: serde::de::IgnoredAny,
+        }
+        serde_json::from_str::<StrictPingFrame>(raw_json).map_err(|err| {
             (
                 HelperRejectCode::OutOfScopeRpc,
-                "helper request missing string 'op' field".to_string(),
+                format!("unexpected extra fields for helper op 'Ping': {err}"),
             )
-        })?
-        .to_owned();
-    if !ALLOWED_RPC_OPS.contains(&op.as_str()) {
-        return Err((
-            HelperRejectCode::OutOfScopeRpc,
-            format!("out-of-scope or unsupported helper RPC op '{op}'"),
-        ));
+        })?;
     }
-    if op == "Ping" && obj.len() != 1 {
-        return Err((
-            HelperRejectCode::OutOfScopeRpc,
-            "unexpected extra fields for helper op 'Ping'".to_string(),
-        ));
-    }
-
-    let req: HelperRequest = serde_json::from_value(val).map_err(|err| {
-        (
-            HelperRejectCode::OutOfScopeRpc,
-            format!("invalid or out-of-scope fields for helper op '{op}': {err}"),
-        )
-    })?;
 
     req.validate_bounds()?;
     Ok(req)
 }
 
-/// Reads a single newline-delimited JSON frame bounded by `MAX_HELPER_FRAME_BYTES`.
+/// Reads a single newline-delimited JSON frame into `buf`, bounded by `MAX_HELPER_FRAME_BYTES`.
 ///
+/// Reuses `buf`'s allocation across calls and shrinks it back to
+/// [`REUSABLE_FRAME_BUF_SHRINK_THRESHOLD`] after reading an oversized or >64 KiB frame.
 /// Returns `Ok(None)` on clean EOF before any bytes were read.
-pub async fn read_bounded_frame<R: AsyncBufRead + Unpin>(
+pub async fn read_bounded_frame_into<'a, R: AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<String>, HelperError> {
-    let mut buf = Vec::new();
+    buf: &'a mut Vec<u8>,
+) -> Result<Option<&'a str>, HelperError> {
+    if buf.capacity() > REUSABLE_FRAME_BUF_SHRINK_THRESHOLD {
+        buf.clear();
+        buf.shrink_to(REUSABLE_FRAME_BUF_SHRINK_THRESHOLD);
+    } else {
+        buf.clear();
+    }
     let max_read = (MAX_HELPER_FRAME_BYTES + 1) as u64;
     let read_bytes = {
         let mut limited = reader.take(max_read);
-        limited.read_until(b'\n', &mut buf).await?
+        limited.read_until(b'\n', buf).await?
     };
     if read_bytes == 0 {
         return Ok(None);
     }
     if buf.len() > MAX_HELPER_FRAME_BYTES {
+        buf.clear();
+        buf.shrink_to(REUSABLE_FRAME_BUF_SHRINK_THRESHOLD);
         return Err(HelperError::FrameError(format!(
             "helper IPC frame exceeded {MAX_HELPER_FRAME_BYTES} byte limit"
         )));
@@ -409,9 +395,22 @@ pub async fn read_bounded_frame<R: AsyncBufRead + Unpin>(
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    let text = String::from_utf8(buf)
+    let text = std::str::from_utf8(buf)
         .map_err(|err| HelperError::FrameError(format!("non-UTF-8 helper IPC frame: {err}")))?;
     Ok(Some(text))
+}
+
+/// Reads a single newline-delimited JSON frame bounded by `MAX_HELPER_FRAME_BYTES`.
+///
+/// Returns `Ok(None)` on clean EOF before any bytes were read.
+pub async fn read_bounded_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<String>, HelperError> {
+    let mut buf = Vec::new();
+    match read_bounded_frame_into(reader, &mut buf).await? {
+        Some(text) => Ok(Some(text.to_owned())),
+        None => Ok(None),
+    }
 }
 
 /// Serializes and writes a single newline-delimited JSON frame, rejecting payloads exceeding `MAX_HELPER_FRAME_BYTES`.
@@ -430,4 +429,57 @@ pub async fn write_json_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer.write_all(&encoded).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn read_bounded_frame_into_reuses_and_shrinks_large_buffers() {
+        let mut buf = Vec::with_capacity(128 * 1024);
+        assert!(buf.capacity() > REUSABLE_FRAME_BUF_SHRINK_THRESHOLD);
+        let mut reader = Cursor::new(b"{\"op\":\"Ping\"}\r\n{\"op\":\"Ping\"}\n");
+
+        let first = read_bounded_frame_into(&mut reader, &mut buf)
+            .await
+            .expect("read 1")
+            .expect("some 1");
+        assert_eq!(first, r#"{"op":"Ping"}"#);
+        assert!(
+            buf.capacity() <= REUSABLE_FRAME_BUF_SHRINK_THRESHOLD,
+            "buffer above 64 KiB must shrink on reuse, got {}",
+            buf.capacity()
+        );
+
+        let second = read_bounded_frame_into(&mut reader, &mut buf)
+            .await
+            .expect("read 2")
+            .expect("some 2");
+        assert_eq!(second, r#"{"op":"Ping"}"#);
+        assert!(
+            read_bounded_frame_into(&mut reader, &mut buf)
+                .await
+                .expect("eof")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_helper_request_frame_rejects_unknown_ops_and_extra_fields() {
+        assert_eq!(
+            parse_helper_request_frame(r#"{"op":"Ping"}"#).expect("ping"),
+            HelperRequest::Ping
+        );
+        for bad in [
+            r#"{"op":"KillProcess","pid":1}"#,
+            r#"{"op":"Ping","extra":true}"#,
+            r#"[]"#,
+            r#"{}"#,
+        ] {
+            let err = parse_helper_request_frame(bad).expect_err("must reject invalid request");
+            assert_eq!(err.0, HelperRejectCode::OutOfScopeRpc);
+        }
+    }
 }

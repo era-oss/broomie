@@ -15,6 +15,7 @@ use broomie_core::{
     ThemeKind, pending_safe_updates_event,
 };
 use broomie_i18n::{tr, tr_fmt};
+use chrono::Timelike;
 use rune::{
     Align, AppHandle, Color, Cx, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, PhysicalInput, PhysicalKeyCode,
@@ -116,16 +117,22 @@ pub fn handle_tray_overlay_action(
 ) {
     match action {
         TrayOverlayAction::SmartCareScan => {
+            state.tray_overlays.hide_popover(&mut state.gui);
             state.app_handle.open();
             state.app_handle.focus();
             state.window_visible = true;
             dispatch_live(state, tx, GuiAction::SmartCareScan);
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
         }
         TrayOverlayAction::KillProcess(pid) => {
+            state.tray_overlays.hide_popover(&mut state.gui);
             state.app_handle.open();
             state.app_handle.focus();
             state.window_visible = true;
             dispatch_live(state, tx, GuiAction::KillProcessPid(pid));
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
         }
         TrayOverlayAction::SafeRenice { pid, nice } => {
             dispatch_live(state, tx, GuiAction::SafeRenicePid { pid, nice });
@@ -491,7 +498,7 @@ impl TrayPopoverSnapshot {
             .map(|hw| {
                 hw.bluetooth_batteries
                     .iter()
-                    .take(3)
+                    .take(6)
                     .map(|b| TrayBluetoothBattery {
                         name: b.name.clone(),
                         percent: b.battery_percent,
@@ -845,6 +852,10 @@ pub struct TrayOverlayFingerprint {
 
 impl TrayOverlayFingerprint {
     pub fn from_gui(gui: &GuiState) -> Self {
+        Self::from_gui_at(gui, chrono::Local::now())
+    }
+
+    pub fn from_gui_at(gui: &GuiState, now: chrono::DateTime<chrono::Local>) -> Self {
         let res = gui.resources.as_ref();
         let cpu_percent = res.map_or(0.0f32, |r| r.cpu_total_percent);
         let mem_used_bytes = res.map_or(0u64, |r| r.mem_used_bytes);
@@ -907,8 +918,37 @@ impl TrayOverlayFingerprint {
         gui.config.menubar_stats.world_clocks.hash(&mut h);
         gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
 
-        if gui.tray_popover_open || !gui.config.tray_floating_widget_enabled {
+        if gui.tray_popover_open {
+            (now.hour(), now.minute()).hash(&mut h);
+            let hash_tail = |src: &std::collections::VecDeque<f32>, hasher: &mut DefaultHasher| {
+                let skip = src.len().saturating_sub(MAX_SPARK_POINTS);
+                src.len().min(MAX_SPARK_POINTS).hash(hasher);
+                for &v in src.iter().skip(skip) {
+                    (v.round() as i32).hash(hasher);
+                }
+            };
+            hash_tail(&gui.cpu_history, &mut h);
+            hash_tail(&gui.mem_history, &mut h);
+            hash_tail(&gui.net_rx_history, &mut h);
+            hash_tail(&gui.net_tx_history, &mut h);
+            gui.net_rx_history
+                .iter()
+                .zip(gui.net_tx_history.iter())
+                .rev()
+                .take(MAX_SPARK_POINTS)
+                .for_each(|(&rx, &tx)| {
+                    ((rx + tx).max(0.0).round() as i64).hash(&mut h);
+                });
             if let Some(r) = res {
+                r.hardware_spec.as_ref().map(|s| s.uptime_secs).hash(&mut h);
+                for v in &r.load_avg {
+                    (v * 100.0).round().to_bits().hash(&mut h);
+                }
+                r.cpu_per_core.len().hash(&mut h);
+                for &c in &r.cpu_per_core {
+                    (c.round() as i32).hash(&mut h);
+                }
+                r.cpu_core_clusters.hash(&mut h);
                 for idx in select_top_3_indices(&r.top_processes, proc_sort_cmp) {
                     let p = &r.top_processes[idx];
                     let energy = r
@@ -920,13 +960,29 @@ impl TrayOverlayFingerprint {
                     p.name.hash(&mut h);
                     (p.cpu_percent.round() as i32).hash(&mut h);
                     p.mem_bytes.hash(&mut h);
+                    p.network_bytes_per_sec
+                        .map(|v| v.round() as i64)
+                        .hash(&mut h);
                     energy.map(|s| s.round() as i32).hash(&mut h);
+                }
+                for p in r
+                    .top_processes
+                    .iter()
+                    .filter(|p| p.network_bytes_per_sec.is_some_and(|b| b > 0.0))
+                    .take(4)
+                {
+                    (
+                        p.pid,
+                        &p.name,
+                        p.network_bytes_per_sec.map(|v| v.round() as i64),
+                    )
+                        .hash(&mut h);
                 }
             }
             if let Some(hw) = gui.hardware_health.as_ref() {
-                let take_len = hw.bluetooth_batteries.len().min(3);
+                let take_len = hw.bluetooth_batteries.len().min(6);
                 take_len.hash(&mut h);
-                for b in hw.bluetooth_batteries.iter().take(3) {
+                for b in hw.bluetooth_batteries.iter().take(6) {
                     b.name.hash(&mut h);
                     b.battery_percent.hash(&mut h);
                     (b.charging == Some(true)).hash(&mut h);
@@ -954,7 +1010,9 @@ impl TrayOverlayFingerprint {
                             mc.wired_bytes,
                             mc.compressed_bytes,
                             mc.cached_reclaimable_bytes,
+                            mc.free_bytes,
                             mc.swap_used_bytes,
+                            mc.swap_total_bytes,
                             mc.page_ins_per_sec.map(|v| v.round() as i64),
                             mc.page_outs_per_sec.map(|v| v.round() as i64),
                             mc.swap_ins_per_sec.map(|v| v.round() as i64),
@@ -965,6 +1023,8 @@ impl TrayOverlayFingerprint {
                 r.disks.len().min(4).hash(&mut h);
                 for d in r.disks.iter().take(4) {
                     d.name.hash(&mut h);
+                    d.mount_point.hash(&mut h);
+                    d.total_bytes.hash(&mut h);
                     d.available_bytes.hash(&mut h);
                     (d.read_bytes_per_sec.round() as i64).hash(&mut h);
                     (d.write_bytes_per_sec.round() as i64).hash(&mut h);
@@ -989,6 +1049,7 @@ impl TrayOverlayFingerprint {
                 hw.smart_disks.len().min(4).hash(&mut h);
                 for sd in hw.smart_disks.iter().take(4) {
                     sd.device.hash(&mut h);
+                    sd.model.hash(&mut h);
                     sd.temperature_celsius
                         .map(|t| t.round() as i32)
                         .hash(&mut h);
@@ -1022,19 +1083,38 @@ impl TrayOverlayFingerprint {
                 ds.gpus.len().min(3).hash(&mut h);
                 for g in ds.gpus.iter().take(3) {
                     g.card.hash(&mut h);
+                    g.vendor.hash(&mut h);
                     g.busy_percent.map(|p| p.round() as i32).hash(&mut h);
                     g.vram_used_bytes.hash(&mut h);
+                    g.vram_total_bytes.hash(&mut h);
                     g.temp_celsius.map(|t| t.round() as i32).hash(&mut h);
+                    g.fan_percent.hash(&mut h);
                     g.fan_rpm.hash(&mut h);
+                    g.core_clock_mhz.hash(&mut h);
+                    g.mem_clock_mhz.hash(&mut h);
                     g.power_watts
                         .map(|w| (w * 10.0).round() as i32)
                         .hash(&mut h);
                 }
+                if let Some(npu) = ds.npu.as_ref() {
+                    (
+                        npu.available,
+                        npu.model.as_deref(),
+                        npu.vendor.as_deref(),
+                        npu.driver.as_deref(),
+                        npu.utilization_percent.map(|p| p.round() as i32),
+                        npu.power_watts.map(|w| (w * 10.0).round() as i32),
+                    )
+                        .hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
                 ds.fans.len().min(4).hash(&mut h);
                 for f in ds.fans.iter().take(4) {
-                    (&f.label, f.rpm).hash(&mut h);
+                    (&f.label, f.rpm, f.percent.map(|p| p.round() as i32)).hash(&mut h);
                 }
                 if let Some(a) = ds.apple_silicon.as_ref() {
+                    a.soc_model.hash(&mut h);
                     a.thermal_zones.len().min(5).hash(&mut h);
                     for tz in a.thermal_zones.iter().take(5) {
                         (&tz.label, tz.celsius.round() as i32).hash(&mut h);
@@ -1043,6 +1123,15 @@ impl TrayOverlayFingerprint {
                     a.package_power_watts
                         .map(|w| (w * 10.0).round() as i32)
                         .hash(&mut h);
+                    a.cpu_power_watts
+                        .map(|w| (w * 10.0).round() as i32)
+                        .hash(&mut h);
+                    a.gpu_power_watts
+                        .map(|w| (w * 10.0).round() as i32)
+                        .hash(&mut h);
+                    a.ane_power_watts
+                        .map(|w| (w * 100.0).round() as i32)
+                        .hash(&mut h);
                 }
                 ds.thermal_throttle.hash(&mut h);
             } else {
@@ -1050,16 +1139,27 @@ impl TrayOverlayFingerprint {
             }
             if let Some(net) = gui.network_context.as_deref() {
                 net.wifi
-                    .first()
-                    .map(|w| (&w.ssid, w.signal_dbm))
+                    .iter()
+                    .find(|w| w.is_connected)
+                    .or(net.wifi.first())
+                    .map(|w| (&w.ssid, w.signal_dbm, &w.security, w.channel))
                     .hash(&mut h);
                 net.interfaces
-                    .first()
-                    .map(|i| (&i.name, &i.ipv4, &i.gateway, i.link_speed_mbps))
+                    .iter()
+                    .find(|i| i.is_up)
+                    .or(net.interfaces.first())
+                    .map(|i| (&i.name, &i.ipv4, &i.ipv6, &i.gateway, i.link_speed_mbps))
                     .hash(&mut h);
                 net.dns_posture
                     .as_ref()
-                    .map(|dp| (dp.overall_encrypted, dp.encrypted_count, dp.plaintext_count))
+                    .map(|dp| {
+                        (
+                            dp.overall_encrypted,
+                            dp.encrypted_count,
+                            dp.plaintext_count,
+                            &dp.summary,
+                        )
+                    })
                     .hash(&mut h);
             } else {
                 0usize.hash(&mut h);
@@ -1132,6 +1232,7 @@ impl TrayPopoverState {
         &mut self,
         lang: Language,
         theme_kind: ThemeKind,
+        ui_font_scale: f32,
         cpu_percent: f32,
         mem_percent: f32,
         net_rx_bps: f64,
@@ -1144,6 +1245,7 @@ impl TrayPopoverState {
         if self.visible == visible
             && s.lang == lang
             && s.theme_kind == theme_kind
+            && s.ui_font_scale.to_bits() == ui_font_scale.to_bits()
             && s.cpu_percent.to_bits() == cpu_percent.to_bits()
             && s.mem_percent.to_bits() == mem_percent.to_bits()
             && s.net_rx_bps.to_bits() == net_rx_bps.to_bits()
@@ -1156,6 +1258,7 @@ impl TrayPopoverState {
         }
         s.lang = lang;
         s.theme_kind = theme_kind;
+        s.ui_font_scale = ui_font_scale;
         s.cpu_percent = cpu_percent;
         s.mem_percent = mem_percent;
         s.net_rx_bps = net_rx_bps;
@@ -1301,6 +1404,8 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
             .role("dialog")
             .label(tr(lang, "tray.popover.title"))
             .w_full()
+            .h_full()
+            .min_h(0.0)
             .padding(14.0)
             .gap(10.0)
             .radius(k.radius.lg)
@@ -1454,6 +1559,8 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
     let sensors_strip = row()
         .key("tray-popover-sensors")
         .w_full()
+        .min_w(0.0)
+        .flex_wrap()
         .px(8.0)
         .py(6.0)
         .gap(8.0)
@@ -1465,17 +1572,25 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .font(k.ty.small)
                 .color(k.c.text_base)
                 .truncate()
-                .grow(1.0),
+                .shrink()
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(
             text(format!("{}: {fan_str}", tr(lang, "tray.popover.fan")))
                 .font(k.ty.small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             text(cost_label)
                 .font(k.ty.small_medium)
-                .color(k.c.text_accent),
+                .color(k.c.text_accent)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         );
 
     let mut hogs_col = col().key("tray-popover-hogs").w_full().gap(4.0).child(
@@ -1497,6 +1612,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 row()
                     .key(format!("tray-popover-hog-{idx}"))
                     .w_full()
+                    .min_w(0.0)
                     .px(8.0)
                     .py(5.0)
                     .gap(6.0)
@@ -1508,7 +1624,9 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                             .font(k.ty.small_medium)
                             .color(k.c.text_base)
                             .truncate()
-                            .grow(1.0),
+                            .shrink()
+                            .grow(1.0)
+                            .min_w(0.0),
                     )
                     .child(
                         text(match hog.energy_impact_score {
@@ -1528,7 +1646,10 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                             ),
                         })
                         .font(theme.ty_mono_num)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                     )
                     .child(
                         Button::new(tr(lang, "tray.popover.safe_renice_btn"))
@@ -1878,11 +1999,13 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
         let mut ext_strip = row()
             .key("tray-popover-v14-strip")
             .w_full()
+            .min_w(0.0)
             .px(8.0)
             .py(5.0)
             .gap(8.0)
             .center_y()
             .flex_wrap()
+            .shrink()
             .radius(k.radius.sm)
             .fill(k.c.layer_02);
         if !snap.bluetooth_batteries.is_empty() {
@@ -1907,7 +2030,9 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .truncate()
-                .grow(1.0),
+                .shrink()
+                .grow(1.0)
+                .min_w(0.0),
             );
         }
         if let Some((name, pid, score)) = &snap.top_energy_hog {
@@ -1920,7 +2045,9 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .key("tray-popover-energy-top")
                 .font(k.ty.small_medium)
                 .color(k.c.text_accent)
-                .truncate(),
+                .truncate()
+                .shrink()
+                .min_w(0.0),
             );
         }
         card = card.child(ext_strip);
@@ -1968,6 +2095,7 @@ impl FloatingMiniWidgetState {
         &mut self,
         lang: Language,
         theme_kind: ThemeKind,
+        ui_font_scale: f32,
         cpu_percent: f32,
         mem_percent: f32,
         net_rx_bps: f64,
@@ -1980,6 +2108,7 @@ impl FloatingMiniWidgetState {
         if self.visible == visible
             && s.lang == lang
             && s.theme_kind == theme_kind
+            && s.ui_font_scale.to_bits() == ui_font_scale.to_bits()
             && s.cpu_percent.to_bits() == cpu_percent.to_bits()
             && s.mem_percent.to_bits() == mem_percent.to_bits()
             && s.net_rx_bps.to_bits() == net_rx_bps.to_bits()
@@ -1992,6 +2121,7 @@ impl FloatingMiniWidgetState {
         }
         s.lang = lang;
         s.theme_kind = theme_kind;
+        s.ui_font_scale = ui_font_scale;
         s.cpu_percent = cpu_percent;
         s.mem_percent = mem_percent;
         s.net_rx_bps = net_rx_bps;
@@ -2404,6 +2534,8 @@ pub struct TrayOverlays {
     pub last_menubar_icon_fp: Option<u64>,
     pub last_menubar_dark_bar: Option<bool>,
     pub last_menubar_extra_poll: Option<Instant>,
+    pub last_overlay_poll: Option<Instant>,
+    pub last_highlighted: Option<bool>,
     pub menubar_icon_is_custom: bool,
     pub daemon_pubsub_active: bool,
     pub daemon_pubsub_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -2499,27 +2631,64 @@ impl TrayOverlays {
         }
         let popover_visible = gui.tray_popover_open;
         let floating_visible = gui.config.tray_floating_widget_enabled;
+        let sync_floating_compact = |flt: &OverlayHandle<FloatingMiniWidgetState>,
+                                     gui: &GuiState| {
+            let lang = gui.active_lang();
+            let theme_kind = gui.active_theme();
+            let ui_font_scale = gui.ui_font_scale;
+            let res = gui.resources.as_ref();
+            let cpu_percent = res.map_or(0.0, |r| r.cpu_total_percent);
+            let mem_used_bytes = res.map_or(0, |r| r.mem_used_bytes);
+            let mem_total_bytes = res.map_or(0, |r| r.mem_total_bytes);
+            let mem_percent = if mem_total_bytes > 0 {
+                ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
+            let net_rx_bps = res.map_or(0.0, |r| r.net_rx_bytes_per_sec);
+            let net_tx_bps = res.map_or(0.0, |r| r.net_tx_bytes_per_sec);
+            let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
+                gui.deep_sensors
+                    .as_ref()
+                    .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
+            });
+            let agent_5h_cost_usd = resolve_agent_burn_from_gui(gui).window_usd;
+            let temp_unit = gui.config.menubar_stats.temperature_unit;
+            let speed_unit = gui.config.menubar_stats.network_speed_unit;
+            flt.update_if(move |s, _tx| {
+                let units_changed = s.snapshot.details.temp_unit != temp_unit
+                    || s.snapshot.details.speed_unit != speed_unit;
+                s.snapshot.details.temp_unit = temp_unit;
+                s.snapshot.details.speed_unit = speed_unit;
+                let metrics_changed = s.apply_compact_metrics(
+                    lang,
+                    theme_kind,
+                    ui_font_scale,
+                    cpu_percent,
+                    mem_percent,
+                    net_rx_bps,
+                    net_tx_bps,
+                    cpu_temp_c,
+                    agent_5h_cost_usd,
+                    true,
+                );
+                units_changed || metrics_changed
+            });
+            flt.show();
+        };
         if popover_visible {
             let snap = TrayPopoverSnapshot::from_gui(gui);
             if let Some(flt) = &self.floating {
-                let snap_flt = if floating_visible {
-                    Some(snap.clone())
+                if floating_visible {
+                    sync_floating_compact(flt, gui);
                 } else {
-                    None
-                };
-                flt.update_if(move |s, _tx| {
-                    if let Some(snap_c) = snap_flt {
-                        s.apply_snapshot(snap_c, true)
-                    } else if s.visible {
+                    flt.update_if(|s, _tx| {
+                        if !s.visible {
+                            return false;
+                        }
                         s.visible = false;
                         true
-                    } else {
-                        false
-                    }
-                });
-                if floating_visible {
-                    flt.show();
-                } else {
+                    });
                     flt.hide();
                 }
             }
@@ -2538,50 +2707,7 @@ impl TrayOverlays {
             }
             if let Some(flt) = &self.floating {
                 if floating_visible {
-                    let lang = gui.active_lang();
-                    let theme_kind = gui.active_theme();
-                    let res = gui.resources.as_ref();
-                    let cpu_percent = res.map_or(0.0, |r| r.cpu_total_percent);
-                    let mem_used_bytes = res.map_or(0, |r| r.mem_used_bytes);
-                    let mem_total_bytes = res.map_or(0, |r| r.mem_total_bytes);
-                    let mem_percent = if mem_total_bytes > 0 {
-                        ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
-                            as f32
-                    } else {
-                        0.0
-                    };
-                    let net_rx_bps = res.map_or(0.0, |r| r.net_rx_bytes_per_sec);
-                    let net_tx_bps = res.map_or(0.0, |r| r.net_tx_bytes_per_sec);
-                    let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
-                        gui.deep_sensors
-                            .as_ref()
-                            .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
-                    });
-                    let agent_5h_cost_usd = gui
-                        .agent_usage
-                        .as_ref()
-                        .map_or(0.0, |u| u.rolling_window.window_usd);
-                    let temp_unit = gui.config.menubar_stats.temperature_unit;
-                    let speed_unit = gui.config.menubar_stats.network_speed_unit;
-                    flt.update_if(move |s, _tx| {
-                        let units_changed = s.snapshot.details.temp_unit != temp_unit
-                            || s.snapshot.details.speed_unit != speed_unit;
-                        s.snapshot.details.temp_unit = temp_unit;
-                        s.snapshot.details.speed_unit = speed_unit;
-                        let metrics_changed = s.apply_compact_metrics(
-                            lang,
-                            theme_kind,
-                            cpu_percent,
-                            mem_percent,
-                            net_rx_bps,
-                            net_tx_bps,
-                            cpu_temp_c,
-                            agent_5h_cost_usd,
-                            true,
-                        );
-                        units_changed || metrics_changed
-                    });
-                    flt.show();
+                    sync_floating_compact(flt, gui);
                 } else {
                     flt.update_if(|s, _tx| {
                         if !s.visible {
@@ -2878,5 +3004,448 @@ mod tests {
             joined.contains("bps") || joined.contains("Mbps") || joined.contains("Kbps"),
             "expected bit/s unit in floating widget, got: {joined}"
         );
+    }
+
+    #[test]
+    fn tray_overlay_fingerprint_gates_on_popover_open_and_hashes_extended_fields() {
+        use broomie_core::monitor::{
+            GpuDeviceTelemetry, HardwareHealthSnapshot, NetworkInterfaceSummary, NpuTelemetry,
+            ResourceSnapshot,
+        };
+
+        use super::{TrayPopoverState, TrayPopoverTab, view_tray_popover};
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.config.tray_floating_widget_enabled = false;
+        gui.tray_popover_open = false;
+
+        let base_closed = TrayOverlayFingerprint::from_gui(&gui);
+        // When popover is closed, detail-only changes must not alter the fingerprint even when floating widget is off.
+        gui.deep_sensors = Some(DeepSensorsSnapshot {
+            captured_at: Utc::now(),
+            platform: "linux".to_string(),
+            apple_silicon: None,
+            linux_psi: None,
+            gpus: vec![GpuDeviceTelemetry {
+                card: "card0".to_string(),
+                vendor: "amd".to_string(),
+                core_clock_mhz: Some(1200),
+                ..Default::default()
+            }],
+            process_gpu_usage: Vec::new(),
+            npu: None,
+            notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
+        });
+        assert_eq!(base_closed, TrayOverlayFingerprint::from_gui(&gui));
+
+        // Open popover -> extended fields now invalidate fingerprint.
+        gui.tray_popover_open = true;
+        let fp_open = TrayOverlayFingerprint::from_gui(&gui);
+        gui.deep_sensors.as_mut().expect("ds").gpus[0].core_clock_mhz = Some(1800);
+        let fp_clock = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(fp_open, fp_clock);
+
+        gui.deep_sensors.as_mut().expect("ds").gpus[0].fan_percent = Some(55);
+        let fp_fan = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(fp_clock, fp_fan);
+
+        gui.deep_sensors.as_mut().expect("ds").gpus[0].vram_total_bytes =
+            Some(8 * 1024 * 1024 * 1024);
+        let fp_vram = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(fp_fan, fp_vram);
+
+        gui.deep_sensors.as_mut().expect("ds").npu = Some(NpuTelemetry {
+            available: true,
+            model: Some("XDNA".to_string()),
+            utilization_percent: Some(30.0),
+            ..Default::default()
+        });
+        let fp_npu = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(fp_vram, fp_npu);
+
+        // Network context prefers connected Wi-Fi and up interface, and tracks security/channel/ipv6.
+        gui.network_context = Some(Box::new(NetworkContextSnapshot {
+            wifi: vec![
+                WifiConnectionObservation {
+                    ssid: "Other".to_string(),
+                    is_connected: false,
+                    ..WifiConnectionObservation::default()
+                },
+                WifiConnectionObservation {
+                    ssid: "Home".to_string(),
+                    is_connected: true,
+                    security: Some("WPA3".to_string()),
+                    channel: Some(36),
+                    ..WifiConnectionObservation::default()
+                },
+            ],
+            lan_neighbors: Vec::new(),
+            interfaces: vec![
+                NetworkInterfaceSummary {
+                    name: "lo0".to_string(),
+                    ipv4: None,
+                    ipv6: None,
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: None,
+                    is_up: false,
+                    is_wifi: false,
+                },
+                NetworkInterfaceSummary {
+                    name: "en0".to_string(),
+                    ipv4: None,
+                    ipv6: Some("fe80::1".to_string()),
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: None,
+                    is_up: true,
+                    is_wifi: true,
+                },
+            ],
+            dns_posture: None,
+            tailscale_exposures: Vec::new(),
+            sampled_at: Utc::now(),
+        }));
+        let fp_net1 = TrayOverlayFingerprint::from_gui(&gui);
+        assert_ne!(fp_npu, fp_net1);
+        gui.network_context.as_mut().expect("net").wifi[1].channel = Some(149);
+        assert_ne!(fp_net1, TrayOverlayFingerprint::from_gui(&gui));
+        let fp_net2 = TrayOverlayFingerprint::from_gui(&gui);
+        gui.network_context.as_mut().expect("net").interfaces[1].ipv6 = Some("fe80::2".to_string());
+        assert_ne!(fp_net2, TrayOverlayFingerprint::from_gui(&gui));
+
+        // Resource per-core / load_avg changes invalidate fingerprint.
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 25.0,
+            cpu_per_core: vec![10.0, 40.0],
+            load_avg: [1.0, 0.5, 0.25],
+            mem_total_bytes: 0,
+            mem_used_bytes: 0,
+            mem_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: Vec::new(),
+            top_processes: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+        let fp_res1 = TrayOverlayFingerprint::from_gui(&gui);
+        gui.resources.as_mut().expect("res").cpu_per_core[0] = 85.0;
+        assert_ne!(fp_res1, TrayOverlayFingerprint::from_gui(&gui));
+
+        // Bluetooth batteries cap matches Power tab (up to 6).
+        gui.hardware_health = Some(HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: Vec::new(),
+            bluetooth_batteries: (0..8)
+                .map(|i| broomie_core::monitor::BluetoothBatteryDevice {
+                    name: format!("BT-{i}"),
+                    battery_percent: Some(50),
+                    charging: Some(false),
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        let snap = TrayPopoverSnapshot::from_gui(&gui);
+        assert_eq!(snap.bluetooth_batteries.len(), 6);
+        let fp_bt = TrayOverlayFingerprint::from_gui(&gui);
+        gui.hardware_health
+            .as_mut()
+            .expect("hw")
+            .bluetooth_batteries[5]
+            .battery_percent = Some(12);
+        assert_ne!(fp_bt, TrayOverlayFingerprint::from_gui(&gui));
+
+        // Empty sensors card hidden in Power tab.
+        let mut state = TrayPopoverState::from_gui(&gui);
+        state.active_tab = TrayPopoverTab::Power;
+        let mut rt = Runtime::new(
+            state,
+            view_tray_popover,
+            (400.0, 500.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("tray-popover-sensors-card")),
+            "empty sensors card should be hidden"
+        );
+    }
+
+    #[test]
+    fn power_tab_hides_empty_sensors_card() {
+        use super::{TrayPopoverState, TrayPopoverTab, view_tray_popover};
+
+        let gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        let mut state = TrayPopoverState::from_gui(&gui);
+        state.active_tab = TrayPopoverTab::Power;
+        let mut rt = Runtime::new(
+            state,
+            view_tray_popover,
+            (400.0, 500.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("tray-popover-sensors-card")),
+            "empty sensors card should be hidden"
+        );
+    }
+
+    #[test]
+    fn tray_overlay_fingerprint_tracks_minute_and_all_rendered_tab_fields() {
+        use broomie_core::monitor::{
+            CoreClusterKind, DiskSmartHealth, DiskStats, DnsPostureAuditReport, FanSensorReading,
+            GpuDeviceTelemetry, HardwareHealthSnapshot, MemoryComposition, ResourceSnapshot,
+            TopProcessEntry,
+        };
+        use chrono::TimeZone;
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.tray_popover_open = true;
+        let t1 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 15, 10, 30, 5)
+            .single()
+            .expect("t1");
+        let t2 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 15, 10, 31, 0)
+            .single()
+            .expect("t2");
+
+        // Minute boundary invalidates fingerprint when popover is open (Clock tab).
+        assert_ne!(
+            TrayOverlayFingerprint::from_gui_at(&gui, t1),
+            TrayOverlayFingerprint::from_gui_at(&gui, t2)
+        );
+        gui.tray_popover_open = false;
+        assert_eq!(
+            TrayOverlayFingerprint::from_gui_at(&gui, t1),
+            TrayOverlayFingerprint::from_gui_at(&gui, t2)
+        );
+        gui.tray_popover_open = true;
+
+        gui.deep_sensors = Some(DeepSensorsSnapshot {
+            captured_at: Utc::now(),
+            platform: "linux".to_string(),
+            apple_silicon: None,
+            linux_psi: None,
+            gpus: vec![GpuDeviceTelemetry {
+                card: "card0".to_string(),
+                vendor: "amd".to_string(),
+                ..Default::default()
+            }],
+            process_gpu_usage: Vec::new(),
+            npu: None,
+            notes: Vec::new(),
+            fans: vec![FanSensorReading {
+                label: "fan0".to_string(),
+                rpm: 1200,
+                min_rpm: None,
+                max_rpm: None,
+                target_rpm: None,
+                percent: Some(30.0),
+            }],
+            thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
+        });
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.deep_sensors.as_mut().expect("ds").fans[0].percent = Some(75.0);
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.deep_sensors.as_mut().expect("ds").gpus[0].vendor = "nvidia".to_string();
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+
+        gui.network_context = Some(Box::new(NetworkContextSnapshot {
+            wifi: Vec::new(),
+            lan_neighbors: Vec::new(),
+            interfaces: Vec::new(),
+            dns_posture: Some(DnsPostureAuditReport {
+                resolvers: Vec::new(),
+                encrypted_count: 0,
+                plaintext_count: 0,
+                loopback_stub_count: 0,
+                overall_encrypted: false,
+                summary: "Unknown".to_string(),
+            }),
+            tailscale_exposures: Vec::new(),
+            sampled_at: Utc::now(),
+        }));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.network_context
+            .as_mut()
+            .expect("net")
+            .dns_posture
+            .as_mut()
+            .expect("dns")
+            .summary = "DoH active".to_string();
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 20.0,
+            cpu_per_core: vec![10.0, 20.0],
+            load_avg: [0.5, 0.5, 0.5],
+            mem_total_bytes: 16_000,
+            mem_used_bytes: 8_000,
+            mem_available_bytes: 8_000,
+            swap_total_bytes: 4_000,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 100.0,
+            net_tx_bytes_per_sec: 50.0,
+            net_total_rx_bytes: 1_000,
+            net_total_tx_bytes: 500,
+            disks: vec![DiskStats {
+                name: "root".to_string(),
+                mount_point: std::path::PathBuf::from("/"),
+                total_bytes: 100_000,
+                available_bytes: 50_000,
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 0.0,
+            }],
+            top_processes: vec![TopProcessEntry {
+                pid: 42,
+                name: "curl".to_string(),
+                cpu_percent: 5.0,
+                mem_bytes: 1_024,
+                network_bytes_per_sec: Some(250.0),
+                ..Default::default()
+            }],
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: Some(MemoryComposition {
+                active_bytes: 1_000,
+                wired_bytes: 500,
+                compressed_bytes: 200,
+                cached_reclaimable_bytes: 300,
+                free_bytes: 2_000,
+                swap_used_bytes: 0,
+                swap_total_bytes: 4_000,
+                page_ins_per_sec: None,
+                page_outs_per_sec: None,
+                swap_ins_per_sec: None,
+                swap_outs_per_sec: None,
+            }),
+            cpu_core_clusters: vec![CoreClusterKind::Performance, CoreClusterKind::Efficiency],
+            hardware_spec: None,
+        });
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources.as_mut().expect("res").top_processes[0].network_bytes_per_sec = Some(9_000.0);
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources
+            .as_mut()
+            .expect("res")
+            .memory_composition
+            .as_mut()
+            .expect("mc")
+            .free_bytes = 3_500;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources
+            .as_mut()
+            .expect("res")
+            .memory_composition
+            .as_mut()
+            .expect("mc")
+            .swap_total_bytes = 8_000;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources.as_mut().expect("res").disks[0].mount_point =
+            std::path::PathBuf::from("/home");
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources.as_mut().expect("res").disks[0].total_bytes = 200_000;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.resources.as_mut().expect("res").cpu_core_clusters[0] = CoreClusterKind::Standard;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+
+        gui.hardware_health = Some(HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: vec![DiskSmartHealth {
+                device: "/dev/nvme0n1".to_string(),
+                model: Some("WD Black".to_string()),
+                wear_percent_used: None,
+                temperature_celsius: None,
+                power_on_hours: None,
+                data_units_written_tb: None,
+                healthy: None,
+                detail: String::new(),
+            }],
+            bluetooth_batteries: Vec::new(),
+        });
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.hardware_health.as_mut().expect("hw").smart_disks[0].model =
+            Some("Samsung 990".to_string());
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+
+        // Sparkline tail value mutations invalidate fingerprint even when len is constant.
+        gui.cpu_history.push_back(10.0);
+        gui.mem_history.push_back(20.0);
+        gui.net_rx_history.push_back(30.0);
+        gui.net_tx_history.push_back(40.0);
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.cpu_history[0] = 90.0;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.mem_history[0] = 85.0;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.net_rx_history[0] = 500.0;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+        let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
+        gui.net_tx_history[0] = 750.0;
+        assert_ne!(fp, TrayOverlayFingerprint::from_gui_at(&gui, t1));
+    }
+
+    #[test]
+    fn non_overview_popover_tabs_keep_footer_visible_at_scaled_font() {
+        use super::{TrayPopoverState, TrayPopoverTab, view_tray_popover};
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.ui_font_scale = 1.15;
+        for &tab in TrayPopoverTab::ALL {
+            if tab == TrayPopoverTab::Overview {
+                continue;
+            }
+            let mut state = TrayPopoverState::from_gui(&gui);
+            state.active_tab = tab;
+            let mut rt = Runtime::new(
+                state,
+                view_tray_popover,
+                (380.0, 420.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let elems = rt.elements();
+            let open_btn = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("tray-popover-open-main-btn"))
+                .unwrap_or_else(|| panic!("missing open-main-btn on tab {tab:?}"));
+            assert!(
+                open_btn.rect[1] + open_btn.rect[3] <= 420.5,
+                "footer clipped on tab {tab:?}: {:?}",
+                open_btn.rect
+            );
+        }
     }
 }

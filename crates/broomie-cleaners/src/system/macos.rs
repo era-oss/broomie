@@ -722,8 +722,13 @@ pub fn resolve_homebrew_cache_dir(
         && !raw.is_empty()
     {
         let env_path = PathBuf::from(raw);
-        let isolated_ok = paths.is_real_home() || env_path.starts_with(&paths.home);
+        let has_parent_dir = env_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let isolated_ok = paths.is_real_home()
+            || (!has_parent_dir && broomie_platform::path_starts_with(&env_path, &paths.home));
         if env_path.is_absolute()
+            && !has_parent_dir
             && isolated_ok
             && !std::fs::symlink_metadata(&env_path).is_ok_and(|m| m.file_type().is_symlink())
             && (is_real_dir(&env_path) || !env_path.exists())
@@ -992,5 +997,21 @@ com.apple.TimeMachine.2026-12-02-100000.local
             !tv.selected_by_default,
             "elevated cache must not be selected by default for Smart Care"
         );
+    }
+
+    #[test]
+    fn resolve_homebrew_cache_dir_rejects_parent_dir_traversal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let fallback_brew = home.join("Library/Caches/Homebrew");
+        std::fs::create_dir_all(&fallback_brew).unwrap();
+        let paths = StandardPaths::for_home(home.clone());
+        let escaping = home.join("cache").join("..").join("..").join("outside");
+        let resolved = resolve_homebrew_cache_dir(
+            &paths,
+            Some(escaping.as_os_str()),
+            Path::new("/nonexistent/brew"),
+        );
+        assert_eq!(resolved, Some(fallback_brew));
     }
 }

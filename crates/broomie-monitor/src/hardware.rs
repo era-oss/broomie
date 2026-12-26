@@ -1568,13 +1568,8 @@ fn sample_linux() -> HardwareHealthSnapshot {
                     let rem = deadline
                         .saturating_duration_since(Instant::now())
                         .min(HARDWARE_CMD_TIMEOUT);
-                    run_command_bounded(
-                        "smartctl",
-                        &["-j", "-H", "-A", &device],
-                        rem,
-                        MAX_CMD_OUTPUT_BYTES,
-                    )
-                    .and_then(|out| parse_smartctl_json(&device, &out))
+                    cached_smartctl_command(&["-j", "-H", "-A", &device], rem)
+                        .and_then(|out| parse_smartctl_json(&device, &out))
                 })
             } else {
                 None
@@ -1614,28 +1609,18 @@ fn sample_linux() -> HardwareHealthSnapshot {
         let cmd_timeout = remaining.min(HARDWARE_CMD_TIMEOUT);
 
         let cli_disk = if !cmd_timeout.is_zero() {
-            run_command_bounded(
-                "smartctl",
-                &["-j", "-H", "-A", &probe.device],
-                cmd_timeout,
-                MAX_CMD_OUTPUT_BYTES,
-            )
-            .and_then(|out| parse_smartctl_json(&probe.device, &out))
-            .or_else(|| {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(HARDWARE_CMD_TIMEOUT);
-                if rem.is_zero() {
-                    return None;
-                }
-                run_command_bounded(
-                    "smartctl",
-                    &["-j", "-H", "-A", "-d", "sat", &probe.device],
-                    rem,
-                    MAX_CMD_OUTPUT_BYTES,
-                )
+            cached_smartctl_command(&["-j", "-H", "-A", &probe.device], cmd_timeout)
                 .and_then(|out| parse_smartctl_json(&probe.device, &out))
-            })
+                .or_else(|| {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(HARDWARE_CMD_TIMEOUT);
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    cached_smartctl_command(&["-j", "-H", "-A", "-d", "sat", &probe.device], rem)
+                        .and_then(|out| parse_smartctl_json(&probe.device, &out))
+                })
         } else {
             None
         };
@@ -1838,6 +1823,77 @@ fn smartctl_device_args<'a>(dev_name: &'a str, dev_type: Option<&'a str>) -> Vec
     args
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const SMARTCTL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const SMARTCTL_CACHE_MAX_ENTRIES: usize = 64;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct SmartctlRawCache {
+    entries: std::collections::HashMap<Vec<String>, (std::time::Instant, Option<String>)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl SmartctlRawCache {
+    fn get(&self, key: &[String], now: std::time::Instant) -> Option<Option<String>> {
+        let (cached_at, val) = self.entries.get(key)?;
+        if now.saturating_duration_since(*cached_at) < SMARTCTL_CACHE_TTL {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: Vec<String>, val: Option<String>, now: std::time::Instant) {
+        self.entries
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < SMARTCTL_CACHE_TTL);
+        if self.entries.len() >= SMARTCTL_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(key, (now, val));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn smartctl_raw_cache() -> &'static std::sync::Mutex<SmartctlRawCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SmartctlRawCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SmartctlRawCache::default()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+fn should_cache_smartctl_result(
+    result: Option<&str>,
+    timeout: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> bool {
+    result.is_some() || (timeout >= HARDWARE_CMD_TIMEOUT && elapsed < timeout)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn cached_smartctl_command(args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let key: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let now = std::time::Instant::now();
+    if let Ok(guard) = smartctl_raw_cache().lock()
+        && let Some(hit) = guard.get(&key, now)
+    {
+        return hit;
+    }
+    let started_at = std::time::Instant::now();
+    let result = run_command_bounded("smartctl", args, timeout, MAX_CMD_OUTPUT_BYTES);
+    let elapsed = started_at.elapsed();
+    if should_cache_smartctl_result(result.as_deref(), timeout, elapsed)
+        && let Ok(mut guard) = smartctl_raw_cache().lock()
+    {
+        guard.insert(key, result.clone(), std::time::Instant::now());
+    }
+    result
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn collect_smartctl_disks(
     deadline: std::time::Instant,
@@ -1847,12 +1903,8 @@ fn collect_smartctl_disks(
 
     let mut smart_disks = Vec::new();
     let rem = deadline.saturating_duration_since(Instant::now());
-    let Some(scan_raw) = run_command_bounded(
-        "smartctl",
-        &["--scan", "-j"],
-        rem.min(HARDWARE_CMD_TIMEOUT),
-        MAX_CMD_OUTPUT_BYTES,
-    ) else {
+    let Some(scan_raw) = cached_smartctl_command(&["--scan", "-j"], rem.min(HARDWARE_CMD_TIMEOUT))
+    else {
         return smart_disks;
     };
 
@@ -1878,12 +1930,8 @@ fn collect_smartctl_disks(
                         break;
                     }
                     let args = smartctl_device_args(dev_name, dev_type.as_deref());
-                    if let Some(out) = run_command_bounded(
-                        "smartctl",
-                        &args,
-                        rem.min(HARDWARE_CMD_TIMEOUT),
-                        MAX_CMD_OUTPUT_BYTES,
-                    ) && let Some(disk) = parse_smartctl_json(dev_name, &out)
+                    if let Some(out) = cached_smartctl_command(&args, rem.min(HARDWARE_CMD_TIMEOUT))
+                        && let Some(disk) = parse_smartctl_json(dev_name, &out)
                         && let Ok(mut slot) = slots[idx].lock()
                     {
                         *slot = Some(disk);
@@ -2121,24 +2169,14 @@ fn collect_smartctl_predictive_reports(
         return reports;
     }
 
-    let scan_raw = run_command_bounded(
-        "smartctl",
-        &["--scan-open", "-j"],
-        rem.min(HARDWARE_CMD_TIMEOUT),
-        MAX_CMD_OUTPUT_BYTES,
-    )
-    .or_else(|| {
-        let rem2 = deadline.saturating_duration_since(Instant::now());
-        if rem2.is_zero() {
-            return None;
-        }
-        run_command_bounded(
-            "smartctl",
-            &["--scan", "-j"],
-            rem2.min(HARDWARE_CMD_TIMEOUT),
-            MAX_CMD_OUTPUT_BYTES,
-        )
-    });
+    let scan_raw = cached_smartctl_command(&["--scan-open", "-j"], rem.min(HARDWARE_CMD_TIMEOUT))
+        .or_else(|| {
+            let rem2 = deadline.saturating_duration_since(Instant::now());
+            if rem2.is_zero() {
+                return None;
+            }
+            cached_smartctl_command(&["--scan", "-j"], rem2.min(HARDWARE_CMD_TIMEOUT))
+        });
 
     let Some(scan_json) = scan_raw else {
         return reports;
@@ -2166,12 +2204,8 @@ fn collect_smartctl_predictive_reports(
                         break;
                     }
                     let args = smartctl_device_args(dev_name, dev_type.as_deref());
-                    if let Some(out) = run_command_bounded(
-                        "smartctl",
-                        &args,
-                        rem.min(HARDWARE_CMD_TIMEOUT),
-                        MAX_CMD_OUTPUT_BYTES,
-                    ) && let Some(report) = parse_smartctl_predictive_json(dev_name, &out)
+                    if let Some(out) = cached_smartctl_command(&args, rem.min(HARDWARE_CMD_TIMEOUT))
+                        && let Some(report) = parse_smartctl_predictive_json(dev_name, &out)
                         && let Ok(mut slot) = slots[idx].lock()
                     {
                         *slot = Some(report);
@@ -7100,5 +7134,53 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert_eq!(vel.reallocated_delta, 1);
         // Remaining 86% at 0.1%/day -> 860 days.
         assert_eq!(vel.estimated_remaining_days, Some(860));
+    }
+
+    #[test]
+    fn smartctl_cache_does_not_poison_on_zero_or_short_timeout() {
+        use std::time::{Duration, Instant};
+
+        assert!(!should_cache_smartctl_result(
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(1)
+        ));
+        assert!(!should_cache_smartctl_result(
+            None,
+            HARDWARE_CMD_TIMEOUT,
+            HARDWARE_CMD_TIMEOUT
+        ));
+        assert!(should_cache_smartctl_result(
+            None,
+            HARDWARE_CMD_TIMEOUT,
+            Duration::from_millis(5)
+        ));
+        assert!(should_cache_smartctl_result(
+            Some("ok"),
+            Duration::from_millis(50),
+            Duration::from_millis(5)
+        ));
+
+        let unique_zero = ["--broomie-test-zero-timeout-no-poison"];
+        let zero_key: Vec<String> = unique_zero.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(cached_smartctl_command(&unique_zero, Duration::ZERO), None);
+        {
+            let guard = smartctl_raw_cache().lock().expect("cache lock");
+            assert!(
+                guard.get(&zero_key, Instant::now()).is_none(),
+                "zero timeout must not insert into global smartctl cache"
+            );
+        }
+
+        let unique_short = ["--broomie-test-short-timeout-no-poison"];
+        let short_key: Vec<String> = unique_short.iter().map(|s| (*s).to_string()).collect();
+        let _ = cached_smartctl_command(&unique_short, Duration::from_millis(50));
+        {
+            let guard = smartctl_raw_cache().lock().expect("cache lock");
+            assert!(
+                guard.get(&short_key, Instant::now()).is_none(),
+                "short timeout None result must not poison global smartctl cache"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! HTTP transport strictly gated behind `feature = "http-client"`, enforcing Broomie's
 //! 4-tier `LlmNetworkPolicy`, `max_redirects = 0`, header redaction, and cooperative cancellation.
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use broomie_platform::http::{
@@ -51,11 +51,14 @@ pub fn execute_wire_http(
 
     let resp = execute_owned(opts, cancel).map_err(map_http_error)?;
     if !(200..300).contains(&resp.status) {
+        const MAX_ERR_SNIPPET_BYTES: usize = 1600;
         let retry_after = resp
             .header("retry-after")
             .and_then(|s| s.trim().parse::<u64>().ok());
+        let bounded = &resp.body[..resp.body.len().min(MAX_ERR_SNIPPET_BYTES)];
+        let lossy = String::from_utf8_lossy(bounded);
         let snippet = crate::diagnostics::redact_diagnostic_text(
-            &resp.text_lossy().chars().take(400).collect::<String>(),
+            &lossy.chars().take(400).collect::<String>(),
             true,
         );
         return Err(LlmError::from_http_status(
@@ -86,18 +89,16 @@ pub fn resolve_transport_policy(
     let host = extract_url_host(trimmed)?;
     match profile.network_policy {
         LlmNetworkPolicy::LocalOnly => {
-            if !is_loopback_host_or_resolves_loopback(&host) {
+            if let Ok(ip) = host.parse::<IpAddr>()
+                && !ip.to_canonical().is_loopback()
+            {
                 return Err(LlmError::SecurityPolicyViolation(format!(
                     "LlmNetworkPolicy::LocalOnly rejects non-loopback host `{host}`"
                 )));
             }
-            let policy = SsrfPolicy {
-                block_loopback: false,
-                block_private: true,
-                block_link_local: true,
-                allowed_private_cidrs: Vec::new(),
-            };
-            Ok((false, policy))
+            // Enforce loopback-only at connect time inside `SsrfSafeResolver` (preventing DNS
+            // rebinding TOCTOU without a wasted pre-flight DNS lookup).
+            Ok((false, SsrfPolicy::loopback_only()))
         }
         LlmNetworkPolicy::TrustedCloudHttps => {
             if !is_https {
@@ -161,27 +162,6 @@ fn extract_url_host(url: &str) -> Result<String, LlmError> {
     Ok(host_part.to_string())
 }
 
-fn is_loopback_host_or_resolves_loopback(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return ip.is_loopback();
-    }
-    // Literal/static non-localhost names without loopback IP must never slip through LocalOnly.
-    if let Ok(addrs) = (host, 80u16).to_socket_addrs() {
-        let mut saw_any = false;
-        for addr in addrs {
-            saw_any = true;
-            if !addr.ip().is_loopback() {
-                return false;
-            }
-        }
-        return saw_any;
-    }
-    false
-}
-
 fn host_matches_any_cidr(host: &str, cidrs: &[IpCidr]) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return cidrs.iter().any(|c| c.contains(ip));
@@ -228,11 +208,41 @@ mod tests {
 
         p.network_policy = LlmNetworkPolicy::LocalOnly;
         assert!(resolve_transport_policy(&p, "http://192.168.1.50:11434/api/chat").is_err());
+        assert!(
+            resolve_transport_policy(&p, "http://[::ffff:192.168.1.50]:11434/api/chat").is_err()
+        );
         let (local_https, local_ssrf) =
             resolve_transport_policy(&p, "http://127.0.0.1:11434/api/chat").expect("local");
         assert!(!local_https);
         assert!(!local_ssrf.block_loopback);
         assert!(local_ssrf.block_private);
+        assert!(local_ssrf.loopback_only);
+        let (mapped_https, mapped_ssrf) =
+            resolve_transport_policy(&p, "http://[::ffff:127.0.0.1]:11434/api/chat")
+                .expect("ipv4-mapped loopback");
+        assert!(!mapped_https);
+        assert!(mapped_ssrf.loopback_only);
+        assert!(
+            mapped_ssrf
+                .check_ip("::ffff:127.0.0.1".parse().expect("ip"))
+                .is_ok()
+        );
+        assert!(
+            local_ssrf
+                .check_ip("127.0.0.1".parse().expect("ip"))
+                .is_ok()
+        );
+        assert!(
+            local_ssrf
+                .check_ip("93.184.216.34".parse().expect("ip"))
+                .is_err()
+        );
+        // Hostname under LocalOnly defers to connect-time SsrfSafeResolver with loopback_only = true.
+        let (host_https, host_ssrf) =
+            resolve_transport_policy(&p, "http://rebind.example.test:11434/api/chat")
+                .expect("hostname deferred to connect-time resolver");
+        assert!(!host_https);
+        assert!(host_ssrf.loopback_only);
 
         p.network_policy = LlmNetworkPolicy::PrivateNetworkHttps;
         assert!(resolve_transport_policy(&p, "http://192.168.1.50:11434").is_err());

@@ -546,7 +546,7 @@ impl InputReaderHandle {
             .name("broomie-tui-input".to_string())
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
-                    match crossterm::event::poll(Duration::from_millis(150)) {
+                    match crossterm::event::poll(Duration::from_millis(50)) {
                         Ok(true) => match crossterm::event::read() {
                             Ok(evt) => {
                                 let mut pending = Some(evt);
@@ -697,7 +697,20 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
     },
 }
 
-/// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy, detached daemon
+/// Returns a bitmask of currently open modal/overlay states so input coalescing stops across
+/// modal transitions without swallowing keystrokes intended for the newly opened modal.
+fn modal_presence_mask(state: &AppState) -> u8 {
+    u8::from(state.confirm_modal.is_some())
+        | (u8::from(state.running_apps_modal.is_some()) << 1)
+        | (u8::from(state.prompt_modal.is_some()) << 2)
+        | (u8::from(state.elevation_modal.is_some()) << 3)
+        | (u8::from(state.show_help) << 4)
+        | (u8::from(state.show_logs_jobs_overlay) << 5)
+        | (u8::from(state.command_palette.is_some()) << 6)
+        | (u8::from(state.search_active) << 7)
+}
+
+/// Returns the UI tick interval for [`run_tui`]: fast (`250ms`) while busy, detached daemon
 /// jobs, or Docker confirm countdowns are active (unless `reduced_motion` suppresses spinner
 /// ticks), and relaxed (`750ms`) when idle or showing only static toasts/notices.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
@@ -843,6 +856,7 @@ pub async fn run_tui_with_language(
 
     let mut next_resource_tick = tokio::time::Instant::now() + state.monitor_cadence.duration();
     let mut last_resource_cadence = state.monitor_cadence;
+    let mut last_active_tab = state.active_tab;
     let mut last_network_poll: Option<tokio::time::Instant> = None;
     let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
     let mut next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
@@ -918,6 +932,11 @@ pub async fn run_tui_with_language(
                     tokio::spawn(async move {
                         let write_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
+                            if let Some(parent) = write_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
                             std::fs::write(&write_path, report).map_err(|e| e.to_string())
                         })
                         .await
@@ -941,6 +960,17 @@ pub async fn run_tui_with_language(
                         tokio::spawn(async move {
                             let write_path = path.clone();
                             let res = tokio::task::spawn_blocking(move || {
+                                if let Some(parent) = write_path.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    std::fs::create_dir_all(parent).map_err(|e| {
+                                        tr_fmt(
+                                            lang,
+                                            "tui_m.write_failed",
+                                            &[("err", &e.to_string())],
+                                        )
+                                    })?;
+                                }
                                 let json = serde_json::to_string_pretty(&plan).map_err(|e| {
                                     tr_fmt(
                                         lang,
@@ -1136,8 +1166,12 @@ pub async fn run_tui_with_language(
                     repo,
                     target_package,
                 } => {
-                    tracker.cancel_all_except_update_apply();
+                    for kind in tracker.cancel_all_except_update_apply() {
+                        state.clear_pending_flags_for_task(kind);
+                    }
                     state.clear_non_update_busy();
+                    state.clear_pending_passwordless_fallback();
+                    state.clear_pending_elevation_auth();
                     let cur_backend = backend.clone();
                     let tx = async_ui_tx.clone();
                     tokio::spawn(async move {
@@ -1343,7 +1377,6 @@ pub async fn run_tui_with_language(
                         lang,
                     )
                     .await;
-                    input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
                     match elev_res {
                         Ok(res) if res.succeeded => {
                             state.prune_cleaned_item_ids(std::slice::from_ref(&item.id));
@@ -1354,8 +1387,11 @@ pub async fn run_tui_with_language(
                         }
                         Err(err) => state.set_banner(StatusLevel::Error, err.to_string()),
                     }
-                    terminal.clear()?;
-                    needs_redraw = true;
+                    if guard.is_active() {
+                        input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
+                        terminal.clear()?;
+                        needs_redraw = true;
+                    }
                 }
                 TuiEffect::RunElevatedCore(cmd) => {
                     // Stop & join stdin reader and suspend raw mode before interactive TTY elevation
@@ -1472,6 +1508,15 @@ pub async fn run_tui_with_language(
                 next_resource_tick = desired_res;
             }
         }
+        if last_active_tab != state.active_tab {
+            last_active_tab = state.active_tab;
+            if state.active_tab == TabId::Monitor {
+                let desired_res = tokio::time::Instant::now() + state.monitor_cadence.duration();
+                if next_resource_tick > desired_res {
+                    next_resource_tick = desired_res;
+                }
+            }
+        }
         let resource_tick_due = should_poll_resource_tick(&state);
         let daemon_poll_due = !daemon_jobs_in_flight
             && state.last_update_apply.is_none()
@@ -1488,22 +1533,43 @@ pub async fn run_tui_with_language(
                 running = false;
             }
             term_opt = input_rx.recv() => {
-                let Some(term_evt) = term_opt else {
+                let Some(first_evt) = term_opt else {
                     break;
                 };
-                let action = match term_evt {
-                    CrosstermEvent::Key(k) => map_key_event(k, &state),
-                    CrosstermEvent::Mouse(m) => map_mouse_event(m),
-                    CrosstermEvent::Resize(_, _) => {
+                let mut next_evt = Some(first_evt);
+                let mut coalesced = 0usize;
+                while let Some(term_evt) = next_evt {
+                    let prev_modals = modal_presence_mask(&state);
+                    let action = match term_evt {
+                        CrosstermEvent::Key(k) => map_key_event(k, &state),
+                        CrosstermEvent::Mouse(m) => map_mouse_event(m),
+                        CrosstermEvent::Resize(_, _) => {
+                            needs_redraw = true;
+                            Action::Noop
+                        }
+                        _ => Action::Noop,
+                    };
+                    if action != Action::Noop {
                         needs_redraw = true;
-                        Action::Noop
                     }
-                    _ => Action::Noop,
-                };
-                if action != Action::Noop {
-                    needs_redraw = true;
+                    let effects = state.apply_action(action);
+                    let stop_coalesce = effects.iter().any(|e| {
+                        matches!(
+                            e,
+                            TuiEffect::Quit
+                                | TuiEffect::RunElevated { .. }
+                                | TuiEffect::RunElevatedCore(_)
+                                | TuiEffect::PrepareAndApplyForceUpdate { .. }
+                                | TuiEffect::PrepareAndApplyNormalUpdate { .. }
+                        )
+                    }) || modal_presence_mask(&state) != prev_modals;
+                    pending_effects.extend(effects);
+                    coalesced += 1;
+                    if stop_coalesce || coalesced >= 64 {
+                        break;
+                    }
+                    next_evt = input_rx.try_recv().ok();
                 }
-                pending_effects.extend(state.apply_action(action));
             }
             Some(probe_msg) = elev_probe_rx.recv() => {
                 needs_redraw = true;
@@ -2095,7 +2161,7 @@ async fn execute_tui_post_quit_restart(
                 .then(|| applied.binary_path.clone())
         });
 
-    drop(stage_and_verify_update(&StageUpdateRequest {
+    let stage_res = stage_and_verify_update(&StageUpdateRequest {
         state_dir: paths.state_dir.clone(),
         previous_version: applied.previous_version.clone(),
         target_version: applied.new_version.clone(),
@@ -2114,7 +2180,10 @@ async fn execute_tui_post_quit_restart(
         macos_launchctl_label: None,
         run_smoke_probe: false,
         already_swapped: true,
-    }));
+    });
+    if let Err(ref err) = stage_res {
+        tracing::warn!(%err, "failed to stage update handoff manifest prior to relaunch");
+    }
 
     #[cfg(unix)]
     if applied.pending_installer.is_none()
@@ -2128,6 +2197,9 @@ async fn execute_tui_post_quit_restart(
         }));
     }
 
+    if let Err(err) = stage_res {
+        return Err(TuiError::Core(err));
+    }
     let mpath = handoff_manifest_path(&paths.state_dir);
     spawn_staged_update_trampoline(&mpath, &trampoline_bin).map_err(TuiError::Core)?;
     Ok(())
@@ -2313,5 +2385,36 @@ mod m3_runtime_tests {
         assert_eq!(super::tui_ui_tick_interval(&state), super::IDLE_UI_TICK);
         state.is_busy = true;
         assert_eq!(super::tui_ui_tick_interval(&state), super::FAST_UI_TICK);
+    }
+
+    #[test]
+    fn modal_presence_mask_tracks_command_palette_and_search_active() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            backend.paths(),
+            Some(TabId::Dashboard),
+        );
+        let base = super::modal_presence_mask(&state);
+        assert_eq!(base, 0);
+
+        state.command_palette = Some(crate::app::state::CommandPaletteState::for_language(
+            state.language,
+        ));
+        let with_palette = super::modal_presence_mask(&state);
+        assert_eq!(with_palette, 1 << 6);
+
+        state.command_palette = None;
+        assert_eq!(super::modal_presence_mask(&state), 0);
+
+        state.search_active = true;
+        let with_search = super::modal_presence_mask(&state);
+        assert_eq!(with_search, 1 << 7);
+
+        state.command_palette = Some(crate::app::state::CommandPaletteState::for_language(
+            state.language,
+        ));
+        assert_eq!(super::modal_presence_mask(&state), (1 << 6) | (1 << 7));
     }
 }

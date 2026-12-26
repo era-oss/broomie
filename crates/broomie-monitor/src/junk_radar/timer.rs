@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use serde::{Deserialize, Serialize};
@@ -53,7 +52,14 @@ pub struct OsTimerCommandRunner;
 
 impl TimerCommandRunner for OsTimerCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
-        let output = Command::new(program).args(args).output()?;
+        let output = broomie_platform::cmd::run_command_bounded(
+            program,
+            args,
+            &[],
+            std::time::Duration::from_secs(15),
+            2 * 1024 * 1024,
+        )
+        .map_err(|err| MonitorError::TimerCommand(format!("`{program}` failed: {err}")))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {

@@ -506,13 +506,15 @@ pub fn render_sidebar<S: GuiHost>(
     let mode_base = match &state.runtime_info.mode {
         BackendMode::Standalone => tr(lang, "hud.mode_standalone").to_string(),
         BackendMode::Daemon {
-            pid, active_jobs, ..
+            pid,
+            active_jobs: daemon_active_jobs,
+            ..
         } => {
-            if *active_jobs == 0 {
+            if *daemon_active_jobs == 0 || active_jobs > 0 {
                 format!("Daemon • PID {pid}")
             } else {
                 format!(
-                    "Daemon • PID {pid} • {active_jobs} {}",
+                    "Daemon • PID {pid} • {daemon_active_jobs} {}",
                     tr(lang, "gui.header.jobs").to_ascii_lowercase()
                 )
             }
@@ -558,6 +560,7 @@ pub fn render_sidebar<S: GuiHost>(
         .role("button")
         .label(mode_label.clone())
         .w_full()
+        .min_w(0.0)
         .px(8.0)
         .py(4.0)
         .gap(6.0)
@@ -575,6 +578,7 @@ pub fn render_sidebar<S: GuiHost>(
                 .color(pill_fg)
                 .truncate()
                 .shrink()
+                .min_w(0.0)
                 .a11y_hidden(),
         )
         .child(spacer())

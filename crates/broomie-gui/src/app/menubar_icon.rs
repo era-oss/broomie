@@ -35,15 +35,15 @@ const CAPSULE_RADIUS: f32 = 10.0;
 const CAPSULE_PAD_X: f32 = 10.0; // 2 px margin + 8 px inner padding
 const CONTENT_TOP: f32 = 6.0;
 const CONTENT_H: f32 = 28.0;
-const VALUE_COL_W: f32 = 38.0;
-const NET_VALUE_BOX_W: f32 = 36.0;
+const VALUE_COL_W: f32 = 46.0;
+const NET_VALUE_BOX_W: f32 = 58.0;
 const NET_ARROW_W: f32 = 8.0;
 const NET_ARROW_GAP: f32 = 3.0;
-const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 47 px
-const CLOCK_COL_W: f32 = 46.0;
-const LABEL_TOP_Y: f32 = 7.0;
-const VALUE_TOP_Y: f32 = 19.0;
-const NET_ROW1_Y: f32 = 7.0;
+const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 69 px
+const CLOCK_COL_W: f32 = 52.0;
+const LABEL_TOP_Y: f32 = 5.0;
+const VALUE_TOP_Y: f32 = 17.0;
+const NET_ROW1_Y: f32 = 5.0;
 const NET_ROW2_Y: f32 = 22.0;
 
 /// Compact live telemetry inputs used to draw the menu bar icon and format its title text.
@@ -69,6 +69,17 @@ impl MenuBarLiveSample {
     /// Returns a stable quantized hash for skipping redundant `Tray::set_icon` IPC updates.
     #[must_use]
     pub fn visual_fingerprint(&self, cfg: &MenuBarStatsConfig, wide_strip: bool) -> u64 {
+        self.visual_fingerprint_at(cfg, wide_strip, chrono::Local::now())
+    }
+
+    /// Returns a stable quantized hash evaluated against a caller-supplied local timestamp.
+    #[must_use]
+    pub fn visual_fingerprint_at(
+        &self,
+        cfg: &MenuBarStatsConfig,
+        wide_strip: bool,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> u64 {
         let mut h = DefaultHasher::new();
         wide_strip.hash(&mut h);
         self.dark_bar.hash(&mut h);
@@ -92,8 +103,8 @@ impl MenuBarLiveSample {
         disk_opt.map(|v| clamp_pct(v).round() as i32).hash(&mut h);
         disk_opt.is_some_and(|v| clamp_pct(v) >= 90.0).hash(&mut h);
         if cfg.is_module_enabled(MenuBarModule::Network) {
-            format_net_compact_4char(cfg.network_speed_unit, self.net_rx_bps).hash(&mut h);
-            format_net_compact_4char(cfg.network_speed_unit, self.net_tx_bps).hash(&mut h);
+            hash_net_bucket(cfg.network_speed_unit, self.net_rx_bps, &mut h);
+            hash_net_bucket(cfg.network_speed_unit, self.net_tx_bps, &mut h);
         }
         let bat_opt = self.battery_percent.filter(|v| v.is_finite());
         bat_opt.map(|v| clamp_pct(v).round() as i32).hash(&mut h);
@@ -107,26 +118,27 @@ impl MenuBarLiveSample {
         temp_opt.is_some_and(|v| v >= 82.0).hash(&mut h);
         temp_opt.is_some_and(|v| v >= 68.0).hash(&mut h);
         self.bluetooth_avg_percent.hash(&mut h);
-        self.cpu_history.len().min(16).hash(&mut h);
-        for &v in self.cpu_history.iter().rev().take(16) {
-            (sanitize_finite(v, 0.0).round() as i32).hash(&mut h);
-        }
-        self.mem_history.len().min(16).hash(&mut h);
-        for &v in self.mem_history.iter().rev().take(16) {
-            (sanitize_finite(v, 0.0).round() as i32).hash(&mut h);
-        }
-        self.net_history.len().min(16).hash(&mut h);
-        if cfg.is_module_enabled(MenuBarModule::Network) {
-            for &v in self.net_history.iter().rev().take(16) {
-                format_net_compact_4char(
-                    cfg.network_speed_unit,
-                    f64::from(sanitize_finite(v, 0.0)),
-                )
-                .hash(&mut h);
+        if cfg.widget_style == MenuBarWidgetStyle::Sparkline {
+            self.cpu_history.len().min(16).hash(&mut h);
+            for &v in self.cpu_history.iter().rev().take(16) {
+                (sanitize_finite(v, 0.0).round() as i32).hash(&mut h);
+            }
+            self.mem_history.len().min(16).hash(&mut h);
+            for &v in self.mem_history.iter().rev().take(16) {
+                (sanitize_finite(v, 0.0).round() as i32).hash(&mut h);
+            }
+            self.net_history.len().min(16).hash(&mut h);
+            if cfg.is_module_enabled(MenuBarModule::Network) {
+                for &v in self.net_history.iter().rev().take(16) {
+                    hash_net_bucket(
+                        cfg.network_speed_unit,
+                        f64::from(sanitize_finite(v, 0.0)),
+                        &mut h,
+                    );
+                }
             }
         }
         if cfg.is_module_enabled(MenuBarModule::Clock) {
-            let now = chrono::Local::now();
             (
                 now.weekday().num_days_from_monday(),
                 now.hour(),
@@ -136,6 +148,72 @@ impl MenuBarLiveSample {
         }
         h.finish()
     }
+}
+
+/// Quantizes a network rate into `(unit_tag, tier, scaled)` using IEEE round-half-to-even so
+/// [`hash_net_bucket`] and [`format_net_menubar`] share identical rounding and rollover boundaries.
+fn quantize_net_rate(unit: NetworkSpeedUnit, bytes_per_sec: f64) -> (u8, u8, u32) {
+    let unit_tag: u8 = match unit {
+        NetworkSpeedUnit::BytesPerSec => 0,
+        NetworkSpeedUnit::BitsPerSec => 1,
+    };
+    let safe = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        bytes_per_sec
+    } else {
+        0.0
+    };
+    let value = match unit {
+        NetworkSpeedUnit::BytesPerSec => safe,
+        NetworkSpeedUnit::BitsPerSec => safe * 8.0,
+    };
+    let (tier, scaled): (u8, u32) = if value >= 1_000_000_000_000.0 {
+        let t = (value / 1_000_000_000_000.0).min(999.0);
+        if t < 9.95 {
+            (8, (t * 10.0).round_ties_even() as u32)
+        } else {
+            (9, t.round_ties_even() as u32)
+        }
+    } else if value >= 1_000_000_000.0 {
+        let g = value / 1_000_000_000.0;
+        if g < 9.95 {
+            (6, (g * 10.0).round_ties_even() as u32)
+        } else if g < 999.5 {
+            (7, g.round_ties_even() as u32)
+        } else {
+            (8, 10) // "1.0T"
+        }
+    } else if value >= 1_000_000.0 {
+        let m = value / 1_000_000.0;
+        if m < 9.95 {
+            (4, (m * 10.0).round_ties_even() as u32)
+        } else if m < 999.5 {
+            (5, m.round_ties_even() as u32)
+        } else {
+            (6, 10) // "1.0G"
+        }
+    } else if value >= 1_000.0 {
+        let k = value / 1_000.0;
+        if k < 999.5 {
+            (2, k.round_ties_even() as u32)
+        } else {
+            (4, 10) // "1.0M"
+        }
+    } else if value < 0.5 {
+        (0, 0)
+    } else {
+        let n = (value.round_ties_even() as u32).min(999);
+        if n == 0 { (0, 0) } else { (1, n) }
+    };
+    (unit_tag, tier, scaled)
+}
+
+/// Zero-allocation quantized hash matching the exact unit & rounding boundaries of
+/// [`format_net_menubar`] (including `BitsPerSec` vs `BytesPerSec` and `9.95`/`999.5` rollovers).
+fn hash_net_bucket(unit: NetworkSpeedUnit, bytes_per_sec: f64, h: &mut impl Hasher) {
+    let (unit_tag, tier, scaled) = quantize_net_rate(unit, bytes_per_sec);
+    unit_tag.hash(h);
+    tier.hash(h);
+    scaled.hash(h);
 }
 
 /// Dual-mode frosted glass chrome tokens for the macOS Retina strip.
@@ -299,6 +377,26 @@ pub fn resolve_visible_modules(
     out
 }
 
+/// Formats a network throughput readout with explicit units for the menu bar
+/// (`0B/s`, `420B/s`, `12KB/s`, `999KB/s`, `1.5MB/s`, `12MB/s`, `1.2GB/s`, or
+/// `b/s`, `Kb/s`, `Mb/s`, `Gb/s` when `BitsPerSec` is selected).
+#[must_use]
+pub fn format_net_menubar(unit: NetworkSpeedUnit, bytes_per_sec: f64) -> String {
+    let (unit_tag, tier, scaled) = quantize_net_rate(unit, bytes_per_sec);
+    let b_char = if unit_tag == 0 { 'B' } else { 'b' };
+    match tier {
+        0 => format!("0{b_char}/s"),
+        1 => format!("{scaled}{b_char}/s"),
+        2 => format!("{scaled}K{b_char}/s"),
+        4 => format!("{}.{}M{b_char}/s", scaled / 10, scaled % 10),
+        5 => format!("{scaled}M{b_char}/s"),
+        6 => format!("{}.{}G{b_char}/s", scaled / 10, scaled % 10),
+        7 => format!("{scaled}G{b_char}/s"),
+        8 => format!("{}.{}T{b_char}/s", scaled / 10, scaled % 10),
+        _ => format!("{scaled}T{b_char}/s"),
+    }
+}
+
 /// Guarantees a compact throughput readout `<= 4` ASCII characters with an explicit unit suffix
 /// (`0B`/`0b`, `420B`, `12K`, `999K`, `1.5M`, `9.9M`, `12M`, `999M`, `1.2G`).
 #[must_use]
@@ -365,16 +463,35 @@ pub fn format_menubar_title_for_platform(
     sample: &MenuBarLiveSample,
     wide_strip: bool,
 ) -> String {
+    format_menubar_title_for_platform_at(cfg, sample, wide_strip, chrono::Local::now())
+}
+
+/// Formats the tray title text for the target platform against a caller-supplied timestamp.
+pub(super) fn format_menubar_title_for_platform_at(
+    cfg: &MenuBarStatsConfig,
+    sample: &MenuBarLiveSample,
+    wide_strip: bool,
+    now: chrono::DateTime<chrono::Local>,
+) -> String {
     if wide_strip {
         String::new()
     } else {
-        format_menubar_title(cfg, sample)
+        format_menubar_title_at(cfg, sample, now)
     }
 }
 
 /// Formats the labeled compact live menu bar title text (`Tray::set_title` on Linux/Windows).
 #[must_use]
 pub fn format_menubar_title(cfg: &MenuBarStatsConfig, sample: &MenuBarLiveSample) -> String {
+    format_menubar_title_at(cfg, sample, chrono::Local::now())
+}
+
+/// Formats the labeled compact live menu bar title text against a caller-supplied timestamp.
+pub(super) fn format_menubar_title_at(
+    cfg: &MenuBarStatsConfig,
+    sample: &MenuBarLiveSample,
+    now: chrono::DateTime<chrono::Local>,
+) -> String {
     if !cfg.show_title_text || cfg.widget_style == MenuBarWidgetStyle::IconOnly {
         return String::new();
     }
@@ -398,8 +515,8 @@ pub fn format_menubar_title(cfg: &MenuBarStatsConfig, sample: &MenuBarLiveSample
                 }
             }
             MenuBarModule::Network => {
-                let rx = format_net_compact_4char(cfg.network_speed_unit, sample.net_rx_bps);
-                let tx = format_net_compact_4char(cfg.network_speed_unit, sample.net_tx_bps);
+                let rx = format_net_menubar(cfg.network_speed_unit, sample.net_rx_bps);
+                let tx = format_net_menubar(cfg.network_speed_unit, sample.net_tx_bps);
                 parts.push(format!("↓{rx} ↑{tx}"));
             }
             MenuBarModule::Battery => {
@@ -419,8 +536,7 @@ pub fn format_menubar_title(cfg: &MenuBarStatsConfig, sample: &MenuBarLiveSample
                 }
             }
             MenuBarModule::Clock => {
-                let local = chrono::Local::now();
-                parts.push(local.format("%H:%M").to_string());
+                parts.push(now.format("%H:%M").to_string());
             }
         }
     }
@@ -436,6 +552,15 @@ pub fn format_menubar_title(cfg: &MenuBarStatsConfig, sample: &MenuBarLiveSample
 pub fn format_menubar_accessibility_label(
     cfg: &MenuBarStatsConfig,
     sample: &MenuBarLiveSample,
+) -> String {
+    format_menubar_accessibility_label_at(cfg, sample, chrono::Local::now())
+}
+
+/// Formats a clean spoken summary for VoiceOver / accessibility labels against a timestamp.
+pub(super) fn format_menubar_accessibility_label_at(
+    cfg: &MenuBarStatsConfig,
+    sample: &MenuBarLiveSample,
+    now: chrono::DateTime<chrono::Local>,
 ) -> String {
     if cfg.paused {
         return "Broomie: Paused".to_string();
@@ -460,8 +585,8 @@ pub fn format_menubar_accessibility_label(
                 }
             }
             MenuBarModule::Network => {
-                let rx = format_net_compact_4char(cfg.network_speed_unit, sample.net_rx_bps);
-                let tx = format_net_compact_4char(cfg.network_speed_unit, sample.net_tx_bps);
+                let rx = format_net_menubar(cfg.network_speed_unit, sample.net_rx_bps);
+                let tx = format_net_menubar(cfg.network_speed_unit, sample.net_tx_bps);
                 parts.push(format!("Down {rx}, Up {tx}"));
             }
             MenuBarModule::Battery => {
@@ -488,7 +613,7 @@ pub fn format_menubar_accessibility_label(
                 }
             }
             MenuBarModule::Clock => {
-                parts.push(chrono::Local::now().format("%H:%M").to_string());
+                parts.push(now.format("%H:%M").to_string());
             }
         }
     }
@@ -550,11 +675,21 @@ pub fn render_menubar_tray_icon(
     sample: &MenuBarLiveSample,
     wide_strip: bool,
 ) -> Option<TrayIcon> {
+    render_menubar_tray_icon_at(cfg, sample, wide_strip, chrono::Local::now())
+}
+
+/// Renders a live [`TrayIcon`] evaluated against a caller-supplied local timestamp.
+pub(super) fn render_menubar_tray_icon_at(
+    cfg: &MenuBarStatsConfig,
+    sample: &MenuBarLiveSample,
+    wide_strip: bool,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<TrayIcon> {
     if cfg.widget_style == MenuBarWidgetStyle::IconOnly {
         return None;
     }
 
-    let (w2, h2, rgba2) = render_menubar_rgba(cfg, sample, wide_strip);
+    let (w2, h2, rgba2) = render_menubar_rgba_at(cfg, sample, wide_strip, now);
     if wide_strip {
         let (w1, h1, rgba1) = downsample_2x_to_1x_premul(w2, h2, &rgba2);
         Some(
@@ -574,9 +709,19 @@ pub fn render_menubar_rgba(
     sample: &MenuBarLiveSample,
     wide_strip: bool,
 ) -> (u32, u32, Vec<u8>) {
+    render_menubar_rgba_at(cfg, sample, wide_strip, chrono::Local::now())
+}
+
+/// Renders raw straight RGBA pixels evaluated against a single local timestamp.
+pub(super) fn render_menubar_rgba_at(
+    cfg: &MenuBarStatsConfig,
+    sample: &MenuBarLiveSample,
+    wide_strip: bool,
+    now: chrono::DateTime<chrono::Local>,
+) -> (u32, u32, Vec<u8>) {
     let pal = ChromePalette::for_bar(sample.dark_bar);
     if !wide_strip {
-        return render_square_fallback(cfg, sample, pal);
+        return render_square_fallback(cfg, sample, pal, now);
     }
 
     let h = MENUBAR_STRIP_PIXEL_HEIGHT;
@@ -615,7 +760,7 @@ pub fn render_menubar_rgba(
             // Crisp `||` pause bars + `PAUSED` micro-label.
             canvas.fill_rounded_rect(12.0, 12.0, 4.0, 16.0, 1.5, amber);
             canvas.fill_rounded_rect(19.0, 12.0, 4.0, 16.0, 1.5, amber);
-            draw_text(&mut canvas, "PAUSED", 30.0, 15.0, FontPreset::Label, amber);
+            draw_text(&mut canvas, "PAUSED", 30.0, 15.5, FontPreset::Label, amber);
         } else {
             let cx = w as f32 * 0.5;
             canvas.fill_rounded_rect(cx - 6.0, 12.0, 4.0, 16.0, 1.5, amber);
@@ -630,17 +775,17 @@ pub fn render_menubar_rgba(
 
     match cfg.widget_style {
         MenuBarWidgetStyle::Bars => {
-            render_wide_bars(cfg, sample, &visible, pal, base_gap, base_sep)
+            render_wide_bars(cfg, sample, &visible, pal, base_gap, base_sep, now)
         }
         MenuBarWidgetStyle::Rings => {
-            render_wide_rings(cfg, sample, &visible, pal, base_gap, base_sep)
+            render_wide_rings(cfg, sample, &visible, pal, base_gap, base_sep, now)
         }
-        MenuBarWidgetStyle::Sparkline => render_wide_sparkline(cfg, sample, &visible, pal),
+        MenuBarWidgetStyle::Sparkline => render_wide_sparkline(cfg, sample, &visible, pal, now),
         MenuBarWidgetStyle::Dial => {
-            render_wide_dial(cfg, sample, &visible, pal, base_gap, base_sep)
+            render_wide_dial(cfg, sample, &visible, pal, base_gap, base_sep, now)
         }
         MenuBarWidgetStyle::CompactText => {
-            render_wide_compact_text(cfg, sample, &visible, pal, base_gap, base_sep)
+            render_wide_compact_text(cfg, sample, &visible, pal, base_gap, base_sep, now)
         }
         MenuBarWidgetStyle::IconOnly => (h, h, vec![0; (h as usize) * (h as usize) * 4]),
     }
@@ -741,10 +886,10 @@ fn bar_slot_width(module: MenuBarModule, show_text: bool) -> u32 {
         };
     }
     match module {
-        MenuBarModule::Network => 65, // dual 5×28 (12) + 6 + 47
-        MenuBarModule::Battery => 56, // 12 + 6 + 38
+        MenuBarModule::Network => 18 + NET_COL_W as u32, // dual 5×28 (12) + 6 + NET_COL_W
+        MenuBarModule::Battery => 18 + VALUE_COL_W as u32, // 12 + 6 + VALUE_COL_W
         MenuBarModule::Clock => CLOCK_COL_W as u32,
-        _ => 54, // 10 + 6 + 38
+        _ => 16 + VALUE_COL_W as u32, // 10 + 6 + VALUE_COL_W
     }
 }
 
@@ -755,6 +900,7 @@ fn render_wide_bars(
     pal: ChromePalette,
     base_gap: u32,
     base_sep: u32,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     let show_text = cfg.show_title_text;
     let (mods, gap, sep, raw_w) = fit_modules_to_strip(visible, base_gap, base_sep, |m| {
@@ -767,7 +913,7 @@ fn render_wide_bars(
     let extra_pad = (w.saturating_sub(raw_w) as f32) * 0.5;
     let mut x = CAPSULE_PAD_X + extra_pad;
     for (idx, &module) in mods.iter().enumerate() {
-        let ratio = module_ratio(module, sample);
+        let ratio = module_ratio(module, sample, now);
         let (color, alert_red) = module_color_and_alert(module, sample, pal);
         let slot_w = bar_slot_width(module, show_text) as f32;
         match module {
@@ -832,7 +978,7 @@ fn render_wide_bars(
                 }
             }
             MenuBarModule::Clock => {
-                draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal);
+                draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal, now);
             }
             _ => {
                 draw_framed_bar(
@@ -846,7 +992,7 @@ fn render_wide_bars(
                     pal,
                 );
                 if show_text {
-                    let val = format_module_value_short(module, cfg, sample);
+                    let val = format_module_value_short(module, cfg, sample, now);
                     draw_stacked_metric(
                         &mut canvas,
                         x + 16.0,
@@ -880,9 +1026,9 @@ fn ring_slot_width(module: MenuBarModule, show_text: bool) -> u32 {
         };
     }
     match module {
-        MenuBarModule::Network => 81, // 28 + 6 + 47
+        MenuBarModule::Network => 34 + NET_COL_W as u32, // 28 + 6 + NET_COL_W
         MenuBarModule::Clock => CLOCK_COL_W as u32,
-        _ => 72, // 28 + 6 + 38
+        _ => 34 + VALUE_COL_W as u32, // 28 + 6 + VALUE_COL_W
     }
 }
 
@@ -893,6 +1039,7 @@ fn render_wide_rings(
     pal: ChromePalette,
     base_gap: u32,
     base_sep: u32,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     let show_text = cfg.show_title_text;
     let (mods, gap, sep, raw_w) = fit_modules_to_strip(visible, base_gap, base_sep, |m| {
@@ -909,11 +1056,11 @@ fn render_wide_rings(
     let thick = 3.6_f32;
 
     for (idx, &module) in mods.iter().enumerate() {
-        let ratio = module_ratio(module, sample);
+        let ratio = module_ratio(module, sample, now);
         let (color, alert_red) = module_color_and_alert(module, sample, pal);
         let slot_w = ring_slot_width(module, show_text) as f32;
         if module == MenuBarModule::Clock {
-            draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal);
+            draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal, now);
         } else {
             let cx = x + 14.0;
             canvas.draw_arc_rounded(cx, cy, r, thick, -90.0, 360.0, pal.track_fill);
@@ -935,7 +1082,7 @@ fn render_wide_rings(
                     } else {
                         module.short_label()
                     };
-                    let val = format_module_value_short(module, cfg, sample);
+                    let val = format_module_value_short(module, cfg, sample, now);
                     draw_stacked_metric(&mut canvas, x + 34.0, lbl, &val, alert_red, pal);
                 }
             } else {
@@ -968,6 +1115,7 @@ fn render_wide_sparkline(
     sample: &MenuBarLiveSample,
     visible: &[MenuBarModule],
     pal: ChromePalette,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     let show_text = cfg.show_title_text;
     let primary = visible
@@ -1016,6 +1164,7 @@ fn render_wide_sparkline(
         secondary,
         sample,
         pal,
+        now,
     );
 
     if show_text {
@@ -1024,7 +1173,7 @@ fn render_wide_sparkline(
             draw_net_stack(&mut canvas, tx, cfg.network_speed_unit, sample, pal);
         } else {
             let (_, alert_red) = module_color_and_alert(primary, sample, pal);
-            let val = format_module_value_short(primary, cfg, sample);
+            let val = format_module_value_short(primary, cfg, sample, now);
             draw_stacked_metric(&mut canvas, tx, primary.short_label(), &val, alert_red, pal);
         }
     }
@@ -1039,6 +1188,7 @@ fn render_wide_dial(
     pal: ChromePalette,
     base_gap: u32,
     base_sep: u32,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     let show_text = cfg.show_title_text;
     let primary = visible.first().copied().unwrap_or(MenuBarModule::Cpu);
@@ -1086,7 +1236,7 @@ fn render_wide_dial(
     let thick = 3.6_f32;
     let start_deg = 135.0_f32;
     let sweep_deg = 270.0_f32;
-    let ratio = module_ratio(primary, sample).clamp(0.0, 1.0);
+    let ratio = module_ratio(primary, sample, now).clamp(0.0, 1.0);
     let (color, alert_red) = module_color_and_alert(primary, sample, pal);
 
     canvas.draw_arc_rounded(cx, cy, r, thick, start_deg, sweep_deg, pal.track_fill);
@@ -1113,10 +1263,10 @@ fn render_wide_dial(
             draw_net_stack(&mut canvas, x, cfg.network_speed_unit, sample, pal);
             x += NET_COL_W;
         } else if primary == MenuBarModule::Clock {
-            draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal);
+            draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal, now);
             x += CLOCK_COL_W;
         } else {
-            let val = format_module_value_short(primary, cfg, sample);
+            let val = format_module_value_short(primary, cfg, sample, now);
             let lbl = module_display_label(primary, sample);
             draw_stacked_metric(&mut canvas, x, lbl, &val, alert_red, pal);
             x += VALUE_COL_W;
@@ -1133,12 +1283,12 @@ fn render_wide_dial(
                     x += NET_COL_W;
                 }
                 MenuBarModule::Clock => {
-                    draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal);
+                    draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal, now);
                     x += CLOCK_COL_W;
                 }
                 _ => {
                     let (_, s_alert) = module_color_and_alert(sec, sample, pal);
-                    let val = format_module_value_short(sec, cfg, sample);
+                    let val = format_module_value_short(sec, cfg, sample, now);
                     let lbl = module_display_label(sec, sample);
                     draw_stacked_metric(&mut canvas, x, lbl, &val, s_alert, pal);
                     x += VALUE_COL_W;
@@ -1152,9 +1302,9 @@ fn render_wide_dial(
 
 fn compact_slot_width(module: MenuBarModule) -> u32 {
     match module {
-        MenuBarModule::Network => 8 + NET_COL_W as u32, // 3 pill + 5 gap + 47
+        MenuBarModule::Network => 8 + NET_COL_W as u32, // 3 pill + 5 gap + NET_COL_W
         MenuBarModule::Clock => CLOCK_COL_W as u32,
-        _ => 46, // 3 pill + 5 gap + 38
+        _ => 8 + VALUE_COL_W as u32, // 3 pill + 5 gap + VALUE_COL_W
     }
 }
 
@@ -1165,6 +1315,7 @@ fn render_wide_compact_text(
     pal: ChromePalette,
     base_gap: u32,
     base_sep: u32,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     if !cfg.show_title_text {
         let w = 40;
@@ -1200,7 +1351,7 @@ fn render_wide_compact_text(
                 draw_net_stack(&mut canvas, x + 8.0, cfg.network_speed_unit, sample, pal);
             }
             MenuBarModule::Clock => {
-                draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal);
+                draw_clock_stack(&mut canvas, x, CLOCK_COL_W, pal, now);
             }
             _ => {
                 canvas.fill_rounded_rect(x, 8.0, 3.0, 24.0, 1.5, color);
@@ -1209,7 +1360,7 @@ fn render_wide_compact_text(
                 } else {
                     module.short_label()
                 };
-                let val = format_module_value_short(module, cfg, sample);
+                let val = format_module_value_short(module, cfg, sample, now);
                 draw_stacked_metric(&mut canvas, x + 8.0, lbl, &val, alert_red, pal);
             }
         }
@@ -1291,9 +1442,9 @@ fn draw_net_stack(
     sample: &MenuBarLiveSample,
     pal: ChromePalette,
 ) {
-    let rx = format_net_compact_4char(unit, sample.net_rx_bps);
-    let tx = format_net_compact_4char(unit, sample.net_tx_bps);
-    draw_arrow_down(canvas, x, NET_ROW1_Y + 0.5, pal.net_rx());
+    let rx = format_net_menubar(unit, sample.net_rx_bps);
+    let tx = format_net_menubar(unit, sample.net_tx_bps);
+    draw_arrow_down(canvas, x, NET_ROW1_Y + 1.5, pal.net_rx());
     draw_text_right(
         canvas,
         &rx,
@@ -1302,7 +1453,7 @@ fn draw_net_stack(
         FontPreset::NetLine,
         pal.primary_text,
     );
-    draw_arrow_up(canvas, x, NET_ROW2_Y + 0.5, pal.net_tx());
+    draw_arrow_up(canvas, x, NET_ROW2_Y + 1.5, pal.net_tx());
     draw_text_right(
         canvas,
         &tx,
@@ -1313,8 +1464,13 @@ fn draw_net_stack(
     );
 }
 
-fn draw_clock_stack(canvas: &mut RgbaCanvas, x: f32, col_w: f32, pal: ChromePalette) {
-    let now = chrono::Local::now();
+fn draw_clock_stack(
+    canvas: &mut RgbaCanvas,
+    x: f32,
+    col_w: f32,
+    pal: ChromePalette,
+    now: chrono::DateTime<chrono::Local>,
+) {
     let weekday = match now.weekday() {
         chrono::Weekday::Mon => "MON",
         chrono::Weekday::Tue => "TUE",
@@ -1354,6 +1510,7 @@ fn draw_sparkline_box(
     secondary: Option<MenuBarModule>,
     sample: &MenuBarLiveSample,
     pal: ChromePalette,
+    now: chrono::DateTime<chrono::Local>,
 ) {
     canvas.fill_rounded_rect(x, y, w, h, 4.0, pal.track_fill);
     canvas.stroke_rounded_rect(x, y, w, h, 4.0, 1.0, pal.track_rim);
@@ -1393,7 +1550,7 @@ fn draw_sparkline_box(
         };
         let take = raw.len().min(16);
         if take == 0 {
-            let fallback_r = module_ratio(module, sample).clamp(0.05, 1.0);
+            let fallback_r = module_ratio(module, sample, now).clamp(0.05, 1.0);
             let py = baseline_y - fallback_r * inner_h;
             return (vec![(inner_x, py), (inner_x + inner_w, py)], col);
         }
@@ -1440,6 +1597,7 @@ fn render_square_fallback(
     cfg: &MenuBarStatsConfig,
     sample: &MenuBarLiveSample,
     pal: ChromePalette,
+    now: chrono::DateTime<chrono::Local>,
 ) -> (u32, u32, Vec<u8>) {
     let s = MENUBAR_PIXEL_HEIGHT;
     let mut canvas = RgbaCanvas::new(s, s);
@@ -1474,7 +1632,7 @@ fn render_square_fallback(
             let total_w = slot_w * count as f32 + (count.saturating_sub(1) as f32) * gap;
             let mut x = (s as f32 - total_w) * 0.5;
             for &module in active.iter().take(count) {
-                let ratio = module_ratio(module, sample);
+                let ratio = module_ratio(module, sample, now);
                 let (col, _) = module_color_and_alert(module, sample, pal);
                 if module == MenuBarModule::Network && slot_w >= 8.0 {
                     let sub_w = (slot_w - 2.0) * 0.5;
@@ -1508,12 +1666,12 @@ fn render_square_fallback(
             let cx = s as f32 * 0.5;
             let cy = s as f32 * 0.5;
             let primary = active.first().copied().unwrap_or(MenuBarModule::Cpu);
-            let p_ratio = module_ratio(primary, sample);
+            let p_ratio = module_ratio(primary, sample, now);
             let (p_col, _) = module_color_and_alert(primary, sample, pal);
             canvas.draw_arc_rounded(cx, cy, 16.5, 4.5, -90.0, 360.0, pal.track_fill);
             canvas.draw_arc_rounded(cx, cy, 16.5, 4.5, -90.0, (p_ratio * 360.0).max(8.0), p_col);
             if let Some(&secondary) = active.get(1) {
-                let s_ratio = module_ratio(secondary, sample);
+                let s_ratio = module_ratio(secondary, sample, now);
                 let (s_col, _) = module_color_and_alert(secondary, sample, pal);
                 canvas.draw_arc_rounded(cx, cy, 9.5, 3.8, -90.0, 360.0, pal.track_fill);
                 canvas.draw_arc_rounded(cx, cy, 9.5, 3.8, -90.0, (s_ratio * 360.0).max(8.0), s_col);
@@ -1547,6 +1705,7 @@ fn render_square_fallback(
                 secondary,
                 sample,
                 pal,
+                now,
             );
         }
         MenuBarWidgetStyle::Dial => {
@@ -1556,7 +1715,7 @@ fn render_square_fallback(
             let start_deg = 135.0_f32;
             let sweep_deg = 270.0_f32;
             let primary = active.first().copied().unwrap_or(MenuBarModule::Cpu);
-            let ratio = module_ratio(primary, sample).clamp(0.0, 1.0);
+            let ratio = module_ratio(primary, sample, now).clamp(0.0, 1.0);
             let (color, _) = module_color_and_alert(primary, sample, pal);
             canvas.draw_arc_rounded(cx, cy, radius, 4.2, start_deg, sweep_deg, pal.track_fill);
             canvas.draw_arc_rounded(
@@ -1596,6 +1755,7 @@ fn format_module_value_short(
     module: MenuBarModule,
     cfg: &MenuBarStatsConfig,
     sample: &MenuBarLiveSample,
+    now: chrono::DateTime<chrono::Local>,
 ) -> String {
     match module {
         MenuBarModule::Cpu => format!("{:.0}%", clamp_pct(sample.cpu_percent)),
@@ -1629,10 +1789,8 @@ fn format_module_value_short(
         MenuBarModule::Bluetooth => {
             format!("{}%", sample.bluetooth_avg_percent.unwrap_or(0).min(100))
         }
-        MenuBarModule::Network => {
-            format_net_compact_4char(cfg.network_speed_unit, sample.net_rx_bps)
-        }
-        MenuBarModule::Clock => chrono::Local::now().format("%H:%M").to_string(),
+        MenuBarModule::Network => format_net_menubar(cfg.network_speed_unit, sample.net_rx_bps),
+        MenuBarModule::Clock => now.format("%H:%M").to_string(),
     }
 }
 
@@ -1658,7 +1816,11 @@ const fn module_ring_initial(module: MenuBarModule) -> &'static str {
     }
 }
 
-fn module_ratio(module: MenuBarModule, sample: &MenuBarLiveSample) -> f32 {
+fn module_ratio(
+    module: MenuBarModule,
+    sample: &MenuBarLiveSample,
+    now: chrono::DateTime<chrono::Local>,
+) -> f32 {
     match module {
         MenuBarModule::Cpu => clamp_pct(sample.cpu_percent) / 100.0,
         MenuBarModule::Gpu => sample.gpu_percent.map_or(0.0, |v| clamp_pct(v) / 100.0),
@@ -1675,7 +1837,7 @@ fn module_ratio(module: MenuBarModule, sample: &MenuBarLiveSample) -> f32 {
             .bluetooth_avg_percent
             .map_or(0.0, |p| (f32::from(p.min(100)) / 100.0).clamp(0.05, 1.0)),
         MenuBarModule::Clock => {
-            let mins = chrono::Local::now().minute() as f32;
+            let mins = now.minute() as f32;
             (mins / 60.0).clamp(0.05, 1.0)
         }
     }
@@ -1825,7 +1987,32 @@ impl RgbaCanvas {
     }
 
     pub(super) fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
-        self.fill_rounded_rect(x, y, w, h, 0.0, color);
+        if w <= 0.0 || h <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let x0 = (x.floor() as i32).max(0);
+        let y0 = (y.floor() as i32).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.w as i32);
+        let y1 = ((y + h).ceil() as i32).min(self.h as i32);
+        let rx1 = x + w;
+        let ry1 = y + h;
+        for py in y0..y1 {
+            let cy_lo = (py as f32).max(y);
+            let cy_hi = ((py + 1) as f32).min(ry1);
+            let cov_y = (cy_hi - cy_lo).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            for px in x0..x1 {
+                let cx_lo = (px as f32).max(x);
+                let cx_hi = ((px + 1) as f32).min(rx1);
+                let cov_x = (cx_hi - cx_lo).clamp(0.0, 1.0);
+                let cov = cov_x * cov_y;
+                if cov > 0.0 {
+                    self.blend(px, py, color, cov);
+                }
+            }
+        }
     }
 
     pub(super) fn fill_rounded_rect(
@@ -2170,7 +2357,7 @@ mod tests {
         let title = format_menubar_title_for_platform(&cfg, &sample, false);
         assert!(title.contains("CPU 42%"));
         assert!(title.contains("RAM 64%"));
-        assert!(title.contains("↓1.5M ↑250K"));
+        assert!(title.contains("↓1.5MB/s ↑250KB/s"));
         assert!(title.contains("BAT 82%+"));
 
         cfg.paused = true;
@@ -2202,6 +2389,55 @@ mod tests {
         cfg.paused = false;
         cfg.widget_style = MenuBarWidgetStyle::IconOnly;
         assert_eq!(format_menubar_accessibility_label(&cfg, &sample), "Broomie");
+    }
+
+    #[test]
+    fn format_net_menubar_edge_cases_and_box_fit() {
+        let bytes = NetworkSpeedUnit::BytesPerSec;
+        let bits = NetworkSpeedUnit::BitsPerSec;
+        let cases = [
+            (bytes, 0.0, "0B/s"),
+            (bytes, -5.0, "0B/s"),
+            (bytes, f64::NAN, "0B/s"),
+            (bytes, f64::INFINITY, "0B/s"),
+            (bytes, 420.0, "420B/s"),
+            (bytes, 12_300.0, "12KB/s"),
+            (bytes, 999_000.0, "999KB/s"),
+            (bytes, 999_900.0, "1.0MB/s"),
+            (bytes, 1_500_000.0, "1.5MB/s"),
+            (bytes, 9_900_000.0, "9.9MB/s"),
+            (bytes, 9_990_000.0, "10MB/s"),
+            (bytes, 12_000_000.0, "12MB/s"),
+            (bytes, 999_000_000.0, "999MB/s"),
+            (bytes, 1_200_000_000.0, "1.2GB/s"),
+            (bytes, 1_500_000_000_000.0, "1.5TB/s"),
+            (bits, 0.0, "0b/s"),
+            (bits, 12_500.0, "100Kb/s"),
+            (bits, 125_000.0, "1.0Mb/s"),
+            (bits, 125_000_000.0, "1.0Gb/s"),
+        ];
+        for (unit, bps, expected) in cases {
+            let got = format_net_menubar(unit, bps);
+            assert_eq!(got, expected, "unit={unit:?} bps={bps}");
+            let px_w = measure_text(&got, FontPreset::NetLine);
+            assert!(
+                px_w <= NET_VALUE_BOX_W,
+                "{got:?} width {px_w} exceeds NET_VALUE_BOX_W {NET_VALUE_BOX_W}"
+            );
+        }
+        // Check widest possible Value strings fit comfortably inside VALUE_COL_W / CLOCK_COL_W.
+        for val in ["100%", "99%", "61°C", "100°C", "100°F", "999°"] {
+            let w = measure_text(val, FontPreset::Value);
+            assert!(
+                w <= VALUE_COL_W,
+                "{val:?} width {w} exceeds VALUE_COL_W {VALUE_COL_W}"
+            );
+        }
+        let clock_w = measure_text("22:56", FontPreset::Value);
+        assert!(
+            clock_w <= CLOCK_COL_W,
+            "clock width {clock_w} exceeds CLOCK_COL_W {CLOCK_COL_W}"
+        );
     }
 
     #[test]
@@ -2363,19 +2599,33 @@ mod tests {
 
     #[test]
     fn fingerprint_hashes_mem_and_net_history_tails() {
-        let cfg = MenuBarStatsConfig::default();
+        let bars_cfg = MenuBarStatsConfig::default();
+        let spark_cfg = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Sparkline,
+            ..MenuBarStatsConfig::default()
+        };
         let base = sample_live();
         let mut mem_changed = base.clone();
         mem_changed.mem_history = vec![10.0, 20.0, 30.0, 40.0, 50.0];
         let mut net_changed = base.clone();
         net_changed.net_history = vec![100.0, 500.0, 99_000.0];
+        // Non-Sparkline styles skip history hashing to avoid redundant redraws.
+        assert_eq!(
+            base.visual_fingerprint(&bars_cfg, true),
+            mem_changed.visual_fingerprint(&bars_cfg, true)
+        );
+        assert_eq!(
+            base.visual_fingerprint(&bars_cfg, true),
+            net_changed.visual_fingerprint(&bars_cfg, true)
+        );
+        // Sparkline style invalidates when mem or net history tails change.
         assert_ne!(
-            base.visual_fingerprint(&cfg, true),
-            mem_changed.visual_fingerprint(&cfg, true)
+            base.visual_fingerprint(&spark_cfg, true),
+            mem_changed.visual_fingerprint(&spark_cfg, true)
         );
         assert_ne!(
-            base.visual_fingerprint(&cfg, true),
-            net_changed.visual_fingerprint(&cfg, true)
+            base.visual_fingerprint(&spark_cfg, true),
+            net_changed.visual_fingerprint(&spark_cfg, true)
         );
     }
 
@@ -2515,14 +2765,26 @@ mod tests {
             t2.visual_fingerprint(&cfg, true)
         );
 
-        // 3. 16-point sparkline tail change flips fingerprint.
+        // 3. 16-point sparkline tail change flips fingerprint in Sparkline mode only.
         let mut h1 = sample_live();
         h1.cpu_history = vec![10.0; 16];
         let mut h2 = h1.clone();
         h2.cpu_history[0] = 95.0;
+        let spark_cfg = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Sparkline,
+            ..cfg.clone()
+        };
         assert_ne!(
-            h1.visual_fingerprint(&cfg, true),
-            h2.visual_fingerprint(&cfg, true)
+            h1.visual_fingerprint(&spark_cfg, true),
+            h2.visual_fingerprint(&spark_cfg, true)
+        );
+        let bars_cfg = MenuBarStatsConfig {
+            widget_style: MenuBarWidgetStyle::Bars,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            h1.visual_fingerprint(&bars_cfg, true),
+            h2.visual_fingerprint(&bars_cfg, true)
         );
 
         // 4. Some(NaN) does not collide with Some(0.0).
@@ -2535,18 +2797,19 @@ mod tests {
             n2.visual_fingerprint(&cfg, true)
         );
 
-        // 5. Extreme temperature clamps cleanly inside VALUE_COL_W; -0.2C never formats "-0°C".
+        // 5. Extreme temperature clamps cleanly inside VALUE_COL_W (now fits "999°F"); -0.2C never formats "-0°C".
+        let now = chrono::Local::now();
         let mut extreme = sample_live();
         extreme.cpu_temp_c = Some(1200.0);
-        let s_ext = format_module_value_short(MenuBarModule::Sensors, &cfg, &extreme);
-        assert_eq!(s_ext, "999°");
+        let s_ext = format_module_value_short(MenuBarModule::Sensors, &cfg, &extreme, now);
+        assert_eq!(s_ext, "999°F");
         let cfg_c = MenuBarStatsConfig {
             temperature_unit: broomie_core::TemperatureUnit::Celsius,
             ..MenuBarStatsConfig::default()
         };
         extreme.cpu_temp_c = Some(-0.2);
         assert_eq!(
-            format_module_value_short(MenuBarModule::Sensors, &cfg_c, &extreme),
+            format_module_value_short(MenuBarModule::Sensors, &cfg_c, &extreme, now),
             "0°C"
         );
 
@@ -2554,5 +2817,78 @@ mod tests {
         let tiny = vec![255, 100, 50, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let (_w1, _h1, out) = downsample_2x_to_1x_premul(2, 2, &tiny);
         assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hash_net_bucket_matches_format_net_menubar_boundaries() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        let hash_of = |unit: NetworkSpeedUnit, bps: f64| -> u64 {
+            let mut h = DefaultHasher::new();
+            hash_net_bucket(unit, bps, &mut h);
+            h.finish()
+        };
+
+        let samples: &[f64] = &[
+            0.0,
+            0.4,
+            0.5,
+            0.6,
+            420.0,
+            999.4,
+            1_000.0,
+            2_500.0,
+            4_500.0,
+            999_400.0,
+            999_600.0,
+            1_000_000.0,
+            1_250_000.0,
+            2_500_000.0,
+            9_940_000.0,
+            9_960_000.0,
+            12_000_000.0,
+            999_400_000.0,
+            999_600_000.0,
+            1_200_000_000.0,
+            1_500_000_000_000.0,
+        ];
+        // Verify IEEE round-half-to-even ties match explicitly.
+        assert_eq!(
+            format_net_menubar(NetworkSpeedUnit::BytesPerSec, 2_500.0),
+            "2KB/s"
+        );
+        assert_eq!(
+            format_net_menubar(NetworkSpeedUnit::BytesPerSec, 4_500.0),
+            "4KB/s"
+        );
+        assert_eq!(
+            format_net_menubar(NetworkSpeedUnit::BytesPerSec, 1_250_000.0),
+            "1.2MB/s"
+        );
+        assert_eq!(
+            format_net_menubar(NetworkSpeedUnit::BytesPerSec, 2_500_000.0),
+            "2.5MB/s"
+        );
+        for unit in [NetworkSpeedUnit::BytesPerSec, NetworkSpeedUnit::BitsPerSec] {
+            for &a in samples {
+                for &b in samples {
+                    let fa = format_net_menubar(unit, a);
+                    let fb = format_net_menubar(unit, b);
+                    let ha = hash_of(unit, a);
+                    let hb = hash_of(unit, b);
+                    assert_eq!(
+                        fa == fb,
+                        ha == hb,
+                        "unit={unit:?} a={a} ({fa}) b={b} ({fb})"
+                    );
+                }
+            }
+        }
+        // BitsPerSec vs BytesPerSec never collide at the same raw rate.
+        assert_ne!(
+            hash_of(NetworkSpeedUnit::BytesPerSec, 0.0),
+            hash_of(NetworkSpeedUnit::BitsPerSec, 0.0)
+        );
     }
 }

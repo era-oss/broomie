@@ -20,7 +20,100 @@ use crate::model::{
     DiskImageMapRange, DiskImageProgress, DiskImageRangeState, DiskImageSummary, Extent,
     FileCorruptionReport, FillModeReport, HeatmapBin, RecoveryCandidate, RecoveryError,
 };
-use crate::safety::{lexical_normalize, validate_safe_restore_target, write_state_file_atomic};
+use crate::safety::{
+    canonicalize_safe_restore_prefix, create_dir_all_nofollow, lexical_normalize,
+    open_readonly_nofollow, validate_safe_restore_target, write_state_file_atomic,
+};
+
+/// Maximum accepted size for `.map`/`.mapfile` JSON or GNU ddrescue mapfiles before reading.
+const MAX_MAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Minimum interval between temperature probes during ddrescue imaging passes.
+const THERMAL_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns `true` only when `err` indicates the filesystem or descriptor does not support direct /
+/// unbuffered I/O (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`, `ENOTSUP`), never on transient/media `EIO`.
+fn is_direct_io_unsupported_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(code) = err.raw_os_error() {
+            return code == libc::EINVAL
+                || code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(code) = err.raw_os_error() {
+            // ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87)
+            return code == 50 || code == 87;
+        }
+    }
+    err.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// Opens a destination disk image file without following symlinks/reparse points and verifies
+/// that the opened descriptor refers to a regular file.
+fn open_image_output_nofollow(image_path: &Path) -> Result<File, RecoveryError> {
+    match std::fs::symlink_metadata(image_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: image_path.to_path_buf(),
+                    reason: "image destination must be a regular non-symlink file".to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(image_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "opened image destination descriptor is not a regular file".to_string(),
+        });
+    }
+    Ok(file)
+}
+
+/// Reads a `.map` / `.mapfile` without following symlinks and enforces [`MAX_MAP_FILE_BYTES`].
+fn read_map_file_bounded(path: &Path) -> Result<String, RecoveryError> {
+    let mut file = open_readonly_nofollow(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_MAP_FILE_BYTES {
+        return Err(RecoveryError::InvalidImageMap(format!(
+            "map file '{}' exceeds {MAX_MAP_FILE_BYTES} byte safety cap ({len} bytes)",
+            path.display()
+        )));
+    }
+    let mut raw = String::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_MAP_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if (raw.len() as u64) > MAX_MAP_FILE_BYTES {
+        return Err(RecoveryError::InvalidImageMap(format!(
+            "map file '{}' grew past {MAX_MAP_FILE_BYTES} byte safety cap while reading",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
 
 /// Maximum tracked bad-sector ranges in [`ResilientReader`].
 const MAX_BAD_RANGES: usize = 1_000_000;
@@ -657,8 +750,12 @@ impl ReadAt for SourceFile {
             {
                 match file_read(df, offset, &mut buf[..max_len]) {
                     Ok(n) => return Ok(n),
-                    Err(_) => {
-                        self.direct_disabled.store(true, Ordering::Relaxed);
+                    Err(err) => {
+                        if is_direct_io_unsupported_error(&err) {
+                            self.direct_disabled.store(true, Ordering::Relaxed);
+                        } else {
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1272,7 +1369,7 @@ where
     let total_bytes = source.len()?;
 
     let mut map = if map_path.is_file() {
-        let raw = std::fs::read_to_string(map_path)?;
+        let raw = read_map_file_bounded(map_path)?;
         let loaded: DiskImageMap = serde_json::from_str(&raw)?;
         if loaded.total_bytes != total_bytes {
             return Err(RecoveryError::InvalidImageMap(format!(
@@ -1302,13 +1399,9 @@ where
         }
     };
 
-    std::fs::create_dir_all(dest_dir)?;
-    let mut out_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(image_path)?;
+    let safe_dest_dir = canonicalize_safe_restore_prefix(dest_dir)?;
+    create_dir_all_nofollow(&safe_dest_dir)?;
+    let mut out_file = open_image_output_nofollow(image_path)?;
     if out_file.metadata()?.len() < total_bytes {
         out_file.set_len(total_bytes)?;
     }
@@ -2643,6 +2736,20 @@ fn filter_ranges_by_domain(
     out
 }
 
+struct ThermalProbeState {
+    last_probe: Option<std::time::Instant>,
+    interval: std::time::Duration,
+}
+
+impl ThermalProbeState {
+    const fn new(interval: std::time::Duration) -> Self {
+        Self {
+            last_probe: None,
+            interval,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_thermal_pause<F, T>(
     options: &DdrescueOptions,
@@ -2654,6 +2761,7 @@ fn check_thermal_pause<F, T>(
     phase: DdrescuePhase,
     pass: u32,
     current_pos: u64,
+    probe_state: &mut ThermalProbeState,
     temp_probe: &mut T,
     on_progress: &mut F,
 ) -> Result<bool, RecoveryError>
@@ -2668,6 +2776,14 @@ where
         .thermal_resume_celsius
         .unwrap_or_else(|| pause_threshold.saturating_sub(7))
         .min(pause_threshold);
+
+    let now = std::time::Instant::now();
+    if let Some(prev) = probe_state.last_probe
+        && now.saturating_duration_since(prev) < probe_state.interval
+    {
+        return Ok(false);
+    }
+    probe_state.last_probe = Some(now);
 
     let Some(temp_c) = temp_probe() else {
         return Ok(false);
@@ -2701,6 +2817,7 @@ where
             return Ok(true);
         }
         let polled = temp_probe();
+        probe_state.last_probe = Some(std::time::Instant::now());
         if let Some(t) = polled
             && t <= resume_threshold
         {
@@ -2759,6 +2876,40 @@ pub fn create_ddrescue_image_with_thermal<F, T>(
     mapfile_path: &Path,
     options: &DdrescueOptions,
     cancel: &CancellationToken,
+    temp_probe: T,
+    on_progress: F,
+) -> Result<DdrescueSummary, RecoveryError>
+where
+    F: FnMut(DdrescueProgress),
+    T: FnMut() -> Option<i32>,
+{
+    create_ddrescue_image_with_thermal_and_interval(
+        source,
+        sector_size,
+        source_path,
+        image_path,
+        mapfile_path,
+        options,
+        cancel,
+        THERMAL_PROBE_INTERVAL,
+        temp_probe,
+        on_progress,
+    )
+}
+
+/// Like [`create_ddrescue_image_with_thermal`], with an explicit minimum interval between
+/// successive `temp_probe` calls (intended for deterministic hysteresis tests).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn create_ddrescue_image_with_thermal_and_interval<F, T>(
+    source: &dyn ReadAt,
+    sector_size: u32,
+    source_path: &Path,
+    image_path: &Path,
+    mapfile_path: &Path,
+    options: &DdrescueOptions,
+    cancel: &CancellationToken,
+    probe_interval: std::time::Duration,
     mut temp_probe: T,
     mut on_progress: F,
 ) -> Result<DdrescueSummary, RecoveryError>
@@ -2772,10 +2923,13 @@ where
             path: image_path.to_path_buf(),
             reason: "image path has no parent directory".to_string(),
         })?;
+    let _ = validate_safe_restore_target(image_path, &[])?;
+    let _ = validate_safe_restore_target(mapfile_path, &[])?;
     if let Some(map_parent) = mapfile_path.parent()
         && !map_parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(map_parent)?;
+        let safe_map_parent = canonicalize_safe_restore_prefix(map_parent)?;
+        create_dir_all_nofollow(&safe_map_parent)?;
     }
 
     let total_bytes = source.len()?;
@@ -2785,7 +2939,7 @@ where
 
     let domain_mapfile: Option<DdrescueMapfile> =
         if let Some(ref dom_path) = options.domain_mapfile_path {
-            let raw = std::fs::read_to_string(dom_path)?;
+            let raw = read_map_file_bounded(dom_path)?;
             Some(parse_gnu_mapfile(&raw, total_bytes, sector_size)?)
         } else if options.use_allocated_domain_from_fs {
             let mut next_id = 1u64;
@@ -2808,7 +2962,7 @@ where
         domain_mapfile.as_ref().map(collect_in_domain_intervals);
 
     let map_template = if mapfile_path.is_file() {
-        let raw = std::fs::read_to_string(mapfile_path)?;
+        let raw = read_map_file_bounded(mapfile_path)?;
         parse_gnu_mapfile(&raw, total_bytes, sector_size)?
     } else {
         let ranges = if total_bytes == 0 {
@@ -2831,13 +2985,9 @@ where
         }
     };
 
-    std::fs::create_dir_all(dest_dir)?;
-    let mut out_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(image_path)?;
+    let safe_ddrescue_dest_dir = canonicalize_safe_restore_prefix(dest_dir)?;
+    create_dir_all_nofollow(&safe_ddrescue_dest_dir)?;
+    let mut out_file = open_image_output_nofollow(image_path)?;
     if out_file.metadata()?.len() < total_bytes {
         out_file.set_len(total_bytes)?;
     }
@@ -2852,6 +3002,7 @@ where
     let mut cancelled = false;
     let mut unexpected_eof = false;
     let mut last_checkpoint = std::time::Instant::now();
+    let mut last_temp_probe = ThermalProbeState::new(probe_interval);
 
     let mut block_buf = vec![0u8; block_size as usize];
     let mut sec_buf = vec![0u8; sec as usize];
@@ -2883,6 +3034,7 @@ where
                         DdrescuePhase::Copy,
                         1,
                         cursor,
+                        &mut last_temp_probe,
                         &mut temp_probe,
                         &mut on_progress,
                     )? {
@@ -2965,6 +3117,7 @@ where
                         DdrescuePhase::Copy,
                         2,
                         cursor,
+                        &mut last_temp_probe,
                         &mut temp_probe,
                         &mut on_progress,
                     )? {
@@ -3050,6 +3203,7 @@ where
                     DdrescuePhase::Trim,
                     1,
                     front,
+                    &mut last_temp_probe,
                     &mut temp_probe,
                     &mut on_progress,
                 )? {
@@ -3099,6 +3253,7 @@ where
                     DdrescuePhase::Trim,
                     1,
                     back,
+                    &mut last_temp_probe,
                     &mut temp_probe,
                     &mut on_progress,
                 )? {
@@ -3186,6 +3341,7 @@ where
                     DdrescuePhase::Scrape,
                     1,
                     cur,
+                    &mut last_temp_probe,
                     &mut temp_probe,
                     &mut on_progress,
                 )? {
@@ -3267,6 +3423,7 @@ where
                         DdrescuePhase::Retry,
                         pass,
                         cur,
+                        &mut last_temp_probe,
                         &mut temp_probe,
                         &mut on_progress,
                     )? {
@@ -3408,6 +3565,119 @@ mod tests {
         assert_eq!(
             normalize_probed_sector_size(128 * 1024),
             Some(MAX_SECTOR_SIZE)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_io_unsupported_error_ignores_eio_bad_sectors() {
+        let eio = std::io::Error::from_raw_os_error(libc::EIO);
+        assert!(
+            !is_direct_io_unsupported_error(&eio),
+            "EIO bad sector must not disable direct I/O"
+        );
+        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_direct_io_unsupported_error(&err),
+                "errno {code} should disable direct I/O"
+            );
+        }
+    }
+
+    #[test]
+    fn thermal_probe_is_throttled_within_interval() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let img_path = tmp.path().join("out.img");
+        let map_path = tmp.path().join("out.map");
+        let mut out_file = open_image_output_nofollow(&img_path).expect("open img");
+        let options = DdrescueOptions {
+            thermal_pause_celsius: Some(60),
+            thermal_resume_celsius: Some(50),
+            ..DdrescueOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        let map_template = DdrescueMapfile {
+            current_pos: 0,
+            current_phase: DdrescuePhase::Trim,
+            current_pass: 1,
+            total_bytes: 512,
+            sector_size: 512,
+            ranges: vec![DdrescueMapRange {
+                offset: 0,
+                length: 512,
+                status: DdrescueRangeStatus::NonTrimmed,
+            }],
+            comments: Vec::new(),
+        };
+        let table = DdrescueRangeTable::from_mapfile(&map_template);
+        let mut last_probe = ThermalProbeState::new(THERMAL_PROBE_INTERVAL);
+        let mut calls = 0usize;
+        let mut probe = || {
+            calls += 1;
+            Some(40)
+        };
+        let mut on_progress = |_| {};
+
+        for _ in 0..10 {
+            let paused = check_thermal_pause(
+                &options,
+                &cancel,
+                &mut out_file,
+                &map_path,
+                &map_template,
+                &table,
+                DdrescuePhase::Trim,
+                1,
+                0,
+                &mut last_probe,
+                &mut probe,
+                &mut on_progress,
+            )
+            .expect("thermal check");
+            assert!(!paused);
+        }
+        assert_eq!(
+            calls, 1,
+            "temp_probe should be throttled across rapid calls"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_file_read_at_propagates_non_unsupported_direct_io_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("source.bin");
+        let size = 128 * 1024usize;
+        std::fs::write(&path, vec![0xABu8; size]).expect("write source");
+
+        let buffered = std::fs::File::open(&path).expect("open read");
+        // Write-only descriptor returns `EBADF` on `pread`, which is not a direct-I/O-unsupported errno.
+        let bad_direct = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open write-only");
+
+        let source = SourceFile {
+            file: Some(buffered),
+            direct_file: Some(bad_direct),
+            direct_disabled: AtomicBool::new(false),
+            bounce_buf: Mutex::new(AlignedBounceBuffer::new(0, 4096)),
+            size_bytes: size as u64,
+            sector_size: 512,
+            is_raw_device: false,
+            vdisk: None,
+            backing_paths: vec![path],
+        };
+
+        let mut aligned = AlignedBounceBuffer::new(64 * 1024, 4096);
+        let err = source
+            .read_at(0, aligned.as_mut_slice())
+            .expect_err("non-unsupported direct I/O error must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert!(
+            !source.direct_disabled.load(Ordering::Relaxed),
+            "non-unsupported error must not disable direct I/O"
         );
     }
 }

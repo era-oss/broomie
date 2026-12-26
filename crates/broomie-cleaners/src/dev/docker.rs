@@ -2548,35 +2548,69 @@ pub fn compute_non_overlapping_prune_bytes(items: &[CleanItem]) -> u64 {
         .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
 }
 
-/// Parses human-readable Docker size strings such as `"1.23GB (45%)"` or `"450MiB"` into bytes.
+/// Parses human-readable Docker size strings such as `"1.23GB (45%)"`, `"450MiB"`, `"1,234.5K"`,
+/// or scientific notation (`"1.5e3 KB"`) into bytes.
 pub fn parse_human_size(raw: &str) -> u64 {
     let head = raw.split('(').next().unwrap_or("").trim();
     if head.is_empty() || head == "0B" {
         return 0;
     }
 
-    let split_idx = head
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(head.len());
+    let bytes = head.as_bytes();
+    let mut split_idx = 0usize;
+    while split_idx < bytes.len() {
+        let b = bytes[split_idx];
+        if b.is_ascii_digit() || b == b'.' || b == b',' {
+            split_idx += 1;
+        } else {
+            break;
+        }
+    }
+    if split_idx > 0 && split_idx < bytes.len() && matches!(bytes[split_idx], b'e' | b'E') {
+        let mut exp_idx = split_idx + 1;
+        if exp_idx < bytes.len() && matches!(bytes[exp_idx], b'+' | b'-') {
+            exp_idx += 1;
+        }
+        let digit_start = exp_idx;
+        while exp_idx < bytes.len() && bytes[exp_idx].is_ascii_digit() {
+            exp_idx += 1;
+        }
+        if exp_idx > digit_start {
+            split_idx = exp_idx;
+        }
+    }
+
     let (num_str, unit_str) = head.split_at(split_idx);
-    let Ok(val) = num_str.trim().parse::<f64>() else {
+    let cleaned_num = num_str.trim().replace(',', "");
+    if cleaned_num.is_empty() {
+        return 0;
+    }
+    let Ok(val) = cleaned_num.parse::<f64>() else {
         return 0;
     };
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
 
     let multiplier: f64 = match unit_str.trim().to_ascii_lowercase().as_str() {
         "" | "b" => 1.0,
-        "kb" => 1_000.0,
+        "k" | "kb" => 1_000.0,
         "kib" => 1_024.0,
-        "mb" => 1_000_000.0,
+        "m" | "mb" => 1_000_000.0,
         "mib" => 1_048_576.0,
-        "gb" => 1_000_000_000.0,
+        "g" | "gb" => 1_000_000_000.0,
         "gib" => 1_073_741_824.0,
-        "tb" => 1_000_000_000_000.0,
+        "t" | "tb" => 1_000_000_000_000.0,
         "tib" => 1_099_511_627_776.0,
         _ => 1.0,
     };
 
-    (val * multiplier).max(0.0) as u64
+    let product = val * multiplier;
+    if !product.is_finite() || product >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        product.max(0.0) as u64
+    }
 }
 
 /// Parses `docker image ls --filter dangling=true --format '{{json .}}'` output into
@@ -4091,5 +4125,20 @@ Build Cache     12        0         650MB     650MB
             compute_non_overlapping_prune_bytes(&finch_items),
             oci_bd.total_bytes()
         );
+    }
+
+    #[test]
+    fn parse_human_size_handles_single_letter_commas_and_scientific_notation() {
+        assert_eq!(parse_human_size("2.5K"), 2_500);
+        assert_eq!(parse_human_size("3M"), 3_000_000);
+        assert_eq!(parse_human_size("1.5G"), 1_500_000_000);
+        assert_eq!(parse_human_size("1T"), 1_000_000_000_000);
+        assert_eq!(parse_human_size("1,234.5 KB"), 1_234_500);
+        assert_eq!(parse_human_size("1,000,000B"), 1_000_000);
+        assert_eq!(parse_human_size("1.5e3 KB"), 1_500_000);
+        assert_eq!(parse_human_size("2.5E+2 MiB"), 250 * 1_048_576);
+        assert_eq!(parse_human_size("0B"), 0);
+        assert_eq!(parse_human_size("-5GB"), 0);
+        assert_eq!(parse_human_size("1.23GB (45%)"), 1_230_000_000);
     }
 }

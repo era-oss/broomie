@@ -912,12 +912,17 @@ where
 
 #[cfg(target_os = "windows")]
 fn query_vss_shadows_readonly(vol_letter: &str) -> Vec<String> {
-    use std::process::Command;
+    const VSS_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    const VSS_CMD_MAX_BYTES: usize = 2 * 1024 * 1024;
     // Strictly read-only query of existing shadow copies (never creates/deletes snapshots).
-    if let Ok(out) = Command::new("vssadmin")
-        .args(["list", "shadows", &format!("/for={vol_letter}")])
-        .output()
-        && out.status.success()
+    let for_arg = format!("/for={vol_letter}");
+    if let Ok(out) = broomie_platform::cmd::run_command_bounded(
+        "vssadmin",
+        &["list", "shadows", &for_arg],
+        &[],
+        VSS_CMD_TIMEOUT,
+        VSS_CMD_MAX_BYTES,
+    ) && out.status.success()
     {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let parsed = parse_vss_shadow_copy_paths(&stdout, Some(vol_letter));
@@ -925,15 +930,18 @@ fn query_vss_shadows_readonly(vol_letter: &str) -> Vec<String> {
             return parsed;
         }
     }
-    if let Ok(out) = Command::new("powershell")
-        .args([
+    if let Ok(out) = broomie_platform::cmd::run_command_bounded(
+        "powershell",
+        &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             "Get-CimInstance Win32_ShadowCopy | Select-Object DeviceObject,VolumeName | ConvertTo-Json -Compress",
-        ])
-        .output()
-        && out.status.success()
+        ],
+        &[],
+        VSS_CMD_TIMEOUT,
+        VSS_CMD_MAX_BYTES,
+    ) && out.status.success()
     {
         let stdout = String::from_utf8_lossy(&out.stdout);
         return parse_vss_cim_shadow_copies_json(&stdout, Some(vol_letter));

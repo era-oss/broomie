@@ -990,8 +990,23 @@ fn render_gpu_npu_tab<S: GuiHost>(
         }
 
         if !gpu_procs.is_empty() {
-            let procs_arc: std::rc::Rc<Vec<broomie_core::monitor::ProcessGpuUsage>> =
-                std::rc::Rc::new(gpu_procs.to_vec());
+            let version = state.deep_sensors_version;
+            let procs_arc: std::sync::Arc<Vec<broomie_core::monitor::ProcessGpuUsage>> = {
+                let mut guard = state
+                    .widgets
+                    .gpu_procs_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_ver, cached)) = guard.as_ref()
+                    && *cached_ver == version
+                {
+                    std::sync::Arc::clone(cached)
+                } else {
+                    let next = std::sync::Arc::new(gpu_procs.to_vec());
+                    *guard = Some((version, std::sync::Arc::clone(&next)));
+                    next
+                }
+            };
             let len_p = procs_arc.clone();
             let id_p = procs_arc.clone();
             let cell_p = procs_arc.clone();

@@ -221,8 +221,16 @@ pub(super) mod linux_statx {
                     continue;
                 }
 
-                let raw_phys = stx.stx_blocks.saturating_mul(512);
-                let raw_apparent = stx.stx_size;
+                let raw_apparent = if (stx.stx_mask & libc::STATX_SIZE) != 0 {
+                    stx.stx_size
+                } else {
+                    0
+                };
+                let raw_phys = if (stx.stx_mask & libc::STATX_BLOCKS) != 0 {
+                    stx.stx_blocks.saturating_mul(512)
+                } else {
+                    raw_apparent
+                };
                 let is_hardlink = stx.stx_nlink > 1;
                 if is_hardlink {
                     dir_files = dir_files.saturating_add(1);
