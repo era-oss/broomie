@@ -10,9 +10,9 @@
 //! `parse_linux_proc_arp`, `parse_ip_neigh`, `parse_bsd_win_arp`) and `detect_silent_focus_mode`.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broomie_platform::ProcessInfo;
 use chrono::{DateTime, Utc};
@@ -133,6 +133,11 @@ pub struct LanNeighborEntry {
     pub state: Option<String>,
 }
 
+/// Default public anycast TCP endpoints used for lightweight latency probes.
+pub const DEFAULT_LATENCY_TARGETS: &[(&str, u16)] = &[("1.1.1.1", 443), ("8.8.8.8", 443)];
+const MIN_LATENCY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_LATENCY_TIMEOUT: Duration = Duration::from_millis(3000);
+
 /// Live local network interface summary (IPv4/IPv6, default gateway, DNS servers, link speed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInterfaceSummary {
@@ -153,6 +158,304 @@ pub struct NetworkInterfaceSummary {
     pub is_up: bool,
     /// Whether this interface is a wireless Wi-Fi adapter.
     pub is_wifi: bool,
+    /// Normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`), if reported.
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    /// Whether this interface is a virtual, tunnel, loopback, or OS-internal adapter.
+    #[serde(default)]
+    pub is_virtual: bool,
+    /// Cumulative received bytes reported by OS interface counters.
+    #[serde(default)]
+    pub rx_bytes: u64,
+    /// Cumulative transmitted bytes reported by OS interface counters.
+    #[serde(default)]
+    pub tx_bytes: u64,
+}
+
+/// Result of a lightweight unprivileged TCP connect latency probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkLatencySnapshot {
+    /// Probed endpoint label (for example `1.1.1.1:443`).
+    pub target: String,
+    /// Measured TCP handshake RTT in milliseconds when reachable.
+    pub rtt_ms: Option<f32>,
+    /// `true` when at least one target accepted a TCP connection within the timeout.
+    pub reachable: bool,
+    /// UTC timestamp when the probe ran.
+    pub sampled_at: DateTime<Utc>,
+}
+
+/// Returns `true` for common virtual, tunnel, loopback, bridge, or OS-internal interface names.
+#[must_use]
+pub fn is_virtual_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "lo" || lower == "lo0" || lower.starts_with("lo:") || lower.starts_with("loopback")
+    {
+        return true;
+    }
+    if lower.starts_with("zt")
+        && lower.len() >= 10
+        && lower[2..].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    const STRICT_SHORT_PREFIXES: &[&str] = &["ap", "wg", "zt"];
+    if STRICT_SHORT_PREFIXES.iter().any(|p| {
+        lower.strip_prefix(p).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '_'))
+        })
+    }) {
+        return true;
+    }
+    const VIRTUAL_PREFIXES: &[&str] = &[
+        "utun",
+        "tun",
+        "tap",
+        "awdl",
+        "llw",
+        "bridge",
+        "docker",
+        "veth",
+        "virbr",
+        "anpi",
+        "tailscale",
+        "vmnet",
+        "vboxnet",
+        "vethernet",
+        "br-",
+        "cni",
+        "flannel",
+        "podman",
+        "kube-",
+        "cali",
+        "cilium_",
+        "gif",
+        "stf",
+    ];
+    VIRTUAL_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_unicast_link_local()
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_link_local() || v4.is_loopback() || v4.is_unspecified())
+}
+
+fn is_link_local_ipv6(addr: &str) -> bool {
+    let clean = addr.trim().split('%').next().unwrap_or("").trim();
+    clean.parse::<Ipv6Addr>().is_ok_and(is_non_global_ipv6)
+}
+
+fn prefer_ipv6(current: &mut Option<String>, candidate: &str) {
+    let clean = candidate.trim().split('%').next().unwrap_or("").trim();
+    let Ok(ip) = clean.parse::<Ipv6Addr>() else {
+        return;
+    };
+    if is_non_global_ipv6(ip) {
+        if current.is_none() {
+            *current = Some(clean.to_string());
+        }
+    } else if current.is_none() || current.as_deref().is_some_and(is_link_local_ipv6) {
+        *current = Some(clean.to_string());
+    }
+}
+
+fn interface_sort_rank(iface: &NetworkInterfaceSummary) -> u8 {
+    match (iface.is_up, iface.is_virtual, iface.gateway.is_some()) {
+        (true, false, true) => 0,
+        (true, false, false) => 1,
+        (true, true, _) => 2,
+        (false, _, _) => 3,
+    }
+}
+
+fn sort_network_interfaces(interfaces: &mut [NetworkInterfaceSummary]) {
+    interfaces.sort_by(|a, b| {
+        interface_sort_rank(a)
+            .cmp(&interface_sort_rank(b))
+            .then_with(|| a.is_virtual.cmp(&b.is_virtual))
+            .then_with(|| b.gateway.is_some().cmp(&a.gateway.is_some()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn enrich_interfaces_with_counters_inner(
+    interfaces: &mut [NetworkInterfaceSummary],
+    counters: &[(String, u64, u64)],
+    case_insensitive: bool,
+) {
+    for iface in interfaces.iter_mut() {
+        if let Some((_, rx, tx)) = counters.iter().find(|(name, _, _)| {
+            if case_insensitive {
+                name.eq_ignore_ascii_case(&iface.name)
+            } else {
+                name == &iface.name
+            }
+        }) {
+            iface.rx_bytes = *rx;
+            iface.tx_bytes = *tx;
+        }
+    }
+}
+
+/// Enriches parsed interface summaries with OS `(name, rx_bytes, tx_bytes)` counters.
+///
+/// Matches names case-insensitively on Windows and exactly on POSIX platforms.
+pub fn enrich_interfaces_with_counters(
+    interfaces: &mut [NetworkInterfaceSummary],
+    counters: &[(String, u64, u64)],
+) {
+    enrich_interfaces_with_counters_inner(interfaces, counters, cfg!(windows));
+}
+
+fn format_latency_target(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Performs an unprivileged TCP connect latency probe against `targets` (or
+/// [`DEFAULT_LATENCY_TARGETS`] if empty), clamping `timeout` to `250ms..=3000ms` and checking
+/// `is_cancelled()` before each target/address attempt.
+///
+/// Hostname DNS resolution is synchronous and not bounded by `timeout` (IP literals avoid DNS).
+///
+/// Returns `None` if cancelled before completing.
+#[must_use]
+pub fn probe_network_latency_with_cancel<C>(
+    targets: &[(&str, u16)],
+    timeout: Duration,
+    is_cancelled: C,
+) -> Option<NetworkLatencySnapshot>
+where
+    C: Fn() -> bool,
+{
+    let clamped = timeout.clamp(MIN_LATENCY_TIMEOUT, MAX_LATENCY_TIMEOUT);
+    let effective = if targets.is_empty() {
+        DEFAULT_LATENCY_TARGETS
+    } else {
+        targets
+    };
+    let sampled_at = Utc::now();
+    let mut last_target = String::new();
+    for &(host, port) in effective {
+        if is_cancelled() {
+            return None;
+        }
+        let label = format_latency_target(host, port);
+        let deadline = Instant::now() + clamped;
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            label
+                .to_socket_addrs()
+                .map(|iter| iter.collect())
+                .unwrap_or_default()
+        };
+        for sock_addr in addrs {
+            if is_cancelled() {
+                return None;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let start = Instant::now();
+            if TcpStream::connect_timeout(&sock_addr, remaining).is_ok() {
+                let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
+                if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+                    return Some(NetworkLatencySnapshot {
+                        target: label,
+                        rtt_ms: Some(rtt_ms),
+                        reachable: true,
+                        sampled_at,
+                    });
+                }
+            }
+        }
+        last_target = label;
+    }
+    Some(NetworkLatencySnapshot {
+        target: last_target,
+        rtt_ms: None,
+        reachable: false,
+        sampled_at,
+    })
+}
+
+/// Performs an unprivileged TCP connect latency probe against `targets` (or
+/// [`DEFAULT_LATENCY_TARGETS`] if empty), clamping `timeout` to `250ms..=3000ms`.
+#[must_use]
+pub fn probe_network_latency(targets: &[(&str, u16)], timeout: Duration) -> NetworkLatencySnapshot {
+    probe_network_latency_with_cancel(targets, timeout, || false).unwrap_or_else(|| {
+        let effective = if targets.is_empty() {
+            DEFAULT_LATENCY_TARGETS
+        } else {
+            targets
+        };
+        let last_target = effective
+            .last()
+            .map(|&(h, p)| format_latency_target(h, p))
+            .unwrap_or_default();
+        NetworkLatencySnapshot {
+            target: last_target,
+            rtt_ms: None,
+            reachable: false,
+            sampled_at: Utc::now(),
+        }
+    })
+}
+
+/// Testable helper for [`probe_network_latency`] that delegates each connection attempt to
+/// `connect_fn(host, port, clamped_timeout)`.
+pub fn probe_network_latency_with<F>(
+    targets: &[(&str, u16)],
+    timeout: Duration,
+    mut connect_fn: F,
+) -> NetworkLatencySnapshot
+where
+    F: FnMut(&str, u16, Duration) -> Option<f32>,
+{
+    let clamped = timeout.clamp(MIN_LATENCY_TIMEOUT, MAX_LATENCY_TIMEOUT);
+    let effective = if targets.is_empty() {
+        DEFAULT_LATENCY_TARGETS
+    } else {
+        targets
+    };
+    let sampled_at = Utc::now();
+    let mut last_target = String::new();
+    for &(host, port) in effective {
+        let label = format_latency_target(host, port);
+        if let Some(rtt_ms) = connect_fn(host, port, clamped)
+            && rtt_ms.is_finite()
+            && rtt_ms >= 0.0
+        {
+            return NetworkLatencySnapshot {
+                target: label,
+                rtt_ms: Some(rtt_ms),
+                reachable: true,
+                sampled_at,
+            };
+        }
+        last_target = label;
+    }
+    NetworkLatencySnapshot {
+        target: last_target,
+        rtt_ms: None,
+        reachable: false,
+        sampled_at,
+    }
 }
 
 /// Returns `true` when manual silent mode is enabled or a known presentation/meeting/media
@@ -1162,6 +1465,10 @@ pub fn parse_linux_ip_addr_and_route(
         }
         let oper = item.get("operstate").and_then(|v| v.as_str()).unwrap_or("");
         let is_up = oper.eq_ignore_ascii_case("UP");
+        let mac_address = item
+            .get("address")
+            .and_then(|v| v.as_str())
+            .and_then(normalize_mac);
         let mut ipv4 = None;
         let mut ipv6 = None;
         if let Some(infos) = item.get("addr_info").and_then(|v| v.as_array()) {
@@ -1172,11 +1479,10 @@ pub fn parse_linux_ip_addr_and_route(
                 if family == "inet" && ipv4.is_none() && !local.is_empty() {
                     ipv4 = Some(local.to_string());
                 } else if family == "inet6"
-                    && ipv6.is_none()
                     && !local.is_empty()
                     && !scope.eq_ignore_ascii_case("host")
                 {
-                    ipv6 = Some(local.to_string());
+                    prefer_ipv6(&mut ipv6, local);
                 }
             }
         }
@@ -1198,14 +1504,13 @@ pub fn parse_linux_ip_addr_and_route(
             link_speed_mbps: speeds_mbps.get(name).copied(),
             is_up,
             is_wifi: wifi_ifaces.contains(name),
+            mac_address,
+            is_virtual: is_virtual_interface_name(name),
+            rx_bytes: 0,
+            tx_bytes: 0,
         });
     }
-    out.sort_by(|a, b| {
-        b.is_up
-            .cmp(&a.is_up)
-            .then_with(|| b.gateway.is_some().cmp(&a.gateway.is_some()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_network_interfaces(&mut out);
     out
 }
 
@@ -1258,6 +1563,7 @@ pub fn parse_macos_ifconfig(
     let mut ipv4: Option<String> = None;
     let mut ipv6: Option<String> = None;
     let mut speed_mbps: Option<u64> = None;
+    let mut mac_address: Option<String> = None;
 
     let flush = |out: &mut Vec<NetworkInterfaceSummary>,
                  name_opt: &mut Option<String>,
@@ -1265,24 +1571,31 @@ pub fn parse_macos_ifconfig(
                  active: bool,
                  v4: &mut Option<String>,
                  v6: &mut Option<String>,
-                 spd: &mut Option<u64>| {
+                 spd: &mut Option<u64>,
+                 mac: &mut Option<String>| {
         let Some(name) = name_opt.take() else {
             return;
         };
         let ip4 = v4.take();
         let ip6 = v6.take();
         let sp = spd.take();
-        if name.starts_with("lo") || (ip4.is_none() && ip6.is_none() && !active) {
+        let mac_addr = mac.take();
+        if name == "lo"
+            || name == "lo0"
+            || name.starts_with("lo:")
+            || (ip4.is_none() && ip6.is_none() && !active)
+        {
             return;
         }
         let gw =
             default_gateway.and_then(|(iface, addr)| (iface == name).then(|| addr.to_string()));
-        let up_flag = active || (up && ip4.is_some());
+        let up_flag = active || (up && (ip4.is_some() || ip6.is_some()));
         let dns = if gw.is_some() || up_flag {
             dns_servers.to_vec()
         } else {
             Vec::new()
         };
+        let is_virtual = is_virtual_interface_name(&name);
         out.push(NetworkInterfaceSummary {
             is_wifi: wifi_ifaces.contains(&name),
             name,
@@ -1292,6 +1605,10 @@ pub fn parse_macos_ifconfig(
             dns_servers: dns,
             link_speed_mbps: sp,
             is_up: up_flag,
+            mac_address: mac_addr,
+            is_virtual,
+            rx_bytes: 0,
+            tx_bytes: 0,
         });
     };
 
@@ -1305,6 +1622,7 @@ pub fn parse_macos_ifconfig(
                 &mut ipv4,
                 &mut ipv6,
                 &mut speed_mbps,
+                &mut mac_address,
             );
             is_up = line.contains("<UP,") || line.contains(",UP,") || line.contains(",UP>");
             active_status = false;
@@ -1319,9 +1637,11 @@ pub fn parse_macos_ifconfig(
                 ipv4 = rest.split_whitespace().next().map(|s| s.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
-            if ipv6.is_none() {
-                let raw_ip = rest.split_whitespace().next().unwrap_or("");
-                ipv6 = Some(raw_ip.split('%').next().unwrap_or(raw_ip).to_string());
+            let raw_ip = rest.split_whitespace().next().unwrap_or("");
+            prefer_ipv6(&mut ipv6, raw_ip);
+        } else if let Some(rest) = trimmed.strip_prefix("ether ") {
+            if mac_address.is_none() {
+                mac_address = rest.split_whitespace().next().and_then(normalize_mac);
             }
         } else if trimmed == "status: active" {
             active_status = true;
@@ -1345,13 +1665,9 @@ pub fn parse_macos_ifconfig(
         &mut ipv4,
         &mut ipv6,
         &mut speed_mbps,
+        &mut mac_address,
     );
-    out.sort_by(|a, b| {
-        b.is_up
-            .cmp(&a.is_up)
-            .then_with(|| b.gateway.is_some().cmp(&a.gateway.is_some()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_network_interfaces(&mut out);
     out
 }
 
@@ -1381,12 +1697,22 @@ pub fn parse_windows_net_ip_config_json(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let ipv6 = item
-            .get("IPv6Address")
+        let mut ipv6 = None;
+        if let Some(val) = item.get("IPv6Address") {
+            if let Some(s) = val.as_str() {
+                prefer_ipv6(&mut ipv6, s);
+            } else if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        prefer_ipv6(&mut ipv6, s);
+                    }
+                }
+            }
+        }
+        let mac_address = item
+            .get("MacAddress")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .and_then(normalize_mac);
         let gateway = item
             .get("NextHop")
             .and_then(|v| v.as_str())
@@ -1422,119 +1748,149 @@ pub fn parse_windows_net_ip_config_json(
             link_speed_mbps,
             is_up,
             is_wifi,
+            mac_address,
+            is_virtual: is_virtual_interface_name(name),
+            rx_bytes: 0,
+            tx_bytes: 0,
         });
     }
+    sort_network_interfaces(&mut out);
     out
 }
 
-/// Samples active host network interfaces (IPv4/IPv6, gateway, DNS, link speed) on demand.
+fn collect_sysinfo_network_counters() -> Vec<(String, u64, u64)> {
+    let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    networks
+        .iter()
+        .map(|(name, data)| {
+            (
+                name.to_string_lossy().into_owned(),
+                data.total_received(),
+                data.total_transmitted(),
+            )
+        })
+        .collect()
+}
+
+/// Samples active host network interfaces (IPv4/IPv6, gateway, DNS, link speed, counters) on demand.
 pub fn sample_network_interfaces(
     wifi: &[WifiConnectionObservation],
 ) -> Vec<NetworkInterfaceSummary> {
     let wifi_ifaces: HashSet<String> = wifi.iter().filter_map(|w| w.interface.clone()).collect();
 
-    #[cfg(target_os = "linux")]
-    {
-        let addr_json = run_command_bounded(
-            "ip",
-            &["-j", "addr", "show"],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .unwrap_or_default();
-        let route_json = run_command_bounded(
-            "ip",
-            &["-j", "route", "show", "default"],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .unwrap_or_default();
-        let dns = std::fs::read_to_string("/etc/resolv.conf")
-            .map(|s| parse_resolv_conf_dns(&s))
+    let mut interfaces = {
+        #[cfg(target_os = "linux")]
+        {
+            let addr_json = run_command_bounded(
+                "ip",
+                &["-j", "addr", "show"],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
             .unwrap_or_default();
-        let mut speeds = HashMap::new();
-        let mut all_wifi = wifi_ifaces;
-        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if entry.path().join("wireless").exists() {
-                    all_wifi.insert(name.clone());
-                }
-                if let Ok(sp_raw) = std::fs::read_to_string(entry.path().join("speed"))
-                    && let Ok(sp) = sp_raw.trim().parse::<i64>()
-                    && sp > 0
-                {
-                    speeds.insert(name, sp as u64);
+            let route_json = run_command_bounded(
+                "ip",
+                &["-j", "route", "show", "default"],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
+            .unwrap_or_default();
+            let dns = std::fs::read_to_string("/etc/resolv.conf")
+                .map(|s| parse_resolv_conf_dns(&s))
+                .unwrap_or_default();
+            let mut speeds = HashMap::new();
+            let mut all_wifi = wifi_ifaces;
+            if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if entry.path().join("wireless").exists() {
+                        all_wifi.insert(name.clone());
+                    }
+                    if let Ok(sp_raw) = std::fs::read_to_string(entry.path().join("speed"))
+                        && let Ok(sp) = sp_raw.trim().parse::<i64>()
+                        && sp > 0
+                    {
+                        speeds.insert(name, sp as u64);
+                    }
                 }
             }
+            parse_linux_ip_addr_and_route(&addr_json, &route_json, &dns, &speeds, &all_wifi)
         }
-        parse_linux_ip_addr_and_route(&addr_json, &route_json, &dns, &speeds, &all_wifi)
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        let ifconfig_raw = run_command_bounded(
-            "ifconfig",
-            &["-a"],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .unwrap_or_default();
-        let route_raw = run_command_bounded(
-            "route",
-            &["-n", "get", "default"],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .unwrap_or_default();
-        let scutil_raw = run_command_bounded(
-            "scutil",
-            &["--dns"],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .unwrap_or_default();
-        let default_gw = parse_macos_route_default(&route_raw);
-        let dns = parse_macos_scutil_dns(&scutil_raw);
-        parse_macos_ifconfig(
-            &ifconfig_raw,
-            default_gw.as_ref().map(|(i, g)| (i.as_str(), g.as_str())),
-            &dns,
-            &wifi_ifaces,
-        )
-    }
+        #[cfg(target_os = "macos")]
+        {
+            let ifconfig_raw = run_command_bounded(
+                "ifconfig",
+                &["-a"],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
+            .unwrap_or_default();
+            let route_raw = run_command_bounded(
+                "route",
+                &["-n", "get", "default"],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
+            .unwrap_or_default();
+            let scutil_raw = run_command_bounded(
+                "scutil",
+                &["--dns"],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
+            .unwrap_or_default();
+            let default_gw = parse_macos_route_default(&route_raw);
+            let dns = parse_macos_scutil_dns(&scutil_raw);
+            parse_macos_ifconfig(
+                &ifconfig_raw,
+                default_gw.as_ref().map(|(i, g)| (i.as_str(), g.as_str())),
+                &dns,
+                &wifi_ifaces,
+            )
+        }
 
-    #[cfg(target_os = "windows")]
-    {
-        let ps = concat!(
-            "@(Get-NetIPConfiguration -ErrorAction SilentlyContinue | ForEach-Object {",
-            "  $adp = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue;",
-            "  [PSCustomObject]@{",
-            "    InterfaceAlias = $_.InterfaceAlias;",
-            "    IPv4Address = ($_.IPv4Address | Select-Object -First 1 -ExpandProperty IPAddress);",
-            "    IPv6Address = ($_.IPv6Address | Select-Object -First 1 -ExpandProperty IPAddress);",
-            "    NextHop = ($_.IPv4DefaultGateway | Select-Object -First 1 -ExpandProperty NextHop);",
-            "    DNS = @($_.DNSServer.ServerAddresses | Select-Object -First 3);",
-            "    LinkSpeedMbps = if ($adp -and $adp.LinkSpeed) { [uint64]([double]$adp.LinkSpeed / 1000000) } else { $null };",
-            "    Status = \"$($adp.Status)\"",
-            "  }",
-            "}) | ConvertTo-Json -Compress -Depth 3"
-        );
-        run_command_bounded(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", ps],
-            ANOMALY_CMD_TIMEOUT,
-            ANOMALY_CMD_MAX_BYTES,
-        )
-        .map(|out| parse_windows_net_ip_config_json(&out, &wifi_ifaces))
-        .unwrap_or_default()
-    }
+        #[cfg(target_os = "windows")]
+        {
+            let ps = concat!(
+                "@(Get-NetIPConfiguration -ErrorAction SilentlyContinue | ForEach-Object {",
+                "  $adp = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue;",
+                "  [PSCustomObject]@{",
+                "    InterfaceAlias = $_.InterfaceAlias;",
+                "    IPv4Address = ($_.IPv4Address | Select-Object -First 1 -ExpandProperty IPAddress);",
+                "    IPv6Address = @($_.IPv6Address | Select-Object -ExpandProperty IPAddress);",
+                "    NextHop = ($_.IPv4DefaultGateway | Select-Object -First 1 -ExpandProperty NextHop);",
+                "    DNS = @($_.DNSServer.ServerAddresses | Select-Object -First 3);",
+                "    LinkSpeedMbps = if ($adp -and $adp.TransmitLinkSpeed -gt 0 -and $adp.TransmitLinkSpeed -lt [uint64]::MaxValue) { [uint64]([math]::Round([double]$adp.TransmitLinkSpeed / 1000000)) } elseif ($adp -and $adp.ReceiveLinkSpeed -gt 0 -and $adp.ReceiveLinkSpeed -lt [uint64]::MaxValue) { [uint64]([math]::Round([double]$adp.ReceiveLinkSpeed / 1000000)) } else { $null };",
+                "    MacAddress = $adp.MacAddress;",
+                "    Status = \"$($adp.Status)\"",
+                "  }",
+                "}) | ConvertTo-Json -Compress -Depth 3"
+            );
+            run_command_bounded(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", ps],
+                ANOMALY_CMD_TIMEOUT,
+                ANOMALY_CMD_MAX_BYTES,
+            )
+            .map(|out| parse_windows_net_ip_config_json(&out, &wifi_ifaces))
+            .unwrap_or_default()
+        }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = wifi_ifaces;
-        Vec::new()
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = wifi_ifaces;
+            Vec::new()
+        }
+    };
+
+    if !interfaces.is_empty() {
+        let counters = collect_sysinfo_network_counters();
+        enrich_interfaces_with_counters(&mut interfaces, &counters);
     }
+    interfaces
 }
 
 #[cfg(test)]
@@ -1839,5 +2195,305 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
         assert_eq!(ap.noise_dbm, Some(-91));
         assert_eq!(ap.snr_db, Some(37));
         assert_eq!(ap.channel, Some(149));
+    }
+
+    #[test]
+    fn virtual_interface_and_link_local_helpers_classify_accurately() {
+        for name in [
+            "lo",
+            "lo0",
+            "lo:0",
+            "utun3",
+            "tun0",
+            "tap1",
+            "awdl0",
+            "llw0",
+            "bridge0",
+            "docker0",
+            "veth1234",
+            "virbr0",
+            "ap1",
+            "anpi0",
+            "wg0",
+            "tailscale0",
+            "vmnet8",
+            "vboxnet0",
+            "vEthernet (WSL)",
+            "br-abcdef",
+            "cni0",
+            "flannel.1",
+            "zt12345",
+            "ztrta24abc",
+            "ZTRTA24ABC",
+            "gif0",
+            "stf0",
+            "podman0",
+            "kube-ipvs0",
+            "cali1234",
+            "cilium_host",
+            "Loopback Pseudo-Interface 1",
+            "wg-mullvad",
+            "zt_0",
+        ] {
+            assert!(
+                is_virtual_interface_name(name),
+                "expected '{name}' to be classified as virtual"
+            );
+        }
+        for name in [
+            "en0", "eth0", "wlan0", "wlp3s0", "Wi-Fi", "Ethernet", "app0", "wgx0", "ztest0",
+        ] {
+            assert!(
+                !is_virtual_interface_name(name),
+                "expected '{name}' to be classified as physical"
+            );
+        }
+
+        assert!(is_link_local_ipv6("fe80::1"));
+        assert!(is_link_local_ipv6("fe80::1%en0"));
+        assert!(is_link_local_ipv6("FE80::abcd:1234%12"));
+        assert!(is_link_local_ipv6("::1"));
+        assert!(is_link_local_ipv6("::"));
+        assert!(is_link_local_ipv6("::ffff:127.0.0.1"));
+        assert!(is_link_local_ipv6("::ffff:169.254.1.2"));
+        assert!(is_link_local_ipv6("::ffff:0.0.0.0"));
+        assert!(!is_link_local_ipv6("::ffff:8.8.8.8"));
+        assert!(!is_link_local_ipv6("2001:db8::42"));
+        assert!(!is_link_local_ipv6("fd00::1234"));
+        assert!(!is_link_local_ipv6("not-an-ip"));
+
+        let mut preferred = None;
+        prefer_ipv6(&mut preferred, "not-an-ip");
+        assert!(preferred.is_none());
+        prefer_ipv6(&mut preferred, "::ffff:127.0.0.1");
+        assert_eq!(preferred.as_deref(), Some("::ffff:127.0.0.1"));
+        prefer_ipv6(&mut preferred, "2001:db8::9");
+        assert_eq!(preferred.as_deref(), Some("2001:db8::9"));
+    }
+
+    #[test]
+    fn parsers_populate_mac_virtual_prefer_global_ipv6_and_sort_order() {
+        let mut wifi_set = HashSet::new();
+        wifi_set.insert("en0".to_string());
+        wifi_set.insert("wlan0".to_string());
+
+        // Linux: link-local precedes global IPv6, plus docker0 virtual + invalid broadcast MAC + down eth1
+        let linux_addr = serde_json::json!([
+            {
+                "ifname": "docker0",
+                "operstate": "UP",
+                "address": "02:42:ac:11:00:01",
+                "addr_info": [
+                    {"family": "inet", "local": "172.17.0.1", "scope": "global"}
+                ]
+            },
+            {
+                "ifname": "eth1",
+                "operstate": "DOWN",
+                "address": "ff:ff:ff:ff:ff:ff",
+                "addr_info": [
+                    {"family": "inet", "local": "10.0.2.15", "scope": "global"}
+                ]
+            },
+            {
+                "ifname": "eth0",
+                "operstate": "UP",
+                "address": "AA:BB:CC:DD:EE:10",
+                "addr_info": [
+                    {"family": "inet", "local": "192.168.10.5", "scope": "global"}
+                ]
+            },
+            {
+                "ifname": "wlan0",
+                "operstate": "UP",
+                "address": "00:11:22:33:44:55",
+                "addr_info": [
+                    {"family": "inet", "local": "192.168.1.42", "scope": "global"},
+                    {"family": "inet6", "local": "fe80::1234", "scope": "link"},
+                    {"family": "inet6", "local": "2001:db8::99", "scope": "global"}
+                ]
+            }
+        ])
+        .to_string();
+        let linux_route = serde_json::json!([
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "wlan0"}
+        ])
+        .to_string();
+        let lin_if = parse_linux_ip_addr_and_route(
+            &linux_addr,
+            &linux_route,
+            &[],
+            &HashMap::new(),
+            &wifi_set,
+        );
+        let names: Vec<&str> = lin_if.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["wlan0", "eth0", "docker0", "eth1"]);
+        assert_eq!(lin_if[0].ipv6.as_deref(), Some("2001:db8::99"));
+        assert_eq!(lin_if[0].mac_address.as_deref(), Some("00:11:22:33:44:55"));
+        assert!(!lin_if[0].is_virtual);
+        assert_eq!(lin_if[1].mac_address.as_deref(), Some("aa:bb:cc:dd:ee:10"));
+        assert!(!lin_if[1].is_virtual);
+        assert!(lin_if[2].is_virtual);
+        assert!(lin_if[3].mac_address.is_none());
+
+        // macOS: en0 has both fe80::1%en0 and 2001:db8::42, plus ether mac, and utun3 virtual up
+        let ifconfig_mac = concat!(
+            "utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n",
+            "\tinet 100.64.0.1 --> 100.64.0.2 netmask 0xffffffff\n",
+            "\tinet6 fe80::cafe%utun3 prefixlen 64 scopeid 0x9\n",
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n",
+            "\tether AA:BB:CC:DD:EE:FF\n",
+            "\tstatus: active\n",
+            "\tinet 10.0.0.25 netmask 0xffffff00 broadcast 10.0.0.255\n",
+            "\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x6\n",
+            "\tinet6 2001:db8::42 prefixlen 64\n",
+            "\tmedia: autoselect (1000baseT <full-duplex>)\n",
+        );
+        let mac_if = parse_macos_ifconfig(ifconfig_mac, Some(("en0", "10.0.0.1")), &[], &wifi_set);
+        assert_eq!(mac_if.len(), 2);
+        assert_eq!(mac_if[0].name, "en0");
+        assert_eq!(mac_if[0].ipv6.as_deref(), Some("2001:db8::42"));
+        assert_eq!(mac_if[0].mac_address.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert!(!mac_if[0].is_virtual);
+        assert_eq!(mac_if[1].name, "utun3");
+        assert!(mac_if[1].is_virtual);
+        assert_eq!(mac_if[1].ipv6.as_deref(), Some("fe80::cafe"));
+
+        // Windows: MacAddress hyphen-normalized, IPv6 prefers global over link-local, virtual sorted after physical
+        let win_json = serde_json::json!([
+            {
+                "InterfaceAlias": "vEthernet (WSL)",
+                "IPv4Address": "172.24.0.1",
+                "IPv6Address": "fe80::1%20",
+                "MacAddress": "00-15-5D-01-02-03",
+                "Status": "Up"
+            },
+            {
+                "InterfaceAlias": "Wi-Fi",
+                "IPv4Address": "192.168.50.10",
+                "IPv6Address": ["fe80::abc%8", "2001:db8::50"],
+                "NextHop": "192.168.50.1",
+                "DNS": ["1.1.1.1"],
+                "LinkSpeedMbps": 1200,
+                "MacAddress": "12-34-56-78-9A-BC",
+                "Status": "Up"
+            }
+        ])
+        .to_string();
+        let win_if = parse_windows_net_ip_config_json(&win_json, &wifi_set);
+        assert_eq!(win_if.len(), 2);
+        assert_eq!(win_if[0].name, "Wi-Fi");
+        assert_eq!(win_if[0].ipv6.as_deref(), Some("2001:db8::50"));
+        assert_eq!(win_if[0].mac_address.as_deref(), Some("12:34:56:78:9a:bc"));
+        assert!(!win_if[0].is_virtual);
+        assert_eq!(win_if[1].name, "vEthernet (WSL)");
+        assert!(win_if[1].is_virtual);
+    }
+
+    #[test]
+    fn enrich_interfaces_with_counters_supports_exact_and_case_insensitive_matching() {
+        let make_iface = |name: &str| NetworkInterfaceSummary {
+            name: name.to_string(),
+            ipv4: None,
+            ipv6: None,
+            gateway: None,
+            dns_servers: Vec::new(),
+            link_speed_mbps: None,
+            is_up: true,
+            is_wifi: false,
+            mac_address: None,
+            is_virtual: false,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        };
+        let counters = vec![("wi-fi".to_string(), 1024, 2048)];
+
+        let mut posix = vec![make_iface("Wi-Fi")];
+        enrich_interfaces_with_counters_inner(&mut posix, &counters, false);
+        assert_eq!(posix[0].rx_bytes, 0);
+        assert_eq!(posix[0].tx_bytes, 0);
+
+        let mut win = vec![make_iface("Wi-Fi")];
+        enrich_interfaces_with_counters_inner(&mut win, &counters, true);
+        assert_eq!(win[0].rx_bytes, 1024);
+        assert_eq!(win[0].tx_bytes, 2048);
+    }
+
+    #[test]
+    fn latency_probe_with_mock_clamps_timeout_and_falls_back() {
+        let mut seen_timeouts = Vec::new();
+        let mut attempts = Vec::new();
+        let snap = probe_network_latency_with(
+            &[("1.1.1.1", 443), ("8.8.8.8", 443)],
+            Duration::from_millis(10),
+            |host, port, t| {
+                seen_timeouts.push(t);
+                attempts.push(format!("{host}:{port}"));
+                if host == "8.8.8.8" { Some(18.5) } else { None }
+            },
+        );
+        assert_eq!(
+            seen_timeouts,
+            vec![MIN_LATENCY_TIMEOUT, MIN_LATENCY_TIMEOUT]
+        );
+        assert_eq!(attempts, vec!["1.1.1.1:443", "8.8.8.8:443"]);
+        assert!(snap.reachable);
+        assert_eq!(snap.target, "8.8.8.8:443");
+        assert_eq!(snap.rtt_ms, Some(18.5));
+
+        let mut seen_max = None;
+        let down = probe_network_latency_with(
+            &[("2001:db8::1", 443)],
+            Duration::from_secs(30),
+            |_, _, t| {
+                seen_max = Some(t);
+                None
+            },
+        );
+        assert_eq!(seen_max, Some(MAX_LATENCY_TIMEOUT));
+        assert!(!down.reachable);
+        assert_eq!(down.rtt_ms, None);
+        assert_eq!(down.target, "[2001:db8::1]:443");
+
+        let cancelled = probe_network_latency_with_cancel(
+            &[("1.1.1.1", 443)],
+            Duration::from_millis(250),
+            || true,
+        );
+        assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn macos_ifconfig_handles_lo_prefixed_names_and_ipv6_only_up() {
+        let ifconfig_mac = concat!(
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n",
+            "local0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+            "\tinet6 2001:db8::77 prefixlen 64\n",
+        );
+        let parsed = parse_macos_ifconfig(ifconfig_mac, None, &[], &HashSet::new());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "local0");
+        assert!(parsed[0].is_up);
+        assert_eq!(parsed[0].ipv6.as_deref(), Some("2001:db8::77"));
+    }
+
+    #[test]
+    fn interface_summary_serde_backwards_compatible_with_legacy_json() {
+        let legacy = serde_json::json!({
+            "name": "eth0",
+            "ipv4": "192.168.1.10",
+            "ipv6": null,
+            "gateway": "192.168.1.1",
+            "link_speed_mbps": 1000,
+            "is_up": true,
+            "is_wifi": false
+        })
+        .to_string();
+        let parsed: NetworkInterfaceSummary =
+            serde_json::from_str(&legacy).expect("legacy NetworkInterfaceSummary");
+        assert_eq!(parsed.mac_address, None);
+        assert!(!parsed.is_virtual);
+        assert_eq!(parsed.rx_bytes, 0);
+        assert_eq!(parsed.tx_bytes, 0);
     }
 }

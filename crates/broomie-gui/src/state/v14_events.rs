@@ -2582,7 +2582,41 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::NetworkContextReady(ctx) => {
+                let should_update_ip = match (ctx.public_ip_updated_at, self.public_ip_updated_at) {
+                    (Some(ctx_ts), Some(cur_ts)) => ctx_ts > cur_ts,
+                    (Some(_), None) => true,
+                    (None, None) => ctx.public_ip.is_some(),
+                    (None, Some(_)) => false,
+                };
+                if should_update_ip {
+                    self.public_ip = ctx.public_ip.clone();
+                    self.public_ip_updated_at = ctx.public_ip_updated_at;
+                }
                 self.network_context = Some(ctx);
+            }
+            CoreEvent::PublicIpReady { ip, sampled_at } => {
+                if self
+                    .public_ip_updated_at
+                    .is_none_or(|cur| sampled_at >= cur)
+                {
+                    self.public_ip = ip;
+                    self.public_ip_updated_at = Some(sampled_at);
+                    self.public_ip_refreshing = false;
+                }
+            }
+            CoreEvent::NetworkUsageUpdated(snap) => {
+                self.network_usage = Some(snap);
+            }
+            CoreEvent::NetworkUsageExported { path, format } => {
+                let lang = self.active_lang();
+                let msg = format!("{} -> {}", format.label(), path.display());
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "menubar.net.usage_title"),
+                    msg,
+                    Some(path.display().to_string()),
+                );
             }
             CoreEvent::SleepBlockersReady(blockers) => {
                 self.sleep_blockers = blockers;

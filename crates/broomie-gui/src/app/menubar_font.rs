@@ -25,7 +25,7 @@ impl FontPreset {
         match self {
             Self::Label => 9.0,
             Self::Value => 18.0,
-            Self::NetLine => 13.0,
+            Self::NetLine => 16.0,
             Self::MiniRing => 8.0,
         }
     }
@@ -34,7 +34,7 @@ impl FontPreset {
         match self {
             Self::Label => 1.65,
             Self::Value => 2.45,
-            Self::NetLine => 1.85,
+            Self::NetLine => 2.1,
             Self::MiniRing => 1.5,
         }
     }
@@ -51,10 +51,10 @@ impl FontPreset {
     /// Returns `(glyph_box_width, total_advance)` for `ch` under this preset.
     pub(super) fn char_metrics(self, ch: char) -> (f32, f32) {
         if ch == 's' && self == Self::NetLine {
-            return (5.5, 6.0);
+            return (6.8, 7.5);
         }
         if ch == 'b' && self == Self::NetLine {
-            return (6.0, 6.8);
+            return (7.4, 8.3);
         }
         let c = ch.to_ascii_uppercase();
         match self {
@@ -85,13 +85,13 @@ impl FontPreset {
                 _ => (8.5, 9.5),
             },
             Self::NetLine => match c {
-                '0'..='9' => (6.8, 7.8),
-                '.' => (2.4, 3.2),
-                '/' => (4.4, 5.0),
-                ' ' => (2.2, 2.2),
-                'I' => (3.0, 3.8),
-                'M' | 'W' => (8.4, 9.4),
-                _ => (6.6, 7.5),
+                '0'..='9' => (8.2, 9.4),
+                '.' => (2.9, 3.9),
+                '/' => (5.3, 6.1),
+                ' ' => (2.7, 2.7),
+                'I' => (3.7, 4.7),
+                'M' | 'W' => (10.2, 11.4),
+                _ => (8.0, 9.1),
             },
             Self::MiniRing => {
                 let w = match c {
@@ -169,30 +169,30 @@ pub(super) fn draw_text_centered(
     draw_text(canvas, text, cx - w * 0.5, y, preset, color);
 }
 
-/// Draws a crisp `8×10 px` downward arrow (shaft + 45° chevron) inside `[x, x+8] × [y, y+10]`.
+/// Draws a crisp `9×12 px` downward arrow (shaft + chevron) inside `[x, x+9] × [y, y+12]`.
 pub(super) fn draw_arrow_down(canvas: &mut RgbaCanvas, x: f32, y: f32, color: [u8; 4]) {
-    let cx = x.round() + 4.0;
+    let cx = x.round() + 4.5;
     let top = y.round() + 1.0;
-    let bot = y.round() + 9.0;
+    let bot = y.round() + 11.0;
     let prims = [
-        GlyphPrim::Line(cx, top, cx, bot - 0.8),
-        GlyphPrim::Line(cx - 3.2, bot - 3.6, cx, bot - 0.4),
-        GlyphPrim::Line(cx + 3.2, bot - 3.6, cx, bot - 0.4),
+        GlyphPrim::Line(cx, top, cx, bot - 0.6),
+        GlyphPrim::Line(cx - 3.4, bot - 4.0, cx, bot - 0.4),
+        GlyphPrim::Line(cx + 3.4, bot - 4.0, cx, bot - 0.4),
     ];
-    rasterize_prims(canvas, &prims, x, y, 8.0, 10.0, 1.5, color);
+    rasterize_prims(canvas, &prims, x, y, 9.0, 12.0, 1.75, color);
 }
 
-/// Draws a crisp `8×10 px` upward arrow (shaft + 45° chevron) inside `[x, x+8] × [y, y+10]`.
+/// Draws a crisp `9×12 px` upward arrow (shaft + chevron) inside `[x, x+9] × [y, y+12]`.
 pub(super) fn draw_arrow_up(canvas: &mut RgbaCanvas, x: f32, y: f32, color: [u8; 4]) {
-    let cx = x.round() + 4.0;
+    let cx = x.round() + 4.5;
     let top = y.round() + 1.0;
-    let bot = y.round() + 9.0;
+    let bot = y.round() + 11.0;
     let prims = [
-        GlyphPrim::Line(cx, top + 0.8, cx, bot),
-        GlyphPrim::Line(cx - 3.2, top + 3.6, cx, top + 0.4),
-        GlyphPrim::Line(cx + 3.2, top + 3.6, cx, top + 0.4),
+        GlyphPrim::Line(cx, top + 0.6, cx, bot),
+        GlyphPrim::Line(cx - 3.4, top + 4.0, cx, top + 0.4),
+        GlyphPrim::Line(cx + 3.4, top + 4.0, cx, top + 0.4),
     ];
-    rasterize_prims(canvas, &prims, x, y, 8.0, 10.0, 1.5, color);
+    rasterize_prims(canvas, &prims, x, y, 9.0, 12.0, 1.75, color);
 }
 
 /// Draws a vertical battery shell (`12×26` body + `6×2` positive cap) with interior fill and an
@@ -397,9 +397,11 @@ fn draw_glyph(
 
     // Preserve lowercase 'b' and 's' only in NetLine so `char_metrics` and glyph shapes stay aligned.
     if preset == FontPreset::NetLine && ch == 'b' {
-        let bowl_v = 1.0 - cap_v;
+        let bowl_r = (rx * 0.5).max(0.5);
+        let vr = bowl_r / ry;
+        let bowl_v = 1.0 - vr;
         b.line(0.0, 0.0, 0.0, 1.0);
-        b.arc(0.5, bowl_v, 0.5, cap_v, 0.0, 359.9);
+        b.arc(0.5, bowl_v, 0.5, vr, 0.0, 359.9);
         rasterize_prims(canvas, b.slice(), x, y, w, h, stroke, color);
         return;
     }
@@ -876,5 +878,59 @@ mod tests {
             [255, 255, 255, 255],
         );
         assert_eq!(c_lower.pixels, c_upper.pixels);
+    }
+
+    #[test]
+    fn netline_cap_height_stroke_and_glyphs_render_cleanly() {
+        let h = FontPreset::NetLine.cap_height();
+        let stroke = FontPreset::NetLine.stroke();
+        assert!((15.5..=16.0).contains(&h), "unexpected cap_height {h}");
+        assert!(
+            stroke >= 2.0,
+            "expected bolder NetLine stroke, got {stroke}"
+        );
+
+        // Ensure lowercase 'b' touches the baseline and arrows stay inside their 9×12 box.
+        let mut canvas = RgbaCanvas::new(16, 24);
+        let top_y = 4.0_f32;
+        draw_text(
+            &mut canvas,
+            "b",
+            2.0,
+            top_y,
+            FontPreset::NetLine,
+            [255, 255, 255, 255],
+        );
+        let baseline_y = (top_y + h - 1.0) as usize;
+        let b_has_baseline = (0..canvas.w as usize).any(|x| {
+            let idx = (baseline_y * canvas.w as usize + x) * 4 + 3;
+            canvas.pixels[idx] > 64
+        });
+        assert!(
+            b_has_baseline,
+            "lowercase 'b' must touch baseline y={baseline_y}"
+        );
+
+        let mut down = RgbaCanvas::new(12, 16);
+        let mut up = RgbaCanvas::new(12, 16);
+        draw_arrow_down(&mut down, 1.0, 2.0, [52, 211, 153, 255]);
+        draw_arrow_up(&mut up, 1.0, 2.0, [244, 114, 182, 255]);
+        assert_ne!(down.pixels, up.pixels);
+        let down_solid = down
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= 200)
+            .count();
+        let up_solid = up
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= 200)
+            .count();
+        assert!(down_solid >= 16, "down arrow too thin ({down_solid} px)");
+        assert!(up_solid >= 16, "up arrow too thin ({up_solid} px)");
     }
 }

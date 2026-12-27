@@ -7413,6 +7413,56 @@ menubar.net.totals	セッション合計
 menubar.net.security	セキュリティ / ch
 menubar.net.gateway	ゲートウェイ
 menubar.net.link_speed	リンク速度
+menubar.net.internal_ip	内部IP
+menubar.net.public_ip	パブリックIP
+menubar.net.public_ip_off	無効
+menubar.net.public_ip_unavailable	取得不可
+menubar.net.copy_ip	コピー
+menubar.net.copied_toast	クリップボードにコピーしました
+menubar.net.refresh_ip	更新
+menubar.net.interfaces	インターフェース
+menubar.net.iface_wifi	Wi-Fi
+menubar.net.iface_eth	Ethernet
+menubar.net.iface_virtual	VPN / 仮想
+menubar.net.status_online	オンライン
+menubar.net.status_offline	オフライン
+menubar.net.latency	レイテンシ
+menubar.net.mac	MAC
+menubar.net.dns	DNS
+menubar.net.usage_title	データ使用量
+menubar.net.usage_session	セッション
+menubar.net.usage_cumulative	累計
+menubar.net.usage_since	{date} から
+menubar.net.reset_btn	データをリセット
+menubar.net.reset_confirm	リセットを確定
+menubar.net.export_csv	CSV
+menubar.net.export_json	JSON
+menubar.net.export_md	MD
+menubar.net.export_btn	レポート出力
+menubar.net.reset_schedule	自動リセット
+menubar.net.reset_never	しない
+menubar.net.reset_daily	毎日
+menubar.net.reset_weekly	毎週
+menubar.net.reset_monthly	毎月
+menubar.net.reset_on_boot	起動時
+menubar.net.no_interfaces	有効なネットワークインターフェースがありません
+menubar.procs.sort_cpu	CPU
+menubar.procs.sort_ram	RAM
+menubar.procs.sort_disk	ディスク
+menubar.procs.top_n	上位 {n}
+menubar.settings.show_public_ip	パブリックIPを表示
+menubar.settings.show_public_ip_desc	HTTPSで外部IPを取得 (api.ipify.org、5分キャッシュ)
+menubar.settings.show_latency	接続性Ping
+menubar.settings.show_latency_desc	ポップオーバー表示中にインターネット接続とTCP RTTを確認
+menubar.settings.spacing	モジュール間隔
+menubar.settings.top_procs	概要の上位プロセス数
+menubar.settings.thresholds	アラートしきい値
+menubar.settings.thresh_cpu	CPU ≥
+menubar.settings.thresh_ram	RAM ≥
+menubar.settings.thresh_disk	空きディスク ≤
+menubar.settings.thresh_temp	温度 ≥
+menubar.settings.thresh_bat	バッテリー ≤
+menubar.settings.thresh_ble	Bluetooth ≤
 menubar.bat.charging	充電中
 menubar.bat.discharging	放電中
 menubar.bat.health	バッテリー状態

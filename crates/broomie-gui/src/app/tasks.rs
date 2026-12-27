@@ -1548,6 +1548,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::LargeFiles => {
             gui.pending_large_files_root = None;
         }
+        TaskSlot::MonitorProbe => {
+            gui.public_ip_refreshing = false;
+        }
         _ => {}
     }
 }

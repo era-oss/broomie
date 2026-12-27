@@ -2184,12 +2184,154 @@ pub(super) fn try_dispatch_live(
         | GuiAction::ToggleMenuBarWeekNumbers
         | GuiAction::AddWorldClock(_)
         | GuiAction::RemoveWorldClock(_)
-        | GuiAction::ToggleMenuBarAlerts => {
+        | GuiAction::ToggleMenuBarAlerts
+        | GuiAction::ToggleMenuBarLatencyProbe
+        | GuiAction::SetMenuBarModuleSpacing(_)
+        | GuiAction::SetMenuBarTopProcessCount(_)
+        | GuiAction::SetMenuBarNetResetSchedule(_)
+        | GuiAction::AdjustMenuBarAlertThreshold { .. } => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
             s.tray_overlays.sync_from_gui(&s.gui);
             s.sync_tray_menu();
             crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
+        }
+        GuiAction::ToggleMenuBarPublicIp => {
+            let cfg = s.gui.config.clone();
+            s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
+            if s.gui.config.menubar_stats.show_public_ip {
+                if s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorProbe,
+                    CoreCommand::SamplePublicIp { force: true },
+                    false,
+                ) == SpawnOutcome::Spawned
+                {
+                    s.gui.public_ip_refreshing = true;
+                }
+            } else {
+                s.gui.public_ip_refreshing = false;
+            }
+            s.tray_overlays.sync_from_gui(&s.gui);
+            s.sync_tray_menu();
+            crate::app::tray_poll::sync_live_or_tray_wakes(s, tx, std::time::Instant::now());
+        }
+        GuiAction::RefreshPublicIp => {
+            let outcome = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SamplePublicIp { force: true },
+                true,
+            );
+            if outcome == SpawnOutcome::Spawned {
+                s.gui.public_ip_refreshing = true;
+                s.tray_overlays.sync_from_gui(&s.gui);
+            } else if outcome == SpawnOutcome::AlreadyRunning {
+                let lang = s.gui.active_lang();
+                s.gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "menubar.net.public_ip"),
+                    s.gui.status_message.clone(),
+                    None,
+                );
+            }
+        }
+        GuiAction::PromptResetNetworkUsage => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "menubar.net.usage_title"),
+                    msg,
+                    None,
+                );
+            } else {
+                s.gui.confirm_modal = Some(GuiConfirmModal {
+                    title: tr(lang, "menubar.net.usage_title").to_string(),
+                    message: tr(lang, "menubar.net.reset_confirm").to_string(),
+                    is_danger: true,
+                    requires_checkbox: false,
+                    danger_acknowledged: false,
+                    item_count: 0,
+                    total_bytes: 0,
+                    mode: None,
+                    action: GuiConfirmAction::ResetNetworkUsage,
+                });
+            }
+        }
+        GuiAction::ResetNetworkUsage => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "menubar.net.usage_title"),
+                    msg,
+                    None,
+                );
+            } else if s.try_spawn_scan_cmd(
+                TaskSlot::MonitorExport,
+                CoreCommand::ResetNetworkUsage,
+                true,
+            ) == SpawnOutcome::AlreadyRunning
+            {
+                s.gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "menubar.net.usage_title"),
+                    s.gui.status_message.clone(),
+                    None,
+                );
+            }
+        }
+        GuiAction::ExportNetworkUsage(format) => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "menubar.net.usage_title"),
+                    msg,
+                    None,
+                );
+            } else {
+                let downloads = s.home_dir.join("Downloads");
+                let base_dir = if downloads.is_dir() {
+                    downloads
+                } else if !s.home_dir.as_os_str().is_empty() {
+                    s.home_dir.clone()
+                } else {
+                    std::env::temp_dir()
+                };
+                let ext = format.extension();
+                let now = chrono::Local::now();
+                let date = now.format("%Y-%m-%d");
+                let mut path = base_dir.join(format!("broomie-network-usage-{date}.{ext}"));
+                if path.exists() {
+                    let hms = now.format("%H%M%S");
+                    path = base_dir.join(format!("broomie-network-usage-{date}-{hms}.{ext}"));
+                    let mut suffix = 2u32;
+                    while path.exists() {
+                        path = base_dir
+                            .join(format!("broomie-network-usage-{date}-{hms}-{suffix}.{ext}"));
+                        suffix = suffix.saturating_add(1);
+                    }
+                }
+                if s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorExport,
+                    CoreCommand::ExportNetworkUsageReport { path, format },
+                    true,
+                ) == SpawnOutcome::AlreadyRunning
+                {
+                    s.gui.push_toast(
+                        GuiToastLevel::Info,
+                        tr(lang, "menubar.net.usage_title"),
+                        s.gui.status_message.clone(),
+                        None,
+                    );
+                }
+            }
         }
         GuiAction::StartScreenCleanMode => {
             s.tray_overlays.ensure_prewarmed(&s.app_handle, &s.gui);

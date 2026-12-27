@@ -211,6 +211,26 @@ pub use ui_prefs::{
     reduced_motion_from_env_with, save_gui_ui_prefs, step_font_scale,
 };
 
+/// Sort key for the Top 5 / Top 10 processes list inside the Ambient Tray Popover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PopoverProcSort {
+    #[default]
+    Cpu,
+    Ram,
+    Disk,
+}
+
+/// Threshold metric adjusted from the Menu Bar alerts settings controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MenuBarAlertThresholdKind {
+    Cpu,
+    Ram,
+    DiskFree,
+    Temp,
+    BatteryLow,
+    BluetoothLow,
+}
+
 /// Compact Sentinel app-trashed prompt surfaced in the Ambient Tray Popover.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraySentinelPrompt {
@@ -867,6 +887,11 @@ pub struct GuiState {
     pub otlp_last_push: Option<OtlpPushReport>,
     pub alert_sink_tests: Option<(Vec<AlertSinkTestStatus>, DateTime<Utc>)>,
     pub network_context: Option<Box<NetworkContextSnapshot>>,
+    pub network_usage: Option<broomie_core::NetworkUsageSnapshot>,
+    pub public_ip: Option<String>,
+    pub public_ip_updated_at: Option<DateTime<Utc>>,
+    pub public_ip_refreshing: bool,
+    pub popover_proc_sort: PopoverProcSort,
 
     // M4 Track C & D state
     pub disk_forecast: Option<Box<DiskForecastReport>>,
@@ -1575,6 +1600,11 @@ impl GuiState {
             otlp_last_push: None,
             alert_sink_tests: None,
             network_context: None,
+            network_usage: None,
+            public_ip: None,
+            public_ip_updated_at: None,
+            public_ip_refreshing: false,
+            popover_proc_sort: PopoverProcSort::Cpu,
             disk_forecast: None,
             pool_health: None,
             nix_gc_roots: None,

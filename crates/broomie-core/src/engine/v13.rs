@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -63,6 +64,11 @@ const MAX_DATASET_PACK_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BUNDLE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const TRIGGER_HARDWARE_TTL: Duration = Duration::from_secs(60);
 const TRIGGER_PUBLIC_IP_TTL: Duration = Duration::from_secs(120);
+const PUBLIC_IP_CACHE_HIT_TTL: Duration = Duration::from_secs(300);
+const PUBLIC_IP_CACHE_MISS_TTL: Duration = Duration::from_secs(30);
+const LATENCY_CACHE_TTL: Duration = Duration::from_secs(30);
+const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const NETWORK_USAGE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const TRIGGER_RULES_CACHE_TTL: Duration = Duration::from_secs(15);
 const PERIODIC_WIFI_LAN_ANOMALY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_CACHED_MMDB_PATHS: usize = 16;
@@ -143,7 +149,6 @@ fn open_mmdb_cached_in(
 pub(crate) struct TriggerTelemetryCache {
     hardware: Option<(Instant, HardwareHealthSnapshot)>,
     smart_reports: Option<(Instant, Vec<SmartPredictiveReport>)>,
-    public_ip: Option<(Instant, Option<String>)>,
     trigger_rules: Option<(Instant, Vec<TriggerRuleRecord>)>,
     trigger_rules_gen: u64,
     pub(super) disk_forecast: Option<(Instant, DiskForecastReport)>,
@@ -1096,18 +1101,35 @@ impl RealCoreBackend {
     }
 
     async fn cached_or_fetch_public_ip(&self) -> Option<String> {
-        if let Ok(guard) = self.trigger_telemetry_cache.lock()
-            && let Some((ts, ref ip)) = guard.public_ip
-            && ts.elapsed() < TRIGGER_PUBLIC_IP_TTL
+        if let Some((ip, _sampled_at, fetched_at)) = self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
         {
-            return ip.clone();
+            let ttl = if ip.is_some() {
+                TRIGGER_PUBLIC_IP_TTL
+            } else {
+                PUBLIC_IP_CACHE_MISS_TTL
+            };
+            if fetched_at.elapsed() < ttl {
+                return ip;
+            }
         }
+        let started_at = Utc::now();
         let ip = tokio::task::spawn_blocking(fetch_public_ip_https_sync)
             .await
             .ok()
             .flatten();
-        if let Ok(mut guard) = self.trigger_telemetry_cache.lock() {
-            guard.public_ip = Some((Instant::now(), ip.clone()));
+        let mut guard = self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_none_or(|(_, existing_ts, _)| *existing_ts <= started_at)
+        {
+            *guard = Some((ip.clone(), Utc::now(), Instant::now()));
         }
         ip
     }
@@ -1703,6 +1725,9 @@ impl RealCoreBackend {
                         interfaces,
                         dns_posture,
                         tailscale_exposures,
+                        public_ip: None,
+                        public_ip_updated_at: None,
+                        latency: None,
                         sampled_at: now,
                     })
                 } else {
@@ -1771,12 +1796,420 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) fn network_usage_path(&self) -> PathBuf {
+        self.paths.data_dir.join("network_usage.json")
+    }
+
+    pub(super) fn record_network_usage_sample(
+        &self,
+        raw_rx: u64,
+        raw_tx: u64,
+        uptime_secs: Option<u64>,
+    ) {
+        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let now = Utc::now();
+        let (changed, should_save) = {
+            let mut ledger = self
+                .network_usage_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = ledger.record_sample(raw_rx, raw_tx, uptime_secs, now, schedule);
+            if changed {
+                self.network_usage_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            if !changed || self.read_only {
+                (changed, false)
+            } else {
+                let mut guard = self
+                    .last_network_usage_save
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let should_save =
+                    guard.is_none_or(|prev| prev.elapsed() >= NETWORK_USAGE_SAVE_INTERVAL);
+                if should_save {
+                    // Reserve the save slot before spawning so slow disk I/O does not queue
+                    // redundant background writes.
+                    *guard = Some(Instant::now());
+                }
+                (true, should_save)
+            }
+        };
+        if changed && !self.read_only && should_save {
+            let path = self.network_usage_path();
+            let ledger = Arc::clone(&self.network_usage_ledger);
+            let save_lock = Arc::clone(&self.network_usage_save_lock);
+            let gen_counter = Arc::clone(&self.network_usage_gen);
+            let saved_gen = Arc::clone(&self.network_usage_saved_gen);
+            let last_save = Arc::clone(&self.last_network_usage_save);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || {
+                    if let Err(err) = persist_network_usage_latest(
+                        &path,
+                        &ledger,
+                        &save_lock,
+                        &gen_counter,
+                        &saved_gen,
+                        &last_save,
+                    ) {
+                        tracing::debug!(%err, path = %path.display(), "failed to persist network usage ledger");
+                    }
+                }));
+            } else if let Err(err) = persist_network_usage_latest(
+                &path,
+                &ledger,
+                &save_lock,
+                &gen_counter,
+                &saved_gen,
+                &last_save,
+            ) {
+                tracing::debug!(%err, path = %path.display(), "failed to persist network usage ledger");
+            }
+        }
+    }
+
+    fn cached_public_ip_pair(&self) -> (Option<String>, Option<chrono::DateTime<Utc>>) {
+        if !self.read_config().menubar_stats.show_public_ip {
+            return (None, None);
+        }
+        let guard = self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((ip, sampled_at, _)) => (ip.clone(), Some(*sampled_at)),
+            None => (None, None),
+        }
+    }
+
+    pub(super) async fn cmd_sample_public_ip(
+        &self,
+        force: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            let (ip, sampled_at) = self
+                .public_ip_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map_or((None, Utc::now()), |(ip, ts, _)| (ip.clone(), *ts));
+            Self::emit(&events, CoreEvent::PublicIpReady { ip, sampled_at }).await;
+            return Ok(());
+        }
+        let cancel_bg = cancel.clone();
+        self.cmd_sample_public_ip_with(force, events, cancel, move || {
+            fetch_public_ip_https_sync_with_cancel(&cancel_bg)
+        })
+        .await
+    }
+
+    async fn cmd_sample_public_ip_with<F>(
+        &self,
+        force: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+        fetch_fn: F,
+    ) -> Result<(), BroomieError>
+    where
+        F: FnOnce() -> Option<String> + Send + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if !force {
+            let cached = self
+                .public_ip_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some((ip, sampled_at, fetched_at)) = cached {
+                let ttl = if ip.is_some() {
+                    PUBLIC_IP_CACHE_HIT_TTL
+                } else {
+                    PUBLIC_IP_CACHE_MISS_TTL
+                };
+                if fetched_at.elapsed() < ttl {
+                    Self::emit(&events, CoreEvent::PublicIpReady { ip, sampled_at }).await;
+                    return Ok(());
+                }
+            }
+        }
+        let mut handle = tokio::task::spawn_blocking(fetch_fn);
+        let ip = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                handle.abort();
+                return Err(BroomieError::Cancelled);
+            }
+            res = &mut handle => {
+                res.map_err(|e| BroomieError::Other(format!("public ip probe join error: {e}")))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let sampled_at = Utc::now();
+        *self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((ip.clone(), sampled_at, Instant::now()));
+        Self::emit(&events, CoreEvent::PublicIpReady { ip, sampled_at }).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_get_network_usage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let snapshot = self
+            .network_usage_ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(schedule);
+        Self::emit(&events, CoreEvent::NetworkUsageUpdated(snapshot)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_reset_network_usage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot reset network usage ledger in read-only mode".to_string(),
+            ));
+        }
+        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let snapshot = {
+            let mut ledger = self
+                .network_usage_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let raw_rx = ledger.last_raw_rx_bytes;
+            let raw_tx = ledger.last_raw_tx_bytes;
+            ledger.reset(raw_rx, raw_tx, Utc::now());
+            self.network_usage_gen.fetch_add(1, Ordering::AcqRel);
+            ledger.snapshot(schedule)
+        };
+        let path = self.network_usage_path();
+        let ledger = Arc::clone(&self.network_usage_ledger);
+        let save_lock = Arc::clone(&self.network_usage_save_lock);
+        let gen_counter = Arc::clone(&self.network_usage_gen);
+        let saved_gen = Arc::clone(&self.network_usage_saved_gen);
+        let last_save = Arc::clone(&self.last_network_usage_save);
+        tokio::task::spawn_blocking(move || {
+            persist_network_usage_latest(
+                &path,
+                &ledger,
+                &save_lock,
+                &gen_counter,
+                &saved_gen,
+                &last_save,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("network usage save join error: {e}")))??;
+        Self::emit(&events, CoreEvent::NetworkUsageUpdated(snapshot)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_network_usage_report(
+        &self,
+        path: PathBuf,
+        format: broomie_monitor::NetworkUsageExportFormat,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot export network usage report in read-only mode".to_string(),
+            ));
+        }
+        let validated_path = self.guard.validate_recovery_target(&path)?;
+        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let report_text = {
+            let ledger = self
+                .network_usage_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ledger.export_report(format, schedule, Utc::now())
+        };
+        let guard = self.guard.clone();
+        let target = validated_path.clone();
+        let cancel_bg = cancel.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+            use std::io::Write;
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            let existing_target_err = |target: &Path| -> BroomieError {
+                if let Ok(meta) = std::fs::symlink_metadata(target) {
+                    if meta.file_type().is_symlink() {
+                        return BroomieError::SafetyViolation(
+                            crate::error::SafetyError::SymlinkEscape {
+                                path: target.to_path_buf(),
+                                target: std::fs::read_link(target)
+                                    .unwrap_or_else(|_| target.to_path_buf()),
+                                allowed_root: target.parent().unwrap_or(target).to_path_buf(),
+                            },
+                        );
+                    }
+                    if meta.is_dir() {
+                        return BroomieError::Other(format!(
+                            "export target '{}' is a directory",
+                            target.display()
+                        ));
+                    }
+                }
+                BroomieError::Other(format!(
+                    "refusing to overwrite existing file '{}'",
+                    target.display()
+                ))
+            };
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(existing_target_err(&target));
+            }
+            let parent = match target.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => {
+                    std::fs::create_dir_all(dir)?;
+                    dir
+                }
+                _ => Path::new("."),
+            };
+            guard.validate_recovery_target(&target)?;
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            let base = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("network_usage_report");
+            static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            struct RemoveTempOnDrop(PathBuf);
+            impl Drop for RemoveTempOnDrop {
+                fn drop(&mut self) {
+                    drop(std::fs::remove_file(&self.0));
+                }
+            }
+            let pid = std::process::id();
+            let (mut file, tmp_path) = {
+                let mut created = None;
+                let mut last_err = None;
+                for attempt in 0..16_u64 {
+                    let nanos = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate =
+                        parent.join(format!(".{base}.{pid}.{nanos}.{seq}.{attempt}.tmp"));
+                    let mut open_opts = std::fs::OpenOptions::new();
+                    open_opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        open_opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+                    }
+                    match open_opts.open(&candidate) {
+                        Ok(f) => {
+                            created = Some((f, candidate));
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            last_err = Some(err);
+                        }
+                        Err(err) => return Err(BroomieError::Io(err)),
+                    }
+                }
+                match created {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(BroomieError::Io(last_err.unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "failed to create unique temp file for export",
+                            )
+                        })));
+                    }
+                }
+            };
+            // Guard only after `open()` succeeds so collisions never delete foreign files.
+            let _tmp_guard = RemoveTempOnDrop(tmp_path.clone());
+            file.write_all(report_text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            // `hard_link` atomically fails with AlreadyExists if `target` appeared in the
+            // meantime, never follows symlinks, and never silently overwrites existing files.
+            match std::fs::hard_link(&tmp_path, &target) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(existing_target_err(&target))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    // Fallback for filesystems without hard links (e.g. FAT32/exFAT/network mounts).
+                    let mut open_opts = std::fs::OpenOptions::new();
+                    open_opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        open_opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+                    }
+                    let mut direct_file = match open_opts.open(&target) {
+                        Ok(f) => f,
+                        Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err(existing_target_err(&target));
+                        }
+                        Err(open_err) => return Err(BroomieError::Io(open_err)),
+                    };
+                    let direct_res = (|| -> Result<(), std::io::Error> {
+                        direct_file.write_all(report_text.as_bytes())?;
+                        direct_file.sync_all()?;
+                        Ok(())
+                    })();
+                    drop(direct_file);
+                    if let Err(write_err) = direct_res {
+                        drop(std::fs::remove_file(&target));
+                        return Err(BroomieError::Io(write_err));
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(BroomieError::Io(err)),
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("network usage export join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::NetworkUsageExported {
+                path: validated_path,
+                format,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_sample_network_context(
         &self,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        Self::cmd_sample_network_context_with(events, cancel, |cancel_bg| {
+        let show_latency = !self.read_only && self.read_config().menubar_stats.show_latency_probe;
+        let (public_ip, public_ip_updated_at) = self.cached_public_ip_pair();
+        let latency_cache = Arc::clone(&self.latency_cache);
+        Self::cmd_sample_network_context_with(events, cancel, move |cancel_bg| {
             if cancel_bg.is_cancelled() {
                 return Err(BroomieError::Cancelled);
             }
@@ -1799,12 +2232,49 @@ impl RealCoreBackend {
             let tailscale_exposures = broomie_monitor::sample_tailscale_serve_exposures_with_probe(
                 &broomie_monitor::SystemTailscaleServeProbe,
             );
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            let latency = if show_latency {
+                let cached = latency_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some((snap, ts)) = cached
+                    && ts.elapsed() < LATENCY_CACHE_TTL
+                {
+                    Some(snap)
+                } else {
+                    let fresh = broomie_monitor::probe_network_latency_with_cancel(
+                        broomie_monitor::DEFAULT_LATENCY_TARGETS,
+                        LATENCY_PROBE_TIMEOUT,
+                        || cancel_bg.is_cancelled(),
+                    );
+                    if cancel_bg.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+                    if let Some(snap) = fresh {
+                        *latency_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((snap.clone(), Instant::now()));
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             Ok(crate::events::NetworkContextSnapshot {
                 wifi,
                 lan_neighbors,
                 interfaces,
                 dns_posture,
                 tailscale_exposures,
+                public_ip,
+                public_ip_updated_at,
+                latency,
                 sampled_at: Utc::now(),
             })
         })
@@ -2851,8 +3321,40 @@ pub(crate) fn dispatch_alert_to_sinks_for_config(
     outcomes
 }
 
+pub(super) fn persist_network_usage_latest(
+    path: &Path,
+    ledger: &Arc<Mutex<broomie_monitor::NetworkUsageLedger>>,
+    save_lock: &Arc<Mutex<()>>,
+    gen_counter: &Arc<AtomicU64>,
+    saved_gen: &Arc<AtomicU64>,
+    last_save: &Arc<Mutex<Option<Instant>>>,
+) -> Result<(), std::io::Error> {
+    let _save_guard = save_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (snapshot, cur_gen) = {
+        let guard = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur_gen = gen_counter.load(Ordering::Acquire);
+        if cur_gen <= saved_gen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        (guard.clone(), cur_gen)
+    };
+    snapshot.save_atomic(path)?;
+    saved_gen.store(cur_gen, Ordering::Release);
+    *last_save
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    Ok(())
+}
+
 #[cfg(feature = "http-client")]
-fn fetch_public_ip_https_sync() -> Option<String> {
+fn fetch_public_ip_https_sync_with_cancel(cancel: &CancellationToken) -> Option<String> {
+    if cancel.is_cancelled() {
+        return None;
+    }
     let mut opts = broomie_platform::http::HttpRequestOptions::get("https://api.ipify.org");
     opts.timeout = Duration::from_secs(3);
     opts.connect_timeout = Some(Duration::from_secs(2));
@@ -2861,8 +3363,8 @@ fn fetch_public_ip_https_sync() -> Option<String> {
     opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
     opts.max_response_bytes = 64;
 
-    let resp = broomie_platform::http::execute(&opts, &CancellationToken::new()).ok()?;
-    if !(200..300).contains(&resp.status) {
+    let resp = broomie_platform::http::execute(&opts, cancel).ok()?;
+    if cancel.is_cancelled() || !(200..300).contains(&resp.status) {
         return None;
     }
     let ip_str = String::from_utf8(resp.body).ok()?;
@@ -2875,8 +3377,12 @@ fn fetch_public_ip_https_sync() -> Option<String> {
 }
 
 #[cfg(not(feature = "http-client"))]
-fn fetch_public_ip_https_sync() -> Option<String> {
+fn fetch_public_ip_https_sync_with_cancel(_cancel: &CancellationToken) -> Option<String> {
     None
+}
+
+fn fetch_public_ip_https_sync() -> Option<String> {
+    fetch_public_ip_https_sync_with_cancel(&CancellationToken::new())
 }
 
 #[cfg(feature = "http-client")]
@@ -3838,6 +4344,9 @@ mod tests {
                     interfaces: Vec::new(),
                     dns_posture: None,
                     tailscale_exposures: Vec::new(),
+                    public_ip: None,
+                    public_ip_updated_at: None,
+                    latency: None,
                     sampled_at: Utc::now(),
                 })
             })
@@ -3929,5 +4438,308 @@ mod tests {
             .expect("network anomaly tick");
         assert_eq!(mock.list_full_calls(), 0);
         assert_eq!(mock.list_light_calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn sample_public_ip_honors_cache_force_and_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+        let (tx, mut rx) = mpsc::channel(8);
+
+        // Cancelled before entry must not call fetch_fn.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = backend
+            .cmd_sample_public_ip_with(false, tx.clone(), cancelled, || {
+                panic!("fetch_fn must not run when cancelled")
+            })
+            .await
+            .expect_err("cancelled");
+        assert!(matches!(err, BroomieError::Cancelled));
+
+        // First call populates cache.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c1 = std::sync::Arc::clone(&calls);
+        backend
+            .cmd_sample_public_ip_with(false, tx.clone(), CancellationToken::new(), move || {
+                c1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("203.0.113.10".to_string())
+            })
+            .await
+            .expect("first fetch");
+        let ev1 = rx.recv().await.expect("ev1");
+        assert!(matches!(
+            ev1,
+            CoreEvent::PublicIpReady {
+                ip: Some(ref ip),
+                ..
+            } if ip == "203.0.113.10"
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Second non-forced call hits cache.
+        let c2 = std::sync::Arc::clone(&calls);
+        backend
+            .cmd_sample_public_ip_with(false, tx.clone(), CancellationToken::new(), move || {
+                c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("198.51.100.1".to_string())
+            })
+            .await
+            .expect("cached fetch");
+        let ev2 = rx.recv().await.expect("ev2");
+        assert!(matches!(
+            ev2,
+            CoreEvent::PublicIpReady {
+                ip: Some(ref ip),
+                ..
+            } if ip == "203.0.113.10"
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Forced call bypasses cache.
+        let c3 = std::sync::Arc::clone(&calls);
+        backend
+            .cmd_sample_public_ip_with(true, tx, CancellationToken::new(), move || {
+                c3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("198.51.100.99".to_string())
+            })
+            .await
+            .expect("forced fetch");
+        let ev3 = rx.recv().await.expect("ev3");
+        assert!(matches!(
+            ev3,
+            CoreEvent::PublicIpReady {
+                ip: Some(ref ip),
+                ..
+            } if ip == "198.51.100.99"
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn network_usage_records_resets_persists_and_exports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home.clone());
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+        let (tx, mut rx) = mpsc::channel(8);
+
+        backend.record_network_usage_sample(1_000, 500, Some(100));
+        backend.record_network_usage_sample(5_096, 2_548, Some(102));
+
+        backend
+            .cmd_get_network_usage(tx.clone())
+            .await
+            .expect("get usage");
+        let ev = rx.recv().await.expect("usage event");
+        match ev {
+            CoreEvent::NetworkUsageUpdated(snap) => {
+                assert_eq!(snap.cumulative_rx_bytes, 4_096);
+                assert_eq!(snap.cumulative_tx_bytes, 2_048);
+                assert_eq!(snap.session_rx_bytes, 4_096);
+                assert_eq!(snap.session_tx_bytes, 2_048);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let export_path = dir.path().join("exports").join("usage.csv");
+        backend
+            .cmd_export_network_usage_report(
+                export_path.clone(),
+                broomie_monitor::NetworkUsageExportFormat::Csv,
+                tx.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("export usage");
+        let ev2 = rx.recv().await.expect("export event");
+        assert!(matches!(
+            ev2,
+            CoreEvent::NetworkUsageExported {
+                format: broomie_monitor::NetworkUsageExportFormat::Csv,
+                ..
+            }
+        ));
+        let csv = std::fs::read_to_string(&export_path).expect("read csv");
+        assert!(csv.starts_with("date,rx_bytes,tx_bytes,total_bytes\n"));
+        assert!(csv.contains(",4096,2048,6144\n"));
+
+        backend
+            .cmd_reset_network_usage(tx.clone())
+            .await
+            .expect("reset usage");
+        let ev3 = rx.recv().await.expect("reset event");
+        match ev3 {
+            CoreEvent::NetworkUsageUpdated(snap) => {
+                assert_eq!(snap.cumulative_rx_bytes, 0);
+                assert_eq!(snap.cumulative_tx_bytes, 0);
+                assert!(snap.daily.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            backend.network_usage_path().is_file(),
+            "reset must persist network_usage.json immediately"
+        );
+
+        // Exporting over an existing file must fail cleanly instead of overwriting.
+        let overwrite_err = backend
+            .cmd_export_network_usage_report(
+                export_path.clone(),
+                broomie_monitor::NetworkUsageExportFormat::Csv,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("must refuse overwriting existing export");
+        assert!(overwrite_err.to_string().contains("refusing to overwrite"));
+    }
+
+    #[tokio::test]
+    async fn network_usage_drop_flushes_dirty_ledger_and_reset_preserves_anchor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let usage_path = paths.data_dir.join("network_usage.json");
+
+        {
+            let backend = RealCoreBackend::new_with_paths(paths.clone()).expect("real backend");
+            backend.record_network_usage_sample(10_000, 5_000, Some(100));
+            backend.record_network_usage_sample(12_000, 6_000, Some(105));
+            let (tx, mut rx) = mpsc::channel(4);
+            backend.cmd_reset_network_usage(tx).await.expect("reset");
+            let _ = rx.recv().await;
+            // After reset, anchor must remain (12_000, 6_000) so next sample counts delta only.
+            backend.record_network_usage_sample(13_000, 6_500, Some(110));
+            let ledger = backend.network_usage_ledger.lock().expect("ledger lock");
+            assert_eq!(ledger.cumulative_rx_bytes, 1_000);
+            assert_eq!(ledger.cumulative_tx_bytes, 500);
+            assert_eq!(ledger.last_raw_rx_bytes, 13_000);
+            assert_eq!(ledger.last_raw_tx_bytes, 6_500);
+        }
+
+        // Drop must have flushed the latest dirty state to disk.
+        let reloaded = broomie_monitor::NetworkUsageLedger::load_from_path(&usage_path)
+            .expect("reloaded ledger");
+        assert_eq!(reloaded.cumulative_rx_bytes, 1_000);
+        assert_eq!(reloaded.cumulative_tx_bytes, 500);
+    }
+
+    #[tokio::test]
+    async fn network_usage_stale_saver_cannot_overwrite_newer_reset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+
+        backend.record_network_usage_sample(100, 100, Some(10));
+        backend.record_network_usage_sample(5_100, 2_100, Some(20));
+
+        // Hold save_lock to simulate a stalled pre-reset saver thread.
+        let save_guard = backend.network_usage_save_lock.lock().expect("save lock");
+        let path = backend.network_usage_path();
+        let ledger = Arc::clone(&backend.network_usage_ledger);
+        let save_lock = Arc::clone(&backend.network_usage_save_lock);
+        let gen_counter = Arc::clone(&backend.network_usage_gen);
+        let saved_gen = Arc::clone(&backend.network_usage_saved_gen);
+        let last_save = Arc::clone(&backend.last_network_usage_save);
+        let stalled = tokio::task::spawn_blocking(move || {
+            persist_network_usage_latest(
+                &path,
+                &ledger,
+                &save_lock,
+                &gen_counter,
+                &saved_gen,
+                &last_save,
+            )
+        });
+
+        // Perform reset while stalled saver waits on save_lock.
+        let reset_ev = {
+            let mut l = backend.network_usage_ledger.lock().expect("ledger");
+            let rx = l.last_raw_rx_bytes;
+            let tx = l.last_raw_tx_bytes;
+            l.reset(rx, tx, Utc::now());
+            backend.network_usage_gen.fetch_add(1, Ordering::AcqRel);
+            l.snapshot(broomie_monitor::NetworkUsageResetSchedule::Never)
+        };
+        assert_eq!(reset_ev.cumulative_rx_bytes, 0);
+        drop(save_guard);
+
+        stalled.await.expect("join").expect("persist ok");
+        let reloaded =
+            broomie_monitor::NetworkUsageLedger::load_from_path(&backend.network_usage_path())
+                .expect("reloaded ledger");
+        assert_eq!(reloaded.cumulative_rx_bytes, 0);
+        assert_eq!(reloaded.cumulative_tx_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn public_ip_cancelled_after_fetch_does_not_populate_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+        let (tx, _rx) = mpsc::channel(4);
+
+        let cancel = CancellationToken::new();
+        let cancel_in_fn = cancel.clone();
+        let err = backend
+            .cmd_sample_public_ip_with(true, tx, cancel, move || {
+                cancel_in_fn.cancel();
+                Some("203.0.113.77".to_string())
+            })
+            .await
+            .expect_err("must cancel");
+        assert!(matches!(err, BroomieError::Cancelled));
+        assert!(
+            backend
+                .public_ip_cache
+                .lock()
+                .expect("cache lock")
+                .is_none(),
+            "cancelled fetch must not write public_ip_cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_usage_export_rejects_symlink_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+        let (tx, _rx) = mpsc::channel::<CoreEvent>(4);
+
+        {
+            let target_real = dir.path().join("real.csv");
+            std::fs::write(&target_real, "keep").expect("write real");
+            let symlink_path = dir.path().join("link.csv");
+            std::os::unix::fs::symlink(&target_real, &symlink_path).expect("symlink");
+            let err = backend
+                .cmd_export_network_usage_report(
+                    symlink_path,
+                    broomie_monitor::NetworkUsageExportFormat::Csv,
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("must reject symlink");
+            assert!(matches!(err, BroomieError::SafetyViolation(_)));
+            assert_eq!(
+                std::fs::read_to_string(&target_real).expect("read real"),
+                "keep"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = (backend, tx);
     }
 }

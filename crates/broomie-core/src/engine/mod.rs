@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -167,6 +167,8 @@ impl CoalescingProgressSender {
 
 pub(super) type CachedBootProfile = Arc<Mutex<Option<(BootProfileReport, Vec<BootServiceDelta>)>>>;
 
+type PublicIpCache = Arc<Mutex<Option<(Option<String>, chrono::DateTime<chrono::Utc>, Instant)>>>;
+
 /// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
 /// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
 pub struct RealCoreBackend {
@@ -207,10 +209,34 @@ pub struct RealCoreBackend {
     pub(super) last_boot_profile: CachedBootProfile,
     pub(super) trigger_telemetry_cache: Arc<Mutex<v13::TriggerTelemetryCache>>,
     pub(super) process_write_batcher: Arc<Mutex<Option<Arc<broomie_storage::ProcessWriteBatcher>>>>,
+    pub(super) public_ip_cache: PublicIpCache,
+    pub(super) latency_cache:
+        Arc<Mutex<Option<(broomie_monitor::NetworkLatencySnapshot, Instant)>>>,
+    pub(super) network_usage_ledger: Arc<Mutex<broomie_monitor::NetworkUsageLedger>>,
+    pub(super) network_usage_save_lock: Arc<Mutex<()>>,
+    pub(super) network_usage_gen: Arc<AtomicU64>,
+    pub(super) network_usage_saved_gen: Arc<AtomicU64>,
+    pub(super) last_network_usage_save: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Drop for RealCoreBackend {
     fn drop(&mut self) {
+        if !self.read_only
+            && self.network_usage_gen.load(Ordering::Acquire)
+                > self.network_usage_saved_gen.load(Ordering::Acquire)
+        {
+            let path = self.network_usage_path();
+            if let Err(err) = v13::persist_network_usage_latest(
+                &path,
+                &self.network_usage_ledger,
+                &self.network_usage_save_lock,
+                &self.network_usage_gen,
+                &self.network_usage_saved_gen,
+                &self.last_network_usage_save,
+            ) {
+                tracing::debug!(%err, path = %path.display(), "failed to flush network usage ledger on drop");
+            }
+        }
         self.shutdown_process_write_batcher();
         crate::safety::flush_pending_staging_drains();
         v14::clear_all_unlocked_volumes(&self.unlocked_volumes);
@@ -376,6 +402,10 @@ impl RealCoreBackend {
         let guard = SafetyGuard::new(&paths, profile.privilege);
         let sys = Arc::new(SysProcessBackend::new());
         let allow_live_host_hygiene_cli = paths.is_real_home();
+        let initial_net_usage = broomie_monitor::NetworkUsageLedger::load_from_path(
+            &paths.data_dir.join("network_usage.json"),
+        )
+        .unwrap_or_else(|| broomie_monitor::NetworkUsageLedger::new(chrono::Utc::now()));
         Ok(Self {
             profile,
             paths,
@@ -413,6 +443,13 @@ impl RealCoreBackend {
             last_boot_profile: Arc::new(Mutex::new(None)),
             trigger_telemetry_cache: Arc::new(Mutex::new(v13::TriggerTelemetryCache::default())),
             process_write_batcher: Arc::new(Mutex::new(None)),
+            public_ip_cache: Arc::new(Mutex::new(None)),
+            latency_cache: Arc::new(Mutex::new(None)),
+            network_usage_ledger: Arc::new(Mutex::new(initial_net_usage)),
+            network_usage_save_lock: Arc::new(Mutex::new(())),
+            network_usage_gen: Arc::new(AtomicU64::new(0)),
+            network_usage_saved_gen: Arc::new(AtomicU64::new(0)),
+            last_network_usage_save: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -835,6 +872,10 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SampleNetworkTimeline { .. }
         | CoreCommand::SampleNetworkAnomalies
         | CoreCommand::SampleNetworkContext
+        | CoreCommand::SamplePublicIp { .. }
+        | CoreCommand::GetNetworkUsage
+        | CoreCommand::ResetNetworkUsage
+        | CoreCommand::ExportNetworkUsageReport { .. }
         | CoreCommand::ExportNetworkPcap { .. }
         | CoreCommand::InspectNetworkPcap { .. }
         | CoreCommand::ImportWinapp2Ini { .. }
@@ -1751,6 +1792,15 @@ impl RealCoreBackend {
             CoreCommand::SampleNetworkAnomalies => self.cmd_sample_network_anomalies(events).await,
             CoreCommand::SampleNetworkContext => {
                 self.cmd_sample_network_context(events, cancel).await
+            }
+            CoreCommand::SamplePublicIp { force } => {
+                self.cmd_sample_public_ip(force, events, cancel).await
+            }
+            CoreCommand::GetNetworkUsage => self.cmd_get_network_usage(events).await,
+            CoreCommand::ResetNetworkUsage => self.cmd_reset_network_usage(events).await,
+            CoreCommand::ExportNetworkUsageReport { path, format } => {
+                self.cmd_export_network_usage_report(path, format, events, cancel)
+                    .await
             }
             CoreCommand::ExportNetworkPcap {
                 out_path,

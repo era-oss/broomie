@@ -240,6 +240,10 @@ pub enum TaskKind {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     SampleNetworkContext,
+    SamplePublicIp,
+    GetNetworkUsage,
+    ResetNetworkUsage,
+    ExportNetworkUsageReport,
     SampleSleepBlockers,
     SampleSocketInspection,
     SampleBootProfileDeltas,
@@ -512,6 +516,10 @@ impl TaskKind {
             CoreCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
             CoreCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
             CoreCommand::SampleNetworkContext => Self::SampleNetworkContext,
+            CoreCommand::SamplePublicIp { .. } => Self::SamplePublicIp,
+            CoreCommand::GetNetworkUsage => Self::GetNetworkUsage,
+            CoreCommand::ResetNetworkUsage => Self::ResetNetworkUsage,
+            CoreCommand::ExportNetworkUsageReport { .. } => Self::ExportNetworkUsageReport,
             CoreCommand::SampleSleepBlockers => Self::SampleSleepBlockers,
             CoreCommand::SampleSocketInspection => Self::SampleSocketInspection,
             CoreCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
@@ -625,6 +633,10 @@ impl TaskKind {
                 | Self::SampleNetworkTimeline
                 | Self::SampleNetworkAnomalies
                 | Self::SampleNetworkContext
+                | Self::SamplePublicIp
+                | Self::GetNetworkUsage
+                | Self::ResetNetworkUsage
+                | Self::ExportNetworkUsageReport
                 | Self::SampleSleepBlockers
                 | Self::SampleSocketInspection
                 | Self::SampleBootProfileDeltas
@@ -907,6 +919,10 @@ impl TaskKind {
             | Self::QuitProcess
             | Self::ExportMonitorSnapshot
             | Self::SampleNetworkContext
+            | Self::SamplePublicIp
+            | Self::GetNetworkUsage
+            | Self::ResetNetworkUsage
+            | Self::ExportNetworkUsageReport
             | Self::SampleSleepBlockers
             | Self::SampleSocketInspection
             | Self::SampleBootProfileDeltas

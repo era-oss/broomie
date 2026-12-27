@@ -43,8 +43,9 @@ use super::tools::{
     AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
 };
 use super::{
-    GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiSection, GuiUiMode, MonitorChartKind,
-    MonitorSubView, RmaExportFormat, SettingsTab, SocketStateFilter, TaskSlot,
+    GuiGuidedRecipe, GuiListKind, GuiNavContext, GuiSection, GuiUiMode, MenuBarAlertThresholdKind,
+    MonitorChartKind, MonitorSubView, PopoverProcSort, RmaExportFormat, SettingsTab,
+    SocketStateFilter, TaskSlot,
 };
 use broomie_core::monitor::MonitorExportFormat;
 
@@ -932,6 +933,20 @@ pub enum GuiAction {
     AddWorldClock(broomie_core::WorldClockEntry),
     RemoveWorldClock(usize),
     ToggleMenuBarAlerts,
+    ToggleMenuBarPublicIp,
+    ToggleMenuBarLatencyProbe,
+    SetMenuBarModuleSpacing(u8),
+    SetMenuBarTopProcessCount(u8),
+    SetMenuBarNetResetSchedule(broomie_core::NetworkUsageResetSchedule),
+    AdjustMenuBarAlertThreshold {
+        kind: MenuBarAlertThresholdKind,
+        delta: i8,
+    },
+    RefreshPublicIp,
+    PromptResetNetworkUsage,
+    ResetNetworkUsage,
+    ExportNetworkUsage(broomie_core::NetworkUsageExportFormat),
+    SetPopoverProcSort(PopoverProcSort),
     StartScreenCleanMode,
     StopScreenCleanMode {
         cancelled: bool,

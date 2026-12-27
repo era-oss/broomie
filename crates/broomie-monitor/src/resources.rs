@@ -1654,28 +1654,7 @@ fn is_loopback_iface(name: &str) -> bool {
 }
 
 fn is_virtual_or_tunnel_iface(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const VIRTUAL_PREFIXES: &[&str] = &[
-        "veth",
-        "docker",
-        "br-",
-        "virbr",
-        "cni",
-        "flannel",
-        "podman",
-        "tun",
-        "tap",
-        "wg",
-        "tailscale",
-        "utun",
-        "vethernet",
-        "vboxnet",
-        "vmnet",
-        "kube-",
-        "cali",
-        "cilium_",
-    ];
-    VIRTUAL_PREFIXES.iter().any(|p| lower.starts_with(p))
+    crate::network_anomalies::is_virtual_interface_name(name)
 }
 
 fn is_cpu_sensor(label: &str) -> bool {

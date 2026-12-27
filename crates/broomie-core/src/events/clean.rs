@@ -893,6 +893,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::SampleNetworkTimeline { .. } => Some("scan.network_timeline"),
         CoreCommand::SampleNetworkAnomalies => Some("scan.network_anomalies"),
         CoreCommand::SampleNetworkContext => Some("scan.network_context"),
+        CoreCommand::SamplePublicIp { force: false } => Some("scan.public_ip"),
         CoreCommand::SampleSleepBlockers => Some("scan.sleep_blockers"),
         CoreCommand::SampleSocketInspection => Some("scan.socket_inspection"),
         CoreCommand::SampleBootProfileDeltas => Some("scan.boot_profile_deltas"),

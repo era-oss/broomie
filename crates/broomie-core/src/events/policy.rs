@@ -233,6 +233,8 @@ impl CoreCommand {
             | Self::SampleNetworkTimeline { .. }
             | Self::SampleNetworkAnomalies
             | Self::SampleNetworkContext
+            | Self::SamplePublicIp { .. }
+            | Self::GetNetworkUsage
             | Self::SampleSleepBlockers
             | Self::SampleSocketInspection
             | Self::SampleBootProfileDeltas
@@ -571,6 +573,8 @@ impl CoreCommand {
             | Self::PushOtlpMetricsNow
             | Self::TestAlertSinksNow
             | Self::ExportNetworkPcap { .. }
+            | Self::ResetNetworkUsage
+            | Self::ExportNetworkUsageReport { .. }
             | Self::ExportRmaDiagnosticBundle { .. } => {
                 CommandPolicy::mutating(CommandDomain::Monitor)
             }
@@ -1494,6 +1498,19 @@ impl CoreCommand {
             Self::SampleNetworkContext => (
                 "broomie_monitor::network_anomalies",
                 "Monitor -> SampleNetworkContext",
+            ),
+            Self::SamplePublicIp { .. } => ("broomie_core::v13", "Monitor -> SamplePublicIp"),
+            Self::GetNetworkUsage => (
+                "broomie_monitor::network_usage",
+                "Monitor -> GetNetworkUsage",
+            ),
+            Self::ResetNetworkUsage => (
+                "broomie_monitor::network_usage",
+                "Monitor -> ResetNetworkUsage",
+            ),
+            Self::ExportNetworkUsageReport { .. } => (
+                "broomie_monitor::network_usage",
+                "Monitor -> ExportNetworkUsageReport",
             ),
             Self::SampleSleepBlockers => (
                 "broomie_monitor::hardware",

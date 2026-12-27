@@ -329,6 +329,7 @@ pub enum GuiConfirmAction {
         name: String,
         force: bool,
     },
+    ResetNetworkUsage,
 }
 
 /// Structured line entry inside [`DryRunDiffPreview`].

@@ -2230,6 +2230,7 @@ fn m2_zero_dead_keys_and_zero_tr_pick_across_cli_tui_gui() {
         "broomie-tui",
         "broomie-gui",
         "broomie-core",
+        "broomie-monitor",
         "broomie-i18n",
     ] {
         let src_dir = workspace_root.join("crates").join(crate_name).join("src");

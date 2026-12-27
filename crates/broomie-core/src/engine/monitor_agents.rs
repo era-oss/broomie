@@ -230,6 +230,17 @@ impl RealCoreBackend {
             }
         }
 
+        let uptime_secs = snapshot
+            .hardware_spec
+            .as_ref()
+            .map(|spec| spec.uptime_secs)
+            .filter(|&secs| secs > 0);
+        self.record_network_usage_sample(
+            snapshot.net_total_rx_bytes,
+            snapshot.net_total_tx_bytes,
+            uptime_secs,
+        );
+
         Ok(snapshot)
     }
 

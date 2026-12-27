@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use broomie_core::{
     AGENT_BURN_DEFAULT_5H_QUOTA_USD, AgentBurnSnapshot, BurnThreshold, DaemonEvent, Language,
-    ThemeKind, pending_safe_updates_event,
+    NetworkUsageExportFormat, ThemeKind, pending_safe_updates_event,
 };
 use broomie_i18n::{tr, tr_fmt};
 use chrono::Timelike;
@@ -27,14 +27,14 @@ use tokio::sync::mpsc;
 use super::dispatch::dispatch_live;
 use super::menubar_popover_tabs::{
     PopoverBatteryDetails, PopoverDiskVolume, PopoverFanEntry, PopoverGpuCard,
-    PopoverNetworkDetails, PopoverPowerRails, PopoverRamDetails, PopoverSleepBlocker,
-    PopoverSmartDisk, PopoverStatsDetails, PopoverThermalEntry, TrayPopoverTab, render_module_tab,
-    render_tab_bar,
+    PopoverInterfaceEntry, PopoverNetworkDetails, PopoverPowerRails, PopoverRamDetails,
+    PopoverSleepBlocker, PopoverSmartDisk, PopoverStatsDetails, PopoverThermalEntry,
+    TrayPopoverTab, render_module_tab, render_tab_bar,
 };
 use super::tray_poll::{RuneAppState, sync_live_or_tray_wakes};
 use crate::state::{
-    AppsSubView, GuiAction, GuiSection, GuiState, TrayPendingUpdates, TraySentinelPrompt,
-    format_bytes_localized, now_epoch_ms,
+    AppsSubView, GuiAction, GuiSection, GuiState, PopoverProcSort, TrayPendingUpdates,
+    TraySentinelPrompt, format_bytes_localized, now_epoch_ms,
 };
 
 const MAX_SPARK_POINTS: usize = 24;
@@ -61,6 +61,13 @@ pub enum TrayOverlayAction {
     OpenAppsUpdates,
     ToggleMenuBarPaused,
     OpenMenuBarSettings,
+    CopyText { text: String, toast_message: String },
+    RefreshPublicIp,
+    ResetNetworkUsage,
+    ExportNetworkUsage(NetworkUsageExportFormat),
+    SetTopProcessCount(u8),
+    SetTopProcessSort(PopoverProcSort),
+    ToggleShowPublicIp,
 }
 
 /// Thread-safe command bridge connecting isolated overlay state types back to [`RuneAppState`].
@@ -215,6 +222,37 @@ pub fn handle_tray_overlay_action(
             state.sync_tray_menu();
             sync_live_or_tray_wakes(state, tx, Instant::now());
         }
+        TrayOverlayAction::CopyText {
+            text,
+            toast_message,
+        } => {
+            dispatch_live(
+                state,
+                tx,
+                GuiAction::CopyText {
+                    text,
+                    toast_message,
+                },
+            );
+        }
+        TrayOverlayAction::RefreshPublicIp => {
+            dispatch_live(state, tx, GuiAction::RefreshPublicIp);
+        }
+        TrayOverlayAction::ResetNetworkUsage => {
+            dispatch_live(state, tx, GuiAction::ResetNetworkUsage);
+        }
+        TrayOverlayAction::ExportNetworkUsage(fmt) => {
+            dispatch_live(state, tx, GuiAction::ExportNetworkUsage(fmt));
+        }
+        TrayOverlayAction::SetTopProcessCount(n) => {
+            dispatch_live(state, tx, GuiAction::SetMenuBarTopProcessCount(n));
+        }
+        TrayOverlayAction::SetTopProcessSort(sort) => {
+            dispatch_live(state, tx, GuiAction::SetPopoverProcSort(sort));
+        }
+        TrayOverlayAction::ToggleShowPublicIp => {
+            dispatch_live(state, tx, GuiAction::ToggleMenuBarPublicIp);
+        }
     }
 }
 
@@ -225,6 +263,7 @@ pub struct TrayHogEntry {
     pub name: String,
     pub cpu_percent: f32,
     pub mem_bytes: u64,
+    pub disk_bps: f64,
     pub energy_impact_score: Option<f32>,
 }
 
@@ -328,26 +367,56 @@ pub(crate) fn extract_fan_rpm(gui: &GuiState) -> Option<u32> {
     })
 }
 
-fn select_top_3_indices<T>(items: &[T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<usize> {
-    let mut best: Vec<usize> = Vec::with_capacity(4);
-    for i in 0..items.len() {
-        best.push(i);
-        best.sort_by(|&a, &b| cmp(&items[a], &items[b]));
-        if best.len() > 3 {
-            best.pop();
-        }
-    }
-    best
+fn normalize_top_process_count(n: u8) -> usize {
+    if n >= 8 { 10 } else { 5 }
 }
 
-fn proc_sort_cmp(
+fn is_loopback_iface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "lo" || lower == "lo0" || lower.starts_with("lo:")
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn proc_sort_cmp_for(
+    sort: PopoverProcSort,
     a: &broomie_core::monitor::TopProcessEntry,
     b: &broomie_core::monitor::TopProcessEntry,
 ) -> std::cmp::Ordering {
-    b.cpu_percent
-        .partial_cmp(&a.cpu_percent)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+    match sort {
+        PopoverProcSort::Cpu => finite_f32(b.cpu_percent)
+            .total_cmp(&finite_f32(a.cpu_percent))
+            .then_with(|| b.mem_bytes.cmp(&a.mem_bytes)),
+        PopoverProcSort::Ram => b
+            .mem_bytes
+            .cmp(&a.mem_bytes)
+            .then_with(|| finite_f32(b.cpu_percent).total_cmp(&finite_f32(a.cpu_percent))),
+        PopoverProcSort::Disk => {
+            let da = finite_f64(a.disk_read_bytes_per_sec) + finite_f64(a.disk_write_bytes_per_sec);
+            let db = finite_f64(b.disk_read_bytes_per_sec) + finite_f64(b.disk_write_bytes_per_sec);
+            finite_f64(db)
+                .total_cmp(&finite_f64(da))
+                .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+        }
+    }
+}
+
+fn select_top_n_indices(
+    items: &[broomie_core::monitor::TopProcessEntry],
+    n: usize,
+    sort: PopoverProcSort,
+) -> Vec<usize> {
+    let limit = n.clamp(1, 10);
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by(|&a, &b| proc_sort_cmp_for(sort, &items[a], &items[b]));
+    indices.truncate(limit);
+    indices
 }
 
 fn resolve_agent_burn_from_gui(gui: &GuiState) -> AgentBurnSnapshot {
@@ -469,9 +538,11 @@ impl TrayPopoverSnapshot {
         let sentinel_remnant_prompt = resolve_sentinel_prompt_from_gui(gui);
         let pending_safe_updates = resolve_pending_safe_updates_from_gui(gui);
 
+        let top_n = normalize_top_process_count(gui.config.menubar_stats.top_process_count);
+        let proc_sort = gui.popover_proc_sort;
         let top_hogs = res
             .map(|r| {
-                select_top_3_indices(&r.top_processes, proc_sort_cmp)
+                select_top_n_indices(&r.top_processes, top_n, proc_sort)
                     .into_iter()
                     .map(|idx| {
                         let p = &r.top_processes[idx];
@@ -485,6 +556,9 @@ impl TrayPopoverSnapshot {
                             name: p.name.clone(),
                             cpu_percent: p.cpu_percent,
                             mem_bytes: p.mem_bytes,
+                            disk_bps: finite_f64(
+                                (p.disk_read_bytes_per_sec + p.disk_write_bytes_per_sec).max(0.0),
+                            ),
                             energy_impact_score,
                         }
                     })
@@ -684,21 +758,58 @@ fn build_popover_stats_details(
         })
         .unwrap_or_default();
 
-    let network = res.map(|r| {
+    let network = if res.is_some() || gui.network_context.is_some() || gui.network_usage.is_some() {
         let ctx = gui.network_context.as_deref();
         let wifi = ctx.and_then(|c| c.wifi.iter().find(|w| w.is_connected).or(c.wifi.first()));
-        let iface = ctx.and_then(|c| {
+        let primary_iface = ctx.and_then(|c| {
             c.interfaces
                 .iter()
+                .filter(|i| !is_loopback_iface_name(&i.name))
                 .find(|i| i.is_up)
-                .or(c.interfaces.first())
+                .or_else(|| {
+                    c.interfaces
+                        .iter()
+                        .find(|i| !is_loopback_iface_name(&i.name))
+                })
         });
+        let interfaces: Vec<PopoverInterfaceEntry> = ctx
+            .map(|c| {
+                c.interfaces
+                    .iter()
+                    .filter(|i| !is_loopback_iface_name(&i.name))
+                    .take(6)
+                    .map(|i| PopoverInterfaceEntry {
+                        name: i.name.clone(),
+                        ipv4: i.ipv4.clone(),
+                        ipv6: i.ipv6.clone(),
+                        gateway: i.gateway.clone(),
+                        mac_address: i.mac_address.clone(),
+                        dns_servers: i.dns_servers.clone(),
+                        link_speed_mbps: i.link_speed_mbps,
+                        is_up: i.is_up,
+                        is_wifi: i.is_wifi,
+                        is_virtual: i.is_virtual,
+                        rx_bytes: i.rx_bytes,
+                        tx_bytes: i.tx_bytes,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lang = gui.active_lang();
         let dns_encrypted_label = ctx.and_then(|c| {
             c.dns_posture.as_ref().map(|dp| {
                 if dp.overall_encrypted {
-                    format!("Encrypted ({})", dp.encrypted_count)
+                    format!(
+                        "{} ({})",
+                        tr(lang, "network.dns_posture.encrypted"),
+                        dp.encrypted_count
+                    )
                 } else if dp.plaintext_count > 0 {
-                    format!("Plaintext ({})", dp.plaintext_count)
+                    format!(
+                        "{} ({})",
+                        tr(lang, "network.dns_posture.plaintext"),
+                        dp.plaintext_count
+                    )
                 } else {
                     dp.summary.clone()
                 }
@@ -714,37 +825,73 @@ fn build_popover_stats_details(
                         let bps = p.rx_bytes_per_sec.saturating_add(p.tx_bytes_per_sec) as f64;
                         (bps > 0.0).then(|| (p.process_name.clone(), p.pid, bps))
                     })
-                    .take(4)
+                    .take(5)
                     .collect()
             })
             .filter(|v: &Vec<_>| !v.is_empty())
             .unwrap_or_else(|| {
-                r.top_processes
-                    .iter()
-                    .filter_map(|p| {
-                        p.network_bytes_per_sec
-                            .filter(|&b| b > 0.0)
-                            .map(|b| (p.name.clone(), p.pid, b))
-                    })
-                    .take(4)
-                    .collect()
+                res.map(|r| {
+                    r.top_processes
+                        .iter()
+                        .filter_map(|p| {
+                            p.network_bytes_per_sec
+                                .filter(|&b| b > 0.0)
+                                .map(|b| (p.name.clone(), p.pid, b))
+                        })
+                        .take(5)
+                        .collect()
+                })
+                .unwrap_or_default()
             });
-        PopoverNetworkDetails {
-            total_rx_bytes: r.net_total_rx_bytes,
-            total_tx_bytes: r.net_total_tx_bytes,
+        let public_ip = if gui.public_ip_updated_at.is_some() {
+            gui.public_ip.clone()
+        } else {
+            gui.public_ip
+                .clone()
+                .or_else(|| ctx.and_then(|c| c.public_ip.clone()))
+        };
+        let latency_ms = mb
+            .show_latency_probe
+            .then(|| ctx.and_then(|c| c.latency.as_ref().and_then(|l| l.rtt_ms)))
+            .flatten();
+        let is_online = mb
+            .show_latency_probe
+            .then(|| ctx.and_then(|c| c.latency.as_ref().map(|l| l.reachable)))
+            .flatten();
+        let usage = gui.network_usage.as_ref();
+        Some(PopoverNetworkDetails {
+            total_rx_bytes: res.map_or(0, |r| r.net_total_rx_bytes),
+            total_tx_bytes: res.map_or(0, |r| r.net_total_tx_bytes),
             wifi_ssid: wifi.map(|w| w.ssid.clone()),
             wifi_rssi_dbm: wifi.and_then(|w| w.signal_dbm),
             wifi_security: wifi.and_then(|w| w.security.clone()),
             wifi_channel: wifi.and_then(|w| w.channel.map(|c| c.to_string())),
-            iface_name: iface.map(|i| i.name.clone()),
-            ipv4: iface.and_then(|i| i.ipv4.clone()),
-            ipv6: iface.and_then(|i| i.ipv6.clone()),
-            gateway: iface.and_then(|i| i.gateway.clone()),
-            link_speed_mbps: iface.and_then(|i| i.link_speed_mbps),
+            iface_name: primary_iface.map(|i| i.name.clone()),
+            ipv4: primary_iface.and_then(|i| i.ipv4.clone()),
+            ipv6: primary_iface.and_then(|i| i.ipv6.clone()),
+            gateway: primary_iface.and_then(|i| i.gateway.clone()),
+            link_speed_mbps: primary_iface.and_then(|i| i.link_speed_mbps),
             dns_encrypted_label,
+            public_ip,
+            public_ip_refreshing: gui.public_ip_refreshing,
+            latency_ms,
+            is_online,
+            interfaces,
+            usage_session_rx: usage.map(|u| u.session_rx_bytes),
+            usage_session_tx: usage.map(|u| u.session_tx_bytes),
+            usage_cumulative_rx: usage.map(|u| u.cumulative_rx_bytes),
+            usage_cumulative_tx: usage.map(|u| u.cumulative_tx_bytes),
+            usage_since_date: usage.map(|u| u.last_reset_at.format("%Y-%m-%d").to_string()),
+            usage_reset_schedule: usage
+                .map(|u| u.reset_schedule)
+                .unwrap_or(mb.net_reset_schedule),
+            show_public_ip: mb.show_public_ip,
+            show_latency_probe: mb.show_latency_probe,
             top_net_procs,
-        }
-    });
+        })
+    } else {
+        None
+    };
 
     let battery = hw.and_then(|h| {
         h.battery.as_ref().map(|b| PopoverBatteryDetails {
@@ -838,6 +985,8 @@ fn build_popover_stats_details(
         show_week_numbers: mb.show_week_numbers,
         paused: mb.paused,
         world_clocks: mb.world_clocks.clone(),
+        top_process_count: if mb.top_process_count >= 8 { 10 } else { 5 },
+        proc_sort: gui.popover_proc_sort,
     }
 }
 
@@ -916,6 +1065,11 @@ impl TrayOverlayFingerprint {
         gui.config.menubar_stats.network_speed_unit.hash(&mut h);
         gui.config.menubar_stats.show_week_numbers.hash(&mut h);
         gui.config.menubar_stats.world_clocks.hash(&mut h);
+        gui.config.menubar_stats.show_public_ip.hash(&mut h);
+        gui.config.menubar_stats.show_latency_probe.hash(&mut h);
+        gui.config.menubar_stats.top_process_count.hash(&mut h);
+        gui.config.menubar_stats.net_reset_schedule.hash(&mut h);
+        gui.popover_proc_sort.hash(&mut h);
         gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
 
         if gui.tray_popover_open {
@@ -949,7 +1103,8 @@ impl TrayOverlayFingerprint {
                     (c.round() as i32).hash(&mut h);
                 }
                 r.cpu_core_clusters.hash(&mut h);
-                for idx in select_top_3_indices(&r.top_processes, proc_sort_cmp) {
+                let top_n = normalize_top_process_count(gui.config.menubar_stats.top_process_count);
+                for idx in select_top_n_indices(&r.top_processes, top_n, gui.popover_proc_sort) {
                     let p = &r.top_processes[idx];
                     let energy = r
                         .process_energy
@@ -960,6 +1115,8 @@ impl TrayOverlayFingerprint {
                     p.name.hash(&mut h);
                     (p.cpu_percent.round() as i32).hash(&mut h);
                     p.mem_bytes.hash(&mut h);
+                    ((p.disk_read_bytes_per_sec + p.disk_write_bytes_per_sec).round() as i64)
+                        .hash(&mut h);
                     p.network_bytes_per_sec
                         .map(|v| v.round() as i64)
                         .hash(&mut h);
@@ -969,7 +1126,7 @@ impl TrayOverlayFingerprint {
                     .top_processes
                     .iter()
                     .filter(|p| p.network_bytes_per_sec.is_some_and(|b| b > 0.0))
-                    .take(4)
+                    .take(5)
                 {
                     (
                         p.pid,
@@ -1032,8 +1189,14 @@ impl TrayOverlayFingerprint {
                 (r.net_total_rx_bytes, r.net_total_tx_bytes).hash(&mut h);
             }
             if let Some(bw) = gui.process_bandwidth.as_ref() {
-                bw.processes.len().min(4).hash(&mut h);
-                for p in bw.processes.iter().take(4) {
+                let active_bw: Vec<_> = bw
+                    .processes
+                    .iter()
+                    .filter(|p| p.rx_bytes_per_sec.saturating_add(p.tx_bytes_per_sec) > 0)
+                    .take(5)
+                    .collect();
+                active_bw.len().hash(&mut h);
+                for p in active_bw {
                     (
                         p.pid,
                         &p.process_name,
@@ -1137,6 +1300,22 @@ impl TrayOverlayFingerprint {
             } else {
                 0usize.hash(&mut h);
             }
+            gui.public_ip.hash(&mut h);
+            gui.public_ip_updated_at.is_some().hash(&mut h);
+            gui.public_ip_refreshing.hash(&mut h);
+            if let Some(u) = gui.network_usage.as_ref() {
+                (
+                    u.session_rx_bytes,
+                    u.session_tx_bytes,
+                    u.cumulative_rx_bytes,
+                    u.cumulative_tx_bytes,
+                    u.last_reset_at.timestamp(),
+                    u.reset_schedule,
+                )
+                    .hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
             if let Some(net) = gui.network_context.as_deref() {
                 net.wifi
                     .iter()
@@ -1144,11 +1323,34 @@ impl TrayOverlayFingerprint {
                     .or(net.wifi.first())
                     .map(|w| (&w.ssid, w.signal_dbm, &w.security, w.channel))
                     .hash(&mut h);
-                net.interfaces
+                let active_ifaces: Vec<_> = net
+                    .interfaces
                     .iter()
-                    .find(|i| i.is_up)
-                    .or(net.interfaces.first())
-                    .map(|i| (&i.name, &i.ipv4, &i.ipv6, &i.gateway, i.link_speed_mbps))
+                    .filter(|i| !is_loopback_iface_name(&i.name))
+                    .take(6)
+                    .collect();
+                active_ifaces.len().hash(&mut h);
+                for i in active_ifaces {
+                    (
+                        &i.name,
+                        &i.ipv4,
+                        &i.ipv6,
+                        &i.gateway,
+                        i.link_speed_mbps,
+                        &i.mac_address,
+                        i.is_virtual,
+                        i.is_up,
+                        i.is_wifi,
+                        i.rx_bytes,
+                        i.tx_bytes,
+                        &i.dns_servers,
+                    )
+                        .hash(&mut h);
+                }
+                net.public_ip.hash(&mut h);
+                net.latency
+                    .as_ref()
+                    .map(|l| (l.reachable, l.rtt_ms.map(|r| r.round() as i32)))
                     .hash(&mut h);
                 net.dns_posture
                     .as_ref()
@@ -1199,6 +1401,7 @@ pub struct TrayPopoverState {
     pub active_tab: TrayPopoverTab,
     pub calendar_year: i32,
     pub calendar_month: u32,
+    pub confirm_reset_usage: bool,
 }
 
 impl TrayPopoverState {
@@ -1210,6 +1413,7 @@ impl TrayPopoverState {
             active_tab: TrayPopoverTab::Overview,
             calendar_year: 0,
             calendar_month: 0,
+            confirm_reset_usage: false,
         }
     }
 
@@ -1404,8 +1608,6 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
             .role("dialog")
             .label(tr(lang, "tray.popover.title"))
             .w_full()
-            .h_full()
-            .min_h(0.0)
             .padding(14.0)
             .gap(10.0)
             .radius(k.radius.lg)
@@ -1593,11 +1795,112 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .min_w(0.0),
         );
 
-    let mut hogs_col = col().key("tray-popover-hogs").w_full().gap(4.0).child(
-        text(tr(lang, "tray.popover.top_hogs"))
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
-    );
+    let active_top_n = normalize_top_process_count(snap.details.top_process_count);
+    let active_sort = snap.details.proc_sort;
+    let hogs_header = row()
+        .key("tray-popover-hogs-header")
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(tr(lang, "tray.popover.top_hogs"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            Button::new(tr_fmt(lang, "menubar.procs.top_n", &[("n", "5")]))
+                .variant(if active_top_n == 5 {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SetTopProcessCount(5));
+                    }
+                })
+                .build(k)
+                .key("tray-popover-hogs-top-5"),
+        )
+        .child(
+            Button::new(tr_fmt(lang, "menubar.procs.top_n", &[("n", "10")]))
+                .variant(if active_top_n == 10 {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SetTopProcessCount(10));
+                    }
+                })
+                .build(k)
+                .key("tray-popover-hogs-top-10"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.procs.sort_cpu"))
+                .variant(if active_sort == PopoverProcSort::Cpu {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SetTopProcessSort(PopoverProcSort::Cpu));
+                    }
+                })
+                .build(k)
+                .key("tray-popover-hogs-sort-cpu"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.procs.sort_ram"))
+                .variant(if active_sort == PopoverProcSort::Ram {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SetTopProcessSort(PopoverProcSort::Ram));
+                    }
+                })
+                .build(k)
+                .key("tray-popover-hogs-sort-ram"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.procs.sort_disk"))
+                .variant(if active_sort == PopoverProcSort::Disk {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SetTopProcessSort(PopoverProcSort::Disk));
+                    }
+                })
+                .build(k)
+                .key("tray-popover-hogs-sort-disk"),
+        );
+
+    let mut hogs_col = col()
+        .key("tray-popover-hogs")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(hogs_header);
     if snap.top_hogs.is_empty() {
         hogs_col = hogs_col.child(
             text(tr(lang, "tray.popover.top_hogs_empty"))
@@ -1605,10 +1908,39 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .color(k.c.text_faint),
         );
     } else {
-        for (idx, hog) in snap.top_hogs.iter().take(3).enumerate() {
+        let mut list = col().w_full().min_w(0.0).gap(4.0);
+        for (idx, hog) in snap.top_hogs.iter().take(active_top_n).enumerate() {
             let pid_kill = hog.pid;
             let pid_renice = hog.pid;
-            hogs_col = hogs_col.child(
+            let metric_text = match active_sort {
+                PopoverProcSort::Disk => format!(
+                    "{} · {:.0}%",
+                    snap.details.speed_unit.format_rate(hog.disk_bps),
+                    hog.cpu_percent
+                ),
+                PopoverProcSort::Ram => format!(
+                    "{} · {:.0}%",
+                    format_bytes_localized(lang, hog.mem_bytes),
+                    hog.cpu_percent
+                ),
+                PopoverProcSort::Cpu => match hog.energy_impact_score {
+                    Some(score) => tr_fmt(
+                        lang,
+                        "gui_m.tray.pwr_chip",
+                        &[
+                            ("cpu", &format!("{:.0}", hog.cpu_percent)),
+                            ("mem", &format_bytes_localized(lang, hog.mem_bytes)),
+                            ("score", &format!("{score:.0}")),
+                        ],
+                    ),
+                    None => format!(
+                        "{:.0}% · {}",
+                        hog.cpu_percent,
+                        format_bytes_localized(lang, hog.mem_bytes)
+                    ),
+                },
+            };
+            list = list.child(
                 row()
                     .key(format!("tray-popover-hog-{idx}"))
                     .w_full()
@@ -1629,27 +1961,12 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                             .min_w(0.0),
                     )
                     .child(
-                        text(match hog.energy_impact_score {
-                            Some(score) => tr_fmt(
-                                lang,
-                                "gui_m.tray.pwr_chip",
-                                &[
-                                    ("cpu", &format!("{:.0}", hog.cpu_percent)),
-                                    ("mem", &format_bytes_localized(lang, hog.mem_bytes)),
-                                    ("score", &format!("{score:.0}")),
-                                ],
-                            ),
-                            None => format!(
-                                "{:.0}% · {}",
-                                hog.cpu_percent,
-                                format_bytes_localized(lang, hog.mem_bytes)
-                            ),
-                        })
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
+                        text(metric_text)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     )
                     .child(
                         Button::new(tr(lang, "tray.popover.safe_renice_btn"))
@@ -1680,6 +1997,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                     ),
             );
         }
+        hogs_col = hogs_col.child(list);
     }
 
     let actions_row_1 = row()
@@ -1861,22 +2179,99 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .key("tray-popover-ai-burn-gauge"),
         );
 
-    let mut card = col()
-        .key("tray-popover-card")
-        .role("dialog")
-        .label(tr(lang, "tray.popover.title"))
+    let mut overview_body = col()
+        .key("tray-popover-overview-body")
         .w_full()
-        .padding(14.0)
+        .min_w(0.0)
         .gap(10.0)
-        .radius(k.radius.lg)
-        .continuous_corners()
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(header)
-        .child(tab_bar)
         .child(spark_row)
-        .child(sensors_strip)
-        .child(ai_burn_card);
+        .child(sensors_strip);
+
+    if let Some(net) = &snap.details.network {
+        let online_state = super::menubar_popover_tabs::network_online_state(
+            net,
+            snap.net_rx_bps,
+            snap.net_tx_bps,
+        );
+        let (status_dot_color, status_text) = match online_state {
+            Some(true) => (k.c.success.fg, tr(lang, "menubar.net.status_online")),
+            Some(false) => (k.c.danger.fg, tr(lang, "menubar.net.status_offline")),
+            None => (k.c.text_muted, "—"),
+        };
+        let mut net_strip = row()
+            .key("tray-popover-overview-net-strip")
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .shrink()
+            .px(8.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(status_dot_color)
+                    .shrink(),
+            )
+            .child(
+                text(
+                    if net.show_latency_probe
+                        && let Some(rtt) = net.latency_ms
+                    {
+                        format!("{status_text} · {:.0} ms", rtt)
+                    } else {
+                        status_text.to_string()
+                    },
+                )
+                .font(k.ty.small_medium)
+                .color(status_dot_color)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+            );
+        if let Some(ip4) = &net.ipv4 {
+            net_strip = net_strip.child(
+                text(ip4.clone())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+        if net.show_public_ip
+            && let Some(pub_ip) = &net.public_ip
+        {
+            net_strip = net_strip.child(
+                text(format!("{} {pub_ip}", tr(lang, "menubar.net.public_ip")))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+        if let (Some(rx), Some(tx)) = (net.usage_cumulative_rx, net.usage_cumulative_tx) {
+            net_strip = net_strip.child(
+                text(format!(
+                    "↓{} · ↑{}",
+                    format_bytes_localized(lang, rx),
+                    format_bytes_localized(lang, tx)
+                ))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+            );
+        }
+        overview_body = overview_body.child(net_strip);
+    }
+
+    overview_body = overview_body.child(ai_burn_card);
 
     if let Some(prompt) = &snap.sentinel_remnant_prompt {
         let inspect_app = prompt.app_name.clone();
@@ -1889,7 +2284,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 ("size", &format_bytes_localized(lang, prompt.remnant_bytes)),
             ],
         );
-        card = card.child(
+        overview_body = overview_body.child(
             col()
                 .key("tray-popover-sentinel-remnant-pill")
                 .w_full()
@@ -1958,7 +2353,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
         } else {
             format!("{headline} ({})", updates.sample_names.join(", "))
         };
-        card = card.child(
+        overview_body = overview_body.child(
             row()
                 .key("tray-popover-safe-updates-pill")
                 .w_full()
@@ -2050,10 +2445,28 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                 .min_w(0.0),
             );
         }
-        card = card.child(ext_strip);
+        overview_body = overview_body.child(ext_strip);
     }
 
-    card.child(hogs_col)
+    overview_body = overview_body.child(hogs_col);
+
+    col()
+        .key("tray-popover-card")
+        .role("dialog")
+        .label(tr(lang, "tray.popover.title"))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(k.radius.lg)
+        .continuous_corners()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(header)
+        .child(tab_bar)
+        .child(super::menubar_popover_tabs::scrollable_tab(
+            overview_body,
+            &theme,
+        ))
         .child(actions_row_1)
         .child(actions_row_2)
 }
@@ -2559,10 +2972,10 @@ impl TrayOverlays {
                 .with_bridge(OverlayCommandBridge::from_app_handle(app_handle.clone()));
             let handle = app_handle.overlay(move || {
                 let spec =
-                    OverlaySpec::new("broomie-tray-popover", (380.0, 420.0), view_tray_popover)
+                    OverlaySpec::new("broomie-tray-popover", (420.0, 560.0), view_tray_popover)
                         .options(tray_popover_overlay_options())
                         .fit_content_height()
-                        .max_size((420.0, 680.0))
+                        .max_size((440.0, 740.0))
                         .on_key(|s: &mut TrayPopoverState, ev: &KeyEvent, _tx: &mut Tx| {
                             if ev.key == Key::Escape {
                                 if let Some(b) = &s.bridge {
@@ -2698,10 +3111,11 @@ impl TrayOverlays {
         } else {
             if let Some(pop) = &self.popover {
                 pop.update_if(|s, _tx| {
-                    if !s.visible {
+                    if !s.visible && !s.confirm_reset_usage {
                         return false;
                     }
                     s.visible = false;
+                    s.confirm_reset_usage = false;
                     true
                 });
             }
@@ -2738,10 +3152,11 @@ impl TrayOverlays {
         gui.tray_popover_open = false;
         if let Some(pop) = &self.popover {
             pop.update_if(|s, _tx| {
-                if !s.visible {
+                if !s.visible && !s.confirm_reset_usage {
                     return false;
                 }
                 s.visible = false;
+                s.confirm_reset_usage = false;
                 true
             });
             pop.hide();
@@ -2908,6 +3323,9 @@ mod tests {
             interfaces: Vec::new(),
             dns_posture: None,
             tailscale_exposures: Vec::new(),
+            public_ip: None,
+            public_ip_updated_at: None,
+            latency: None,
             sampled_at: Utc::now(),
         }));
         let net_fp = TrayOverlayFingerprint::from_gui(&gui);
@@ -3093,6 +3511,10 @@ mod tests {
                     link_speed_mbps: None,
                     is_up: false,
                     is_wifi: false,
+                    mac_address: None,
+                    is_virtual: true,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
                 },
                 NetworkInterfaceSummary {
                     name: "en0".to_string(),
@@ -3103,10 +3525,17 @@ mod tests {
                     link_speed_mbps: None,
                     is_up: true,
                     is_wifi: true,
+                    mac_address: Some("aa:bb:cc:dd:ee:ff".to_string()),
+                    is_virtual: false,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
                 },
             ],
             dns_posture: None,
             tailscale_exposures: Vec::new(),
+            public_ip: None,
+            public_ip_updated_at: None,
+            latency: None,
             sampled_at: Utc::now(),
         }));
         let fp_net1 = TrayOverlayFingerprint::from_gui(&gui);
@@ -3285,6 +3714,9 @@ mod tests {
                 summary: "Unknown".to_string(),
             }),
             tailscale_exposures: Vec::new(),
+            public_ip: None,
+            public_ip_updated_at: None,
+            latency: None,
             sampled_at: Utc::now(),
         }));
         let fp = TrayOverlayFingerprint::from_gui_at(&gui, t1);
@@ -3432,20 +3864,266 @@ mod tests {
             let mut rt = Runtime::new(
                 state,
                 view_tray_popover,
-                (380.0, 420.0),
+                (420.0, 740.0),
                 Env::new(true, 1.0),
             );
             rt.frame(0.0);
             let elems = rt.elements();
+            let card = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("tray-popover-card"))
+                .unwrap_or_else(|| panic!("missing tray-popover-card on tab {tab:?}"));
+            assert!(
+                card.rect[3] >= 180.0,
+                "non-overview card collapsed unexpectedly on tab {tab:?}: {:?}",
+                card.rect
+            );
             let open_btn = elems
                 .iter()
                 .find(|e| e.key.as_deref() == Some("tray-popover-open-main-btn"))
                 .unwrap_or_else(|| panic!("missing open-main-btn on tab {tab:?}"));
             assert!(
-                open_btn.rect[1] + open_btn.rect[3] <= 420.5,
+                open_btn.rect[1] + open_btn.rect[3] <= 740.5,
                 "footer clipped on tab {tab:?}: {:?}",
                 open_btn.rect
             );
+        }
+    }
+
+    #[test]
+    fn overview_top_n_sorting_and_network_parity_fingerprint() {
+        use broomie_core::monitor::{
+            NetworkInterfaceSummary, NetworkLatencySnapshot, ResourceSnapshot, TopProcessEntry,
+        };
+        use broomie_core::{NetworkUsageResetSchedule, NetworkUsageSnapshot};
+
+        use super::super::menubar_popover_tabs::TrayPopoverTab;
+        use super::{TrayPopoverState, view_tray_popover};
+        use crate::state::PopoverProcSort;
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        gui.tray_popover_open = true;
+        gui.config.menubar_stats.top_process_count = 10;
+        gui.popover_proc_sort = PopoverProcSort::Cpu;
+        gui.resources = Some(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 30.0,
+            cpu_per_core: Vec::new(),
+            load_avg: [0.5, 0.4, 0.3],
+            mem_total_bytes: 16_000_000_000,
+            mem_used_bytes: 8_000_000_000,
+            mem_available_bytes: 8_000_000_000,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            net_rx_bytes_per_sec: 1024.0,
+            net_tx_bytes_per_sec: 512.0,
+            net_total_rx_bytes: 5_000_000,
+            net_total_tx_bytes: 2_000_000,
+            disks: Vec::new(),
+            top_processes: (0..12u32)
+                .map(|i| TopProcessEntry {
+                    pid: 100 + i,
+                    name: format!("proc-{i}"),
+                    cpu_percent: i as f32 * 5.0,
+                    mem_bytes: (12 - u64::from(i)) * 100_000_000,
+                    disk_read_bytes_per_sec: if i == 3 { 9_000_000.0 } else { 100.0 },
+                    disk_write_bytes_per_sec: if i == 3 { 3_000_000.0 } else { 50.0 },
+                    ..Default::default()
+                })
+                .collect(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+            process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
+        });
+
+        let snap_cpu = TrayPopoverSnapshot::from_gui(&gui);
+        assert_eq!(snap_cpu.top_hogs.len(), 10);
+        assert_eq!(snap_cpu.top_hogs[0].pid, 111); // highest CPU
+
+        let fp_cpu = TrayOverlayFingerprint::from_gui(&gui);
+        gui.popover_proc_sort = PopoverProcSort::Ram;
+        let snap_ram = TrayPopoverSnapshot::from_gui(&gui);
+        assert_eq!(snap_ram.top_hogs[0].pid, 100); // highest RAM
+        assert_ne!(fp_cpu, TrayOverlayFingerprint::from_gui(&gui));
+
+        gui.popover_proc_sort = PopoverProcSort::Disk;
+        let snap_disk = TrayPopoverSnapshot::from_gui(&gui);
+        assert_eq!(snap_disk.top_hogs[0].pid, 103); // highest Disk I/O
+        assert!((snap_disk.top_hogs[0].disk_bps - 12_000_000.0).abs() < 1.0);
+
+        gui.config.menubar_stats.top_process_count = 5;
+        let snap_5 = TrayPopoverSnapshot::from_gui(&gui);
+        assert_eq!(snap_5.top_hogs.len(), 5);
+
+        // Multi-interface (loopback excluded), public IP, latency & usage ledger.
+        gui.public_ip = Some("203.0.113.42".to_string());
+        gui.network_usage = Some(NetworkUsageSnapshot {
+            started_at: Utc::now(),
+            last_reset_at: Utc::now(),
+            cumulative_rx_bytes: 90_000_000,
+            cumulative_tx_bytes: 30_000_000,
+            session_rx_bytes: 5_000_000,
+            session_tx_bytes: 2_000_000,
+            reset_schedule: NetworkUsageResetSchedule::Monthly,
+            daily: Vec::new(),
+        });
+        gui.network_context = Some(Box::new(NetworkContextSnapshot {
+            wifi: Vec::new(),
+            lan_neighbors: Vec::new(),
+            interfaces: vec![
+                NetworkInterfaceSummary {
+                    name: "lo".to_string(),
+                    ipv4: Some("127.0.0.1".to_string()),
+                    ipv6: None,
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: None,
+                    is_up: true,
+                    is_wifi: false,
+                    mac_address: None,
+                    is_virtual: true,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                },
+                NetworkInterfaceSummary {
+                    name: "wlan0".to_string(),
+                    ipv4: Some("192.168.1.25".to_string()),
+                    ipv6: Some("fe80::1".to_string()),
+                    gateway: Some("192.168.1.1".to_string()),
+                    dns_servers: vec!["1.1.1.1".to_string()],
+                    link_speed_mbps: Some(866),
+                    is_up: true,
+                    is_wifi: true,
+                    mac_address: Some("aa:bb:cc:dd:ee:01".to_string()),
+                    is_virtual: false,
+                    rx_bytes: 40_000,
+                    tx_bytes: 10_000,
+                },
+                NetworkInterfaceSummary {
+                    name: "wg0".to_string(),
+                    ipv4: Some("10.0.0.2".to_string()),
+                    ipv6: None,
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: None,
+                    is_up: true,
+                    is_wifi: false,
+                    mac_address: None,
+                    is_virtual: true,
+                    rx_bytes: 8_000,
+                    tx_bytes: 4_000,
+                },
+            ],
+            dns_posture: None,
+            tailscale_exposures: Vec::new(),
+            public_ip: None,
+            public_ip_updated_at: None,
+            latency: Some(NetworkLatencySnapshot {
+                target: "1.1.1.1:443".to_string(),
+                rtt_ms: Some(18.0),
+                reachable: true,
+                sampled_at: Utc::now(),
+            }),
+            sampled_at: Utc::now(),
+        }));
+
+        let fp_net = TrayOverlayFingerprint::from_gui(&gui);
+        let snap = TrayPopoverSnapshot::from_gui(&gui);
+        let net = snap.details.network.expect("network details");
+        assert_eq!(net.interfaces.len(), 2, "loopback must be filtered out");
+        assert_eq!(net.public_ip.as_deref(), Some("203.0.113.42"));
+        assert_eq!(net.latency_ms, Some(18.0));
+        assert_eq!(net.is_online, Some(true));
+        assert_eq!(net.usage_cumulative_rx, Some(90_000_000));
+        assert_eq!(net.usage_reset_schedule, NetworkUsageResetSchedule::Monthly);
+
+        // Mutating public_ip, latency, or second interface invalidates fingerprint.
+        gui.public_ip = Some("203.0.113.99".to_string());
+        assert_ne!(fp_net, TrayOverlayFingerprint::from_gui(&gui));
+        let fp_net2 = TrayOverlayFingerprint::from_gui(&gui);
+        gui.network_context.as_mut().expect("ctx").interfaces[2].rx_bytes = 99_999;
+        assert_ne!(fp_net2, TrayOverlayFingerprint::from_gui(&gui));
+        let fp_net3 = TrayOverlayFingerprint::from_gui(&gui);
+        gui.network_usage
+            .as_mut()
+            .expect("usage")
+            .cumulative_tx_bytes = 50_000_000;
+        assert_ne!(fp_net3, TrayOverlayFingerprint::from_gui(&gui));
+
+        // Network tab renders IP copy rows, usage card, all interfaces & Overview net strip.
+        let mut pop = TrayPopoverState::from_gui(&gui);
+        let mut ov_rt = Runtime::new(
+            pop.clone(),
+            view_tray_popover,
+            (420.0, 740.0),
+            Env::new(true, 1.0),
+        );
+        ov_rt.frame(0.0);
+        assert!(ov_rt.find("tray-popover-overview-net-strip").is_some());
+        assert!(ov_rt.find("tray-popover-hogs-top-5").is_some());
+        assert!(ov_rt.find("tray-popover-hogs-top-10").is_some());
+        assert!(ov_rt.find("tray-popover-hogs-sort-cpu").is_some());
+        assert!(ov_rt.find("tray-popover-hogs-sort-ram").is_some());
+        assert!(ov_rt.find("tray-popover-hogs-sort-disk").is_some());
+
+        pop.active_tab = TrayPopoverTab::Network;
+        pop.confirm_reset_usage = true;
+        let mut net_rt = Runtime::new(pop, view_tray_popover, (420.0, 740.0), Env::new(true, 1.0));
+        net_rt.frame(0.0);
+        assert!(net_rt.find("tray-popover-net-ip-card").is_some());
+        assert!(net_rt.find("tray-popover-net-pubip-row").is_some());
+        assert!(net_rt.find("tray-popover-net-usage-card").is_some());
+        assert!(net_rt.find("tray-popover-net-ifaces-card").is_some());
+        assert!(net_rt.find("tray-popover-net-iface-0").is_some());
+        assert!(net_rt.find("tray-popover-net-iface-1").is_some());
+        assert!(net_rt.find("tray-popover-net-reset-btn").is_some());
+        let reset_confirm_text: String = net_rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            reset_confirm_text.contains("Confirm Reset"),
+            "expected Confirm Reset label when confirm_reset_usage is true, got: {reset_confirm_text}"
+        );
+    }
+
+    #[test]
+    fn popover_overview_and_network_footer_visible_at_scaled_font_de_vi() {
+        use broomie_core::Language;
+
+        use super::{TrayPopoverState, TrayPopoverTab, view_tray_popover};
+
+        for lang in [Language::De, Language::Vi] {
+            let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+            gui.config.lang = lang;
+            gui.ui_font_scale = 1.15;
+            for tab in [TrayPopoverTab::Overview, TrayPopoverTab::Network] {
+                let mut state = TrayPopoverState::from_gui(&gui);
+                state.active_tab = tab;
+                let mut rt = Runtime::new(
+                    state,
+                    view_tray_popover,
+                    (420.0, 740.0),
+                    Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                let elems = rt.elements();
+                let open_btn = elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("tray-popover-open-main-btn"))
+                    .unwrap_or_else(|| panic!("missing open-main-btn on tab {tab:?} in {lang:?}"));
+                assert!(
+                    open_btn.rect[1] + open_btn.rect[3] <= 740.0,
+                    "footer clipped on tab {tab:?} in {lang:?}: {:?}",
+                    open_btn.rect
+                );
+            }
         }
     }
 }

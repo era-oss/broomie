@@ -167,6 +167,7 @@ pub struct MockCoreBackend {
     policy_envelopes: RwLock<Vec<crate::policy_envelope::SignedPolicyEnvelope>>,
     revoked_envelope_ids: RwLock<Vec<String>>,
     envelope_keypair: broomie_platform::crypto_sign::Ed25519Keypair,
+    mock_network_usage: Arc<Mutex<broomie_monitor::NetworkUsageLedger>>,
 }
 
 impl Drop for MockCoreBackend {
@@ -437,6 +438,7 @@ impl MockCoreBackend {
             envelope_keypair: broomie_platform::crypto_sign::Ed25519Keypair::from_seed_bytes(
                 [0x42u8; 32],
             ),
+            mock_network_usage: Arc::new(Mutex::new(mock_network_usage_ledger())),
         }
     }
 
@@ -1525,6 +1527,10 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SampleNetworkTimeline { .. }
         | CoreCommand::SampleNetworkAnomalies
         | CoreCommand::SampleNetworkContext
+        | CoreCommand::SamplePublicIp { .. }
+        | CoreCommand::GetNetworkUsage
+        | CoreCommand::ResetNetworkUsage
+        | CoreCommand::ExportNetworkUsageReport { .. }
         | CoreCommand::ExportNetworkPcap { .. }
         | CoreCommand::InspectNetworkPcap { .. }
         | CoreCommand::ImportWinapp2Ini { .. }
@@ -6465,6 +6471,52 @@ impl MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
                 Ok(())
             }
+            CoreCommand::SamplePublicIp { .. } => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PublicIpReady {
+                        ip: Some("203.0.113.42".to_string()),
+                        sampled_at: Utc::now(),
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::GetNetworkUsage => {
+                let schedule = self.config().menubar_stats.net_reset_schedule;
+                let snapshot = self
+                    .mock_network_usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot(schedule);
+                RealCoreBackend::emit(&events, CoreEvent::NetworkUsageUpdated(snapshot)).await;
+                Ok(())
+            }
+            CoreCommand::ResetNetworkUsage => {
+                let schedule = self.config().menubar_stats.net_reset_schedule;
+                let snapshot = {
+                    let mut ledger = self
+                        .mock_network_usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let raw_rx = ledger.last_raw_rx_bytes;
+                    let raw_tx = ledger.last_raw_tx_bytes;
+                    ledger.reset(raw_rx, raw_tx, Utc::now());
+                    ledger.snapshot(schedule)
+                };
+                RealCoreBackend::emit(&events, CoreEvent::NetworkUsageUpdated(snapshot)).await;
+                Ok(())
+            }
+            CoreCommand::ExportNetworkUsageReport { path, format } => {
+                if path.as_os_str().is_empty() {
+                    return Err(BroomieError::Other(
+                        "export path must not be empty".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::NetworkUsageExported { path, format })
+                    .await;
+                Ok(())
+            }
             CoreCommand::ExportNetworkPcap {
                 out_path,
                 max_packets: _,
@@ -8414,7 +8466,35 @@ fn mock_backup_coverage_report(home: &Path) -> broomie_monitor::BackupCoverageAu
     }
 }
 
+fn mock_network_usage_ledger() -> broomie_monitor::NetworkUsageLedger {
+    let now = Utc::now();
+    let mut ledger = broomie_monitor::NetworkUsageLedger::new(now - chrono::Duration::days(2));
+    ledger.record_sample(
+        0,
+        0,
+        Some(3_600),
+        now - chrono::Duration::days(2),
+        broomie_monitor::NetworkUsageResetSchedule::Never,
+    );
+    ledger.record_sample(
+        1_250_000_000,
+        340_000_000,
+        Some(4_200),
+        now - chrono::Duration::days(1),
+        broomie_monitor::NetworkUsageResetSchedule::Never,
+    );
+    ledger.record_sample(
+        2_400_000_000,
+        680_000_000,
+        Some(7_200),
+        now,
+        broomie_monitor::NetworkUsageResetSchedule::Never,
+    );
+    ledger
+}
+
 fn mock_network_context() -> crate::events::NetworkContextSnapshot {
+    let now = Utc::now();
     crate::events::NetworkContextSnapshot {
         wifi: vec![WifiConnectionObservation {
             interface: Some("wlan0".to_string()),
@@ -8441,6 +8521,10 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             link_speed_mbps: Some(866),
             is_up: true,
             is_wifi: true,
+            mac_address: Some("aa:bb:cc:dd:ee:42".to_string()),
+            is_virtual: false,
+            rx_bytes: 2_400_000_000,
+            tx_bytes: 680_000_000,
         }],
         dns_posture: Some(broomie_monitor::audit_dns_posture_from_config(
             Some("nameserver 1.1.1.1\nnameserver 9.9.9.9\n"),
@@ -8456,7 +8540,15 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             exposure: broomie_monitor::ListeningPortExposure::TailscaleServe,
             public_url: Some("https://devbox.tail.ts.net/".to_string()),
         }],
-        sampled_at: Utc::now(),
+        public_ip: Some("203.0.113.42".to_string()),
+        public_ip_updated_at: Some(now),
+        latency: Some(broomie_monitor::NetworkLatencySnapshot {
+            target: "1.1.1.1:443".to_string(),
+            rtt_ms: Some(18.4),
+            reachable: true,
+            sampled_at: now,
+        }),
+        sampled_at: now,
     }
 }
 
@@ -8593,5 +8685,61 @@ mod tests {
             Some(CoreEvent::BootProfileCsvExported { path, bytes_written })
                 if path == safe_csv && bytes_written > 20
         ));
+    }
+
+    #[tokio::test]
+    async fn mock_network_usage_persists_reset_and_export_does_not_write_fs() {
+        let mock = MockCoreBackend::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+
+        mock.execute(CoreCommand::GetNetworkUsage, tx.clone(), cancel.clone())
+            .await
+            .expect("initial get");
+        let initial = match rx.recv().await.expect("initial ev") {
+            CoreEvent::NetworkUsageUpdated(s) => s,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(initial.cumulative_rx_bytes > 0);
+
+        mock.execute(CoreCommand::ResetNetworkUsage, tx.clone(), cancel.clone())
+            .await
+            .expect("reset");
+        let reset = match rx.recv().await.expect("reset ev") {
+            CoreEvent::NetworkUsageUpdated(s) => s,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(reset.cumulative_rx_bytes, 0);
+
+        mock.execute(CoreCommand::GetNetworkUsage, tx.clone(), cancel.clone())
+            .await
+            .expect("post-reset get");
+        let after = match rx.recv().await.expect("after ev") {
+            CoreEvent::NetworkUsageUpdated(s) => s,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(after.cumulative_rx_bytes, 0);
+        assert_eq!(after.cumulative_tx_bytes, 0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_out = dir.path().join("must_not_exist.csv");
+        mock.execute(
+            CoreCommand::ExportNetworkUsageReport {
+                path: fake_out.clone(),
+                format: broomie_monitor::NetworkUsageExportFormat::Csv,
+            },
+            tx,
+            cancel,
+        )
+        .await
+        .expect("mock export");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::NetworkUsageExported { .. })
+        ));
+        assert!(
+            !fake_out.exists(),
+            "MockCoreBackend must not write arbitrary filesystem paths"
+        );
     }
 }
