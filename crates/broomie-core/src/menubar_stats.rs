@@ -586,6 +586,18 @@ fn default_show_in_menu_bar() -> bool {
     cfg!(target_os = "macos")
 }
 
+fn default_show_public_ip() -> bool {
+    true
+}
+
+fn default_show_latency_probe() -> bool {
+    true
+}
+
+fn default_top_process_count() -> u8 {
+    5
+}
+
 /// Returns `true` when the OS menu bar / system tray icon should exist.
 ///
 /// Keeping menu bar visibility decoupled from `minimize_to_tray` lets macOS display the live
@@ -631,6 +643,18 @@ pub struct MenuBarStatsConfig {
     pub world_clocks: Vec<WorldClockEntry>,
     /// Threshold alert settings wired to `TrayNotificationTracker`.
     pub alerts: MenuBarAlertThresholds,
+    /// Fetch and display external public IP address in the Network monitor tab.
+    #[serde(default = "default_show_public_ip")]
+    pub show_public_ip: bool,
+    /// Run lightweight TCP connect latency probes in the Network monitor tab.
+    #[serde(default = "default_show_latency_probe")]
+    pub show_latency_probe: bool,
+    /// Number of top processes displayed in monitor tables (`5` or `10`).
+    #[serde(default = "default_top_process_count")]
+    pub top_process_count: u8,
+    /// Automatic reset schedule for the persistent network usage ledger.
+    #[serde(default)]
+    pub net_reset_schedule: broomie_monitor::NetworkUsageResetSchedule,
 }
 
 impl Default for MenuBarStatsConfig {
@@ -649,6 +673,10 @@ impl Default for MenuBarStatsConfig {
             show_week_numbers: false,
             world_clocks: WorldClockEntry::default_clocks(),
             alerts: MenuBarAlertThresholds::default(),
+            show_public_ip: default_show_public_ip(),
+            show_latency_probe: default_show_latency_probe(),
+            top_process_count: default_top_process_count(),
+            net_reset_schedule: broomie_monitor::NetworkUsageResetSchedule::Never,
         }
     }
 }
@@ -740,6 +768,7 @@ impl MenuBarStatsConfig {
         for c in &mut self.world_clocks {
             c.utc_offset_minutes = c.clamped_offset_minutes();
         }
+        self.top_process_count = if self.top_process_count >= 8 { 10 } else { 5 };
     }
 }
 
@@ -966,6 +995,40 @@ mod tests {
         assert_eq!(
             MenuBarStatsConfig::default().show_in_menu_bar,
             cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn network_monitor_defaults_and_top_process_count_normalize() {
+        let cfg = MenuBarStatsConfig::default();
+        assert!(cfg.show_public_ip);
+        assert!(cfg.show_latency_probe);
+        assert_eq!(cfg.top_process_count, 5);
+        assert_eq!(
+            cfg.net_reset_schedule,
+            broomie_monitor::NetworkUsageResetSchedule::Never
+        );
+
+        for (raw, expected) in [(3, 5), (7, 5), (8, 10), (20, 10)] {
+            let mut c = MenuBarStatsConfig {
+                top_process_count: raw,
+                ..MenuBarStatsConfig::default()
+            };
+            c.normalize();
+            assert_eq!(
+                c.top_process_count, expected,
+                "normalize({raw}) should clamp to {expected}"
+            );
+        }
+
+        // Partial legacy TOML without new fields inherits defaults cleanly.
+        let legacy: MenuBarStatsConfig = toml::from_str("paused = false\n").expect("legacy");
+        assert!(legacy.show_public_ip);
+        assert!(legacy.show_latency_probe);
+        assert_eq!(legacy.top_process_count, 5);
+        assert_eq!(
+            legacy.net_reset_schedule,
+            broomie_monitor::NetworkUsageResetSchedule::Never
         );
     }
 }

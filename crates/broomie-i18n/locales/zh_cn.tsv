@@ -7414,6 +7414,56 @@ menubar.net.totals	会话总计
 menubar.net.security	安全 / 信道
 menubar.net.gateway	网关
 menubar.net.link_speed	链路速率
+menubar.net.internal_ip	内网 IP
+menubar.net.public_ip	公网 IP
+menubar.net.public_ip_off	已禁用
+menubar.net.public_ip_unavailable	不可用
+menubar.net.copy_ip	复制
+menubar.net.copied_toast	已复制到剪贴板
+menubar.net.refresh_ip	刷新
+menubar.net.interfaces	网络接口
+menubar.net.iface_wifi	Wi-Fi
+menubar.net.iface_eth	以太网
+menubar.net.iface_virtual	VPN / 虚拟
+menubar.net.status_online	在线
+menubar.net.status_offline	离线
+menubar.net.latency	延迟
+menubar.net.mac	MAC
+menubar.net.dns	DNS
+menubar.net.usage_title	流量统计
+menubar.net.usage_session	本次会话
+menubar.net.usage_cumulative	总计
+menubar.net.usage_since	自 {date} 起
+menubar.net.reset_btn	重置数据
+menubar.net.reset_confirm	确认重置
+menubar.net.export_csv	CSV
+menubar.net.export_json	JSON
+menubar.net.export_md	MD
+menubar.net.export_btn	导出报告
+menubar.net.reset_schedule	自动重置
+menubar.net.reset_never	从不
+menubar.net.reset_daily	每日
+menubar.net.reset_weekly	每周
+menubar.net.reset_monthly	每月
+menubar.net.reset_on_boot	开机时
+menubar.net.no_interfaces	无活动网络接口
+menubar.procs.sort_cpu	CPU
+menubar.procs.sort_ram	内存
+menubar.procs.sort_disk	磁盘
+menubar.procs.top_n	前 {n}
+menubar.settings.show_public_ip	显示公网 IP
+menubar.settings.show_public_ip_desc	通过 HTTPS 查询公网 IP（api.ipify.org，缓存 5 分钟）
+menubar.settings.show_latency	连通性 Ping
+menubar.settings.show_latency_desc	打开弹窗时检测网络连通性与 TCP RTT 延迟
+menubar.settings.spacing	模块间距
+menubar.settings.top_procs	总览显示进程数
+menubar.settings.thresholds	告警阈值
+menubar.settings.thresh_cpu	CPU ≥
+menubar.settings.thresh_ram	内存 ≥
+menubar.settings.thresh_disk	磁盘剩余 ≤
+menubar.settings.thresh_temp	温度 ≥
+menubar.settings.thresh_bat	电池 ≤
+menubar.settings.thresh_ble	蓝牙 ≤
 menubar.bat.charging	充电中
 menubar.bat.discharging	放电中
 menubar.bat.health	电池健康

@@ -4475,6 +4475,10 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 link_speed_mbps: Some(866),
                 is_up: true,
                 is_wifi: true,
+                mac_address: Some("aa:bb:cc:dd:ee:10".to_string()),
+                is_virtual: false,
+                rx_bytes: 0,
+                tx_bytes: 0,
             },
             NetworkInterfaceSummary {
                 name: "enp4s0".to_string(),
@@ -4485,6 +4489,10 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
                 link_speed_mbps: Some(2500),
                 is_up: true,
                 is_wifi: false,
+                mac_address: Some("aa:bb:cc:dd:ee:20".to_string()),
+                is_virtual: false,
+                rx_bytes: 0,
+                tx_bytes: 0,
             },
         ],
         dns_posture: Some(broomie_core::monitor::audit_dns_posture_from_config(
@@ -4501,6 +4509,9 @@ async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
             exposure: broomie_core::monitor::ListeningPortExposure::PublicFunnel,
             public_url: Some("https://studio.tail.ts.net/".to_string()),
         }],
+        public_ip: None,
+        public_ip_updated_at: None,
+        latency: None,
         sampled_at: now,
     }));
     base.camera_mic = Some(broomie_core::monitor::CameraMicSnapshot {

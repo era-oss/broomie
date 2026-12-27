@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0](https://github.com/era-oss/broomie/releases/tag/v2.9.0) - 2026-12-27
+
+### Added
+
+- **Full `exelban/stats`-parity Network tab, persistent data usage & Top 5/10 Overview (`broomie-monitor`, `broomie-core`, `broomie-gui`, `broomie-i18n`)**:
+  - *Internal IP, Public IP & Connectivity*: Added default-on HTTPS Public IP lookup (`api.ipify.org`, `SsrfPolicy::public_only()`, 5 min cache / 30 s miss TTL, `Copy` + `Refresh` buttons with loading state, opt-out toggle in Settings and Network tab), lightweight TCP reachability/latency probe (`1.1.1.1:443` / `8.8.8.8:443`, cancellable, 30 s cache, skipped in read-only/MCP mode), and full active non-loopback interface listing (up to 6 interfaces with `Wi-Fi` / `Ethernet` / `VPN / Virtual` badges, `UP`/`DOWN` dot, IPv4, global/ULA IPv6, normalized MAC address, link speed, DNS, and per-interface `rx/tx` counters).
+  - *Persistent Total Download / Upload Ledger*: Added `NetworkUsageLedger` (`network_usage.json`, atomic `save_atomic` via `spawn_blocking` serialized by save lock/generation + `Drop` flush) tracking session and cumulative totals with 90-day history, counter wrap/reboot handling, auto-reset schedules (`Never`, `Daily`, `Weekly`, `Monthly`, `OnBoot` using local dates), CSV/JSON/Markdown report export (collision-safe filenames, symlink-safe `O_NOFOLLOW` + `hard_link` with `Unsupported` fallback for FAT32/exFAT/network mounts, formula/Markdown sanitization), and 2-step reset confirmation in both the Network popover tab and Settings.
+  - *Overview Top 5 / Top 10 & Network Strip*: Upgraded Overview from fixed Top 3 to toggleable **`Top 5` / `Top 10`** processes sorted by **`CPU` / `RAM` / `Disk`** (NaN-safe `total_cmp`), plus a compact Overview network summary strip showing online status, latency, Internal/Public IP, and cumulative `↓ / ↑`.
+  - *Settings & 7-Language i18n*: Exposed `Module Spacing (0–8 px)`, `Overview Top Processes`, `Show Public IP`, `Connectivity Ping`, `Data Usage` (`Auto-Reset`, `Export CSV/JSON/MD`, confirmed `Reset Data`), and 6 per-metric `Alert Thresholds` steppers in `Settings -> Menu Bar` with 50 new keys across all 7 locales (`en`, `vi`, `de`, `es`, `fr`, `ja`, `zh_cn`), and added `broomie-monitor` to the `m2_zero_dead_keys` check.
+
+### Changed
+
+- **Larger macOS menu bar network speed numerals & redesigned 7-tab popover (`broomie-gui`)**:
+  - Increased `FontPreset::NetLine` from `13.0 px` (stroke `1.85 px`) to **`16.0 px` (stroke `2.1 px`)**, widened `NET_VALUE_BOX_W` from `58 px` to `68 px` (symmetric `[3..19]` / `[21..37]` rows inside the `40 px` Retina strip, `9×12` arrows @ `1.75 px` stroke; default 5-module `Bars` strip stays `<= 416 px`).
+  - Redesigned all 7 non-Overview tabs (`CPU`, `GPU`, `RAM`, `Disk`, `Network`, `Power`, `Clock`) using cohesive `hero_card`, `section_header`, `kv_grid_pair`, `status_pill`, and `legend_dot` primitives with restored `menubar.sensors.throttle` and `menubar.net.totals` indicators, CPU/RAM-specific hog sorting on their respective tabs, inline Cancel on reset confirm, and UTF-8-safe SMART `wear` capitalization.
+
+### Fixed
+
+- **Two-pass independent code review fixes & popover layout/polling bugs**:
+  - Fixed collapsed/clipped non-Overview popover tabs by removing `.h_full().min_h(0.0)` under `OverlaySpec::fit_content_height()`, lowering `POPOVER_TAB_MAX_HEIGHT` to `430.0` (verified at `ui_font_scale = 1.15` in DE/VI inside `740 pt`), and wrapping Overview body in `scrollable_tab`.
+  - Fixed 0 ms wake busy-loop & dropped popover refresh commands by folding `SampleProcessNetwork { top: 10 }`, `GetNetworkUsage`, `SamplePublicIp`, and 30 s extras into `TaskSlot::MonitorTick` with 500 ms busy backoff and enforced `MIN_NETWORK_POLL_INTERVAL`.
+  - Fixed `confirm_reset_usage` staying armed across popover close/hide, stale `NetworkContextReady` / `MonitorTick` overwriting newer `PublicIpReady` or prematurely clearing `public_ip_refreshing`, `TrayOverlayFingerprint` missing `public_ip_updated_at.is_some()` and filtering `bw.processes` after `.take(5)`, false `"Offline"` badges before initial context arrives, stale `latency` after toggling `show_latency_probe` off, `ResetNetworkUsage`/`ExportNetworkUsage` cancelling each other or active `TaskSlot::Mutation`, and `OnBoot` false wipes on NIC toggles / transient `uptime_secs = None`.
+  - Hardened `network_anomalies.rs` across OSes (Windows `IPv6Address` array, numeric `TransmitLinkSpeed`/`ReceiveLinkSpeed` with `u64::MAX` guard, unified `is_virtual_interface_name` with ZeroTier `zt*` support and tightened `ap`/`wg`/`zt` prefixes, IPv4-mapped link-local detection and malformed IPv6 rejection, macOS IPv6-only `UP` and exact `lo`/`lo0`/`lo:` checks), hardened `MockCoreBackend` (persistent in-memory ledger, no arbitrary FS writes), unified `public_ip_cache` between triggers and Network tab, fixed `dirty`-bit TOCTOU race in `RealCoreBackend::drop`, and eliminated `O_NOFOLLOW`/temp-file collision issues in ledger loading and report export.
+
 ## [2.8.2](https://github.com/era-oss/broomie/releases/tag/v2.8.2) - 2026-12-26
 
 ### Changed

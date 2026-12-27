@@ -17,9 +17,9 @@ use crate::components::inspector::{
 };
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, MacosSigningKindSummary,
-    PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, SettingsTab,
-    format_autostart_backend, format_autostart_mode_localized, format_os,
-    format_runtime_mode_badge_localized, theme_i18n_key,
+    MenuBarAlertThresholdKind, PermissionEntry, PermissionId, PermissionRequirement,
+    PermissionStatus, SettingsTab, format_autostart_backend, format_autostart_mode_localized,
+    format_os, format_runtime_mode_badge_localized, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -2463,6 +2463,314 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 .key("settings-mb-speed-bits"),
         );
 
+    let spacing = mb
+        .module_spacing
+        .min(broomie_core::MAX_MENUBAR_MODULE_SPACING);
+    let spacing_stepper = row()
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new("-")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(spacing == 0)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarModuleSpacing(spacing.saturating_sub(1)),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-spacing-dec"),
+        )
+        .child(
+            text(format!("{spacing}px"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(spacing >= broomie_core::MAX_MENUBAR_MODULE_SPACING)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMenuBarModuleSpacing(
+                            spacing
+                                .saturating_add(1)
+                                .min(broomie_core::MAX_MENUBAR_MODULE_SPACING),
+                        ),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-spacing-inc"),
+        );
+
+    let mut top_procs_pills = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for count in [5u8, 10u8] {
+        let count_str = count.to_string();
+        let active = mb.top_process_count == count;
+        top_procs_pills = top_procs_pills.child(
+            Button::new(tr_fmt(
+                lang,
+                "menubar.procs.top_n",
+                &[("n", count_str.as_str())],
+            ))
+            .variant(if active {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetMenuBarTopProcessCount(count));
+            })
+            .build(k)
+            .key(format!("settings-mb-top-procs-{count}")),
+        );
+    }
+
+    let threshold_specs: [(&str, MenuBarAlertThresholdKind, &str, i8, String); 6] = [
+        (
+            "cpu",
+            MenuBarAlertThresholdKind::Cpu,
+            "menubar.settings.thresh_cpu",
+            5,
+            mb.alerts
+                .cpu_percent
+                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        ),
+        (
+            "ram",
+            MenuBarAlertThresholdKind::Ram,
+            "menubar.settings.thresh_ram",
+            5,
+            mb.alerts
+                .ram_percent
+                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        ),
+        (
+            "disk",
+            MenuBarAlertThresholdKind::DiskFree,
+            "menubar.settings.thresh_disk",
+            1,
+            mb.alerts
+                .disk_free_percent
+                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        ),
+        (
+            "temp",
+            MenuBarAlertThresholdKind::Temp,
+            "menubar.settings.thresh_temp",
+            5,
+            mb.alerts.temp_celsius.map_or_else(
+                || "—".to_string(),
+                |v| mb.temperature_unit.format_celsius(f32::from(v)),
+            ),
+        ),
+        (
+            "bat",
+            MenuBarAlertThresholdKind::BatteryLow,
+            "menubar.settings.thresh_bat",
+            5,
+            mb.alerts
+                .battery_low_percent
+                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        ),
+        (
+            "ble",
+            MenuBarAlertThresholdKind::BluetoothLow,
+            "menubar.settings.thresh_ble",
+            5,
+            mb.alerts
+                .bluetooth_low_percent
+                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        ),
+    ];
+    let mut thresholds_row = row().w_full().min_w(0.0).flex_wrap().shrink().gap(4.0);
+    for (slug, kind, label_key, step, display) in threshold_specs {
+        let alerts_enabled = mb.alerts.enabled;
+        thresholds_row = thresholds_row.child(
+            row()
+                .key(format!("settings-mb-thresh-chip-{slug}"))
+                .px(6.0)
+                .py(2.0)
+                .gap(3.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(tr(lang, label_key))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("-")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .disabled(!alerts_enabled)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AdjustMenuBarAlertThreshold { kind, delta: -step },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("settings-mb-thresh-dec-{slug}")),
+                )
+                .child(
+                    text(display)
+                        .font(k.ty.small_medium)
+                        .color(if alerts_enabled {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("+")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .disabled(!alerts_enabled)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AdjustMenuBarAlertThreshold { kind, delta: step },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("settings-mb-thresh-inc-{slug}")),
+                ),
+        );
+    }
+
+    let mut net_reset_pills = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(tr(lang, "menubar.net.reset_schedule"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    for &sched in broomie_core::NetworkUsageResetSchedule::ALL {
+        net_reset_pills = net_reset_pills.child(
+            Button::new(tr(lang, sched.i18n_key()))
+                .variant(if mb.net_reset_schedule == sched {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetMenuBarNetResetSchedule(sched));
+                })
+                .build(k)
+                .key(format!("settings-mb-net-reset-{}", sched.id())),
+        );
+    }
+
+    let net_actions_row = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .shrink()
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(tr(lang, "menubar.net.export_btn"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.net.export_csv"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportNetworkUsage(broomie_core::NetworkUsageExportFormat::Csv),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-net-export-csv"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.net.export_json"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportNetworkUsage(broomie_core::NetworkUsageExportFormat::Json),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-net-export-json"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.net.export_md"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportNetworkUsage(
+                            broomie_core::NetworkUsageExportFormat::Markdown,
+                        ),
+                    );
+                })
+                .build(k)
+                .key("settings-mb-net-export-md"),
+        )
+        .child(
+            Button::new(tr(lang, "menubar.net.reset_btn"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::PromptResetNetworkUsage);
+                })
+                .build(k)
+                .key("settings-mb-net-reset-now"),
+        );
+
+    let data_usage_col = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(net_reset_pills)
+        .child(net_actions_row);
+
     let menubar_stats_rows = vec![
         setting_row(
             theme,
@@ -2495,6 +2803,13 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 .gap(6.0)
                 .child(module_pills)
                 .child(active_order_row),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-spacing",
+            tr(lang, "menubar.settings.spacing"),
+            None,
+            spacing_stepper,
         ),
         setting_row(
             theme,
@@ -2531,6 +2846,13 @@ fn render_daemon_startup_tab<S: GuiHost>(
         ),
         setting_row(
             theme,
+            "settings-row-mb-top-procs",
+            tr(lang, "menubar.settings.top_procs"),
+            None,
+            top_procs_pills,
+        ),
+        setting_row(
+            theme,
             "settings-row-mb-temp-unit",
             tr(lang, "menubar.settings.temp_unit"),
             None,
@@ -2542,6 +2864,39 @@ fn render_daemon_startup_tab<S: GuiHost>(
             tr(lang, "menubar.settings.speed_unit"),
             None,
             unit_speed_btns,
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-public-ip",
+            tr(lang, "menubar.settings.show_public_ip"),
+            Some(tr(lang, "menubar.settings.show_public_ip_desc").to_string()),
+            Switch::new(mb.show_public_ip)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarPublicIp);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.show_public_ip"))
+                .key("settings-mb-public-ip-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-latency",
+            tr(lang, "menubar.settings.show_latency"),
+            Some(tr(lang, "menubar.settings.show_latency_desc").to_string()),
+            Switch::new(mb.show_latency_probe)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMenuBarLatencyProbe);
+                })
+                .build(k)
+                .label(tr(lang, "menubar.settings.show_latency"))
+                .key("settings-mb-latency-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-net-usage",
+            tr(lang, "menubar.net.usage_title"),
+            None,
+            data_usage_col,
         ),
         setting_row(
             theme,
@@ -2575,6 +2930,13 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 .build(k)
                 .label(tr(lang, "menubar.settings.alerts"))
                 .key("settings-mb-alerts-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-mb-thresholds",
+            tr(lang, "menubar.settings.thresholds"),
+            None,
+            thresholds_row,
         ),
     ];
     let menubar_stats_group = grouped_section(

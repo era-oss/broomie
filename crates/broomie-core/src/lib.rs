@@ -83,7 +83,11 @@ pub use ci_clean::{
     query_mount_free_bytes, resolve_ci_categories, run_ci_clean_with,
 };
 
-pub use broomie_monitor::{MonitorExportFormat, MonitorSnapshotExport, ProcessDetailSnapshot};
+pub use broomie_monitor::{
+    MonitorExportFormat, MonitorSnapshotExport, NetworkLatencySnapshot, NetworkUsageDayRecord,
+    NetworkUsageExportFormat, NetworkUsageResetSchedule, NetworkUsageSnapshot,
+    ProcessDetailSnapshot,
+};
 pub use broomie_platform::permissions::SystemPermissionsSnapshot;
 pub use broomie_recovery::{
     PreMutationRollbackResult, PreMutationSnapshotProvider, SnapshotPruneReport, SnapshotRef,

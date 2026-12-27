@@ -1105,6 +1105,30 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                 ],
             );
         }
+        GuiConfirmAction::ResetNetworkUsage => {
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "menubar.net.usage_title"),
+                    msg,
+                    None,
+                );
+            } else if s.try_spawn_scan_cmd(
+                TaskSlot::MonitorExport,
+                CoreCommand::ResetNetworkUsage,
+                true,
+            ) == SpawnOutcome::AlreadyRunning
+            {
+                s.gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "menubar.net.usage_title"),
+                    s.gui.status_message.clone(),
+                    None,
+                );
+            }
+        }
     }
 }
 

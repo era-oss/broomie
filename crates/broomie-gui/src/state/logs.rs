@@ -404,6 +404,9 @@ impl GuiState {
         } else if cmd_feature.contains("QuitBlockingProcesses") {
             self.fail_blocker_quit(msg.clone());
         }
+        if cmd_feature.contains("SamplePublicIp") {
+            self.public_ip_refreshing = false;
+        }
         self.clear_pending_elevation_auth();
         if let Some(prompt) = &mut self.elevation_prompt
             && prompt.submitting

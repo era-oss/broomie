@@ -36,15 +36,15 @@ const CAPSULE_PAD_X: f32 = 10.0; // 2 px margin + 8 px inner padding
 const CONTENT_TOP: f32 = 6.0;
 const CONTENT_H: f32 = 28.0;
 const VALUE_COL_W: f32 = 46.0;
-const NET_VALUE_BOX_W: f32 = 58.0;
-const NET_ARROW_W: f32 = 8.0;
+const NET_VALUE_BOX_W: f32 = 68.0;
+const NET_ARROW_W: f32 = 9.0;
 const NET_ARROW_GAP: f32 = 3.0;
-const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 69 px
+const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 80 px
 const CLOCK_COL_W: f32 = 52.0;
 const LABEL_TOP_Y: f32 = 5.0;
 const VALUE_TOP_Y: f32 = 17.0;
-const NET_ROW1_Y: f32 = 5.0;
-const NET_ROW2_Y: f32 = 22.0;
+const NET_ROW1_Y: f32 = 3.0;
+const NET_ROW2_Y: f32 = 21.0;
 
 /// Compact live telemetry inputs used to draw the menu bar icon and format its title text.
 #[derive(Debug, Clone, Default)]
@@ -1444,7 +1444,7 @@ fn draw_net_stack(
 ) {
     let rx = format_net_menubar(unit, sample.net_rx_bps);
     let tx = format_net_menubar(unit, sample.net_tx_bps);
-    draw_arrow_down(canvas, x, NET_ROW1_Y + 1.5, pal.net_rx());
+    draw_arrow_down(canvas, x, NET_ROW1_Y + 2.0, pal.net_rx());
     draw_text_right(
         canvas,
         &rx,
@@ -1453,7 +1453,7 @@ fn draw_net_stack(
         FontPreset::NetLine,
         pal.primary_text,
     );
-    draw_arrow_up(canvas, x, NET_ROW2_Y + 1.5, pal.net_tx());
+    draw_arrow_up(canvas, x, NET_ROW2_Y + 2.0, pal.net_tx());
     draw_text_right(
         canvas,
         &tx,
@@ -2425,6 +2425,32 @@ mod tests {
                 "{got:?} width {px_w} exceeds NET_VALUE_BOX_W {NET_VALUE_BOX_W}"
             );
         }
+        // Explicitly verify widest possible formatted network speed strings fit NET_VALUE_BOX_W.
+        for wide_net in [
+            "999KB/s", "888MB/s", "999MB/s", "999Kb/s", "888Mb/s", "999GB/s", "999TB/s", "9.9MB/s",
+        ] {
+            let px_w = measure_text(wide_net, FontPreset::NetLine);
+            assert!(
+                px_w <= NET_VALUE_BOX_W,
+                "{wide_net:?} width {px_w} exceeds NET_VALUE_BOX_W {NET_VALUE_BOX_W}"
+            );
+        }
+        // Check vertical layout math inside y = 2..38 of the 40 px Retina canvas.
+        const {
+            let net_cap = FontPreset::NetLine.cap_height();
+            assert!(
+                NET_ROW1_Y >= 2.0,
+                "NET_ROW1_Y must clear top capsule margin"
+            );
+            assert!(
+                NET_ROW1_Y + net_cap < NET_ROW2_Y,
+                "row 1 bottom must stay strictly above row 2 top"
+            );
+            assert!(
+                NET_ROW2_Y + net_cap <= 38.0,
+                "row 2 bottom must fit inside y = 38.0"
+            );
+        }
         // Check widest possible Value strings fit comfortably inside VALUE_COL_W / CLOCK_COL_W.
         for val in ["100%", "99%", "61°C", "100°C", "100°F", "999°"] {
             let w = measure_text(val, FontPreset::Value);
@@ -2595,6 +2621,15 @@ mod tests {
         assert!(w <= MENUBAR_MAX_STRIP_WIDTH);
         assert_eq!(w % 2, 0);
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        // Default 5-module Bars strip stays well inside MENUBAR_MAX_STRIP_WIDTH.
+        let default_cfg = MenuBarStatsConfig::default();
+        let (dw, dh, _) = render_menubar_rgba(&default_cfg, &sample, true);
+        assert_eq!(dh, MENUBAR_STRIP_PIXEL_HEIGHT);
+        assert!(
+            dw <= MENUBAR_MAX_STRIP_WIDTH,
+            "default 5-module Bars strip width {dw} exceeds {MENUBAR_MAX_STRIP_WIDTH}"
+        );
     }
 
     #[test]

@@ -103,6 +103,15 @@ pub struct NetworkContextSnapshot {
     /// Active Tailscale Serve / Funnel port exposures for `Dev Listening Ports` badges.
     #[serde(default)]
     pub tailscale_exposures: Vec<broomie_monitor::TailscaleServeExposure>,
+    /// Cached external public IP address when sampled via `SamplePublicIp`.
+    #[serde(default)]
+    pub public_ip: Option<String>,
+    /// UTC timestamp when `public_ip` was last sampled.
+    #[serde(default)]
+    pub public_ip_updated_at: Option<DateTime<Utc>>,
+    /// Cached lightweight TCP connect latency probe result.
+    #[serde(default)]
+    pub latency: Option<broomie_monitor::NetworkLatencySnapshot>,
     /// Capture timestamp.
     pub sampled_at: DateTime<Utc>,
 }
@@ -212,6 +221,15 @@ pub enum MonitorCommand {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     SampleNetworkContext,
+    SamplePublicIp {
+        force: bool,
+    },
+    GetNetworkUsage,
+    ResetNetworkUsage,
+    ExportNetworkUsageReport {
+        path: PathBuf,
+        format: broomie_monitor::NetworkUsageExportFormat,
+    },
     SampleSleepBlockers,
     SampleSocketInspection,
     SampleBootProfileDeltas,
@@ -328,6 +346,12 @@ impl From<MonitorCommand> for CoreCommand {
             MonitorCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
             MonitorCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
             MonitorCommand::SampleNetworkContext => Self::SampleNetworkContext,
+            MonitorCommand::SamplePublicIp { force } => Self::SamplePublicIp { force },
+            MonitorCommand::GetNetworkUsage => Self::GetNetworkUsage,
+            MonitorCommand::ResetNetworkUsage => Self::ResetNetworkUsage,
+            MonitorCommand::ExportNetworkUsageReport { path, format } => {
+                Self::ExportNetworkUsageReport { path, format }
+            }
             MonitorCommand::SampleSleepBlockers => Self::SampleSleepBlockers,
             MonitorCommand::SampleSocketInspection => Self::SampleSocketInspection,
             MonitorCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
@@ -448,6 +472,12 @@ impl TryFrom<CoreCommand> for MonitorCommand {
             CoreCommand::PushOtlpMetricsNow => Ok(Self::PushOtlpMetricsNow),
             CoreCommand::TestAlertSinksNow => Ok(Self::TestAlertSinksNow),
             CoreCommand::SampleNetworkContext => Ok(Self::SampleNetworkContext),
+            CoreCommand::SamplePublicIp { force } => Ok(Self::SamplePublicIp { force }),
+            CoreCommand::GetNetworkUsage => Ok(Self::GetNetworkUsage),
+            CoreCommand::ResetNetworkUsage => Ok(Self::ResetNetworkUsage),
+            CoreCommand::ExportNetworkUsageReport { path, format } => {
+                Ok(Self::ExportNetworkUsageReport { path, format })
+            }
             CoreCommand::SampleSleepBlockers => Ok(Self::SampleSleepBlockers),
             CoreCommand::SampleSocketInspection => Ok(Self::SampleSocketInspection),
             CoreCommand::SampleBootProfileDeltas => Ok(Self::SampleBootProfileDeltas),
@@ -549,6 +579,15 @@ pub enum MonitorEvent {
         tested_at: DateTime<Utc>,
     },
     NetworkContextReady(Box<NetworkContextSnapshot>),
+    PublicIpReady {
+        ip: Option<String>,
+        sampled_at: DateTime<Utc>,
+    },
+    NetworkUsageUpdated(broomie_monitor::NetworkUsageSnapshot),
+    NetworkUsageExported {
+        path: PathBuf,
+        format: broomie_monitor::NetworkUsageExportFormat,
+    },
     SleepBlockersReady(Vec<SleepBlockerEntry>),
     SocketInspectionReady(Box<SocketInspectionSnapshot>),
     BootProfileDeltasReady(Vec<BootServiceDelta>),
@@ -653,6 +692,13 @@ impl From<MonitorEvent> for CoreEvent {
                 Self::AlertSinksTested { results, tested_at }
             }
             MonitorEvent::NetworkContextReady(v0) => Self::NetworkContextReady(v0),
+            MonitorEvent::PublicIpReady { ip, sampled_at } => {
+                Self::PublicIpReady { ip, sampled_at }
+            }
+            MonitorEvent::NetworkUsageUpdated(v0) => Self::NetworkUsageUpdated(v0),
+            MonitorEvent::NetworkUsageExported { path, format } => {
+                Self::NetworkUsageExported { path, format }
+            }
             MonitorEvent::SleepBlockersReady(v0) => Self::SleepBlockersReady(v0),
             MonitorEvent::SocketInspectionReady(v0) => Self::SocketInspectionReady(v0),
             MonitorEvent::BootProfileDeltasReady(v0) => Self::BootProfileDeltasReady(v0),
@@ -768,6 +814,13 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 Ok(Self::AlertSinksTested { results, tested_at })
             }
             CoreEvent::NetworkContextReady(v0) => Ok(Self::NetworkContextReady(v0)),
+            CoreEvent::PublicIpReady { ip, sampled_at } => {
+                Ok(Self::PublicIpReady { ip, sampled_at })
+            }
+            CoreEvent::NetworkUsageUpdated(v0) => Ok(Self::NetworkUsageUpdated(v0)),
+            CoreEvent::NetworkUsageExported { path, format } => {
+                Ok(Self::NetworkUsageExported { path, format })
+            }
             CoreEvent::SleepBlockersReady(v0) => Ok(Self::SleepBlockersReady(v0)),
             CoreEvent::SocketInspectionReady(v0) => Ok(Self::SocketInspectionReady(v0)),
             CoreEvent::BootProfileDeltasReady(v0) => Ok(Self::BootProfileDeltasReady(v0)),

@@ -24,6 +24,7 @@ pub mod mmdb;
 pub mod network;
 pub mod network_anomalies;
 pub mod network_intel;
+pub mod network_usage;
 #[cfg(feature = "http-client")]
 pub mod otlp;
 pub mod pcap;
@@ -192,13 +193,15 @@ pub use network::{
     sample_socket_inspection_with_processes, sample_tailscale_serve_exposures_with_probe,
 };
 pub use network_anomalies::{
-    AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,
-    NetworkAnomalyKind, NetworkInterfaceSummary, WifiConnectionObservation,
-    detect_silent_focus_mode, parse_bsd_win_arp, parse_ip_neigh, parse_linux_ip_addr_and_route,
+    AlertSeverity, DEFAULT_LATENCY_TARGETS, LanNeighborEntry, NetworkAnomalyAlert,
+    NetworkAnomalyDetector, NetworkAnomalyKind, NetworkInterfaceSummary, NetworkLatencySnapshot,
+    WifiConnectionObservation, detect_silent_focus_mode, enrich_interfaces_with_counters,
+    is_virtual_interface_name, parse_bsd_win_arp, parse_ip_neigh, parse_linux_ip_addr_and_route,
     parse_linux_iw_link, parse_linux_proc_arp, parse_macos_airport, parse_macos_ifconfig,
     parse_macos_route_default, parse_macos_scutil_dns, parse_macos_system_profiler_wifi,
     parse_nmcli_wifi, parse_resolv_conf_dns, parse_windows_net_ip_config_json,
-    parse_windows_netsh_wlan, sample_lan_neighbors, sample_network_interfaces,
+    parse_windows_netsh_wlan, probe_network_latency, probe_network_latency_with,
+    probe_network_latency_with_cancel, sample_lan_neighbors, sample_network_interfaces,
     sample_wifi_observations,
 };
 pub use network_intel::{
@@ -206,6 +209,11 @@ pub use network_intel::{
     NetworkTimelineBucket, NetworkTimelineReport, ServicePortCatalog, ServicePortEntry,
     aggregate_network_timeline_records, build_flow_rollup_records_from_snapshot,
     build_network_timeline_summary,
+};
+pub use network_usage::{
+    MAX_NETWORK_USAGE_DAYS, MAX_NETWORK_USAGE_FILE_BYTES, NETWORK_USAGE_SCHEMA_VERSION,
+    NetworkUsageDayRecord, NetworkUsageExportFormat, NetworkUsageLedger, NetworkUsageResetSchedule,
+    NetworkUsageSnapshot,
 };
 #[cfg(feature = "http-client")]
 pub use otlp::{

@@ -7413,6 +7413,56 @@ menubar.net.totals	Sitzung gesamt
 menubar.net.security	Sicherheit / Kanal
 menubar.net.gateway	Gateway
 menubar.net.link_speed	Verbindungsrate
+menubar.net.internal_ip	Interne IP
+menubar.net.public_ip	Öffentliche IP
+menubar.net.public_ip_off	Deaktiviert
+menubar.net.public_ip_unavailable	Nicht verfügbar
+menubar.net.copy_ip	Kopieren
+menubar.net.copied_toast	In Zwischenablage kopiert
+menubar.net.refresh_ip	Aktualisieren
+menubar.net.interfaces	Schnittstellen
+menubar.net.iface_wifi	WLAN
+menubar.net.iface_eth	Ethernet
+menubar.net.iface_virtual	VPN / Virtuell
+menubar.net.status_online	Online
+menubar.net.status_offline	Offline
+menubar.net.latency	Latenz
+menubar.net.mac	MAC
+menubar.net.dns	DNS
+menubar.net.usage_title	Datenverbrauch
+menubar.net.usage_session	Sitzung
+menubar.net.usage_cumulative	Gesamt
+menubar.net.usage_since	Seit {date}
+menubar.net.reset_btn	Daten zurücksetzen
+menubar.net.reset_confirm	Zurücksetzen bestätigen
+menubar.net.export_csv	CSV
+menubar.net.export_json	JSON
+menubar.net.export_md	MD
+menubar.net.export_btn	Bericht exportieren
+menubar.net.reset_schedule	Auto-Reset
+menubar.net.reset_never	Nie
+menubar.net.reset_daily	Täglich
+menubar.net.reset_weekly	Wöchentlich
+menubar.net.reset_monthly	Monatlich
+menubar.net.reset_on_boot	Beim Start
+menubar.net.no_interfaces	Keine aktiven Netzwerkschnittstellen
+menubar.procs.sort_cpu	CPU
+menubar.procs.sort_ram	RAM
+menubar.procs.sort_disk	Datenträger
+menubar.procs.top_n	Top {n}
+menubar.settings.show_public_ip	Öffentliche IP anzeigen
+menubar.settings.show_public_ip_desc	Externe IP per HTTPS abfragen (api.ipify.org, 5 Min. Cache)
+menubar.settings.show_latency	Verbindungs-Ping
+menubar.settings.show_latency_desc	Internet-Erreichbarkeit und TCP-RTT bei geöffnetem Popover prüfen
+menubar.settings.spacing	Modulabstand
+menubar.settings.top_procs	Top-Prozesse in Übersicht
+menubar.settings.thresholds	Schwellenwerte
+menubar.settings.thresh_cpu	CPU ≥
+menubar.settings.thresh_ram	RAM ≥
+menubar.settings.thresh_disk	Freier Speicher ≤
+menubar.settings.thresh_temp	Temp. ≥
+menubar.settings.thresh_bat	Akku ≤
+menubar.settings.thresh_ble	Bluetooth ≤
 menubar.bat.charging	Lädt
 menubar.bat.discharging	Entlädt
 menubar.bat.health	Zustand

@@ -1068,6 +1068,15 @@ pub enum CoreCommand {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     SampleNetworkContext,
+    SamplePublicIp {
+        force: bool,
+    },
+    GetNetworkUsage,
+    ResetNetworkUsage,
+    ExportNetworkUsageReport {
+        path: PathBuf,
+        format: broomie_monitor::NetworkUsageExportFormat,
+    },
     SampleSleepBlockers,
     SampleSocketInspection,
     SampleBootProfileDeltas,
@@ -1543,6 +1552,15 @@ pub enum CoreEvent {
         tested_at: DateTime<Utc>,
     },
     NetworkContextReady(Box<NetworkContextSnapshot>),
+    PublicIpReady {
+        ip: Option<String>,
+        sampled_at: DateTime<Utc>,
+    },
+    NetworkUsageUpdated(broomie_monitor::NetworkUsageSnapshot),
+    NetworkUsageExported {
+        path: PathBuf,
+        format: broomie_monitor::NetworkUsageExportFormat,
+    },
     SleepBlockersReady(Vec<SleepBlockerEntry>),
     SocketInspectionReady(Box<SocketInspectionSnapshot>),
     BootProfileDeltasReady(Vec<BootServiceDelta>),

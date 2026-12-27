@@ -102,6 +102,71 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             gui.config.menubar_stats.alerts.enabled = !gui.config.menubar_stats.alerts.enabled;
             gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
         }
+        GuiAction::ToggleMenuBarPublicIp => {
+            gui.config.menubar_stats.show_public_ip = !gui.config.menubar_stats.show_public_ip;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::ToggleMenuBarLatencyProbe => {
+            gui.config.menubar_stats.show_latency_probe =
+                !gui.config.menubar_stats.show_latency_probe;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarModuleSpacing(n) => {
+            gui.config.menubar_stats.module_spacing =
+                (*n).min(broomie_core::MAX_MENUBAR_MODULE_SPACING);
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarTopProcessCount(n) => {
+            gui.config.menubar_stats.top_process_count = if *n >= 8 { 10 } else { 5 };
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetMenuBarNetResetSchedule(sched) => {
+            gui.config.menubar_stats.net_reset_schedule = *sched;
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::AdjustMenuBarAlertThreshold { kind, delta } => {
+            let alerts = &mut gui.config.menubar_stats.alerts;
+            let (slot, min, max, default) = match kind {
+                crate::state::MenuBarAlertThresholdKind::Cpu => {
+                    (&mut alerts.cpu_percent, 50u8, 99u8, 90u8)
+                }
+                crate::state::MenuBarAlertThresholdKind::Ram => {
+                    (&mut alerts.ram_percent, 50u8, 99u8, 90u8)
+                }
+                crate::state::MenuBarAlertThresholdKind::DiskFree => {
+                    (&mut alerts.disk_free_percent, 1u8, 50u8, 10u8)
+                }
+                crate::state::MenuBarAlertThresholdKind::Temp => {
+                    (&mut alerts.temp_celsius, 50u8, 110u8, 90u8)
+                }
+                crate::state::MenuBarAlertThresholdKind::BatteryLow => {
+                    (&mut alerts.battery_low_percent, 5u8, 50u8, 20u8)
+                }
+                crate::state::MenuBarAlertThresholdKind::BluetoothLow => {
+                    (&mut alerts.bluetooth_low_percent, 5u8, 50u8, 15u8)
+                }
+            };
+            let is_temp_f = *kind == crate::state::MenuBarAlertThresholdKind::Temp
+                && gui.config.menubar_stats.temperature_unit
+                    == broomie_core::TemperatureUnit::Fahrenheit;
+            let effective_delta: i16 = if is_temp_f && *delta != 0 {
+                let scaled = (f32::from(*delta) * 5.0 / 9.0).round() as i16;
+                if scaled == 0 {
+                    if *delta > 0 { 1 } else { -1 }
+                } else {
+                    scaled
+                }
+            } else {
+                i16::from(*delta)
+            };
+            let next = (i16::from(slot.unwrap_or(default)) + effective_delta)
+                .clamp(i16::from(min), i16::from(max)) as u8;
+            *slot = Some(next);
+            gui.settings_draft.menubar_stats = gui.config.menubar_stats.clone();
+        }
+        GuiAction::SetPopoverProcSort(sort) => {
+            gui.popover_proc_sort = *sort;
+        }
         GuiAction::StartScreenCleanMode => {
             gui.tray_popover_open = false;
             gui.screen_clean_active = true;

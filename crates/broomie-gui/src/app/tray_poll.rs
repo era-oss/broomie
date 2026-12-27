@@ -223,6 +223,14 @@ pub(crate) fn effective_live_poll_plan(
 }
 
 pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instant) {
+    let monitor_busy = s.tasks.is_slot_active(TaskSlot::MonitorTick);
+    let clamp_busy = |d: Duration| {
+        if monitor_busy {
+            d.max(Duration::from_millis(500))
+        } else {
+            d
+        }
+    };
     let live_rem = (s.window_visible && s.gui.monitor_live && is_live_poll_section(s.gui.section))
         .then(|| {
             let interval = live_section_poll_interval(&s.gui);
@@ -241,11 +249,20 @@ pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instan
         (a, b) => a.or(b),
     };
     if let Some(remaining) = combined_live_rem {
-        tx.wake_after_key(WAKE_LIVE_POLL, remaining);
+        tx.wake_after_key(WAKE_LIVE_POLL, clamp_busy(remaining));
         tx.cancel_wake(WAKE_TRAY_POLL);
     } else if !s.window_visible && s.tray.is_some() && !s.tray_overlays.daemon_pubsub_active {
         let remaining = remaining_poll_delay(s.last_tray_poll, TRAY_POLL_INTERVAL, now);
-        tx.wake_after_key(WAKE_TRAY_POLL, remaining);
+        tx.wake_after_key(WAKE_TRAY_POLL, clamp_busy(remaining));
+        tx.cancel_wake(WAKE_LIVE_POLL);
+    } else if s.gui.tray_popover_open && !s.gui.config.menubar_stats.paused {
+        let remaining = s
+            .tray_overlays
+            .last_menubar_extra_poll
+            .map_or(Duration::ZERO, |prev| {
+                remaining_poll_delay(prev, Duration::from_secs(30), now)
+            });
+        tx.wake_after_key(WAKE_TRAY_POLL, clamp_busy(remaining));
         tx.cancel_wake(WAKE_LIVE_POLL);
     } else if s.tray.is_some()
         && !s.gui.tray_popover_open
@@ -257,7 +274,7 @@ pub(super) fn sync_live_or_tray_wakes(s: &RuneAppState, tx: &mut Tx, now: Instan
             .map_or(Duration::ZERO, |prev| {
                 remaining_poll_delay(prev, TRAY_EXTRA_POLL_INTERVAL, now)
             });
-        tx.wake_after_key(WAKE_TRAY_POLL, remaining);
+        tx.wake_after_key(WAKE_TRAY_POLL, clamp_busy(remaining));
         tx.cancel_wake(WAKE_LIVE_POLL);
     } else {
         tx.cancel_wake(WAKE_LIVE_POLL);
@@ -1444,26 +1461,59 @@ pub(super) fn build_menubar_live_sample(
     }
 }
 
+fn popover_refresh_commands(
+    gui: &GuiState,
+    last_extra: Option<Instant>,
+    now: Instant,
+) -> (Vec<CoreCommand>, bool) {
+    let mut cmds = vec![
+        CoreCommand::SampleProcessNetwork { top: 10 },
+        CoreCommand::GetNetworkUsage,
+    ];
+    let need_extra = last_extra
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
+    if gui.config.menubar_stats.show_public_ip
+        && !gui.public_ip_refreshing
+        && (need_extra || gui.public_ip_updated_at.is_none())
+    {
+        cmds.push(CoreCommand::SamplePublicIp { force: false });
+    }
+    if need_extra {
+        cmds.push(CoreCommand::SampleHardwareHealth);
+        cmds.push(CoreCommand::SampleDeepSensors);
+        cmds.push(CoreCommand::SampleNetworkContext);
+    }
+    (cmds, need_extra)
+}
+
+fn extend_unique_popover_commands(dst: &mut Vec<CoreCommand>, extra: Vec<CoreCommand>) {
+    for cmd in extra {
+        let dup = matches!(cmd, CoreCommand::SampleProcessNetwork { .. })
+            && dst
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+        if !dup {
+            dst.push(cmd);
+        }
+    }
+}
+
 impl RuneAppState {
     fn spawn_popover_refresh_commands(&mut self) {
         let now = Instant::now();
+        let (extra, need_extra) =
+            popover_refresh_commands(&self.gui, self.tray_overlays.last_menubar_extra_poll, now);
         let mut cmds = vec![CoreCommand::SampleResources];
-        let need_extra = self
-            .tray_overlays
-            .last_menubar_extra_poll
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
-        if need_extra {
-            self.tray_overlays.last_menubar_extra_poll = Some(now);
-            cmds.push(CoreCommand::SampleHardwareHealth);
-            cmds.push(CoreCommand::SampleDeepSensors);
-            cmds.push(CoreCommand::SampleNetworkContext);
-        }
-        let _ = self.tasks.try_spawn_commands(
+        cmds.extend(extra);
+        let outcome = self.tasks.try_spawn_commands(
             TaskSlot::MonitorTick,
             cmds,
             SpawnPolicy::IgnoreIfRunning,
             &[],
         );
+        if need_extra && outcome == SpawnOutcome::Spawned {
+            self.tray_overlays.last_menubar_extra_poll = Some(now);
+        }
         self.sync_task_state();
     }
 }
@@ -1997,8 +2047,10 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     let now = Instant::now();
     let is_live_section = is_live_poll_section(s.gui.section);
     let overlay_plan = overlay_poll_plan_with_pubsub(&s.gui, s.tray_overlays.daemon_pubsub_active);
+    let popover_active = s.gui.tray_popover_open && !s.gui.config.menubar_stats.paused;
     let mut overlay_satisfied_by_live = false;
     let mut extra_satisfied = false;
+    let mut monitor_tick_attempted = false;
     let mut live_ran = false;
     if s.window_visible && s.gui.monitor_live && is_live_section {
         live_ran = true;
@@ -2024,7 +2076,12 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 }
             }
             let mut added_extra = false;
-            if !s.gui.tray_popover_open && s.tray.is_some() {
+            if popover_active {
+                let (pop_cmds, need_extra) =
+                    popover_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
+                extend_unique_popover_commands(&mut cmds, pop_cmds);
+                added_extra = need_extra;
+            } else if !s.gui.tray_popover_open && s.tray.is_some() {
                 let extra = menubar_extra_refresh_commands(
                     &s.gui,
                     s.tray_overlays.last_menubar_extra_poll,
@@ -2035,8 +2092,9 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     cmds.extend(extra);
                 }
             }
-            let wants_net = s.gui.section == GuiSection::Monitor
-                && s.gui.monitor_subview == MonitorSubView::Network;
+            let wants_net = popover_active
+                || (s.gui.section == GuiSection::Monitor
+                    && s.gui.monitor_subview == MonitorSubView::Network);
             if wants_net
                 && !should_poll_process_network(s.tasks.last_network_poll, poll_interval, now)
             {
@@ -2045,6 +2103,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             let spawned_net = cmds
                 .iter()
                 .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+            monitor_tick_attempted = true;
             let outcome = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 cmds,
@@ -2088,7 +2147,12 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         if due {
             let mut cmds = vec![poll_cmd];
             let mut added_extra = false;
-            if !s.gui.tray_popover_open && s.tray.is_some() {
+            if popover_active {
+                let (pop_cmds, need_extra) =
+                    popover_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
+                extend_unique_popover_commands(&mut cmds, pop_cmds);
+                added_extra = need_extra;
+            } else if !s.gui.tray_popover_open && s.tray.is_some() {
                 let extra = menubar_extra_refresh_commands(
                     &s.gui,
                     s.tray_overlays.last_menubar_extra_poll,
@@ -2099,6 +2163,15 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     cmds.extend(extra);
                 }
             }
+            if popover_active
+                && !should_poll_process_network(s.tasks.last_network_poll, poll_interval, now)
+            {
+                cmds.retain(|c| !matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+            }
+            let spawned_net = cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. }));
+            monitor_tick_attempted = true;
             let outcome = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 cmds,
@@ -2113,6 +2186,9 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 if added_extra {
                     s.tray_overlays.last_menubar_extra_poll = Some(now);
                     extra_satisfied = true;
+                }
+                if spawned_net {
+                    s.tasks.last_network_poll = Some(now);
                 }
             }
             s.sync_task_state();
@@ -2137,6 +2213,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 cmds.extend(extra);
             }
         }
+        monitor_tick_attempted = true;
         let outcome = s.tasks.try_spawn_commands(
             TaskSlot::MonitorTick,
             cmds,
@@ -2183,6 +2260,14 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             }
             s.sync_task_state();
         }
+    } else if popover_active
+        && !monitor_tick_attempted
+        && !extra_satisfied
+        && s.tray_overlays
+            .last_menubar_extra_poll
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30))
+    {
+        s.spawn_popover_refresh_commands();
     }
     sync_live_or_tray_wakes(s, tx, now);
 
