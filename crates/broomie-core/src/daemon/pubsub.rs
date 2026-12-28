@@ -146,6 +146,12 @@ impl DaemonEventBus {
         self.subscribers_changed.notified().await;
     }
 
+    /// Returns a [`tokio::sync::futures::Notified`] waiter that can be pinned and `.enable()`d
+    /// before checking subscriber predicates to prevent lost wakeups.
+    pub fn subscribers_changed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.subscribers_changed.notified()
+    }
+
     /// Moves one connection's subscription from `old` to `new`, updating topic counters.
     pub fn update_topic_counts(&self, old: DaemonTopicSet, new: DaemonTopicSet) {
         if old == new {

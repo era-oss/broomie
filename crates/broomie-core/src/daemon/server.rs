@@ -1230,13 +1230,16 @@ fn spawn_flight_recorder_loop(state: Arc<ServerState>) -> tokio::task::JoinHandl
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let active = has_clients_or_persistent(&state)
                 && state.backend.config().agent_flight_recorder_enabled;
             if !active {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             tokio::select! {
@@ -1268,11 +1271,14 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !has_clients_or_persistent(&state) {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             let has_rules = has_enabled_trigger_rules(&state.backend).await;
@@ -1282,7 +1288,7 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             tokio::select! {
@@ -1343,6 +1349,9 @@ fn spawn_v13_rollup_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()>
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let active = has_clients_or_persistent(&state)
                 && state.backend.config().network_time_machine_enabled
                 && state.backend.storage_arc().is_some();
@@ -1350,7 +1359,7 @@ fn spawn_v13_rollup_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()>
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             tokio::select! {
@@ -1377,12 +1386,15 @@ fn spawn_m3_agent_quota_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let active = state.config.headless && state.backend.config().agent_quota_guard_enabled;
             if !active {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             tokio::select! {
@@ -1418,12 +1430,15 @@ fn spawn_m5_policy_envelope_loop(state: Arc<ServerState>) -> tokio::task::JoinHa
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let active = state.config.headless;
             if !active {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             tokio::select! {
@@ -1550,6 +1565,9 @@ fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             if cancel.is_cancelled() {
                 break;
             }
+            let notified = state.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let cfg = state.backend.config();
             let active =
                 state.config.headless && cfg.otlp.enabled && !cfg.otlp.endpoint.trim().is_empty();
@@ -1557,7 +1575,7 @@ fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = state.state_notify.notified() => continue,
+                    _ = &mut notified => continue,
                 }
             }
             let interval_secs = cfg.otlp.push_interval_secs.clamp(5, 86_400);
@@ -1634,6 +1652,7 @@ impl broomie_platform::KeychainBackend for DaemonNoKeychain {
 
 fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     let cancel = state.shutdown.child_token();
+    let burn_in_flight = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
         let mut last_resource_push: Option<Instant> = None;
         let mut last_burn_push: Option<Instant> = None;
@@ -1642,6 +1661,9 @@ fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHand
             if cancel.is_cancelled() {
                 break;
             }
+            let sub_notified = state.event_bus.subscribers_changed_notified();
+            tokio::pin!(sub_notified);
+            sub_notified.as_mut().enable();
             let want_res = state.event_bus.has_subscribers(DaemonTopic::ResourceTick);
             let want_burn = state
                 .event_bus
@@ -1653,7 +1675,7 @@ fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHand
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    () = state.event_bus.subscribers_changed() => continue,
+                    () = &mut sub_notified => continue,
                 }
             }
 
@@ -1675,30 +1697,45 @@ fn spawn_pubsub_telemetry_loop(state: Arc<ServerState>) -> tokio::task::JoinHand
             if want_burn
                 && last_burn_push
                     .is_none_or(|t| now.duration_since(t) >= PUBSUB_AGENT_BURN_PUSH_INTERVAL)
+                && burn_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 last_burn_push = Some(now);
-                let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(16);
-                let bus = Arc::clone(&state.event_bus);
-                let obs_handle = tokio::spawn(async move {
-                    while let Some(ev) = ev_rx.recv().await {
-                        bus.observe_core_event(&ev);
+                let burn_state = Arc::clone(&state);
+                let burn_cancel = cancel.child_token();
+                let in_flight = Arc::clone(&burn_in_flight);
+                tokio::spawn(async move {
+                    struct ResetFlag(Arc<AtomicBool>);
+                    impl Drop for ResetFlag {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
                     }
+                    let _reset = ResetFlag(in_flight);
+                    let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(16);
+                    let bus = Arc::clone(&burn_state.event_bus);
+                    let obs_handle = tokio::spawn(async move {
+                        while let Some(ev) = ev_rx.recv().await {
+                            bus.observe_core_event(&ev);
+                        }
+                    });
+                    for cmd in [
+                        CoreCommand::ScanAgents,
+                        CoreCommand::ScanAgentUsage {
+                            persist_offsets: false,
+                        },
+                    ] {
+                        drop(
+                            burn_state
+                                .backend
+                                .execute(cmd, ev_tx.clone(), burn_cancel.child_token())
+                                .await,
+                        );
+                    }
+                    drop(ev_tx);
+                    drop(obs_handle.await);
                 });
-                for cmd in [
-                    CoreCommand::ScanAgents,
-                    CoreCommand::ScanAgentUsage {
-                        persist_offsets: false,
-                    },
-                ] {
-                    drop(
-                        state
-                            .backend
-                            .execute(cmd, ev_tx.clone(), cancel.child_token())
-                            .await,
-                    );
-                }
-                drop(ev_tx);
-                drop(obs_handle.await);
             }
 
             if want_smart

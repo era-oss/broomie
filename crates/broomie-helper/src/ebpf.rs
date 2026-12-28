@@ -1527,8 +1527,12 @@ impl BoundedEtwEventQueue {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(max_events.min(guard.len()));
-        let mut retained = VecDeque::with_capacity(guard.len());
+        let Some(first_match) = guard.iter().position(|ev| matches_ebpf_filter(ev, filter)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(max_events.min(guard.len().saturating_sub(first_match)));
+        let mut retained = VecDeque::with_capacity(guard.len().saturating_sub(1));
+        retained.extend(guard.drain(..first_match));
         while let Some(ev) = guard.pop_front() {
             if out.len() < max_events && matches_ebpf_filter(&ev, filter) {
                 out.push(ev);
@@ -2531,15 +2535,16 @@ mod linux_bpf {
 
             let all_filter = EbpfEventFilter::default();
             let mut collected = Vec::new();
+            let mut drained = Vec::new();
             loop {
                 let remaining = max_events.saturating_sub(collected.len());
                 if remaining == 0 {
                     break;
                 }
                 if let Ok(mut state) = self.state.lock() {
-                    let mut drained = Vec::new();
+                    drained.clear();
                     self.drain_available(&all_filter, MAX_EBPF_EVENTS_PER_CALL, &mut drained);
-                    for ev in drained {
+                    for ev in drained.drain(..) {
                         let seq = state.next_seq;
                         state.next_seq = state.next_seq.saturating_add(1);
                         state.fanout.push_back((seq, ev));
@@ -2547,10 +2552,8 @@ mod linux_bpf {
                             state.fanout.pop_front();
                         }
                     }
-                    for (seq, ev) in &state.fanout {
-                        if *seq < cursor_seq {
-                            continue;
-                        }
+                    let start_idx = state.fanout.partition_point(|(seq, _)| *seq < cursor_seq);
+                    for (seq, ev) in state.fanout.iter().skip(start_idx) {
                         cursor_seq = seq.saturating_add(1);
                         if event_matches_filter(ev, filter) {
                             collected.push(ev.clone());
@@ -3238,7 +3241,7 @@ mod windows_etw {
         }
     }
 
-    static WINDOWS_ETW_SESSION: OnceLock<Mutex<Option<WindowsEtwSession>>> = OnceLock::new();
+    static WINDOWS_ETW_SESSION: OnceLock<Mutex<Option<Arc<WindowsEtwSession>>>> = OnceLock::new();
 
     pub fn ensure_session() -> Result<(), String> {
         let cell = WINDOWS_ETW_SESSION.get_or_init(|| Mutex::new(None));
@@ -3248,7 +3251,7 @@ mod windows_etw {
         if guard.is_some() {
             return Ok(());
         }
-        let session = WindowsEtwSession::start()?;
+        let session = Arc::new(WindowsEtwSession::start()?);
         *guard = Some(session);
         Ok(())
     }
@@ -3258,9 +3261,11 @@ mod windows_etw {
         max_events: usize,
         deadline: Instant,
     ) -> Option<Vec<EbpfRuntimeEvent>> {
-        let cell = WINDOWS_ETW_SESSION.get()?;
-        let guard = cell.lock().ok()?;
-        let session = guard.as_ref()?;
+        let session = {
+            let cell = WINDOWS_ETW_SESSION.get()?;
+            let guard = cell.lock().ok()?;
+            Arc::clone(guard.as_ref()?)
+        };
         Some(session.poll_events(filter, max_events, deadline))
     }
 }
@@ -4022,6 +4027,20 @@ format:
                 .any(|e| e.detail == r"C:\Users\Alice\.aws\credentials"),
             "sensitive credential event must be retained over benign entry"
         );
+
+        // 5b. Non-matching drain_filtered returns empty without dropping or reordering queued items
+        q.push(ev_file.clone());
+        q.push(ev_v4.clone());
+        let non_matching_filter = EbpfEventFilter {
+            pids: vec![999_999],
+            ..EbpfEventFilter::default()
+        };
+        assert!(q.drain_filtered(&non_matching_filter, 10).is_empty());
+        assert_eq!(q.len(), 2);
+        let retained = q.drain_filtered(&EbpfEventFilter::default(), 10);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].pid, ev_file.pid);
+        assert_eq!(retained[1].pid, ev_v4.pid);
 
         // 6. 8-byte aligned ETW properties backing
         let wide: Vec<u16> = "BroomieHelperTelemetryEtw\0".encode_utf16().collect();

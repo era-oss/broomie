@@ -6631,7 +6631,7 @@ async fn handle_gguf_vram_advisor(
             Some(
                 validate_read_only_path_async(
                     PathBuf::from(raw),
-                    false,
+                    true,
                     home,
                     "model_path",
                     TOOL_GGUF_VRAM_ADVISOR,

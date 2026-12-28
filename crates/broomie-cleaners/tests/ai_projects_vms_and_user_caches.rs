@@ -529,7 +529,11 @@ fn cargo_sweep_picks_only_stale_artifacts_and_preserves_fresh_outputs() {
             .stale_paths
             .contains(&proj.join("target/debug/incremental/my_rust_crate-444"))
     );
-    assert_eq!(cand.total_bytes, 2048 + 1024 + 512);
+    assert!(
+        cand.total_bytes >= 2048 + 1024 + 512,
+        "expected allocated bytes >= apparent 3584, got {}",
+        cand.total_bytes
+    );
 
     let items = cargo_sweep_items_for_target(&proj, 30);
     assert_eq!(items.len(), 3);

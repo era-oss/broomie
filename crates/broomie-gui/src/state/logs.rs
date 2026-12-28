@@ -6,12 +6,23 @@ use broomie_core::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use super::GuiSection;
-use super::GuiState;
 use super::modals::GuiToastLevel;
+use super::{GuiSection, GuiState, TaskSlot};
 
 pub(crate) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 pub(crate) const SYNTHETIC_DIAG_ID_BIT: u64 = 1u64 << 63;
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle_lower.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
 
 /// Severity filter applied to the Error Logs view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -271,6 +282,7 @@ impl GuiState {
     /// and [`Self::search_query`].
     pub fn filtered_diagnostics(&self) -> Vec<&DiagnosticEntry> {
         let query = self.search_query.trim().to_ascii_lowercase();
+        let query_bytes = query.as_bytes();
         self.diagnostic_logs
             .iter()
             .filter(|entry| {
@@ -290,17 +302,15 @@ impl GuiState {
                 if !session_ok {
                     return false;
                 }
-                if !query.is_empty() {
-                    let hay = format!(
-                        "{} {} {}",
-                        entry.source,
-                        entry.message,
-                        entry.detail.as_deref().unwrap_or_default()
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(&query) {
-                        return false;
-                    }
+                if !query_bytes.is_empty()
+                    && !contains_ascii_case_insensitive(&entry.source, query_bytes)
+                    && !contains_ascii_case_insensitive(&entry.message, query_bytes)
+                    && !entry
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| contains_ascii_case_insensitive(d, query_bytes))
+                {
+                    return false;
                 }
                 true
             })
@@ -392,7 +402,7 @@ impl GuiState {
         &mut self,
         cmd_module: &str,
         cmd_feature: &str,
-        slot: impl std::fmt::Debug,
+        slot: TaskSlot,
         msg: impl Into<String>,
     ) {
         let msg = msg.into();
@@ -404,30 +414,45 @@ impl GuiState {
         } else if cmd_feature.contains("QuitBlockingProcesses") {
             self.fail_blocker_quit(msg.clone());
         }
-        if cmd_feature.contains("SamplePublicIp") {
+        if slot == TaskSlot::MonitorProbe && cmd_feature.contains("SamplePublicIp") {
             self.public_ip_refreshing = false;
         }
-        self.clear_pending_elevation_auth();
-        if let Some(prompt) = &mut self.elevation_prompt
-            && prompt.submitting
-        {
-            prompt.submitting = false;
-            prompt.error = Some(msg.clone());
+        match slot {
+            TaskSlot::Mutation => {
+                self.clear_pending_elevation_auth();
+                if let Some(prompt) = &mut self.elevation_prompt
+                    && prompt.submitting
+                {
+                    prompt.submitting = false;
+                    prompt.error = Some(msg.clone());
+                }
+            }
+            TaskSlot::Update => {
+                self.update_checking = false;
+                self.update_applying = false;
+                self.update_progress = None;
+                self.update_prompt_after_check = false;
+                self.update_force_after_check = false;
+            }
+            TaskSlot::RecoveryScan => {
+                self.recovery.scanning = false;
+            }
+            TaskSlot::RecoveryImage => {
+                self.recovery.imaging = false;
+            }
+            TaskSlot::RecoveryExport => {
+                self.recovery.exporting = false;
+            }
+            _ => {}
         }
-        self.update_checking = false;
-        self.update_applying = false;
-        self.update_progress = None;
-        self.update_prompt_after_check = false;
-        self.update_force_after_check = false;
-        self.recovery.scanning = false;
-        self.recovery.imaging = false;
-        self.recovery.exporting = false;
         let formatted_msg = format!("[{cmd_feature}] {msg}");
         let detail = format!(
             "module={cmd_module}\nfeature={cmd_feature}\nsection={:?}\ntask_slot={slot:?}\nbackend={:?}",
             self.section, self.runtime_info.mode
         );
-        if broomie_core::is_daemon_busy_error_message(&msg) {
+        if broomie_core::is_daemon_busy_error_message(&msg)
+            && matches!(slot, TaskSlot::Update | TaskSlot::Mutation)
+        {
             let mut entry = self.make_diagnostic(
                 DiagnosticLevel::Warn,
                 "broomie_gui::core",
@@ -437,6 +462,7 @@ impl GuiState {
             entry.error_code = Some("DAEMON_BUSY".to_string());
             self.push_diagnostic(entry, true);
             self.open_daemon_busy_force_update_modal(&msg);
+            self.busy = !self.running_tasks.is_empty();
             return;
         }
         let mut entry = self.make_diagnostic(
@@ -452,7 +478,7 @@ impl GuiState {
             "gui_m.logs.error_prefix",
             &[("msg", &formatted_msg)],
         );
-        self.busy = false;
+        self.busy = !self.running_tasks.is_empty();
     }
 
     /// Records background release-check unavailability without changing the status bar, showing
@@ -871,7 +897,7 @@ mod tests {
         state.record_command_error(
             "broomie_core::update",
             "Update -> ApplyUpdate",
-            "Update",
+            TaskSlot::Update,
             daemon_busy_msg,
         );
 
@@ -911,7 +937,7 @@ mod tests {
         state.record_command_error(
             "broomie_core::update",
             "Update -> CheckUpdate",
-            "Update",
+            TaskSlot::Update,
             "network timeout",
         );
         assert!(!state.update_force_after_check);

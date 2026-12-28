@@ -446,6 +446,113 @@ fn resolve_agent_burn_from_gui(gui: &GuiState) -> AgentBurnSnapshot {
     )
 }
 
+fn resolve_agent_5h_cost_usd_from_gui(gui: &GuiState) -> f64 {
+    if let Some(pushed) = &gui.tray_pushed_agent_burn {
+        return pushed.window_usd;
+    }
+    gui.agent_usage
+        .as_ref()
+        .map_or(0.0, |u| u.rolling_window.window_usd)
+}
+
+fn hash_agent_burn_from_gui(gui: &GuiState, h: &mut DefaultHasher) {
+    if let Some(pushed) = &gui.tray_pushed_agent_burn {
+        pushed.window_usd.to_bits().hash(h);
+        pushed.active_agents.hash(h);
+        pushed.window_tokens.hash(h);
+        pushed.quota_usd.to_bits().hash(h);
+        pushed.threshold.hash(h);
+        return;
+    }
+    let active_agents = gui
+        .agents
+        .as_ref()
+        .map_or(0, |a| u32::try_from(a.active_count).unwrap_or(u32::MAX));
+    let (window_hours, window_tokens, window_usd, burn_rate) =
+        gui.agent_usage.as_ref().map_or((5, 0, 0.0, 0.0), |u| {
+            (
+                u.rolling_window.window_hours,
+                u.rolling_window.window_tokens,
+                u.rolling_window.window_usd,
+                u.rolling_window.burn_rate_usd_per_hour,
+            )
+        });
+    let burn = AgentBurnSnapshot::from_window(
+        active_agents,
+        window_hours,
+        window_tokens,
+        window_usd,
+        burn_rate,
+        AGENT_BURN_DEFAULT_5H_QUOTA_USD,
+    );
+    burn.window_usd.to_bits().hash(h);
+    burn.active_agents.hash(h);
+    burn.window_tokens.hash(h);
+    burn.quota_usd.to_bits().hash(h);
+    burn.threshold.hash(h);
+}
+
+fn hash_sentinel_prompt_from_gui(gui: &GuiState, h: &mut DefaultHasher) {
+    if let Some(pushed) = &gui.tray_pushed_sentinel_app {
+        if gui
+            .tray_sentinel_dismissed_at_ms
+            .is_some_and(|ts| pushed.captured_at_ms <= ts)
+        {
+            false.hash(h);
+        } else {
+            true.hash(h);
+            pushed.hash(h);
+        }
+        return;
+    }
+    if let Some(ev) = gui.sentinel_events.iter().find(|ev| {
+        !ev.acknowledged
+            && gui
+                .tray_sentinel_dismissed_at_ms
+                .is_none_or(|ts| ev.captured_at.timestamp_millis() > ts)
+    }) {
+        true.hash(h);
+        ev.app_name.hash(h);
+        ev.trigger_path.hash(h);
+        ev.remnant_count.hash(h);
+        ev.remnant_bytes.hash(h);
+        ev.captured_at.timestamp_millis().hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_pending_safe_updates_from_gui(gui: &GuiState, h: &mut DefaultHasher) {
+    if let Some(pushed) = &gui.tray_pushed_pending_updates {
+        if pushed.count > 0 {
+            true.hash(h);
+            pushed.hash(h);
+        } else {
+            false.hash(h);
+        }
+        return;
+    }
+    let Some(report) = gui.outdated_report.as_ref() else {
+        false.hash(h);
+        return;
+    };
+    let DaemonEvent::PendingSafeUpdates {
+        count,
+        sample_names,
+    } = pending_safe_updates_event(report)
+    else {
+        false.hash(h);
+        return;
+    };
+    if count > 0 {
+        true.hash(h);
+        count.hash(h);
+        sample_names.hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
 fn resolve_sentinel_prompt_from_gui(gui: &GuiState) -> Option<TraySentinelPrompt> {
     if let Some(pushed) = &gui.tray_pushed_sentinel_app {
         if gui
@@ -1021,6 +1128,34 @@ impl TrayOverlayFingerprint {
                 .as_ref()
                 .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
         });
+
+        let mut h = DefaultHasher::new();
+        (gui.active_lang() as u8).hash(&mut h);
+        (gui.active_theme() as u8).hash(&mut h);
+        gui.ui_font_scale.to_bits().hash(&mut h);
+        cpu_percent.to_bits().hash(&mut h);
+        mem_percent.to_bits().hash(&mut h);
+        net_rx_bps.to_bits().hash(&mut h);
+        net_tx_bps.to_bits().hash(&mut h);
+        cpu_temp_c.map(f32::to_bits).hash(&mut h);
+        gui.config.tray_floating_widget_enabled.hash(&mut h);
+        gui.config.menubar_stats.temperature_unit.hash(&mut h);
+        gui.config.menubar_stats.network_speed_unit.hash(&mut h);
+
+        if !gui.tray_popover_open {
+            // Floating mini-widget only (or both closed): skip health_score(), sensor scans,
+            // and popover-only clones.
+            resolve_agent_5h_cost_usd_from_gui(gui)
+                .to_bits()
+                .hash(&mut h);
+            return Self {
+                hash: h.finish(),
+                popover_open: false,
+                floating_enabled: gui.config.tray_floating_widget_enabled,
+                screen_clean_active: gui.screen_clean_active,
+            };
+        }
+
         let nvme_temp_c = gui
             .deep_sensors
             .as_ref()
@@ -1035,34 +1170,14 @@ impl TrayOverlayFingerprint {
             });
         let fan_rpm = extract_fan_rpm(gui);
         let health_score = gui.health_score().map(|h| h.score);
-        let agent_burn = resolve_agent_burn_from_gui(gui);
-        let agent_5h_cost_usd = agent_burn.window_usd;
-        let sentinel_prompt = resolve_sentinel_prompt_from_gui(gui);
-        let pending_updates = resolve_pending_safe_updates_from_gui(gui);
 
-        let mut h = DefaultHasher::new();
-        (gui.active_lang() as u8).hash(&mut h);
-        (gui.active_theme() as u8).hash(&mut h);
-        gui.ui_font_scale.to_bits().hash(&mut h);
-        cpu_percent.to_bits().hash(&mut h);
-        mem_percent.to_bits().hash(&mut h);
-        net_rx_bps.to_bits().hash(&mut h);
-        net_tx_bps.to_bits().hash(&mut h);
-        cpu_temp_c.map(f32::to_bits).hash(&mut h);
         nvme_temp_c.map(f32::to_bits).hash(&mut h);
         fan_rpm.hash(&mut h);
         health_score.hash(&mut h);
-        agent_5h_cost_usd.to_bits().hash(&mut h);
-        agent_burn.active_agents.hash(&mut h);
-        agent_burn.window_tokens.hash(&mut h);
-        agent_burn.quota_usd.to_bits().hash(&mut h);
-        agent_burn.threshold.hash(&mut h);
-        sentinel_prompt.hash(&mut h);
-        pending_updates.hash(&mut h);
-        gui.config.tray_floating_widget_enabled.hash(&mut h);
+        hash_agent_burn_from_gui(gui, &mut h);
+        hash_sentinel_prompt_from_gui(gui, &mut h);
+        hash_pending_safe_updates_from_gui(gui, &mut h);
         gui.config.menubar_stats.paused.hash(&mut h);
-        gui.config.menubar_stats.temperature_unit.hash(&mut h);
-        gui.config.menubar_stats.network_speed_unit.hash(&mut h);
         gui.config.menubar_stats.show_week_numbers.hash(&mut h);
         gui.config.menubar_stats.world_clocks.hash(&mut h);
         gui.config.menubar_stats.show_public_ip.hash(&mut h);
@@ -1072,7 +1187,7 @@ impl TrayOverlayFingerprint {
         gui.popover_proc_sort.hash(&mut h);
         gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
 
-        if gui.tray_popover_open {
+        {
             (now.hour(), now.minute()).hash(&mut h);
             let hash_tail = |src: &std::collections::VecDeque<f32>, hasher: &mut DefaultHasher| {
                 let skip = src.len().saturating_sub(MAX_SPARK_POINTS);
@@ -1189,14 +1304,14 @@ impl TrayOverlayFingerprint {
                 (r.net_total_rx_bytes, r.net_total_tx_bytes).hash(&mut h);
             }
             if let Some(bw) = gui.process_bandwidth.as_ref() {
-                let active_bw: Vec<_> = bw
+                let mut count = 0usize;
+                for p in bw
                     .processes
                     .iter()
                     .filter(|p| p.rx_bytes_per_sec.saturating_add(p.tx_bytes_per_sec) > 0)
                     .take(5)
-                    .collect();
-                active_bw.len().hash(&mut h);
-                for p in active_bw {
+                {
+                    count += 1;
                     (
                         p.pid,
                         &p.process_name,
@@ -1205,6 +1320,7 @@ impl TrayOverlayFingerprint {
                     )
                         .hash(&mut h);
                 }
+                count.hash(&mut h);
             } else {
                 0usize.hash(&mut h);
             }
@@ -1323,14 +1439,14 @@ impl TrayOverlayFingerprint {
                     .or(net.wifi.first())
                     .map(|w| (&w.ssid, w.signal_dbm, &w.security, w.channel))
                     .hash(&mut h);
-                let active_ifaces: Vec<_> = net
+                let mut iface_count = 0usize;
+                for i in net
                     .interfaces
                     .iter()
                     .filter(|i| !is_loopback_iface_name(&i.name))
                     .take(6)
-                    .collect();
-                active_ifaces.len().hash(&mut h);
-                for i in active_ifaces {
+                {
+                    iface_count += 1;
                     (
                         &i.name,
                         &i.ipv4,
@@ -1347,6 +1463,7 @@ impl TrayOverlayFingerprint {
                     )
                         .hash(&mut h);
                 }
+                iface_count.hash(&mut h);
                 net.public_ip.hash(&mut h);
                 net.latency
                     .as_ref()
@@ -3065,7 +3182,7 @@ impl TrayOverlays {
                     .as_ref()
                     .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
             });
-            let agent_5h_cost_usd = resolve_agent_burn_from_gui(gui).window_usd;
+            let agent_5h_cost_usd = resolve_agent_5h_cost_usd_from_gui(gui);
             let temp_unit = gui.config.menubar_stats.temperature_unit;
             let speed_unit = gui.config.menubar_stats.network_speed_unit;
             flt.update_if(move |s, _tx| {

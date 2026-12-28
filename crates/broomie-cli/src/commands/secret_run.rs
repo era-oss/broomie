@@ -1,5 +1,6 @@
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use broomie_core::capture_pre_session_flight_checkpoint;
 use broomie_core::platform::{
@@ -17,6 +18,31 @@ use crate::commands::sandbox_run::{
     run_sandboxed_child_with_signals_and_redactor,
 };
 use crate::output::{cli_tr, cli_tr_fmt};
+
+const REDACTION_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn await_redaction_pump_bounded(
+    stream_name: &str,
+    pump: tokio::task::JoinHandle<std::io::Result<()>>,
+) -> miette::Result<()> {
+    match tokio::time::timeout(
+        REDACTION_PUMP_DRAIN_TIMEOUT,
+        await_redaction_pump(stream_name, pump),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_elapsed) => {
+            tracing::warn!(
+                stream = stream_name,
+                timeout_ms = REDACTION_PUMP_DRAIN_TIMEOUT.as_millis() as u64,
+                "redacted output pump did not finish draining after child exit; proceeding"
+            );
+            Ok(())
+        }
+    }
+}
 
 /// Validates an environment variable name against `^[A-Za-z_][A-Za-z0-9_]*$`.
 pub fn validate_env_var_name(name: &str) -> miette::Result<()> {
@@ -147,7 +173,7 @@ pub fn run_secret_run_with_backend(
         .build()
         .into_diagnostic()?;
 
-    rt.block_on(async move {
+    let res = rt.block_on(async move {
         // Register SIGTERM/SIGINT handlers BEFORE spawning the child so an early signal
         // arriving right after child startup cannot terminate `secret-run` and orphan the child.
         #[cfg(unix)]
@@ -195,17 +221,19 @@ pub fn run_secret_run_with_backend(
         #[cfg(not(unix))]
         let status = wait_child_with_signals(child).await?;
         let out_res = match stdout_pump {
-            Some(pump) => await_redaction_pump("stdout", pump).await,
+            Some(pump) => await_redaction_pump_bounded("stdout", pump).await,
             None => Ok(()),
         };
         let err_res = match stderr_pump {
-            Some(pump) => await_redaction_pump("stderr", pump).await,
+            Some(pump) => await_redaction_pump_bounded("stderr", pump).await,
             None => Ok(()),
         };
         out_res?;
         err_res?;
         Ok(status)
-    })
+    });
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    res
 }
 
 #[cfg(unix)]

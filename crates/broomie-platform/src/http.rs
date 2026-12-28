@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -1017,11 +1017,265 @@ impl Drop for CancelRegistration {
     }
 }
 
-type BuiltHttpCall = (PooledAgentLease, ureq::http::Request<Vec<u8>>);
+#[derive(Clone)]
+struct RedirectHopParams {
+    method: HttpMethod,
+    uri: Uri,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    https_only: bool,
+    max_redirects: u32,
+    timeout: Duration,
+    connect_timeout: Duration,
+    user_agent: String,
+    allowed_redirect_hosts: Option<Vec<String>>,
+}
+
+type BuiltHttpCall = (
+    PooledAgentLease,
+    RedirectHopParams,
+    ureq::http::Request<Vec<u8>>,
+);
+
+fn validate_headers(headers: &[(String, String)]) -> Result<(), HttpClientError> {
+    for (key, value) in headers {
+        if key.chars().any(char::is_control) || value.chars().any(char::is_control) {
+            return Err(HttpClientError::InvalidHeader(format!(
+                "control character in header `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn configure_ureq_request(
+    agent: &Agent,
+    params: &RedirectHopParams,
+    body: Vec<u8>,
+    max_redirects: u32,
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> Result<ureq::http::Request<Vec<u8>>, HttpClientError> {
+    validate_headers(&params.headers)?;
+    let mut req_builder = ureq::http::Request::builder()
+        .method(params.method.as_ureq_method())
+        .uri(params.uri.clone());
+    for (key, value) in &params.headers {
+        req_builder = req_builder.header(key.as_str(), value.as_str());
+    }
+    let raw_request = req_builder
+        .body(body)
+        .map_err(|e| HttpClientError::InvalidHeader(format!("{e}")))?;
+
+    Ok(agent
+        .configure_request(raw_request)
+        .https_only(params.https_only)
+        .http_status_as_error(false)
+        .max_redirects(max_redirects)
+        .max_redirects_will_error(max_redirects > 0)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .timeout_global(Some(timeout))
+        .timeout_resolve(Some(connect_timeout))
+        .timeout_connect(Some(connect_timeout))
+        .user_agent(params.user_agent.as_str())
+        .build())
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for ch in chars {
+        if ch == ':' {
+            return true;
+        }
+        if matches!(ch, '/' | '?' | '#') {
+            return false;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+fn resolve_redirect_location(
+    base: &Uri,
+    location: &str,
+    https_only: bool,
+) -> Result<Uri, HttpClientError> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(HttpClientError::InvalidUrl(
+            "redirect Location header is empty or contains control characters".to_string(),
+        ));
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let candidate = if has_uri_scheme(without_fragment) {
+        without_fragment.to_string()
+    } else {
+        let scheme = base.scheme_str().unwrap_or("https");
+        if without_fragment.starts_with("//") {
+            format!("{scheme}:{without_fragment}")
+        } else {
+            let Some(authority) = base.authority() else {
+                return Err(HttpClientError::InvalidUrl(
+                    "base URI missing authority for relative redirect".to_string(),
+                ));
+            };
+            if without_fragment.starts_with('/') {
+                format!("{scheme}://{authority}{without_fragment}")
+            } else if without_fragment.starts_with('?') {
+                format!("{scheme}://{authority}{}{without_fragment}", base.path())
+            } else {
+                let base_path = base.path();
+                let dir = match base_path.rfind('/') {
+                    Some(idx) => &base_path[..=idx],
+                    None => "/",
+                };
+                format!("{scheme}://{authority}{dir}{without_fragment}")
+            }
+        }
+    };
+    validate_request_url(&candidate, https_only)
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn run_request_with_redirect_policy(
+    active_agent: &Agent,
+    initial_request: ureq::http::Request<Vec<u8>>,
+    mut params: RedirectHopParams,
+    cancel: &CancellationToken,
+) -> Result<ureq::http::Response<ureq::Body>, HttpClientError> {
+    let Some(allowed_hosts) = params.allowed_redirect_hosts.take() else {
+        let resolver_guard = RequestResolverGuard::enter(None);
+        let response = active_agent
+            .run(initial_request)
+            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
+        drop(resolver_guard);
+        return Ok(response);
+    };
+
+    if params.max_redirects == 0 {
+        let resolver_guard = RequestResolverGuard::enter(None);
+        let response = active_agent
+            .run(initial_request)
+            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
+        drop(resolver_guard);
+        return Ok(response);
+    }
+
+    let deadline = Instant::now() + params.timeout;
+    let mut current = params;
+    let mut redirects_followed = 0u32;
+    let mut next_request = Some(initial_request);
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(HttpClientError::Cancelled);
+        }
+        let req = match next_request.take() {
+            Some(r) => r,
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(HttpClientError::Timeout(
+                        "redirect chain exceeded global timeout".to_string(),
+                    ));
+                }
+                let connect_timeout = current
+                    .connect_timeout
+                    .min(remaining)
+                    .max(Duration::from_millis(1));
+                configure_ureq_request(
+                    active_agent,
+                    &current,
+                    current.body.clone(),
+                    0,
+                    remaining,
+                    connect_timeout,
+                )?
+            }
+        };
+
+        // Keep `RequestResolverGuard` active with `None` so `SsrfSafeResolver` still records
+        // `ResolverRejection::Ssrf` for every dialed hop; `allowed_redirect_hosts` is checked
+        // explicitly below before dialing so keep-alive connection reuse can never bypass it.
+        let resolver_guard = RequestResolverGuard::enter(None);
+        let response = active_agent
+            .run(req)
+            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
+        drop(resolver_guard);
+
+        let status = response.status().as_u16();
+        if !is_redirect_status(status) {
+            return Ok(response);
+        }
+        let Some(location_hdr) = response
+            .headers()
+            .get(ureq::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+        else {
+            return Ok(response);
+        };
+        drop(response);
+
+        if redirects_followed >= current.max_redirects {
+            return Err(HttpClientError::TooManyRedirects);
+        }
+
+        let next_uri = resolve_redirect_location(&current.uri, &location_hdr, current.https_only)?;
+        let next_host = next_uri.host().unwrap_or_default().to_string();
+        if !is_redirect_host_allowed(&next_host, &allowed_hosts) {
+            return Err(HttpClientError::RedirectHostNotAllowed { host: next_host });
+        }
+
+        let same_host = current
+            .uri
+            .host()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&next_host));
+        let drop_body =
+            status == 303 || (matches!(status, 301 | 302) && current.method == HttpMethod::Post);
+        if drop_body {
+            current.method = HttpMethod::Get;
+            current.body.clear();
+        }
+        current.headers.retain(|(name, _)| {
+            if name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+            {
+                return false;
+            }
+            if !same_host && name.eq_ignore_ascii_case("cookie") {
+                return false;
+            }
+            if drop_body
+                && (name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("content-type")
+                    || name.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                return false;
+            }
+            true
+        });
+
+        current.uri = next_uri;
+        redirects_followed = redirects_followed.saturating_add(1);
+    }
+}
 
 fn build_agent_and_request_with_body(
     opts: &HttpRequestOptions,
     body: Vec<u8>,
+    allowed_redirect_hosts: Option<Vec<String>>,
 ) -> Result<BuiltHttpCall, HttpClientError> {
     let uri = validate_request_url(&opts.url, opts.https_only)?;
     let timeout = if opts.timeout.is_zero() {
@@ -1041,44 +1295,50 @@ fn build_agent_and_request_with_body(
     };
     let lease = PooledAgentLease::acquire(pool_key);
 
-    let mut req_builder = ureq::http::Request::builder()
-        .method(opts.method.as_ureq_method())
-        .uri(uri);
-    for (key, value) in &opts.headers {
-        if key.chars().any(char::is_control) || value.chars().any(char::is_control) {
-            return Err(HttpClientError::InvalidHeader(format!(
-                "control character in header `{key}`"
-            )));
-        }
-        req_builder = req_builder.header(key.as_str(), value.as_str());
-    }
-    let raw_request = req_builder
-        .body(body)
-        .map_err(|e| HttpClientError::InvalidHeader(format!("{e}")))?;
-
     let ua = opts
         .user_agent
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_USER_AGENT);
-    let request = lease
-        .agent()
-        .configure_request(raw_request)
-        .https_only(opts.https_only)
-        .http_status_as_error(false)
-        .max_redirects(opts.max_redirects)
-        .max_redirects_will_error(opts.max_redirects > 0)
-        .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .timeout_global(Some(timeout))
-        .timeout_resolve(Some(connect_timeout))
-        .timeout_connect(Some(connect_timeout))
-        .user_agent(ua)
-        .build();
-    Ok((lease, request))
-}
+        .unwrap_or(DEFAULT_USER_AGENT)
+        .to_string();
 
-fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, HttpClientError> {
-    build_agent_and_request_with_body(opts, opts.body.clone().unwrap_or_default())
+    // When `allowed_redirect_hosts` is set and redirects are enabled, disable ureq's automatic
+    // redirect follower (`max_redirects = 0`) so keep-alive connection reuse can never bypass the
+    // per-hop host allowlist check.
+    let ureq_max_redirects = if allowed_redirect_hosts.is_some() {
+        0
+    } else {
+        opts.max_redirects
+    };
+
+    let saved_body = if allowed_redirect_hosts.is_some() && opts.max_redirects > 0 {
+        body.clone()
+    } else {
+        Vec::new()
+    };
+    let params = RedirectHopParams {
+        method: opts.method,
+        uri,
+        headers: opts.headers.clone(),
+        body: saved_body,
+        https_only: opts.https_only,
+        max_redirects: opts.max_redirects,
+        timeout,
+        connect_timeout,
+        user_agent: ua,
+        allowed_redirect_hosts,
+    };
+
+    let request = configure_ureq_request(
+        lease.agent(),
+        &params,
+        body,
+        ureq_max_redirects,
+        timeout,
+        connect_timeout,
+    )?;
+
+    Ok((lease, params, request))
 }
 
 fn with_cancellation_watcher<F, T>(
@@ -1265,14 +1525,16 @@ pub fn execute(
     opts: &HttpRequestOptions,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse, HttpClientError> {
-    let (mut lease, request) = build_agent_and_request(opts)?;
+    let body = opts.body.clone().unwrap_or_default();
     let allowed_redirect_hosts = opts.allowed_redirect_hosts.clone();
+    let (mut lease, params, request) =
+        build_agent_and_request_with_body(opts, body, allowed_redirect_hosts)?;
     execute_prepared(
         &mut lease,
         request,
+        params,
         opts.method,
         opts.max_response_bytes,
-        allowed_redirect_hosts,
         cancel,
     )
 }
@@ -1285,13 +1547,14 @@ pub fn execute_owned(
 ) -> Result<HttpResponse, HttpClientError> {
     let body = opts.body.take().unwrap_or_default();
     let allowed_redirect_hosts = opts.allowed_redirect_hosts.take();
-    let (mut lease, request) = build_agent_and_request_with_body(&opts, body)?;
+    let (mut lease, params, request) =
+        build_agent_and_request_with_body(&opts, body, allowed_redirect_hosts)?;
     execute_prepared(
         &mut lease,
         request,
+        params,
         opts.method,
         opts.max_response_bytes,
-        allowed_redirect_hosts,
         cancel,
     )
 }
@@ -1299,17 +1562,13 @@ pub fn execute_owned(
 fn execute_prepared(
     lease: &mut PooledAgentLease,
     request: ureq::http::Request<Vec<u8>>,
+    params: RedirectHopParams,
     method: HttpMethod,
     max_response_bytes: u64,
-    allowed_redirect_hosts: Option<Vec<String>>,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse, HttpClientError> {
     with_cancellation_watcher(lease, cancel, move |active_agent| {
-        let resolver_guard = RequestResolverGuard::enter(allowed_redirect_hosts);
-        let mut response = active_agent
-            .run(request)
-            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
-        drop(resolver_guard);
+        let mut response = run_request_with_redirect_policy(active_agent, request, params, cancel)?;
         let status = response.status().as_u16();
         let headers = collect_headers(&response);
         let body = if method == HttpMethod::Head {
@@ -1334,14 +1593,12 @@ pub fn stream_to_writer<W: Write>(
     writer: &mut W,
     cancel: &CancellationToken,
 ) -> Result<HttpStreamSummary, HttpClientError> {
-    let (mut lease, request) = build_agent_and_request(opts)?;
+    let body = opts.body.clone().unwrap_or_default();
     let allowed_redirect_hosts = opts.allowed_redirect_hosts.clone();
+    let (mut lease, params, request) =
+        build_agent_and_request_with_body(opts, body, allowed_redirect_hosts)?;
     with_cancellation_watcher(&mut lease, cancel, move |active_agent| {
-        let resolver_guard = RequestResolverGuard::enter(allowed_redirect_hosts);
-        let mut response = active_agent
-            .run(request)
-            .map_err(|e| map_ureq_error(e, resolver_guard.take_rejection(), cancel))?;
-        drop(resolver_guard);
+        let mut response = run_request_with_redirect_policy(active_agent, request, params, cancel)?;
         let status = response.status().as_u16();
         let headers = collect_headers(&response);
         if !(200..300).contains(&status) {
@@ -2129,5 +2386,92 @@ mod tests {
         // Public-only policy still has loopback_only = false.
         assert!(!SsrfPolicy::public_only().loopback_only);
         assert!(!SsrfPolicy::allow_local_and_private_lan().loopback_only);
+    }
+
+    #[test]
+    fn keep_alive_reuse_cannot_bypass_allowed_redirect_hosts() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_srv = Arc::clone(&secret_hits);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let server = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if done_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                drop(stream.set_read_timeout(Some(Duration::from_millis(500))));
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+                // Handle multiple requests over the same keep-alive connection.
+                while !done_srv.load(Ordering::Acquire) {
+                    let mut req_line = String::new();
+                    match reader.read_line(&mut req_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap_or(0) > 0 {
+                        if header == "\r\n" || header == "\n" {
+                            break;
+                        }
+                        header.clear();
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/warm" {
+                        let body = b"warm";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        drop(stream.write_all(resp.as_bytes()));
+                        drop(stream.write_all(body));
+                    } else if path == "/redirect" {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/secret\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                        );
+                        drop(stream.write_all(resp.as_bytes()));
+                    } else if path == "/secret" {
+                        secret_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
+                        drop(stream.write_all(resp.as_bytes()));
+                        break;
+                    }
+                    drop(stream.flush());
+                }
+            }
+        });
+
+        let policy = loopback_cidr_policy(addr);
+
+        // 1. Warm a keep-alive connection to `127.0.0.1:<port>`.
+        let mut warm_opts = HttpRequestOptions::get(format!("http://{addr}/warm"));
+        warm_opts.https_only = false;
+        warm_opts.ssrf_policy = policy.clone();
+        warm_opts.allowed_redirect_hosts = Some(vec!["allowed.example.com".to_string()]);
+        let warm = execute(&warm_opts, &CancellationToken::new()).expect("warm request succeeds");
+        assert_eq!(warm.status, 200);
+        assert_eq!(warm.body, b"warm");
+
+        // 2. Request `/redirect` which responds 302 -> `http://127.0.0.1:<port>/secret` on the
+        //    already-warmed keep-alive socket. Manual redirect checking must reject it BEFORE
+        //    sending `/secret` even though no DNS lookup occurs.
+        let mut redir_opts = HttpRequestOptions::get(format!("http://{addr}/redirect"));
+        redir_opts.https_only = false;
+        redir_opts.ssrf_policy = policy;
+        redir_opts.allowed_redirect_hosts = Some(vec!["allowed.example.com".to_string()]);
+        let err = execute(&redir_opts, &CancellationToken::new())
+            .expect_err("keep-alive redirect to disallowed host must fail");
+        done.store(true, Ordering::Release);
+        drop(std::net::TcpStream::connect(addr));
+        assert!(
+            matches!(err, HttpClientError::RedirectHostNotAllowed { ref host } if host == "127.0.0.1"),
+            "expected RedirectHostNotAllowed(127.0.0.1), got {err:?}"
+        );
+        assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+
+        drop(server.join());
     }
 }

@@ -169,6 +169,8 @@ pub(super) type CachedBootProfile = Arc<Mutex<Option<(BootProfileReport, Vec<Boo
 
 type PublicIpCache = Arc<Mutex<Option<(Option<String>, chrono::DateTime<chrono::Utc>, Instant)>>>;
 
+type LatencyCache = Arc<Mutex<Option<(Option<broomie_monitor::NetworkLatencySnapshot>, Instant)>>>;
+
 /// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
 /// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
 pub struct RealCoreBackend {
@@ -210,8 +212,7 @@ pub struct RealCoreBackend {
     pub(super) trigger_telemetry_cache: Arc<Mutex<v13::TriggerTelemetryCache>>,
     pub(super) process_write_batcher: Arc<Mutex<Option<Arc<broomie_storage::ProcessWriteBatcher>>>>,
     pub(super) public_ip_cache: PublicIpCache,
-    pub(super) latency_cache:
-        Arc<Mutex<Option<(broomie_monitor::NetworkLatencySnapshot, Instant)>>>,
+    pub(super) latency_cache: LatencyCache,
     pub(super) network_usage_ledger: Arc<Mutex<broomie_monitor::NetworkUsageLedger>>,
     pub(super) network_usage_save_lock: Arc<Mutex<()>>,
     pub(super) network_usage_gen: Arc<AtomicU64>,
@@ -608,8 +609,16 @@ impl RealCoreBackend {
         &self.guard
     }
 
+    pub(super) fn with_config<R>(&self, f: impl FnOnce(&BroomieConfig) -> R) -> R {
+        let guard = self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard)
+    }
+
     pub(super) fn read_config(&self) -> BroomieConfig {
-        self.config.read().map(|g| g.clone()).unwrap_or_default()
+        self.with_config(Clone::clone)
     }
 
     pub(super) fn write_config(&self, new_cfg: BroomieConfig) {

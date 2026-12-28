@@ -821,17 +821,16 @@ impl GuiState {
         }
         let visible = self.filtered_large_files_with_bucket();
         stats.visible_count = visible.len();
+        let mut all_visible_selected = true;
         for entry in visible {
             if !is_likely_protected_large_path(&entry.path) {
                 stats.selectable_visible_count += 1;
+                if all_visible_selected && !self.selected_large_paths.contains(&entry.path) {
+                    all_visible_selected = false;
+                }
             }
         }
-        stats.all_visible_selected = stats.selectable_visible_count > 0
-            && self
-                .filtered_large_files_with_bucket()
-                .into_iter()
-                .filter(|e| !is_likely_protected_large_path(&e.path))
-                .all(|e| self.selected_large_paths.contains(&e.path));
+        stats.all_visible_selected = stats.selectable_visible_count > 0 && all_visible_selected;
         stats
     }
 

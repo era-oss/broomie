@@ -642,7 +642,7 @@ fn resolve_snapshot_subpath(
 
     if is_vss_globalroot {
         if let Ok(canon_target) = fs::canonicalize(&cur)
-            && canon_target.starts_with(canon_root)
+            && crate::safety::path_starts_with(&canon_target, canon_root)
         {
             return Ok(canon_target);
         }
@@ -650,7 +650,7 @@ fn resolve_snapshot_subpath(
     }
 
     let canon_target = fs::canonicalize(&cur)?;
-    if !canon_target.starts_with(canon_root) {
+    if !crate::safety::path_starts_with(&canon_target, canon_root) {
         return Err(RecoveryError::PathTraversal(format!(
             "symlink escaped snapshot root: {}",
             safe_rel.display()
@@ -2076,7 +2076,7 @@ fn resolve_snapper_config_for_path(
         let Ok(norm_subvol) = lexical_normalize(&subvol) else {
             continue;
         };
-        if canon_target.starts_with(&norm_subvol) {
+        if crate::safety::path_starts_with(&canon_target, &norm_subvol) {
             let depth = norm_subvol.components().count();
             if best.as_ref().is_none_or(|(best_d, _)| depth >= *best_d) {
                 best = Some((depth, cfg));
@@ -2626,7 +2626,7 @@ fn resolve_zfs_dataset_via_list(
         let Ok(norm_mp) = lexical_normalize(Path::new(mp)) else {
             continue;
         };
-        if canon_target.starts_with(&norm_mp) {
+        if crate::safety::path_starts_with(&canon_target, &norm_mp) {
             let depth = norm_mp.components().count();
             if best.as_ref().is_none_or(|(best_d, _)| depth >= *best_d) {
                 best = Some((depth, valid_name.to_string()));
@@ -4074,7 +4074,7 @@ pub fn parse_linux_mountinfo_fs_for_path(
         let mp = unescape_mountinfo_str(mp_raw);
         let source = unescape_mountinfo_str(source_raw);
         let mp_path = PathBuf::from(&mp);
-        if norm_target.starts_with(&mp_path) {
+        if crate::safety::path_starts_with(&norm_target, &mp_path) {
             let depth = mp_path.components().count();
             if best.as_ref().is_none_or(|(best_d, _)| depth >= *best_d) {
                 best = Some((
@@ -4121,7 +4121,7 @@ pub fn parse_mount_output_fs_for_path(
             continue;
         }
         let mp_path = PathBuf::from(mount_raw.trim());
-        if norm_target.starts_with(&mp_path) {
+        if crate::safety::path_starts_with(&norm_target, &mp_path) {
             let depth = mp_path.components().count();
             if best.as_ref().is_none_or(|(best_d, _)| depth >= *best_d) {
                 best = Some((

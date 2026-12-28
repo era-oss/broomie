@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::io_engine::{ReadAt, SourceFile};
 use crate::model::RecoveryError;
+use crate::safety::open_readonly_nofollow;
 
 const MAX_VIRTUAL_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024; // 64 TiB safety cap
 const MAX_TABLE_ENTRIES: usize = 4 * 1024 * 1024;
@@ -1491,7 +1492,11 @@ fn open_sparsebundle(dir: &Path) -> Result<Option<VirtualDiskReader>, RecoveryEr
     if !plist_path.is_file() || !bands_dir.is_dir() {
         return Ok(None);
     }
-    let plist_bytes = std::fs::read(&plist_path)?;
+    let plist_file = open_readonly_nofollow(&plist_path)?;
+    let mut plist_bytes = Vec::new();
+    plist_file
+        .take(MAX_DESCRIPTOR_BYTES as u64 + 1)
+        .read_to_end(&mut plist_bytes)?;
     if plist_bytes.len() > MAX_DESCRIPTOR_BYTES {
         return Err(fmt_err("sparsebundle Info.plist exceeds size limit"));
     }

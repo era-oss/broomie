@@ -454,6 +454,20 @@ impl AppState {
         self.resolved_supported_agents().total_supported
     }
 
+    /// Number of supported coding agent catalog entries matching the active `/` search query.
+    pub fn filtered_agent_catalog_len(&self) -> usize {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.resolved_supported_agents()
+            .agents
+            .iter()
+            .filter(|a| {
+                needle.is_empty()
+                    || a.agent.display_name.to_ascii_lowercase().contains(&needle)
+                    || a.agent.id.to_ascii_lowercase().contains(&needle)
+            })
+            .count()
+    }
+
     /// Returns resolved supported coding agent catalog entries filtered by `/` search query.
     pub fn filtered_agent_catalog(&self) -> Vec<ResolvedSupportedAgent> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();

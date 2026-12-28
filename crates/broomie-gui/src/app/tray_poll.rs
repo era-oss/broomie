@@ -1465,25 +1465,22 @@ fn popover_refresh_commands(
     gui: &GuiState,
     last_extra: Option<Instant>,
     now: Instant,
-) -> (Vec<CoreCommand>, bool) {
+) -> (Vec<CoreCommand>, bool, bool) {
     let mut cmds = vec![
         CoreCommand::SampleProcessNetwork { top: 10 },
         CoreCommand::GetNetworkUsage,
     ];
     let need_extra = last_extra
         .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
-    if gui.config.menubar_stats.show_public_ip
+    let need_public_ip = gui.config.menubar_stats.show_public_ip
         && !gui.public_ip_refreshing
-        && (need_extra || gui.public_ip_updated_at.is_none())
-    {
-        cmds.push(CoreCommand::SamplePublicIp { force: false });
-    }
+        && (need_extra || gui.public_ip_updated_at.is_none());
     if need_extra {
         cmds.push(CoreCommand::SampleHardwareHealth);
         cmds.push(CoreCommand::SampleDeepSensors);
         cmds.push(CoreCommand::SampleNetworkContext);
     }
-    (cmds, need_extra)
+    (cmds, need_extra, need_public_ip)
 }
 
 fn extend_unique_popover_commands(dst: &mut Vec<CoreCommand>, extra: Vec<CoreCommand>) {
@@ -1499,9 +1496,24 @@ fn extend_unique_popover_commands(dst: &mut Vec<CoreCommand>, extra: Vec<CoreCom
 }
 
 impl RuneAppState {
+    fn spawn_public_ip_probe_if_needed(&mut self, needed: bool) {
+        if !needed || self.gui.public_ip_refreshing {
+            return;
+        }
+        if self.tasks.try_spawn_commands(
+            TaskSlot::MonitorProbe,
+            vec![CoreCommand::SamplePublicIp { force: false }],
+            SpawnPolicy::IgnoreIfRunning,
+            &[],
+        ) == SpawnOutcome::Spawned
+        {
+            self.gui.public_ip_refreshing = true;
+        }
+    }
+
     fn spawn_popover_refresh_commands(&mut self) {
         let now = Instant::now();
-        let (extra, need_extra) =
+        let (extra, need_extra, need_public_ip) =
             popover_refresh_commands(&self.gui, self.tray_overlays.last_menubar_extra_poll, now);
         let mut cmds = vec![CoreCommand::SampleResources];
         cmds.extend(extra);
@@ -1514,6 +1526,7 @@ impl RuneAppState {
         if need_extra && outcome == SpawnOutcome::Spawned {
             self.tray_overlays.last_menubar_extra_poll = Some(now);
         }
+        self.spawn_public_ip_probe_if_needed(need_public_ip);
         self.sync_task_state();
     }
 }
@@ -2076,11 +2089,13 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 }
             }
             let mut added_extra = false;
+            let mut need_public_ip = false;
             if popover_active {
-                let (pop_cmds, need_extra) =
+                let (pop_cmds, need_extra, want_ip) =
                     popover_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
                 extend_unique_popover_commands(&mut cmds, pop_cmds);
                 added_extra = need_extra;
+                need_public_ip = want_ip;
             } else if !s.gui.tray_popover_open && s.tray.is_some() {
                 let extra = menubar_extra_refresh_commands(
                     &s.gui,
@@ -2124,6 +2139,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     s.tasks.last_network_poll = Some(now);
                 }
             }
+            s.spawn_public_ip_probe_if_needed(need_public_ip);
             if s.gui.section == GuiSection::Monitor
                 && s.gui.monitor_subview == MonitorSubView::Processes
                 && s.gui.widgets.inspector_pane.is_open()
@@ -2147,11 +2163,13 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         if due {
             let mut cmds = vec![poll_cmd];
             let mut added_extra = false;
+            let mut need_public_ip = false;
             if popover_active {
-                let (pop_cmds, need_extra) =
+                let (pop_cmds, need_extra, want_ip) =
                     popover_refresh_commands(&s.gui, s.tray_overlays.last_menubar_extra_poll, now);
                 extend_unique_popover_commands(&mut cmds, pop_cmds);
                 added_extra = need_extra;
+                need_public_ip = want_ip;
             } else if !s.gui.tray_popover_open && s.tray.is_some() {
                 let extra = menubar_extra_refresh_commands(
                     &s.gui,
@@ -2191,6 +2209,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     s.tasks.last_network_poll = Some(now);
                 }
             }
+            s.spawn_public_ip_probe_if_needed(need_public_ip);
             s.sync_task_state();
         }
     } else if !live_ran
@@ -2230,18 +2249,6 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 s.gui.last_space_reclaimed_fetch = Some(now);
                 s.gui.tray_analytics_dirty = false;
             }
-        }
-        if s.gui.section == GuiSection::Monitor
-            && s.gui.monitor_subview == MonitorSubView::Processes
-            && s.gui.widgets.inspector_pane.is_open()
-            && let Some(pid) = s.gui.selected_process_pid
-        {
-            let _ = s.tasks.try_spawn_commands(
-                TaskSlot::MonitorProcessInspect,
-                vec![CoreCommand::InspectProcessDetail { pid }],
-                SpawnPolicy::IgnoreIfRunning,
-                &[],
-            );
         }
         s.sync_task_state();
     }

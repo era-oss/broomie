@@ -1004,11 +1004,18 @@ pub(crate) fn measure_target_and_sweep_items(
     let Ok(root_meta) = std::fs::symlink_metadata(target_dir) else {
         return Ok((0, 0, Vec::new()));
     };
-    if root_meta.file_type().is_symlink() {
+    if crate::fs_util::is_symlink_or_reparse_point(&root_meta) {
         return Ok((0, 0, Vec::new()));
     }
     if !root_meta.is_dir() {
-        return Ok((root_meta.len(), 1, Vec::new()));
+        if !root_meta.is_file() {
+            return Ok((0, 0, Vec::new()));
+        }
+        return Ok((
+            crate::fs_util::allocated_regular_file_bytes(target_dir, &root_meta),
+            1,
+            Vec::new(),
+        ));
     }
 
     let can_sweep = collect_sweep
@@ -1039,7 +1046,10 @@ pub(crate) fn measure_target_and_sweep_items(
         run_walk_with_serial_fallback(target_dir, |walker| {
             let mut total_bytes: u64 = 0;
             let mut file_count: u64 = 0;
-            let mut bucket_entries: BTreeMap<PathBuf, BucketEntryAcc> = BTreeMap::new();
+            let mut bucket_entries: BTreeMap<
+                (&'static str, &'static str),
+                BTreeMap<std::ffi::OsString, BucketEntryAcc>,
+            > = BTreeMap::new();
 
             for entry_res in walker {
                 if cancel.is_cancelled() {
@@ -1059,22 +1069,37 @@ pub(crate) fn measure_target_and_sweep_items(
                     }
                 };
                 let ft = entry.file_type();
-                let entry_path = entry.path();
-                let meta_opt =
-                    if ft.is_file() || ft.is_symlink() || (can_sweep && entry.depth() == 3) {
-                        entry.metadata().ok()
-                    } else {
-                        None
-                    };
+                let is_regular_hint = !ft.is_symlink() && ft.is_file();
+                let need_sweep_root = can_sweep && entry.depth() == 3;
+                let meta_opt = if is_regular_hint || need_sweep_root {
+                    entry.metadata().ok()
+                } else {
+                    None
+                };
 
-                if ft.is_file() || ft.is_symlink() {
-                    file_count += 1;
-                    if let Some(ref m) = meta_opt {
-                        total_bytes = total_bytes.saturating_add(m.len());
+                let is_real_regular = is_regular_hint
+                    && meta_opt.as_ref().is_some_and(|m| {
+                        !crate::fs_util::is_symlink_or_reparse_point(m) && m.is_file()
+                    });
+                let mut cached_entry_path: Option<PathBuf> = None;
+                let mut entry_bytes = 0u64;
+                if is_real_regular && let Some(ref m) = meta_opt {
+                    #[cfg(unix)]
+                    {
+                        entry_bytes =
+                            crate::fs_util::allocated_regular_file_bytes(Path::new(""), m);
                     }
+                    #[cfg(not(unix))]
+                    {
+                        let p = cached_entry_path.get_or_insert_with(|| entry.path());
+                        entry_bytes = crate::fs_util::allocated_regular_file_bytes(p, m);
+                    }
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(entry_bytes);
                 }
 
                 if can_sweep && entry.depth() >= 3 {
+                    let entry_path = cached_entry_path.get_or_insert_with(|| entry.path());
                     let Ok(rel) = entry_path.strip_prefix(target_dir) else {
                         continue;
                     };
@@ -1093,25 +1118,43 @@ pub(crate) fn measure_target_and_sweep_items(
                     let Some(bucket) = bucket_os.to_str() else {
                         continue;
                     };
-                    if !matches!(prof, "debug" | "release")
-                        || locked_profiles.contains(prof)
-                        || !matches!(bucket, "deps" | ".fingerprint" | "build" | "incremental")
-                        || item_os == ".cargo-lock"
-                    {
+                    let prof_static = match prof {
+                        "debug" => "debug",
+                        "release" => "release",
+                        _ => continue,
+                    };
+                    if locked_profiles.contains(prof_static) || item_os == ".cargo-lock" {
                         continue;
                     }
-                    let item_path = target_dir.join(prof_os).join(bucket_os).join(item_os);
-                    let acc = bucket_entries.entry(item_path).or_default();
+                    let bucket_static = match bucket {
+                        "deps" => "deps",
+                        ".fingerprint" => ".fingerprint",
+                        "build" => "build",
+                        "incremental" => "incremental",
+                        _ => continue,
+                    };
+                    let bucket_map = bucket_entries
+                        .entry((prof_static, bucket_static))
+                        .or_default();
+                    let acc = if let Some(existing) = bucket_map.get_mut(item_os) {
+                        existing
+                    } else {
+                        bucket_map.entry(item_os.to_os_string()).or_default()
+                    };
                     if entry.depth() == 3 {
-                        if ft.is_symlink() {
+                        let is_sym_or_reparse = ft.is_symlink()
+                            || meta_opt
+                                .as_ref()
+                                .is_some_and(crate::fs_util::is_symlink_or_reparse_point);
+                        if is_sym_or_reparse {
                             acc.is_symlink = true;
                             continue;
                         }
                         if let Some(ref m) = meta_opt {
                             acc.root_mtime = m.modified().ok();
-                            if ft.is_file() {
+                            if is_real_regular {
                                 acc.file_count += 1;
-                                acc.bytes = acc.bytes.saturating_add(m.len());
+                                acc.bytes = acc.bytes.saturating_add(entry_bytes);
                                 if let Ok(mtime) = m.modified() {
                                     acc.latest_file_mtime = Some(match acc.latest_file_mtime {
                                         Some(prev) => prev.max(mtime),
@@ -1120,18 +1163,16 @@ pub(crate) fn measure_target_and_sweep_items(
                                 }
                             }
                         }
-                    } else if !acc.is_symlink && (ft.is_file() || ft.is_symlink()) {
+                    } else if !acc.is_symlink && is_real_regular {
                         acc.file_count += 1;
-                        if let Some(ref m) = meta_opt {
-                            acc.bytes = acc.bytes.saturating_add(m.len());
-                            if ft.is_file()
-                                && let Ok(mtime) = m.modified()
-                            {
-                                acc.latest_file_mtime = Some(match acc.latest_file_mtime {
-                                    Some(prev) => prev.max(mtime),
-                                    None => mtime,
-                                });
-                            }
+                        acc.bytes = acc.bytes.saturating_add(entry_bytes);
+                        if let Some(ref m) = meta_opt
+                            && let Ok(mtime) = m.modified()
+                        {
+                            acc.latest_file_mtime = Some(match acc.latest_file_mtime {
+                                Some(prev) => prev.max(mtime),
+                                None => mtime,
+                            });
                         }
                     }
                 }
@@ -1152,49 +1193,52 @@ pub(crate) fn measure_target_and_sweep_items(
         .unwrap_or_else(|| "rust-project".to_string());
     let mut sweep_items = Vec::new();
 
-    for (path, acc) in bucket_entries {
-        if acc.is_symlink || (acc.bytes == 0 && acc.file_count == 0) {
-            continue;
-        }
-        let Some(effective_mtime) = acc.latest_file_mtime.or(acc.root_mtime) else {
-            continue;
-        };
-        if !now
-            .duration_since(effective_mtime)
-            .is_ok_and(|age| age > max_age)
-        {
-            continue;
-        }
-        let idle_days = now
-            .duration_since(effective_mtime)
-            .ok()
-            .map_or(max_age_days, |d| d.as_secs() / 86_400);
-        let rel = path
-            .strip_prefix(target_dir)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.display().to_string());
+    for ((prof, bucket), items_map) in bucket_entries {
+        for (item_os, acc) in items_map {
+            if acc.is_symlink || (acc.bytes == 0 && acc.file_count == 0) {
+                continue;
+            }
+            let Some(effective_mtime) = acc.latest_file_mtime.or(acc.root_mtime) else {
+                continue;
+            };
+            if !now
+                .duration_since(effective_mtime)
+                .is_ok_and(|age| age > max_age)
+            {
+                continue;
+            }
+            let path = target_dir.join(prof).join(bucket).join(item_os);
+            let idle_days = now
+                .duration_since(effective_mtime)
+                .ok()
+                .map_or(max_age_days, |d| d.as_secs() / 86_400);
+            let rel = path
+                .strip_prefix(target_dir)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string());
 
-        sweep_items.push(CleanItem {
-            id: make_item_id("dev.rust.sweep", &path.to_string_lossy()),
-            cleaner_id: "dev.rust.sweep".to_string(),
-            label: format!("{project_name}: stale target/{rel}"),
-            path,
-            allowed_root: Some(target_dir.to_path_buf()),
-            size_bytes: acc.bytes,
-            file_count: acc.file_count,
-            category: CleanerCategory::DevProject,
-            risk: RiskLevel::Moderate,
-            method: CleanMethod::FileDelete,
-            selected_by_default: false,
-            requires_elevation: None,
-            active_pids: Vec::new(),
-            activity: Some(ProjectActivityStatus::Stale { idle_days }),
-            guard_process_names: Vec::new(),
-            guard_app_label: Some(format!("Build process in {project_name}")),
-            notes: Some(format!(
-                "Cargo incremental artifact older than {max_age_days} days (preserves recent build outputs)"
-            )),
-        });
+            sweep_items.push(CleanItem {
+                id: make_item_id("dev.rust.sweep", &path.to_string_lossy()),
+                cleaner_id: "dev.rust.sweep".to_string(),
+                label: format!("{project_name}: stale target/{rel}"),
+                path,
+                allowed_root: Some(target_dir.to_path_buf()),
+                size_bytes: acc.bytes,
+                file_count: acc.file_count,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: Some(ProjectActivityStatus::Stale { idle_days }),
+                guard_process_names: Vec::new(),
+                guard_app_label: Some(format!("Build process in {project_name}")),
+                notes: Some(format!(
+                    "Cargo incremental artifact older than {max_age_days} days (preserves recent build outputs)"
+                )),
+            });
+        }
     }
 
     Ok((total_bytes, file_count, sweep_items))
@@ -1205,11 +1249,18 @@ fn measure_entry_stats_serial(
     meta: &std::fs::Metadata,
     cancel: &CancellationToken,
 ) -> Result<(u64, u64, Option<SystemTime>), CleanerError> {
-    if meta.file_type().is_symlink() {
+    if crate::fs_util::is_symlink_or_reparse_point(meta) {
         return Ok((0, 0, None));
     }
     if !meta.is_dir() {
-        return Ok((meta.len(), 1, meta.modified().ok()));
+        if !meta.is_file() {
+            return Ok((0, 0, None));
+        }
+        return Ok((
+            crate::fs_util::allocated_regular_file_bytes(path, meta),
+            1,
+            meta.modified().ok(),
+        ));
     }
 
     run_walk_with_serial_fallback(path, |walker| {
@@ -1240,18 +1291,27 @@ fn measure_entry_stats_serial(
                 }
             };
             let ft = entry.file_type();
-            if ft.is_file() || ft.is_symlink() {
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            if let Ok(m) = entry.metadata()
+                && !crate::fs_util::is_symlink_or_reparse_point(&m)
+                && m.is_file()
+            {
+                #[cfg(unix)]
+                let bytes = crate::fs_util::allocated_regular_file_bytes(Path::new(""), &m);
+                #[cfg(not(unix))]
+                let bytes = {
+                    let entry_path = entry.path();
+                    crate::fs_util::allocated_regular_file_bytes(&entry_path, &m)
+                };
                 file_count += 1;
-                if let Ok(m) = entry.metadata() {
-                    total_bytes = total_bytes.saturating_add(m.len());
-                    if ft.is_file()
-                        && let Ok(mtime) = m.modified()
-                    {
-                        latest_file_mtime = Some(match latest_file_mtime {
-                            Some(prev) => prev.max(mtime),
-                            None => mtime,
-                        });
-                    }
+                total_bytes = total_bytes.saturating_add(bytes);
+                if let Ok(mtime) = m.modified() {
+                    latest_file_mtime = Some(match latest_file_mtime {
+                        Some(prev) => prev.max(mtime),
+                        None => mtime,
+                    });
                 }
             }
         }

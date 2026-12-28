@@ -1215,10 +1215,18 @@ fn entry_size_bytes(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
+    if meta.file_type().is_symlink() || crate::disk_tree::is_windows_reparse_point_metadata(&meta) {
+        return 0;
+    }
     if !meta.is_dir() {
-        return meta.len();
+        if !meta.is_file() || broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            return 0;
+        }
+        return crate::disk_tree::physical_allocated_bytes(path, &meta);
     }
     let mut total: u64 = 0;
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     for entry in WalkDir::new(path)
         .parallelism(jwalk::Parallelism::Serial)
         .skip_hidden(false)
@@ -1227,12 +1235,35 @@ fn entry_size_bytes(path: &Path) -> u64 {
         let Ok(e) = entry else {
             continue;
         };
-        if e.file_type().is_file()
-            && let Ok(m) = e.metadata()
-            && !broomie_platform::is_cloud_placeholder_metadata(&m)
-        {
-            total = total.saturating_add(m.len());
+        let ft = e.file_type();
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
         }
+        let Ok(m) = e.metadata() else {
+            continue;
+        };
+        if m.file_type().is_symlink()
+            || crate::disk_tree::is_windows_reparse_point_metadata(&m)
+            || !m.is_file()
+            || broomie_platform::is_cloud_placeholder_metadata(&m)
+        {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                continue;
+            }
+        }
+        #[cfg(unix)]
+        let bytes = crate::disk_tree::physical_allocated_bytes(Path::new(""), &m);
+        #[cfg(not(unix))]
+        let bytes = {
+            let entry_path = e.path();
+            crate::disk_tree::physical_allocated_bytes(&entry_path, &m)
+        };
+        total = total.saturating_add(bytes);
     }
     total
 }

@@ -36,10 +36,10 @@ const CAPSULE_PAD_X: f32 = 10.0; // 2 px margin + 8 px inner padding
 const CONTENT_TOP: f32 = 6.0;
 const CONTENT_H: f32 = 28.0;
 const VALUE_COL_W: f32 = 46.0;
-const NET_VALUE_BOX_W: f32 = 68.0;
+const NET_VALUE_BOX_W: f32 = 72.0;
 const NET_ARROW_W: f32 = 9.0;
 const NET_ARROW_GAP: f32 = 3.0;
-const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 80 px
+const NET_COL_W: f32 = NET_ARROW_W + NET_ARROW_GAP + NET_VALUE_BOX_W; // 84 px
 const CLOCK_COL_W: f32 = 52.0;
 const LABEL_TOP_Y: f32 = 5.0;
 const VALUE_TOP_Y: f32 = 17.0;
@@ -200,9 +200,11 @@ fn quantize_net_rate(unit: NetworkSpeedUnit, bytes_per_sec: f64) -> (u8, u8, u32
         }
     } else if value < 0.5 {
         (0, 0)
-    } else {
-        let n = (value.round_ties_even() as u32).min(999);
+    } else if value < 999.5 {
+        let n = value.round_ties_even() as u32;
         if n == 0 { (0, 0) } else { (1, n) }
+    } else {
+        (2, 1) // "1K"
     };
     (unit_tag, tier, scaled)
 }
@@ -378,22 +380,22 @@ pub fn resolve_visible_modules(
 }
 
 /// Formats a network throughput readout with explicit units for the menu bar
-/// (`0B/s`, `420B/s`, `12KB/s`, `999KB/s`, `1.5MB/s`, `12MB/s`, `1.2GB/s`, or
+/// (`0 B/s`, `420 B/s`, `12 KB/s`, `999 KB/s`, `1.5 MB/s`, `12 MB/s`, `1.2 GB/s`, or
 /// `b/s`, `Kb/s`, `Mb/s`, `Gb/s` when `BitsPerSec` is selected).
 #[must_use]
 pub fn format_net_menubar(unit: NetworkSpeedUnit, bytes_per_sec: f64) -> String {
     let (unit_tag, tier, scaled) = quantize_net_rate(unit, bytes_per_sec);
     let b_char = if unit_tag == 0 { 'B' } else { 'b' };
     match tier {
-        0 => format!("0{b_char}/s"),
-        1 => format!("{scaled}{b_char}/s"),
-        2 => format!("{scaled}K{b_char}/s"),
-        4 => format!("{}.{}M{b_char}/s", scaled / 10, scaled % 10),
-        5 => format!("{scaled}M{b_char}/s"),
-        6 => format!("{}.{}G{b_char}/s", scaled / 10, scaled % 10),
-        7 => format!("{scaled}G{b_char}/s"),
-        8 => format!("{}.{}T{b_char}/s", scaled / 10, scaled % 10),
-        _ => format!("{scaled}T{b_char}/s"),
+        0 => format!("0 {b_char}/s"),
+        1 => format!("{scaled} {b_char}/s"),
+        2 => format!("{scaled} K{b_char}/s"),
+        4 => format!("{}.{} M{b_char}/s", scaled / 10, scaled % 10),
+        5 => format!("{scaled} M{b_char}/s"),
+        6 => format!("{}.{} G{b_char}/s", scaled / 10, scaled % 10),
+        7 => format!("{scaled} G{b_char}/s"),
+        8 => format!("{}.{} T{b_char}/s", scaled / 10, scaled % 10),
+        _ => format!("{scaled} T{b_char}/s"),
     }
 }
 
@@ -448,9 +450,11 @@ pub fn format_net_compact_4char(unit: NetworkSpeedUnit, bytes_per_sec: f64) -> S
     }
     if value < 0.5 {
         format!("0{base_suffix}")
-    } else {
-        let n = (value.round() as u32).min(999);
+    } else if value < 999.5 {
+        let n = value.round() as u32;
         format!("{n}{base_suffix}")
+    } else {
+        "1K".to_string()
     }
 }
 
@@ -2357,7 +2361,7 @@ mod tests {
         let title = format_menubar_title_for_platform(&cfg, &sample, false);
         assert!(title.contains("CPU 42%"));
         assert!(title.contains("RAM 64%"));
-        assert!(title.contains("↓1.5MB/s ↑250KB/s"));
+        assert!(title.contains("↓1.5 MB/s ↑250 KB/s"));
         assert!(title.contains("BAT 82%+"));
 
         cfg.paused = true;
@@ -2396,25 +2400,27 @@ mod tests {
         let bytes = NetworkSpeedUnit::BytesPerSec;
         let bits = NetworkSpeedUnit::BitsPerSec;
         let cases = [
-            (bytes, 0.0, "0B/s"),
-            (bytes, -5.0, "0B/s"),
-            (bytes, f64::NAN, "0B/s"),
-            (bytes, f64::INFINITY, "0B/s"),
-            (bytes, 420.0, "420B/s"),
-            (bytes, 12_300.0, "12KB/s"),
-            (bytes, 999_000.0, "999KB/s"),
-            (bytes, 999_900.0, "1.0MB/s"),
-            (bytes, 1_500_000.0, "1.5MB/s"),
-            (bytes, 9_900_000.0, "9.9MB/s"),
-            (bytes, 9_990_000.0, "10MB/s"),
-            (bytes, 12_000_000.0, "12MB/s"),
-            (bytes, 999_000_000.0, "999MB/s"),
-            (bytes, 1_200_000_000.0, "1.2GB/s"),
-            (bytes, 1_500_000_000_000.0, "1.5TB/s"),
-            (bits, 0.0, "0b/s"),
-            (bits, 12_500.0, "100Kb/s"),
-            (bits, 125_000.0, "1.0Mb/s"),
-            (bits, 125_000_000.0, "1.0Gb/s"),
+            (bytes, 0.0, "0 B/s"),
+            (bytes, -5.0, "0 B/s"),
+            (bytes, f64::NAN, "0 B/s"),
+            (bytes, f64::INFINITY, "0 B/s"),
+            (bytes, 420.0, "420 B/s"),
+            (bytes, 999.5, "1 KB/s"),
+            (bytes, 12_300.0, "12 KB/s"),
+            (bytes, 999_000.0, "999 KB/s"),
+            (bytes, 999_900.0, "1.0 MB/s"),
+            (bytes, 1_500_000.0, "1.5 MB/s"),
+            (bytes, 9_900_000.0, "9.9 MB/s"),
+            (bytes, 9_990_000.0, "10 MB/s"),
+            (bytes, 12_000_000.0, "12 MB/s"),
+            (bytes, 999_000_000.0, "999 MB/s"),
+            (bytes, 1_200_000_000.0, "1.2 GB/s"),
+            (bytes, 1_500_000_000_000.0, "1.5 TB/s"),
+            (bits, 0.0, "0 b/s"),
+            (bits, 124.9375, "1 Kb/s"),
+            (bits, 12_500.0, "100 Kb/s"),
+            (bits, 125_000.0, "1.0 Mb/s"),
+            (bits, 125_000_000.0, "1.0 Gb/s"),
         ];
         for (unit, bps, expected) in cases {
             let got = format_net_menubar(unit, bps);
@@ -2427,7 +2433,8 @@ mod tests {
         }
         // Explicitly verify widest possible formatted network speed strings fit NET_VALUE_BOX_W.
         for wide_net in [
-            "999KB/s", "888MB/s", "999MB/s", "999Kb/s", "888Mb/s", "999GB/s", "999TB/s", "9.9MB/s",
+            "999 KB/s", "888 MB/s", "999 MB/s", "999 Kb/s", "888 Mb/s", "999 GB/s", "999 TB/s",
+            "9.9 MB/s",
         ] {
             let px_w = measure_text(wide_net, FontPreset::NetLine);
             assert!(
@@ -2476,6 +2483,7 @@ mod tests {
             (bytes, f64::NAN, "0B"),
             (bytes, f64::INFINITY, "0B"),
             (bytes, 420.0, "420B"),
+            (bytes, 999.5, "1K"),
             (bytes, 12_300.0, "12K"),
             (bytes, 999_000.0, "999K"),
             (bytes, 999_900.0, "1.0M"),
@@ -2486,6 +2494,7 @@ mod tests {
             (bytes, 999_000_000.0, "999M"),
             (bytes, 1_200_000_000.0, "1.2G"),
             (bits, 0.0, "0b"),
+            (bits, 124.9375, "1K"),
             (bits, 125_000.0, "1.0M"),
         ];
         for (unit, bps, expected) in cases {
@@ -2891,19 +2900,19 @@ mod tests {
         // Verify IEEE round-half-to-even ties match explicitly.
         assert_eq!(
             format_net_menubar(NetworkSpeedUnit::BytesPerSec, 2_500.0),
-            "2KB/s"
+            "2 KB/s"
         );
         assert_eq!(
             format_net_menubar(NetworkSpeedUnit::BytesPerSec, 4_500.0),
-            "4KB/s"
+            "4 KB/s"
         );
         assert_eq!(
             format_net_menubar(NetworkSpeedUnit::BytesPerSec, 1_250_000.0),
-            "1.2MB/s"
+            "1.2 MB/s"
         );
         assert_eq!(
             format_net_menubar(NetworkSpeedUnit::BytesPerSec, 2_500_000.0),
-            "2.5MB/s"
+            "2.5 MB/s"
         );
         for unit in [NetworkSpeedUnit::BytesPerSec, NetworkSpeedUnit::BitsPerSec] {
             for &a in samples {

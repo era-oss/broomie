@@ -366,7 +366,7 @@ fn find_mount_for_anon_dev<'a>(
     mounts
         .iter()
         .filter(|m| {
-            path.starts_with(&m.mount_point)
+            crate::safety::path_starts_with(path, &m.mount_point)
                 && (matches!(
                     m.fs_type.as_str(),
                     "btrfs" | "zfs" | "zfs_member" | "bcachefs"

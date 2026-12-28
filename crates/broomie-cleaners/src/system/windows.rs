@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CleanerError;
 use crate::fs_util::{
     MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
-    is_temp_entry_aged_at_least, list_processes_blocking_safe, make_item_id, matching_process_pids,
-    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan, shared_protected_scan_context,
+    is_symlink_or_reparse_point, is_temp_entry_aged_at_least, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, measure_dir_if_safe_for_clean, measure_path,
+    run_blocking_scan, shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -311,13 +312,13 @@ pub fn collect_windows_candidates_with_roots(
         && let Ok(entries) = std::fs::read_dir(&temp_root)
     {
         for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 continue;
             }
+            let p = entry.path();
             if !is_temp_entry_aged_at_least(&p, &meta, MIN_TEMP_ENTRY_AGE) {
                 continue;
             }
@@ -345,7 +346,7 @@ pub fn collect_windows_candidates_with_roots(
 
     // %LOCALAPPDATA%/CrashDumps
     if let Some(crash_dumps) = paths.expand_template("%LOCALAPPDATA%/CrashDumps")
-        && std::fs::symlink_metadata(&crash_dumps).is_ok_and(|m| !m.file_type().is_symlink())
+        && std::fs::symlink_metadata(&crash_dumps).is_ok_and(|m| !is_symlink_or_reparse_point(&m))
     {
         candidates.push(WindowsCandidate {
             id_suffix: "crashdumps".to_string(),

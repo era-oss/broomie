@@ -235,6 +235,7 @@ impl RcloneRunner for SystemRcloneRunner {
                             break;
                         }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -243,15 +244,21 @@ impl RcloneRunner for SystemRcloneRunner {
 
         let (err_tx, err_rx) = mpsc::channel::<String>();
         let err_handle = std::thread::spawn(move || {
+            const MAX_RCLONE_STDERR_BYTES: usize = 64 * 1024;
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
-            while buf.len() < 64 * 1024 {
+            loop {
                 match stderr_pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
-                        let remain = (64usize * 1024).saturating_sub(buf.len());
-                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                        let remain = MAX_RCLONE_STDERR_BYTES.saturating_sub(buf.len());
+                        if remain > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remain)]);
+                        }
+                        // Drain stderr to EOF so child never blocks on a full pipe buffer.
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             drop(err_tx.send(String::from_utf8_lossy(&buf).trim().to_string()));

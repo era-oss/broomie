@@ -25,7 +25,9 @@ use crate::model::{
     Extent, RecoveryCandidate, RecoveryError, RecoveryScanSummary, RecoverySourceKind, ScanMode,
     VirtualTreeNode,
 };
-use crate::safety::{lexical_normalize, portable_name, write_atomic_noclobber};
+use crate::safety::{
+    lexical_normalize, open_readonly_nofollow, portable_name, write_atomic_noclobber,
+};
 
 /// `.bscan` container magic header (`8` bytes).
 pub const BSCAN_MAGIC: &[u8; 8] = b"BSCAN001";
@@ -402,14 +404,27 @@ pub fn export_bscan_file(
 /// Reads and verifies a `.bscan` file from disk strictly read-only.
 pub fn import_bscan_file(path: &Path) -> Result<BscanImportReport, RecoveryError> {
     let normalized = lexical_normalize(path)?;
-    let meta = std::fs::metadata(&normalized)?;
     let max_file = (BSCAN_HEADER_LEN + MAX_BSCAN_COMPRESSED_BYTES) as u64;
+    let file = open_readonly_nofollow(&normalized)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: normalized,
+            reason: "bscan source must be a regular file".to_string(),
+        });
+    }
     if meta.len() > max_file {
         return Err(RecoveryError::InvalidFormat(format!(
             "bscan file size {} exceeds maximum permitted size {max_file}",
             meta.len()
         )));
     }
-    let raw = std::fs::read(&normalized)?;
+    let mut raw = Vec::new();
+    std::io::Read::take(file, max_file.saturating_add(1)).read_to_end(&mut raw)?;
+    if (raw.len() as u64) > max_file {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "bscan file size exceeded maximum permitted size {max_file} while reading"
+        )));
+    }
     decode_bscan_bytes(&raw)
 }

@@ -922,7 +922,8 @@ pub fn inspect_package_disk_ownership(
         let Ok(entry) = item else {
             continue;
         };
-        if entry.file_type().is_symlink() {
+        let ft = entry.file_type();
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
         let Ok(file_meta) = entry.metadata() else {

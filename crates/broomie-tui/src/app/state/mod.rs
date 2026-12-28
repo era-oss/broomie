@@ -2089,7 +2089,7 @@ impl AppState {
             },
             TabId::Agents => {
                 if self.agents_catalog_open {
-                    let catalog_len = self.filtered_agent_catalog().len();
+                    let catalog_len = self.filtered_agent_catalog_len();
                     self.agents_catalog_selected =
                         clamp_index(self.agents_catalog_selected, catalog_len);
                 } else {

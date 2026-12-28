@@ -1277,14 +1277,24 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
     let deadline = Instant::now() + SENSORS_TOTAL_BUDGET;
     let mut notes = Vec::new();
 
-    let soc_brand = remaining_budget(deadline).and_then(|budget| {
-        run_command_bounded(
-            "sysctl",
-            &["-n", "machdep.cpu.brand_string"],
-            budget.min(Duration::from_millis(350)),
-            4096,
-        )
-    });
+    static SOC_BRAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let soc_brand = match SOC_BRAND.get() {
+        Some(cached) => Some(cached.clone()),
+        None => {
+            let fetched = remaining_budget(deadline).and_then(|budget| {
+                run_command_bounded(
+                    "sysctl",
+                    &["-n", "machdep.cpu.brand_string"],
+                    budget.min(Duration::from_millis(350)),
+                    4096,
+                )
+            });
+            if let Some(ref val) = fetched {
+                drop(SOC_BRAND.set(val.clone()));
+            }
+            fetched
+        }
+    };
     if soc_brand.is_none() {
         notes.push("sysctl machdep.cpu.brand_string unavailable or timed out.".to_string());
     }
@@ -1391,14 +1401,24 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
         }
     }
 
-    let hw_model = remaining_budget(deadline).and_then(|budget| {
-        run_command_bounded(
-            "sysctl",
-            &["-n", "hw.model"],
-            budget.min(Duration::from_millis(200)),
-            1024,
-        )
-    });
+    static HW_MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hw_model = match HW_MODEL.get() {
+        Some(cached) => Some(cached.clone()),
+        None => {
+            let fetched = remaining_budget(deadline).and_then(|budget| {
+                run_command_bounded(
+                    "sysctl",
+                    &["-n", "hw.model"],
+                    budget.min(Duration::from_millis(200)),
+                    1024,
+                )
+            });
+            if let Some(ref val) = fetched {
+                drop(HW_MODEL.set(val.clone()));
+            }
+            fetched
+        }
+    };
     let sysctl_thermal = remaining_budget(deadline).and_then(|budget| {
         run_command_bounded(
             "sysctl",
@@ -1548,10 +1568,21 @@ fn sample_windows_deep_sensors(
         }
     }
 
-    let should_try_nvidia_smi = gpus.is_empty()
-        || gpus
-            .iter()
-            .any(|g| g.vendor.contains("NVIDIA") || g.fan_percent.is_none());
+    static NVIDIA_SMI_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_nvidia_smi = *NVIDIA_SMI_AVAILABLE.get_or_init(|| {
+        if let Some(paths) = std::env::var_os("PATH")
+            && std::env::split_paths(&paths)
+                .any(|dir| dir.join("nvidia-smi.exe").is_file() || dir.join("nvidia-smi").is_file())
+        {
+            return true;
+        }
+        std::path::Path::new(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe").is_file()
+    });
+    let should_try_nvidia_smi = has_nvidia_smi
+        && (gpus.is_empty()
+            || gpus
+                .iter()
+                .any(|g| g.vendor.to_ascii_uppercase().contains("NVIDIA")));
     let mut smi_process_gpu = Vec::new();
     if should_try_nvidia_smi {
         if let Some(raw_gpu) = run_command_bounded(

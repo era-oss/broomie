@@ -570,13 +570,14 @@ async fn scan_coresimulator_unavailable_runtimes(
     if !crate::fs_util::is_program_in_path("xcrun") {
         return Ok(Vec::new());
     }
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::process::Command::new("xcrun")
-            .args(["simctl", "runtime", "list", "-j"])
-            .output(),
-    )
-    .await;
+    let mut cmd = tokio::process::Command::new("xcrun");
+    cmd.args(["simctl", "runtime", "list", "-j"])
+        .kill_on_drop(true);
+    let output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CleanerError::Cancelled),
+        res = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()) => res,
+    };
     let Ok(Ok(out)) = output else {
         return Ok(Vec::new());
     };

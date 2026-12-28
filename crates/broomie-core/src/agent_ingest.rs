@@ -1661,18 +1661,20 @@ async fn read_http_request(
 ) -> Result<(String, String, Vec<u8>), ReadHttpError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let mut search_from = 0usize;
     let header_end = loop {
         let n = stream.read(&mut tmp).await.map_err(|_| ReadHttpError::Io)?;
         if n == 0 {
             return Err(ReadHttpError::BadRequest("empty HTTP request"));
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+        if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break search_from + rel;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {
             return Err(ReadHttpError::BadRequest("HTTP headers too large"));
         }
+        search_from = buf.len().saturating_sub(3);
     };
 
     let header_str = std::str::from_utf8(&buf[..header_end])

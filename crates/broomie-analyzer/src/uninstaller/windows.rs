@@ -1169,6 +1169,19 @@ pub fn find_orphaned_windows_entries_with_traces(
         .map(|e| (e.display_name.as_str(), e))
         .collect();
 
+    let mut seen_trace_paths: HashSet<&Path> = HashSet::new();
+    let valid_trace_paths: Vec<&Path> = install_traces
+        .iter()
+        .flat_map(|trace| trace.added_paths.iter().map(|added| added.path.as_path()))
+        .filter(|p| {
+            seen_trace_paths.insert(p)
+                && std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    !m.file_type().is_symlink()
+                        && !crate::disk_tree::is_windows_reparse_point_metadata(&m)
+                })
+        })
+        .collect();
+
     for orphan in &mut orphaned {
         let mut tokens = vec![orphan.app_guess.clone()];
         if let Some(raw_entry) = entry_by_name.get(orphan.app_guess.as_str()) {
@@ -1183,12 +1196,9 @@ pub fn find_orphaned_windows_entries_with_traces(
             continue;
         }
 
-        let trace_backed = install_traces.iter().any(|trace| {
-            trace.added_paths.iter().any(|added| {
-                std::fs::symlink_metadata(&added.path).is_ok_and(|m| !m.file_type().is_symlink())
-                    && (orphan.path == added.path || orphan.path.starts_with(&added.path))
-            })
-        });
+        let trace_backed = valid_trace_paths
+            .iter()
+            .any(|added| broomie_platform::path_starts_with(&orphan.path, added));
         if trace_backed {
             orphan.confidence = RemnantConfidence::Definite;
             orphan.selected_by_default = true;

@@ -14,6 +14,7 @@ use crate::error::MonitorError;
 
 const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const METADATA_SEARCH_MAX_BYTES: usize = 128 * 1024;
+const MAX_MMDB_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const DATA_SECTION_SEPARATOR_LEN: usize = 16;
 const MAX_POINTER_DEPTH: usize = 32;
 const MAX_CONTAINER_ITEMS: usize = 65_536;
@@ -96,6 +97,7 @@ pub struct MmdbReader {
     bytes: Vec<u8>,
     metadata: MmdbMetadata,
     node_byte_size: usize,
+    search_tree_size: usize,
     data_section_start: usize,
     metadata_end: usize,
     ipv4_start_node: Option<u32>,
@@ -104,7 +106,54 @@ pub struct MmdbReader {
 impl MmdbReader {
     /// Opens and validates a local `.mmdb` file from disk (zero network I/O).
     pub fn open(path: &Path) -> Result<Self, MonitorError> {
-        let bytes = std::fs::read(path)?;
+        use std::io::Read;
+
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(MonitorError::InvalidAction(
+                "MMDB path must be a regular non-symlink file".into(),
+            ));
+        }
+        if meta.len() > MAX_MMDB_FILE_BYTES {
+            return Err(MonitorError::InvalidAction(format!(
+                "MMDB file size {} exceeds safety cap {MAX_MMDB_FILE_BYTES}",
+                meta.len()
+            )));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(path)?;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.is_file() {
+            return Err(MonitorError::InvalidAction(
+                "opened MMDB descriptor is not a regular file".into(),
+            ));
+        }
+        if opened_meta.len() > MAX_MMDB_FILE_BYTES {
+            return Err(MonitorError::InvalidAction(format!(
+                "MMDB file size {} exceeds safety cap {MAX_MMDB_FILE_BYTES}",
+                opened_meta.len()
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_MMDB_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_MMDB_FILE_BYTES {
+            return Err(MonitorError::InvalidAction(format!(
+                "MMDB file exceeded safety cap {MAX_MMDB_FILE_BYTES} while reading"
+            )));
+        }
         Self::from_bytes(bytes)
     }
 
@@ -161,6 +210,7 @@ impl MmdbReader {
             bytes,
             metadata,
             node_byte_size,
+            search_tree_size,
             data_section_start,
             metadata_end: marker_pos,
             ipv4_start_node: None,
@@ -220,15 +270,26 @@ impl MmdbReader {
     }
 
     fn find_record_exact(&self, ip: IpAddr) -> Result<Option<u32>, MonitorError> {
-        let (mut node, bits): (u32, Vec<u8>) = match (self.metadata.ip_version, ip) {
-            (4, IpAddr::V4(v4)) => (0, v4.octets().to_vec()),
+        let v4_bytes: [u8; 4];
+        let v6_bytes: [u8; 16];
+        let (mut node, bits): (u32, &[u8]) = match (self.metadata.ip_version, ip) {
+            (4, IpAddr::V4(v4)) => {
+                v4_bytes = v4.octets();
+                (0, &v4_bytes[..])
+            }
             (4, IpAddr::V6(_)) => return Ok(None),
-            (6, IpAddr::V4(v4)) => (self.ipv4_start_node.unwrap_or(0), v4.octets().to_vec()),
-            (6, IpAddr::V6(v6)) => (0, v6.octets().to_vec()),
+            (6, IpAddr::V4(v4)) => {
+                v4_bytes = v4.octets();
+                (self.ipv4_start_node.unwrap_or(0), &v4_bytes[..])
+            }
+            (6, IpAddr::V6(v6)) => {
+                v6_bytes = v6.octets();
+                (0, &v6_bytes[..])
+            }
             _ => return Ok(None),
         };
 
-        for byte in bits {
+        for &byte in bits {
             for shift in (0..8).rev() {
                 if node >= self.metadata.node_count {
                     break;
@@ -254,8 +315,10 @@ impl MmdbReader {
         let offset = (node as usize)
             .checked_mul(self.node_byte_size)
             .ok_or_else(|| MonitorError::InvalidAction("MMDB node offset overflow".into()))?;
-        let end = offset + self.node_byte_size;
-        if end > self.data_section_start {
+        let end = offset
+            .checked_add(self.node_byte_size)
+            .ok_or_else(|| MonitorError::InvalidAction("MMDB node offset overflow".into()))?;
+        if end > self.search_tree_size {
             return Err(MonitorError::InvalidAction(
                 "MMDB node index out of search tree bounds".into(),
             ));

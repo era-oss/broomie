@@ -2527,18 +2527,21 @@ pub fn fill_bad_sectors_in_image(
             "ddrescue --fill-mode marker must not be empty".to_string(),
         ));
     }
-    let _ = lexical_normalize(image_path)?;
-    if is_raw_block_device_path(image_path) {
+    let abs_path = if image_path.is_absolute() {
+        image_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(image_path)
+    };
+    let normalized = lexical_normalize(&abs_path)?;
+    if is_raw_block_device_path(image_path) || is_raw_block_device_path(&normalized) {
         return Err(RecoveryError::UnsafeTargetPath {
             path: image_path.to_path_buf(),
             reason: "refused --fill-mode write to raw block device".to_string(),
         });
     }
-    if image_path.is_absolute() {
-        let _ = validate_safe_restore_target(image_path, &[])?;
-    }
+    let validated = validate_safe_restore_target(&normalized, &[])?;
 
-    let meta = std::fs::symlink_metadata(image_path)?;
+    let meta = std::fs::symlink_metadata(&validated)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(RecoveryError::UnsafeTargetPath {
             path: image_path.to_path_buf(),
@@ -2546,8 +2549,28 @@ pub fn fill_bad_sectors_in_image(
         });
     }
 
-    let file_len = meta.len();
-    let mut file = OpenOptions::new().read(true).write(true).open(image_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&validated)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "opened fill-mode target descriptor is not a regular file".to_string(),
+        });
+    }
+    let file_len = opened_meta.len();
 
     const FILL_BUF_LEN: usize = 64 * 1024;
     let mut pattern_buf = vec![0u8; FILL_BUF_LEN];

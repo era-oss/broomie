@@ -263,7 +263,20 @@ fn main() {
     };
 
     let json = cli.json;
-    let resolved_lang = resolve_cli_language(cli.lang.map(Into::into), None);
+    let cli_lang_override: Option<broomie_i18n::Language> = cli.lang.map(Into::into);
+    let resolved_lang = resolve_cli_language(cli_lang_override, None);
+    let resolve_fast_path_lang = || {
+        let config_lang = if cli_lang_needs_config(cli_lang_override) {
+            StandardPaths::resolve().ok().and_then(|p| {
+                broomie_core::BroomieConfig::load_or_default_read_only(&p)
+                    .ok()
+                    .map(|c| c.lang)
+            })
+        } else {
+            None
+        };
+        resolve_cli_language(cli_lang_override, config_lang)
+    };
     let runtime_opts = CliRuntimeOptions {
         json: cli.json,
         quiet: cli.quiet,
@@ -288,12 +301,13 @@ fn main() {
     }
 
     if let Some(Commands::SandboxRun(args)) = cli.command {
+        let fast_lang = resolve_fast_path_lang();
         let mut stdout = std::io::stdout();
-        let status = match CLI_LANG.sync_scope(resolved_lang, || {
+        let status = match CLI_LANG.sync_scope(fast_lang, || {
             commands::sandbox_run::run_sandbox_run(args, json, &mut stdout)
         }) {
             Ok(status) => status,
-            Err(err) => exit_with_report(err, json, resolved_lang),
+            Err(err) => exit_with_report(err, json, fast_lang),
         };
         if status.success() {
             return;
@@ -313,12 +327,12 @@ fn main() {
     }
 
     if let Some(Commands::McpGuard(args)) = cli.command {
-        let code = match CLI_LANG.sync_scope(resolved_lang, || {
-            commands::mcp_guard::run_mcp_guard_cli(args)
-        }) {
-            Ok(code) => code,
-            Err(err) => exit_with_report(err, json, resolved_lang),
-        };
+        let fast_lang = resolve_fast_path_lang();
+        let code =
+            match CLI_LANG.sync_scope(fast_lang, || commands::mcp_guard::run_mcp_guard_cli(args)) {
+                Ok(code) => code,
+                Err(err) => exit_with_report(err, json, fast_lang),
+            };
         if code == 0 {
             return;
         }
@@ -326,12 +340,12 @@ fn main() {
     }
 
     if let Some(Commands::SecretRun(args)) = cli.command {
-        let status = match CLI_LANG
-            .sync_scope(resolved_lang, || commands::secret_run::run_secret_run(args))
-        {
-            Ok(status) => status,
-            Err(err) => exit_with_report(err, json, resolved_lang),
-        };
+        let fast_lang = resolve_fast_path_lang();
+        let status =
+            match CLI_LANG.sync_scope(fast_lang, || commands::secret_run::run_secret_run(args)) {
+                Ok(status) => status,
+                Err(err) => exit_with_report(err, json, fast_lang),
+            };
         if status.success() {
             return;
         }

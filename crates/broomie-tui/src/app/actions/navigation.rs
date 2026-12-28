@@ -826,7 +826,7 @@ impl AppState {
             }
             TabId::Agents => {
                 if self.agents_catalog_open {
-                    let len = self.filtered_agent_catalog().len();
+                    let len = self.filtered_agent_catalog_len();
                     self.agents_catalog_selected =
                         shift_index(self.agents_catalog_selected, delta, len);
                 } else {
@@ -1459,7 +1459,7 @@ impl AppState {
             }
             TabId::Agents => {
                 if self.agents_catalog_open {
-                    let len = self.filtered_agent_catalog().len();
+                    let len = self.filtered_agent_catalog_len();
                     if len > 0 {
                         self.agents_catalog_selected = index.min(len - 1);
                     }

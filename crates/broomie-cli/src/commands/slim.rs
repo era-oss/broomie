@@ -1,12 +1,13 @@
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_core::platform::{
-    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationRunner, ElevationTool,
-    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+    BoundedCommandError, ElevationCredential, ElevationExecOutcome, ElevationPassword,
+    ElevationRunner, ElevationTool, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+    run_command_bounded_os,
 };
 use broomie_core::{
     CoreBackend, SlimCandidate, SlimExecutionOutcome, SlimExecutionPlan, build_slim_execution_plan,
@@ -27,6 +28,8 @@ use crate::output::{
 
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(120);
 const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
+const SLIM_STEP_TIMEOUT: Duration = Duration::from_secs(120);
+const SLIM_STEP_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlimBinaryPlan {
@@ -557,7 +560,14 @@ async fn acquire_slim_credential(
 }
 
 fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<(), String> {
-    match Command::new(program).args(args).output() {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    match run_command_bounded_os(
+        program,
+        &os_args,
+        &[],
+        SLIM_STEP_TIMEOUT,
+        SLIM_STEP_MAX_BYTES,
+    ) {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -570,6 +580,16 @@ fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<
                 Err(stderr)
             }
         }
+        Err(BoundedCommandError::TimedOut) => Err(cli_tr_fmt(
+            "cli.slim.step_exec_err",
+            &[
+                ("step", step_label),
+                (
+                    "error",
+                    &format!("timed out after {}s", SLIM_STEP_TIMEOUT.as_secs()),
+                ),
+            ],
+        )),
         Err(err) => Err(cli_tr_fmt(
             "cli.slim.step_exec_err",
             &[("step", step_label), ("error", &err.to_string())],
