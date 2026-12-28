@@ -270,11 +270,11 @@ fn collect_dup_candidates_parallel(
                     continue;
                 }
                 let size = meta.len();
-                let alloc_bytes = allocated_wasted_unit_bytes(&path, &meta, size);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
                     if meta.nlink() > 1 {
+                        let alloc_bytes = allocated_wasted_unit_bytes(&path, &meta, size);
                         acc.hardlinks
                             .push((path, size, alloc_bytes, meta.dev(), meta.ino()));
                         continue;
@@ -282,6 +282,7 @@ fn collect_dup_candidates_parallel(
                 }
                 acc.scanned_files = acc.scanned_files.saturating_add(1);
                 if size >= min_size_bytes {
+                    let alloc_bytes = allocated_wasted_unit_bytes(&path, &meta, size);
                     acc.by_size
                         .entry(size)
                         .or_default()

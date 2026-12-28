@@ -67,6 +67,7 @@ const TRIGGER_PUBLIC_IP_TTL: Duration = Duration::from_secs(120);
 const PUBLIC_IP_CACHE_HIT_TTL: Duration = Duration::from_secs(300);
 const PUBLIC_IP_CACHE_MISS_TTL: Duration = Duration::from_secs(30);
 const LATENCY_CACHE_TTL: Duration = Duration::from_secs(30);
+const LATENCY_CACHE_MISS_TTL: Duration = Duration::from_secs(30);
 const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const NETWORK_USAGE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const TRIGGER_RULES_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -885,11 +886,11 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
-        let cfg = self.read_config();
+        let helper_opt_in = self.with_config(|c| c.helper_opt_in_enabled);
         let report = inspect_locks_merged(
             target_paths,
             self.inspector.clone(),
-            cfg.helper_opt_in_enabled,
+            helper_opt_in,
             self.read_only,
         )
         .await?;
@@ -1169,7 +1170,7 @@ impl RealCoreBackend {
         if rules.is_empty() {
             return Ok(Vec::new());
         }
-        let cfg = self.read_config();
+        let public_ip_trigger_opt_in = self.with_config(|c| c.public_ip_trigger_opt_in);
 
         let enabled_metrics: Vec<TriggerMetric> = rules
             .iter()
@@ -1193,7 +1194,7 @@ impl RealCoreBackend {
         let needs_smart = enabled_metrics
             .iter()
             .any(|m| matches!(m, TriggerMetric::SmartDegraded));
-        let needs_public_ip = cfg.public_ip_trigger_opt_in
+        let needs_public_ip = public_ip_trigger_opt_in
             && enabled_metrics
                 .iter()
                 .any(|m| matches!(m, TriggerMetric::PublicIpChanged));
@@ -1252,7 +1253,7 @@ impl RealCoreBackend {
         let now = Utc::now();
         let mut ctx =
             TriggerEvaluationContext::from_snapshots(resources, hw_ref, &smart_reports, now);
-        ctx.public_ip_opt_in = cfg.public_ip_trigger_opt_in;
+        ctx.public_ip_opt_in = public_ip_trigger_opt_in;
         ctx.public_ip = public_ip;
         if let Some(ref forecast) = disk_forecast {
             ctx = ctx.with_disk_forecast(forecast);
@@ -1278,7 +1279,13 @@ impl RealCoreBackend {
                 drop(
                     tokio::task::spawn_blocking(move || {
                         for (rule_id, ts_ms) in fired_ids {
-                            drop(db.mark_trigger_rule_fired(&rule_id, ts_ms));
+                            if let Err(err) = db.mark_trigger_rule_fired(&rule_id, ts_ms) {
+                                tracing::debug!(
+                                    rule_id = %rule_id,
+                                    %err,
+                                    "failed to record trigger rule fired timestamp"
+                                );
+                            }
                         }
                     })
                     .await,
@@ -1499,10 +1506,9 @@ impl RealCoreBackend {
         &self,
         dry_run: bool,
     ) -> Result<ProBalancePassReport, BroomieError> {
-        let cfg = self.read_config();
+        let policy = self.with_config(|c| c.probalance_policy.clone());
         let inspector = self.inspector.clone();
         let tracker = Arc::clone(&self.probalance_tracker);
-        let policy = cfg.probalance_policy;
         let report =
             tokio::task::spawn_blocking(move || -> Result<ProBalancePassReport, BroomieError> {
                 let procs = inspector
@@ -1552,8 +1558,15 @@ impl RealCoreBackend {
         if self.read_only {
             return Ok(0);
         }
-        let cfg = self.read_config();
-        if !cfg.network_time_machine_enabled {
+        let (time_machine_enabled, (country_path, asn_path), packet_probe) =
+            self.with_config(|c| {
+                (
+                    c.network_time_machine_enabled,
+                    resolve_mmdb_paths(c, &self.paths),
+                    c.enable_packet_bandwidth_probe,
+                )
+            });
+        if !time_machine_enabled {
             return Ok(0);
         }
         let Some(db) = self.storage.as_ref().map(Arc::clone) else {
@@ -1561,8 +1574,6 @@ impl RealCoreBackend {
         };
         let sampler = Arc::clone(&self.bandwidth_sampler);
         let inspector = Arc::clone(&self.inspector);
-        let (country_path, asn_path) = resolve_mmdb_paths(&cfg, &self.paths);
-        let packet_probe = cfg.enable_packet_bandwidth_probe;
 
         tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
             let procs = inspector
@@ -1678,10 +1689,9 @@ impl RealCoreBackend {
         ),
         BroomieError,
     > {
-        let cfg = self.read_config();
+        let cfg_silent = self.with_config(|c| c.network_silent_mode);
         let inspector = Arc::clone(&self.inspector);
         let detector = Arc::clone(&self.anomaly_detector);
-        let cfg_silent = cfg.network_silent_mode;
 
         tokio::task::spawn_blocking(
             move || -> Result<
@@ -1806,7 +1816,7 @@ impl RealCoreBackend {
         raw_tx: u64,
         uptime_secs: Option<u64>,
     ) {
-        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let schedule = self.with_config(|c| c.menubar_stats.net_reset_schedule);
         let now = Utc::now();
         let (changed, should_save) = {
             let mut ledger = self
@@ -1868,7 +1878,7 @@ impl RealCoreBackend {
     }
 
     fn cached_public_ip_pair(&self) -> (Option<String>, Option<chrono::DateTime<Utc>>) {
-        if !self.read_config().menubar_stats.show_public_ip {
+        if !self.with_config(|c| c.menubar_stats.show_public_ip) {
             return (None, None);
         }
         let guard = self
@@ -1966,7 +1976,7 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let schedule = self.with_config(|c| c.menubar_stats.net_reset_schedule);
         let snapshot = self
             .network_usage_ledger
             .lock()
@@ -1985,7 +1995,7 @@ impl RealCoreBackend {
                 "cannot reset network usage ledger in read-only mode".to_string(),
             ));
         }
-        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let schedule = self.with_config(|c| c.menubar_stats.net_reset_schedule);
         let snapshot = {
             let mut ledger = self
                 .network_usage_ledger
@@ -2035,7 +2045,7 @@ impl RealCoreBackend {
             ));
         }
         let validated_path = self.guard.validate_recovery_target(&path)?;
-        let schedule = self.read_config().menubar_stats.net_reset_schedule;
+        let schedule = self.with_config(|c| c.menubar_stats.net_reset_schedule);
         let report_text = {
             let ledger = self
                 .network_usage_ledger
@@ -2206,7 +2216,8 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        let show_latency = !self.read_only && self.read_config().menubar_stats.show_latency_probe;
+        let show_latency =
+            !self.read_only && self.with_config(|c| c.menubar_stats.show_latency_probe);
         let (public_ip, public_ip_updated_at) = self.cached_public_ip_pair();
         let latency_cache = Arc::clone(&self.latency_cache);
         Self::cmd_sample_network_context_with(events, cancel, move |cancel_bg| {
@@ -2240,10 +2251,16 @@ impl RealCoreBackend {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                if let Some((snap, ts)) = cached
-                    && ts.elapsed() < LATENCY_CACHE_TTL
-                {
-                    Some(snap)
+                let cache_hit = cached.and_then(|(snap_opt, ts)| {
+                    let ttl = if snap_opt.is_some() {
+                        LATENCY_CACHE_TTL
+                    } else {
+                        LATENCY_CACHE_MISS_TTL
+                    };
+                    (ts.elapsed() < ttl).then_some(snap_opt)
+                });
+                if let Some(cached_snap) = cache_hit {
+                    cached_snap
                 } else {
                     let fresh = broomie_monitor::probe_network_latency_with_cancel(
                         broomie_monitor::DEFAULT_LATENCY_TARGETS,
@@ -2253,15 +2270,11 @@ impl RealCoreBackend {
                     if cancel_bg.is_cancelled() {
                         return Err(BroomieError::Cancelled);
                     }
-                    if let Some(snap) = fresh {
-                        *latency_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((snap.clone(), Instant::now()));
-                        Some(snap)
-                    } else {
-                        None
-                    }
+                    *latency_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((fresh.clone(), Instant::now()));
+                    fresh
                 }
             } else {
                 None
@@ -2320,8 +2333,7 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         self.guard.validate_recovery_target(&out_path)?;
-        let cfg = self.read_config();
-        let packet_probe = cfg.enable_packet_bandwidth_probe;
+        let packet_probe = self.with_config(|c| c.enable_packet_bandwidth_probe);
         let sampler = Arc::clone(&self.bandwidth_sampler);
         let inspector = Arc::clone(&self.inspector);
         let out_bg = out_path.clone();
@@ -3018,6 +3030,9 @@ impl RealCoreBackend {
             }
         }
 
+        if self.with_config(|c| c.alert_sinks.is_empty()) {
+            return;
+        }
         let cfg = self.read_config();
         if cfg.alert_sinks.is_empty() {
             return;

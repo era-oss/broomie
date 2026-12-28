@@ -1295,6 +1295,8 @@ pub fn sample_wifi_observations() -> Vec<WifiConnectionObservation> {
                 "dev",
                 "wifi",
                 "list",
+                "--rescan",
+                "no",
             ],
             ANOMALY_CMD_TIMEOUT,
             ANOMALY_CMD_MAX_BYTES,

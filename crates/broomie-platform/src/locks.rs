@@ -215,7 +215,7 @@ pub fn strip_linux_deleted_suffix(path: &Path) -> (PathBuf, bool) {
 }
 
 /// Returns `true` when `candidate` is equal to `target` or resides underneath directory `target`
-/// using component-aware [`Path::starts_with`].
+/// using normalized, case-insensitive / verbatim `\\?\`-aware component prefix matching.
 pub fn path_matches_target(candidate: &Path, targets: &[PathBuf]) -> bool {
     let precomputed: Vec<(&Path, PathBuf)> = targets
         .iter()
@@ -232,9 +232,9 @@ fn candidate_matches_precomputed(
 ) -> bool {
     precomputed_targets.iter().any(|(raw_t, clean_t)| {
         clean_candidate == clean_t.as_path()
-            || clean_candidate.starts_with(clean_t)
+            || crate::sandbox::path_starts_with(clean_candidate, clean_t)
             || candidate == *raw_t
-            || candidate.starts_with(*raw_t)
+            || crate::sandbox::path_starts_with(candidate, raw_t)
     })
 }
 
@@ -1837,5 +1837,28 @@ n/Users/alice/workspace/bundle.js
             && h.fd_or_handle == "lock:posix"
             && h.access_mode == "advisory-read"));
         assert!(!holders.iter().any(|h| h.pid == 300));
+    }
+
+    #[test]
+    fn path_matches_target_handles_windows_case_and_verbatim_prefix() {
+        let targets = vec![PathBuf::from(r"C:\Users\Dev\Project")];
+        assert!(path_matches_target(
+            Path::new(r"\\?\c:\users\dev\project\target\debug\app.exe"),
+            &targets
+        ));
+        assert!(path_matches_target(
+            Path::new(r"C:\USERS\DEV\PROJECT"),
+            &targets
+        ));
+        assert!(!path_matches_target(
+            Path::new(r"C:\Users\Dev\Project2\file.txt"),
+            &targets
+        ));
+
+        let verbatim_targets = vec![PathBuf::from(r"\\?\C:\Temp\Work")];
+        assert!(path_matches_target(
+            Path::new(r"c:\temp\work\data.db"),
+            &verbatim_targets
+        ));
     }
 }

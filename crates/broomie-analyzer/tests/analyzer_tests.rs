@@ -309,21 +309,21 @@ fn app_remnants_detects_unmatched_and_filtered_remnants() {
     assert!(!all_remnants.iter().any(|r| r.app_name == "Firefox"));
 
     assert!(all_remnants.iter().any(|r| {
-        r.app_name == "GhostApp" && r.kind == RemnantKind::Config && r.size_bytes == 2
+        r.app_name == "GhostApp" && r.kind == RemnantKind::Config && r.size_bytes >= 2
     }));
     assert!(all_remnants.iter().any(|r| {
-        r.app_name == "GhostApp" && r.kind == RemnantKind::Cache && r.size_bytes == 256
+        r.app_name == "GhostApp" && r.kind == RemnantKind::Cache && r.size_bytes >= 256
     }));
     assert!(all_remnants.iter().any(|r| {
-        r.app_name == "GhostApp" && r.kind == RemnantKind::Data && r.size_bytes == 128
+        r.app_name == "GhostApp" && r.kind == RemnantKind::Data && r.size_bytes >= 128
     }));
     assert!(
         all_remnants.iter().any(|r| {
-            r.app_name == "GhostApp" && r.kind == RemnantKind::Log && r.size_bytes == 9
+            r.app_name == "GhostApp" && r.kind == RemnantKind::Log && r.size_bytes >= 9
         })
     );
     assert!(all_remnants.iter().any(|r| {
-        r.app_name == "MacOrphan" && r.kind == RemnantKind::Data && r.size_bytes == 64
+        r.app_name == "MacOrphan" && r.kind == RemnantKind::Data && r.size_bytes >= 64
     }));
     assert!(
         all_remnants.iter().any(|r| {

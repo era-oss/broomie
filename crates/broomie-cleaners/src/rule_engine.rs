@@ -502,15 +502,49 @@ pub fn execute_safe_truncate(path: &Path) -> Result<u64, CleanerError> {
             path.display()
         )));
     }
-    let meta = std::fs::symlink_metadata(path)?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+    let pre_meta = std::fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse_point(&pre_meta) || !pre_meta.is_file() {
         return Err(CleanerError::InvalidTarget(format!(
             "truncate target '{}' must be a regular non-symlink file",
             path.display()
         )));
     }
-    let prev_len = meta.len();
-    let file = OpenOptions::new().write(true).truncate(true).open(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(CleanerError::InvalidTarget(format!(
+                "truncate target '{}' must be a regular non-symlink file",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(CleanerError::Io(err)),
+    };
+
+    let fd_meta = file.metadata()?;
+    if is_symlink_or_reparse_point(&fd_meta) || !fd_meta.is_file() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "truncate target '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let prev_len = fd_meta.len();
+    file.set_len(0)?;
     file.sync_all()?;
     Ok(prev_len)
 }
@@ -1288,8 +1322,13 @@ fn collect_matching_files_in_dir(
             if entry.depth() == 0 {
                 continue;
             }
+            let ft = entry.file_type();
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let p = entry.path();
-            if is_excluded(&p, excludes)
+            if !path_matches_regex(&p, include_regex)
+                || is_excluded(&p, excludes)
                 || exclude_regex.is_some_and(|re| path_matches_regex(&p, re))
             {
                 continue;
@@ -1297,12 +1336,10 @@ fn collect_matching_files_in_dir(
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if is_symlink_or_reparse_point(&meta) {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
                 continue;
             }
-            if meta.is_file() && path_matches_regex(&p, include_regex) {
-                out.push(p);
-            }
+            out.push(p);
         }
         Ok(())
     })?;
@@ -1766,5 +1803,33 @@ RegKey1=HKCU\Software\SampleWinapp2App\Recent
             "unreadable dir and its ancestor must fail closed"
         );
         assert!(targets.contains(&safe_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_safe_truncate_rejects_symlink_and_preserves_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let victim = tmp.path().join("victim.txt");
+        let link = tmp.path().join("target.log");
+        let secret = b"do-not-truncate-this-content";
+        std::fs::write(&victim, secret).expect("write victim");
+        std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+
+        let err = execute_safe_truncate(&link).expect_err("symlink must be rejected");
+        assert!(
+            matches!(err, CleanerError::InvalidTarget(_)),
+            "expected InvalidTarget, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            secret,
+            "symlink target must remain untouched"
+        );
+
+        let regular = tmp.path().join("regular.log");
+        std::fs::write(&regular, b"hello world").expect("write regular");
+        let prev = execute_safe_truncate(&regular).expect("truncate regular file");
+        assert_eq!(prev, 11);
+        assert_eq!(std::fs::read(&regular).expect("read truncated"), b"");
     }
 }

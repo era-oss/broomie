@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.1](https://github.com/era-oss/broomie/releases/tag/v2.9.1) - 2026-12-28
+
+### Changed
+
+- **Spaced macOS menu bar network speed units (`broomie-gui`)**:
+  - Updated `format_net_menubar` to insert a readable space between the numeric value and unit (`0 B/s`, `420 B/s`, `10 KB/s`, `1.5 MB/s`, `10 MB/s`, `1.2 GB/s`, `1.5 TB/s`, and `0 b/s`, `100 Kb/s`, `1.0 Mb/s`, `1.0 Gb/s`).
+  - Widened `FontPreset::NetLine` space advance (`2.7 → 4.0 px`) and `NET_VALUE_BOX_W` (`68.0 → 72.0 px`, `NET_COL_W = 84 px`), and rolled `999.5 B/s` (`999.5 b/s`) up to `1 KB/s` (`1K`) in `quantize_net_rate`.
+
+### Fixed
+
+- **Security & safety hardening across the 13-crate workspace**:
+  - *TOCTOU & symlink/reparse defenses*: Fixed `execute_safe_truncate` (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` without `O_TRUNC`, verify `is_file()` on open fd, then `set_len(0)` + `sync_all()` + regression test); enforced `is_symlink_or_reparse_point` on Windows `%TEMP%` / `CrashDumps` / `is_temp_entry_aged_at_least` and orphan checks; hardened `fill_bad_sectors_in_image`, `bscan.rs`, `vdisk.rs`, `agents/usage.rs`, `backups.rs`, and `mmdb.rs` with `O_NOFOLLOW` / reparse-point guards, `is_file()` checks, and bounded `.take(limit + 1)` reads; validated `record_size`, `search_tree_size`, and `checked_add` bounds in `mmdb.rs`; enforced `is_explicit: true` for `gguf_vram_advisor` `model_path` in `broomie-mcp`.
+  - *Redirects, path policy & helper escaping*: Switched `broomie-platform/src/http.rs` to manual redirect handling (`max_redirects(0)`) when `allowed_redirect_hosts` is set so keep-alive reuse cannot bypass the allowlist; enforced `ALLOWED_UPDATE_HOSTS` in `apply_github_release_update_for_package`; added post-canonicalization `is_protected_path` + `canonical_path_within` checks on `git worktree remove` and swapfile checks; replaced remaining raw `Path::starts_with` calls with `path_starts_with` in `locks.rs`, `git_hygiene.rs`, `snapshots.rs`, `drives/linux.rs`, and `uninstaller/windows.rs`; rejected `\r`/`\n`/NUL and escaped `%` → `%%`, `$` → `$$` in `escape_systemd_arg`; rejected embedded `\r`/`\n` in `send_raw_json`; eliminated relative `canonicalize()` on `git_hygiene` args.
+  - *Correctness & concurrency*: Pinned and `.enable()`d `Notified` before predicate checks across all 7 daemon loops (`DaemonEventBus::subscribers_changed_notified()`); added RAII `InflightGuard` (`Drop`) in `remote_ssh.rs` to prevent permanent coalescing deadlock on panic; added `.kill_on_drop(true)` + cancel `select!` for `xcrun simctl`; scoped `record_command_error` to `TaskSlot` in `broomie-gui`; moved `SamplePublicIp` onto `TaskSlot::MonitorProbe` so it never stalls `MonitorTick` (and removed the dead hidden-window `MonitorProcessInspect` poll); routed `ExportNetworkPcap` → `MonitorExport` and `InspectNetworkPcap` → `MonitorProbe` with `try_spawn_scan_cmd` for Prometheus/OTLP/AlertSinks; dropped the `WindowsEtwSession` mutex before its 30 s poll; added bounded timeout/byte caps to `broomie slim`, drain timeout to `broomie secret-run`, and `EINTR` retry + EOF stderr draining to `rclone_lens.rs`.
+
+### Performance
+
+- **CPU, allocation & query optimizations across `cleaners`, `analyzer`, `core`, `storage`, `monitor`, `gui`, `tui`, and `helper`**:
+  - Reduced redundant filesystem syscalls in `rule_engine.rs`, `fs_util.rs`, `disk_tree/{aggregation,large_old,insights}.rs`, `duplicates.rs`, `pkg_lens.rs`, `dev/rust.rs`, and `uninstaller/{mod,windows}.rs`; switched `malware_scan.rs` to single-pass read+hash for small files/manifests and `HashSet`/`HashMap` IOC indexing; excluded symlinks and accounted allocated bytes cleanly in `rust.rs` and `uninstaller`.
+  - Eliminated O(N²) BFS/liveness scans in `flight_recorder.rs` (`HashMap` indexes) and `\r\n\r\n` scans in `agent_ingest.rs`; added `with_config(...)` to avoid full `BroomieConfig` clones on hot paths and 30 s negative caching on `latency_cache`; offloaded `ScanAgents`/`ScanAgentUsage` from daemon `ResourceTick`; used discrete `bucket_secs` predicates in `network_rollups.rs` to hit `idx_net_rollups_bucket_secs_ts`.
+  - Cached Windows `nvidia-smi` / macOS `sysctl` / Linux `zram` / Windows `NtQuerySystemInformation` buffers and skipped `/proc/vmstat` when `!include_processes`; routed `probe_smart_extended_diagnostics` through `cached_smartctl_command`; added `--rescan no` to `nmcli dev wifi list`.
+  - Minimized `TrayOverlayFingerprint` when `!tray_popover_open` with zero-clone hashing, avoided string/Vec clones in `views/monitor/network.rs` and `filtered_diagnostics()`, single-passed `large_selection_stats()`, used `partition_point` + reused drain Vecs in `ebpf.rs`, bounded TUI clipboard channel (`mpsc::channel(32)`) and cached Wayland socket, and loaded `config.lang` read-only on CLI fast paths.
+
 ## [2.9.0](https://github.com/era-oss/broomie/releases/tag/v2.9.0) - 2026-12-27
 
 ### Added

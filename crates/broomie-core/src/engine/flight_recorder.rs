@@ -535,6 +535,15 @@ const AGENT_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(10
 
 /// Collects `root_pid` plus its live descendants as `(pid, start_time_secs)` pairs.
 fn collect_agent_subtree(root_pid: u32, procs: &[ProcessInfo]) -> Vec<(u32, u64)> {
+    let mut by_pid: HashMap<u32, &ProcessInfo> = HashMap::with_capacity(procs.len());
+    let mut children: HashMap<u32, Vec<&ProcessInfo>> = HashMap::new();
+    for p in procs {
+        by_pid.insert(p.pid, p);
+        if let Some(ppid) = p.ppid {
+            children.entry(ppid).or_default().push(p);
+        }
+    }
+
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut queue = std::collections::VecDeque::from([root_pid]);
@@ -542,18 +551,20 @@ fn collect_agent_subtree(root_pid: u32, procs: &[ProcessInfo]) -> Vec<(u32, u64)
         if !seen.insert(pid) {
             continue;
         }
-        let Some(info) = procs.iter().find(|p| p.pid == pid) else {
+        let Some(info) = by_pid.get(&pid) else {
             continue;
         };
         out.push((pid, info.start_time_secs));
-        for child in procs.iter().filter(|p| p.ppid == Some(pid)) {
-            if child.start_time_secs > 0
-                && info.start_time_secs > 0
-                && child.start_time_secs.saturating_add(1) < info.start_time_secs
-            {
-                continue;
+        if let Some(kids) = children.get(&pid) {
+            for child in kids {
+                if child.start_time_secs > 0
+                    && info.start_time_secs > 0
+                    && child.start_time_secs.saturating_add(1) < info.start_time_secs
+                {
+                    continue;
+                }
+                queue.push_back(child.pid);
             }
-            queue.push_back(child.pid);
         }
     }
     out
@@ -565,12 +576,12 @@ fn surviving_agent_pids(
     subtree: &[(u32, u64)],
 ) -> Result<Vec<u32>, BroomieError> {
     let live = inspector.list_processes_light()?;
+    let live_by_pid: HashMap<u32, &ProcessInfo> = live.iter().map(|p| (p.pid, p)).collect();
     Ok(subtree
         .iter()
         .filter(|(pid, start)| {
-            live.iter().any(|p| {
-                p.pid == *pid
-                    && (p.start_time_secs == *start || *start == 0 || p.start_time_secs == 0)
+            live_by_pid.get(pid).is_some_and(|p| {
+                (p.start_time_secs == *start || *start == 0 || p.start_time_secs == 0)
                     && p.status != broomie_platform::ProcessStatus::Zombie
             })
         })

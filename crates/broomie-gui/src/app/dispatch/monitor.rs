@@ -1356,7 +1356,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     .join(format!("broomie-net-{ts}.pcap"))
             });
             s.spawn_command(
-                TaskSlot::MonitorTick,
+                TaskSlot::MonitorExport,
                 CoreCommand::ExportNetworkPcap {
                     out_path: dest,
                     max_packets,
@@ -1364,9 +1364,10 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             );
         }
         GuiAction::InspectNetworkPcap { path, limit } => {
-            s.spawn_command(
-                TaskSlot::MonitorTick,
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
                 CoreCommand::InspectNetworkPcap { path, limit },
+                true,
             );
         }
         GuiAction::RunEcmpTraceroute => {
@@ -1392,8 +1393,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             s.spawn_command(TaskSlot::ConfigSave, CoreCommand::SaveConfig(Box::new(cfg)));
         }
         GuiAction::RenderPrometheusMetrics => {
-            s.gui.busy = true;
-            s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::RenderPrometheusMetrics);
+            if s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::RenderPrometheusMetrics,
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::PushOtlpMetricsNow => {
             let lang = s.gui.active_lang();
@@ -1402,9 +1409,13 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 s.gui.status_message = msg.clone();
                 s.gui
                     .push_toast(GuiToastLevel::Warn, tr(lang, "otlp.card_title"), msg, None);
-            } else {
+            } else if s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::PushOtlpMetricsNow,
+                true,
+            ) == SpawnOutcome::Spawned
+            {
                 s.gui.busy = true;
-                s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::PushOtlpMetricsNow);
             }
         }
         GuiAction::TestAlertSinksNow => {
@@ -1418,9 +1429,13 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     msg,
                     None,
                 );
-            } else {
+            } else if s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::TestAlertSinksNow,
+                true,
+            ) == SpawnOutcome::Spawned
+            {
                 s.gui.busy = true;
-                s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::TestAlertSinksNow);
             }
         }
         GuiAction::SampleNetworkContext => {

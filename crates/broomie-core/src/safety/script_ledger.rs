@@ -1085,7 +1085,21 @@ pub(super) fn validate_git_cli_command(
 
             let repo_canon = canonicalize_or_lexical(repo_path);
             let wt_canon = canonicalize_or_lexical(wt_path);
-            if wt_canon == repo_canon || repo_canon.starts_with(&wt_canon) {
+            if guard.is_protected_path(&repo_canon) {
+                return Err(SafetyError::ProtectedPath {
+                    path: repo_canon,
+                    reason:
+                        "repository root resolves into a protected path for git worktree cleanup"
+                            .to_string(),
+                });
+            }
+            if guard.is_protected_path(&wt_canon) {
+                return Err(SafetyError::ProtectedPath {
+                    path: wt_canon,
+                    reason: "target worktree path resolves into a protected path".to_string(),
+                });
+            }
+            if canonical_path_within(&repo_canon, &wt_canon) {
                 return Err(SafetyError::ProtectedPath {
                     path: wt_path.to_path_buf(),
                     reason: "refusing to remove the primary git repository worktree".to_string(),

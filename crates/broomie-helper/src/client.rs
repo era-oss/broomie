@@ -137,6 +137,11 @@ impl HelperClient {
         use tokio::io::AsyncWriteExt;
 
         let trimmed = raw_json.trim_end_matches(['\r', '\n']);
+        if trimmed.contains(['\r', '\n']) {
+            return Err(HelperError::FrameError(
+                "helper request JSON must not contain embedded CR/LF characters".to_string(),
+            ));
+        }
         let mut frame = Vec::with_capacity(trimmed.len() + 1);
         frame.extend_from_slice(trimmed.as_bytes());
         frame.push(b'\n');
@@ -479,5 +484,21 @@ mod tests {
         release_stalled.notify_one();
         drop(server_task.await);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_raw_json_rejects_embedded_crlf_before_writing() {
+        let client = HelperClient::new("/nonexistent/broomie-helper-should-not-connect.sock");
+        for bad in [
+            "{\"op\":\"Ping\"}\n{\"op\":\"Ping\"}",
+            "{\"op\":\"Ping\"}\r{\"op\":\"Ping\"}",
+            "{\"op\":\"Ping\"}\r\n{\"op\":\"Ping\"}\n",
+        ] {
+            let err = client.send_raw_json(bad).await;
+            assert!(
+                matches!(err, Err(HelperError::FrameError(_))),
+                "expected FrameError for embedded CR/LF in {bad:?}, got {err:?}"
+            );
+        }
     }
 }

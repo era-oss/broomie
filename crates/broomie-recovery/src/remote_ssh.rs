@@ -872,6 +872,37 @@ impl SshBlockReader {
             }
         };
 
+        struct InflightGuard<'a> {
+            cache: &'a Mutex<SshWindowLru>,
+            aligned_off: u64,
+            flight: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut guard = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.inflight.remove(&self.aligned_off);
+                }
+                let mut done = self
+                    .flight
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *done = true;
+                self.flight.1.notify_all();
+            }
+        }
+
+        let _inflight_guard = InflightGuard {
+            cache: &self.cache,
+            aligned_off,
+            flight: Arc::clone(&flight),
+        };
+
         let remaining = self.total_len.saturating_sub(aligned_off);
         let chunk_bytes = (self.spec.chunk_size_bytes as u64).min(remaining.div_ceil(512) * 512);
         let sector_offset = aligned_off / 512;
@@ -883,23 +914,12 @@ impl SshBlockReader {
             .map(Arc::<[u8]>::from)
             .map_err(|e| std::io::Error::new(ErrorKind::BrokenPipe, e.to_string()));
 
-        {
+        if let Ok(ref arc) = fetch_res {
             let mut guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Ok(ref arc) = fetch_res {
-                guard.put(aligned_off, Arc::clone(arc));
-            }
-            guard.inflight.remove(&aligned_off);
-        }
-        {
-            let mut done = flight
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *done = true;
-            flight.1.notify_all();
+            guard.put(aligned_off, Arc::clone(arc));
         }
         fetch_res
     }

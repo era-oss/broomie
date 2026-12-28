@@ -278,16 +278,45 @@ fn downsample_tier(
          DELETE FROM _broomie_rollup_src;",
     )?;
 
-    let queued = match conn.execute(
-        "INSERT INTO _broomie_rollup_src (id)
-         SELECT id
-         FROM network_flow_rollups
-         WHERE bucket_secs < ?1
-           AND bucket_start_ms < ?2
-         ORDER BY bucket_start_ms ASC, id ASC
-         LIMIT ?3",
-        params![target_bucket_secs, cutoff_ms, max_rows_i64],
-    ) {
+    let queued = match if target_bucket_secs == NETWORK_ROLLUP_HOURLY_BUCKET_SECS {
+        conn.execute(
+            "INSERT INTO _broomie_rollup_src (id)
+             SELECT id
+             FROM network_flow_rollups
+             WHERE bucket_secs = ?1
+               AND bucket_start_ms < ?2
+             ORDER BY bucket_start_ms ASC, id ASC
+             LIMIT ?3",
+            params![NETWORK_ROLLUP_RAW_BUCKET_SECS, cutoff_ms, max_rows_i64],
+        )
+    } else if target_bucket_secs == NETWORK_ROLLUP_DAILY_BUCKET_SECS {
+        conn.execute(
+            "INSERT INTO _broomie_rollup_src (id)
+             SELECT id
+             FROM network_flow_rollups
+             WHERE bucket_secs IN (?1, ?2)
+               AND bucket_start_ms < ?3
+             ORDER BY bucket_start_ms ASC, id ASC
+             LIMIT ?4",
+            params![
+                NETWORK_ROLLUP_RAW_BUCKET_SECS,
+                NETWORK_ROLLUP_HOURLY_BUCKET_SECS,
+                cutoff_ms,
+                max_rows_i64
+            ],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO _broomie_rollup_src (id)
+             SELECT id
+             FROM network_flow_rollups
+             WHERE bucket_secs < ?1
+               AND bucket_start_ms < ?2
+             ORDER BY bucket_start_ms ASC, id ASC
+             LIMIT ?3",
+            params![target_bucket_secs, cutoff_ms, max_rows_i64],
+        )
+    } {
         Ok(n) => n,
         Err(err) if is_missing_table_error(&err) => return Ok(0),
         Err(err) => return Err(StorageError::Sqlite(err)),
@@ -617,5 +646,43 @@ mod tests {
         assert_eq!(rows[0].tx_bytes, 325);
         assert_eq!(rows[0].pid, 0);
         assert_eq!(rows[0].asn_org.as_deref(), Some("Example"));
+    }
+
+    #[test]
+    fn downsample_tier_uses_idx_net_rollups_bucket_secs_ts_for_discrete_tiers() {
+        let db = StorageDb::open_in_memory().expect("open in-memory db");
+        let daily_plan: Vec<String> = db
+            .with_reader(|conn| {
+                let mut stmt = conn.prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT id
+                     FROM network_flow_rollups
+                     WHERE bucket_secs IN (?1, ?2)
+                       AND bucket_start_ms < ?3
+                     ORDER BY bucket_start_ms ASC, id ASC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        NETWORK_ROLLUP_RAW_BUCKET_SECS,
+                        NETWORK_ROLLUP_HOURLY_BUCKET_SECS,
+                        10_000_i64,
+                        100_i64
+                    ],
+                    |row| row.get::<_, String>(3),
+                )?;
+                let mut details = Vec::new();
+                for r in rows {
+                    details.push(r?);
+                }
+                Ok(details)
+            })
+            .expect("explain query plan");
+        assert!(
+            daily_plan
+                .iter()
+                .any(|d| d.contains("idx_net_rollups_bucket_secs_ts")),
+            "expected idx_net_rollups_bucket_secs_ts in query plan, got: {daily_plan:?}"
+        );
     }
 }

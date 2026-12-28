@@ -178,27 +178,21 @@ fn render_live_traffic_ports<S: GuiHost>(
         .unwrap_or_else(|| "—".to_string());
 
     // Merge bandwidth entries + socket summaries cleanly by PID/name.
-    let mut by_key: BTreeMap<(u32, String), MergedNetRow> = BTreeMap::new();
+    let mut by_key: BTreeMap<(u32, &str), MergedNetRow> = BTreeMap::new();
     if let Some(snap) = bw {
         for entry in &snap.processes {
-            let key = (entry.pid, entry.process_name.clone());
+            let key = (entry.pid, entry.process_name.as_str());
             let first_host = entry.top_hosts.first();
             let remote_hint = first_host.map(|h| {
-                let addr = match h.remote_port {
-                    Some(p) => format!("{}:{p}", h.remote_host),
-                    None => h.remote_host.clone(),
-                };
-                let mut tags: Vec<String> = Vec::new();
-                if let Some(port) = h.remote_port
-                    && let Some(cat) = cached_services_catalog()
-                    && let Some(svc) = cat.lookup(port, "tcp")
-                {
-                    tags.push(svc.service.clone());
-                }
-                if tags.is_empty() {
-                    addr
-                } else {
-                    format!("{addr} [{}]", tags.join(" · "))
+                let svc_tag = h
+                    .remote_port
+                    .and_then(|port| cached_services_catalog()?.lookup(port, "tcp"))
+                    .map(|svc| svc.service.as_str());
+                match (h.remote_port, svc_tag) {
+                    (Some(p), Some(tag)) => format!("{}:{p} [{tag}]", h.remote_host),
+                    (Some(p), None) => format!("{}:{p}", h.remote_host),
+                    (None, Some(tag)) => format!("{} [{tag}]", h.remote_host),
+                    (None, None) => h.remote_host.clone(),
                 }
             });
             by_key.insert(
@@ -229,39 +223,44 @@ fn render_live_traffic_ports<S: GuiHost>(
             tr(lang, "monitor.listen_short"),
             np.udp_sockets
         );
-        let key = (np.pid, np.process_name.clone());
+        let key = (np.pid, np.process_name.as_str());
         let remote = np
             .enriched_remotes
             .first()
             .map(format_enriched_socket_hint)
             .or_else(|| np.remote_endpoints.first().cloned())
             .or_else(|| np.local_ports.first().map(|p| format!(":{p}")));
-        by_key
-            .entry(key)
-            .and_modify(|existing| {
-                existing.sockets_label = sock_summary.clone();
+        match by_key.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                let existing = occupied.get_mut();
+                existing.sockets_label = sock_summary;
                 if (existing.remote_hint.is_none() || !np.enriched_remotes.is_empty())
-                    && let Some(r) = remote.clone()
+                    && let Some(r) = remote
                 {
                     existing.remote_hint = Some(r);
                 }
-            })
-            .or_insert(MergedNetRow {
-                pid: Some(np.pid),
-                name: np.process_name.clone(),
-                rx_bps: None,
-                tx_bps: None,
-                sockets_label: sock_summary,
-                remote_hint: remote,
-            });
+            }
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(MergedNetRow {
+                    pid: Some(np.pid),
+                    name: np.process_name.clone(),
+                    rx_bps: None,
+                    tx_bps: None,
+                    sockets_label: sock_summary,
+                    remote_hint: remote,
+                });
+            }
+        }
     }
 
     let mut rows: Vec<MergedNetRow> = by_key.into_values().collect();
-    rows.sort_by(|a, b| {
-        let a_bw = a.rx_bps.unwrap_or(0) + a.tx_bps.unwrap_or(0);
-        let b_bw = b.rx_bps.unwrap_or(0) + b.tx_bps.unwrap_or(0);
-        b_bw.cmp(&a_bw).then_with(|| a.name.cmp(&b.name))
-    });
+    if rows.len() > 1 {
+        rows.sort_by(|a, b| {
+            let a_bw = a.rx_bps.unwrap_or(0) + a.tx_bps.unwrap_or(0);
+            let b_bw = b.rx_bps.unwrap_or(0) + b.tx_bps.unwrap_or(0);
+            b_bw.cmp(&a_bw).then_with(|| a.name.cmp(&b.name))
+        });
+    }
 
     let active_wifi = state.network_context.as_ref().and_then(|ctx| {
         ctx.wifi

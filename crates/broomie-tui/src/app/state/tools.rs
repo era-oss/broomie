@@ -790,6 +790,12 @@ pub(super) fn orphan_confidence_rank(conf: RemnantConfidence) -> u8 {
     }
 }
 
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 impl AppState {
     /// Ordered subviews for `[5] Apps & Uninstaller` or `[6] Optimize`.
     pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
@@ -1069,12 +1075,9 @@ impl AppState {
             let primary = match self.agent_storage_sort_by {
                 AgentStorageSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
                 AgentStorageSortBy::Age => cmp_dir(a.age_days.cmp(&b.age_days), desc),
-                AgentStorageSortBy::Name => cmp_dir(
-                    a.agent_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.agent_name.to_ascii_lowercase()),
-                    desc,
-                ),
+                AgentStorageSortBy::Name => {
+                    cmp_dir(cmp_ascii_ignore_case(&a.agent_name, &b.agent_name), desc)
+                }
                 AgentStorageSortBy::Risk => {
                     let ra = u8::from(!a.can_vacuum);
                     let rb = u8::from(!b.can_vacuum);
@@ -1083,11 +1086,7 @@ impl AppState {
             };
             primary
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| {
-                    a.agent_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.agent_name.to_ascii_lowercase())
-                })
+                .then_with(|| cmp_ascii_ignore_case(&a.agent_name, &b.agent_name))
                 .then_with(|| a.id.cmp(&b.id))
         });
         entries

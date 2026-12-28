@@ -981,19 +981,13 @@ fn scan_dir_rollup_parallel(
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let child_path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.file_type().is_symlink() || is_windows_reparse_point_metadata(&meta) {
                 continue;
             }
+            let child_path = entry.path();
             let is_dir = meta.is_dir();
 
             if is_dir {
@@ -1229,19 +1223,13 @@ pub(super) fn scan_dir_kept_parallel(
         let Ok(entry) = entry_res else {
             continue;
         };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let child_path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if meta.file_type().is_symlink() || is_windows_reparse_point_metadata(&meta) {
             continue;
         }
+        let child_path = entry.path();
         let is_dir = meta.is_dir();
 
         if is_dir {

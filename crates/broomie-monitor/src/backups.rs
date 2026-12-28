@@ -7,7 +7,7 @@
 //! repositories.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2249,9 +2249,31 @@ fn read_bounded_text(path: &Path) -> Option<String> {
     if meta.len() > MAX_METADATA_READ_BYTES {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(4096));
-    file.read_to_end(&mut buf).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > MAX_METADATA_READ_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(opened_meta.len()).unwrap_or(4096));
+    file.take(MAX_METADATA_READ_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_METADATA_READ_BYTES {
+        return None;
+    }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 

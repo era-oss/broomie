@@ -5862,7 +5862,7 @@ async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
     state.record_command_error(
         "broomie_analyzer::disk_tree",
         "Disk / Space Lens -> ScanDisk",
-        "DiskTree",
+        broomie_gui::state::TaskSlot::DiskTree,
         "mock disk error",
     );
     let first = state.diagnostic_logs.first().expect("recorded error");

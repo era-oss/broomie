@@ -701,7 +701,7 @@ impl SafetyGuard {
                             reason: "path resolves into a protected path".to_string(),
                         });
                     }
-                    if !resolved.starts_with(&norm_root) {
+                    if !canonical_path_within(&resolved, &norm_root) {
                         return Err(SafetyError::SymlinkEscape {
                             path: target.to_path_buf(),
                             target: resolved,
@@ -1439,10 +1439,11 @@ pub(super) fn contains_active_swapfile(dir: &Path, active_swaps: &HashSet<PathBu
     let lex_dir = lexical_normalize(dir);
     let canon_dir = std::fs::canonicalize(dir).ok();
     active_swaps.iter().any(|swap| {
-        swap.starts_with(&lex_dir)
+        let norm_swap = lexical_normalize(swap);
+        canonical_path_within(&norm_swap, &lex_dir)
             || canon_dir
                 .as_ref()
-                .is_some_and(|canon| swap.starts_with(canon))
+                .is_some_and(|canon| canonical_path_within(&norm_swap, canon))
     })
 }
 

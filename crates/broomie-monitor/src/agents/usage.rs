@@ -27,6 +27,7 @@ const MCP_BLOAT_TURN1_TOKEN_THRESHOLD: u64 = 60_000;
 const MAX_BLOAT_ALERTS_PER_FILE: usize = 16;
 const MAX_DISCOVERY_DEPTH: usize = 8;
 const READER_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_WHOLE_JSON_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Per-model token pricing (USD per 1M tokens) and context window metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1342,7 +1343,34 @@ fn process_whole_json_file(
     pricing: &PricingCatalog,
     now: DateTime<Utc>,
 ) -> Result<CachedFileUsageAggregate, MonitorError> {
-    let bytes = std::fs::read(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_WHOLE_JSON_BYTES {
+        return Ok(CachedFileUsageAggregate::default());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() || opened_meta.len() > MAX_WHOLE_JSON_BYTES {
+        return Ok(CachedFileUsageAggregate::default());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_WHOLE_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_WHOLE_JSON_BYTES {
+        return Ok(CachedFileUsageAggregate::default());
+    }
     let val: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return Ok(CachedFileUsageAggregate::default()),

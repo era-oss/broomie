@@ -932,6 +932,7 @@ impl ResourceMonitor {
             mem_available_bytes,
             swap_used_bytes,
             swap_total_bytes,
+            include_processes,
         );
         if include_processes && let Some(cur) = cur_vm_paging {
             if let Some((prev_at, prev)) = self.prev_vm_paging {
@@ -2080,6 +2081,7 @@ fn collect_memory_composition_with_paging(
     mem_available_bytes: u64,
     swap_used_bytes: u64,
     swap_total_bytes: u64,
+    include_processes: bool,
 ) -> (Option<MemoryComposition>, Option<VmPagingCounters>) {
     #[cfg(target_os = "linux")]
     {
@@ -2098,15 +2100,19 @@ fn collect_memory_composition_with_paging(
                 }
                 c
             });
-        let paging = std::fs::read_to_string("/proc/vmstat")
-            .ok()
-            .and_then(|raw| parse_linux_vmstat_paging(&raw));
+        let paging = if include_processes {
+            std::fs::read_to_string("/proc/vmstat")
+                .ok()
+                .and_then(|raw| parse_linux_vmstat_paging(&raw))
+        } else {
+            None
+        };
         (comp, paging)
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (mem_total_bytes, mem_available_bytes);
+        let _ = (mem_total_bytes, mem_available_bytes, include_processes);
         if let Some((comp, paging)) =
             collect_macos_host_statistics64_with_paging(swap_used_bytes, swap_total_bytes)
         {
@@ -2122,6 +2128,7 @@ fn collect_memory_composition_with_paging(
 
     #[cfg(target_os = "windows")]
     {
+        let _ = include_processes;
         let comp =
             if let Some((tot, avail, nonpaged, sys_cache)) = query_windows_performance_memory() {
                 parse_windows_memory_composition(
@@ -2152,6 +2159,7 @@ fn collect_memory_composition_with_paging(
             mem_available_bytes,
             swap_used_bytes,
             swap_total_bytes,
+            include_processes,
         );
         (None, None)
     }
@@ -2159,6 +2167,17 @@ fn collect_memory_composition_with_paging(
 
 #[cfg(target_os = "linux")]
 fn read_linux_zram_compressed_bytes() -> u64 {
+    static ZRAM_PRESENT: OnceLock<bool> = OnceLock::new();
+    let has_zram = *ZRAM_PRESENT.get_or_init(|| {
+        std::fs::read_dir("/sys/block").is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("zram"))
+        })
+    });
+    if !has_zram {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir("/sys/block") else {
         return 0;
     };
@@ -3144,7 +3163,7 @@ fn collect_windows_wakeup_counters(pids: &[u32]) -> HashMap<u32, u64> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary, HMODULE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary};
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
@@ -3156,17 +3175,10 @@ fn collect_windows_wakeup_counters(pids: &[u32]) -> HashMap<u32, u64> {
     const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
     const MAX_PROC_BUF_BYTES: usize = 16 * 1024 * 1024;
 
-    struct LibGuard(HMODULE);
-    impl Drop for LibGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was loaded by `LoadLibraryExW`.
-                unsafe {
-                    let _ = FreeLibrary(self.0);
-                }
-            }
-        }
-    }
+    type FnNtQuerySystemInformation =
+        unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+    static NT_QUERY_FN: OnceLock<Option<FnNtQuerySystemInformation>> = OnceLock::new();
+    static PROC_SCRATCH_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 
     let target_pids: HashSet<u32> = pids.iter().copied().take(MAX_WAKEUP_SAMPLE_PIDS).collect();
     if target_pids.is_empty() {
@@ -3176,58 +3188,71 @@ fn collect_windows_wakeup_counters(pids: &[u32]) -> HashMap<u32, u64> {
     // Primary path on 64-bit Windows: single `NtQuerySystemInformation(SystemProcessInformation)`
     // call reading real kernel per-thread `ContextSwitches` without needing `OpenProcess`.
     if std::mem::size_of::<usize>() == 8 {
-        let ntdll_w: Vec<u16> = std::ffi::OsStr::new("ntdll.dll")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: System32-only DLL lookup prevents DLL planting.
-        let ntdll = unsafe {
-            LoadLibraryExW(
-                ntdll_w.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        let _guard = LibGuard(ntdll);
-        if !ntdll.is_null() {
-            type FnNtQuerySystemInformation =
-                unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+        let nt_query = *NT_QUERY_FN.get_or_init(|| {
+            let ntdll_w: Vec<u16> = std::ffi::OsStr::new("ntdll.dll")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: System32-only DLL lookup prevents DLL planting.
+            // On success, `ntdll.dll` stays loaded for the process lifetime so the cached
+            // function pointer remains valid across calls.
+            let ntdll = unsafe {
+                LoadLibraryExW(
+                    ntdll_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if ntdll.is_null() {
+                return None;
+            }
             // SAFETY: `NtQuerySystemInformation` is exported by `ntdll.dll`.
-            if let Some(nt_query) = unsafe {
+            let proc = unsafe {
                 GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())
                     .map(|p| std::mem::transmute::<_, FnNtQuerySystemInformation>(p))
-            } {
-                let mut buf_size = 512 * 1024usize;
-                let mut buf = Vec::new();
-                for _ in 0..6 {
-                    buf.resize(buf_size, 0);
-                    let mut needed: u32 = 0;
-                    // SAFETY: `buf` provides `buf_size` writable bytes for `SystemProcessInformation`.
-                    let status = unsafe {
-                        nt_query(
-                            SYSTEM_PROCESS_INFORMATION_CLASS,
-                            buf.as_mut_ptr().cast(),
-                            u32::try_from(buf.len()).unwrap_or(u32::MAX),
-                            &mut needed,
-                        )
-                    };
-                    if status >= 0 {
-                        let parsed =
-                            parse_windows_system_process_context_switches_64(&buf, &target_pids);
-                        if !parsed.is_empty() {
-                            return parsed;
-                        }
+            };
+            if proc.is_none() {
+                // SAFETY: `ntdll` was loaded above and lookup failed.
+                unsafe {
+                    let _ = FreeLibrary(ntdll);
+                }
+            }
+            proc
+        });
+        if let Some(nt_query) = nt_query {
+            let mut buf = PROC_SCRATCH_BUF
+                .get_or_init(|| Mutex::new(Vec::with_capacity(512 * 1024)))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut buf_size = buf.len().max(512 * 1024);
+            for _ in 0..6 {
+                buf.resize(buf_size, 0);
+                let mut needed: u32 = 0;
+                // SAFETY: `buf` provides `buf_size` writable bytes for `SystemProcessInformation`.
+                let status = unsafe {
+                    nt_query(
+                        SYSTEM_PROCESS_INFORMATION_CLASS,
+                        buf.as_mut_ptr().cast(),
+                        u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                        &mut needed,
+                    )
+                };
+                if status >= 0 {
+                    let parsed =
+                        parse_windows_system_process_context_switches_64(&buf, &target_pids);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                    break;
+                }
+                if status == STATUS_INFO_LENGTH_MISMATCH {
+                    let next_size = (needed as usize).max(buf_size.saturating_mul(2));
+                    if next_size > MAX_PROC_BUF_BYTES {
                         break;
                     }
-                    if status == STATUS_INFO_LENGTH_MISMATCH {
-                        let next_size = (needed as usize).max(buf_size.saturating_mul(2));
-                        if next_size > MAX_PROC_BUF_BYTES {
-                            break;
-                        }
-                        buf_size = next_size;
-                    } else {
-                        break;
-                    }
+                    buf_size = next_size;
+                } else {
+                    break;
                 }
             }
         }

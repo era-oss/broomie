@@ -53,6 +53,12 @@ struct FilteredFlatCacheKey {
     search_query: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApparentNodeCacheKey {
+    fingerprint: DiskTreeFingerprint,
+    path: PathBuf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpaceLensAnalyticsCache {
     flat_key: Option<FlatAnalyticsCacheKey>,
@@ -62,6 +68,7 @@ pub(crate) struct SpaceLensAnalyticsCache {
     filtered_flat_indices: Arc<Vec<usize>>,
     age_mime_key: Option<FlatAnalyticsCacheKey>,
     age_mime: Arc<(Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>)>,
+    apparent_rebased: Option<(ApparentNodeCacheKey, DiskTreeNode)>,
     #[cfg(test)]
     pub(crate) flat_rebuilds: u64,
     #[cfg(test)]
@@ -382,6 +389,18 @@ fn recompute_disk_dir_totals(node: &mut DiskTreeNode) {
             .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+fn node_needs_apparent_rebase(node: &DiskTreeNode, remaining_depth: usize) -> bool {
+    if node.size_bytes != node.apparent_bytes {
+        return true;
+    }
+    if remaining_depth == 0 {
+        return false;
+    }
+    node.children
+        .iter()
+        .any(|c| node_needs_apparent_rebase(c, remaining_depth - 1))
 }
 
 fn clone_disk_node_apparent_basis(node: &DiskTreeNode, remaining_depth: usize) -> DiskTreeNode {
@@ -837,9 +856,27 @@ impl AppState {
         };
         let rows = match self.disk_size_basis {
             DiskSizeBasis::Allocated => build_nested_bar_rows(node, 4, 48, bar_width),
+            DiskSizeBasis::Apparent if !node_needs_apparent_rebase(node, 4) => {
+                build_nested_bar_rows(node, 4, 48, bar_width)
+            }
             DiskSizeBasis::Apparent => {
-                let rebased = clone_disk_node_apparent_basis(node, 4);
-                build_nested_bar_rows(&rebased, 4, 48, bar_width)
+                let mut cache = self.space_lens_cache.borrow_mut();
+                let key = ApparentNodeCacheKey {
+                    fingerprint: self.disk_tree_fingerprint(),
+                    path: node.path.clone(),
+                };
+                if cache
+                    .apparent_rebased
+                    .as_ref()
+                    .is_none_or(|(cached_key, _)| cached_key != &key)
+                {
+                    let rebased = clone_disk_node_apparent_basis(node, 4);
+                    cache.apparent_rebased = Some((key, rebased));
+                }
+                cache.apparent_rebased.as_ref().map_or_else(
+                    || build_nested_bar_rows(node, 4, 48, bar_width),
+                    |(_, rebased)| build_nested_bar_rows(rebased, 4, 48, bar_width),
+                )
             }
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();

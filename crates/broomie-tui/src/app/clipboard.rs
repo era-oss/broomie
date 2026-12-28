@@ -5,9 +5,9 @@ use std::io::Write as _;
 use std::os::unix::fs::FileTypeExt as _;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use crate::error::TuiError;
 
 const CLIPBOARD_TOOL_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIPBOARD_CHANNEL_CAPACITY: usize = 32;
 #[cfg(any(unix, test))]
 const MAX_OSC52_RAW_BYTES: usize = 74_994;
 
@@ -100,16 +101,7 @@ impl ClipboardEnv {
         let env_wayland = std::env::var("WAYLAND_DISPLAY")
             .ok()
             .filter(|v| !v.is_empty());
-        let wayland_display = env_wayland.or_else(|| {
-            if cfg!(target_os = "linux") {
-                std::env::var_os("XDG_RUNTIME_DIR")
-                    .map(std::path::PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .and_then(|dir| probe_wayland_socket_in_dir(&dir))
-            } else {
-                None
-            }
-        });
+        let wayland_display = env_wayland.or_else(resolve_cached_wayland_socket);
         let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
         let has_utf8_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| {
             std::env::var(k).ok().is_some_and(|v| {
@@ -136,6 +128,33 @@ impl ClipboardEnv {
     pub(crate) fn has_display(&self) -> bool {
         self.has_wayland() || self.has_x11()
     }
+}
+
+type CachedWaylandSocket = Option<(PathBuf, Option<String>)>;
+
+fn resolve_cached_wayland_socket() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())?;
+    static CACHED_WAYLAND_SOCKET: OnceLock<Mutex<CachedWaylandSocket>> = OnceLock::new();
+    let cache = CACHED_WAYLAND_SOCKET.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_dir, cached_sock)) = guard.as_ref()
+        && cached_dir == &dir
+    {
+        let name = cached_sock.as_deref()?;
+        if std::fs::symlink_metadata(dir.join(name)).is_ok() {
+            return Some(name.to_string());
+        }
+    }
+    let resolved = probe_wayland_socket_in_dir(&dir);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((dir, resolved.clone()));
+    }
+    resolved
 }
 
 /// Probes `dir` (typically `$XDG_RUNTIME_DIR`) for a single live Wayland socket (`wayland-*`),
@@ -576,12 +595,12 @@ pub(crate) struct ClipboardResult {
 /// Persistent off-UI-thread clipboard worker keeping any fallback `arboard::Clipboard` instance
 /// alive for the lifetime of the TUI so X11/Wayland clipboard ownership persists without blocking `select!`.
 pub(crate) struct PersistentClipboard {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
 }
 
 impl PersistentClipboard {
     pub(crate) fn spawn(res_tx: mpsc::Sender<ClipboardResult>) -> Result<Self, TuiError> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(CLIPBOARD_CHANNEL_CAPACITY);
         std::thread::Builder::new()
             .name("broomie-tui-clipboard".to_string())
             .spawn(move || {
@@ -629,7 +648,7 @@ impl PersistentClipboard {
         res_tx: mpsc::Sender<ClipboardResult>,
         writer: Arc<dyn ClipboardWriter>,
     ) -> Result<Self, TuiError> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(CLIPBOARD_CHANNEL_CAPACITY);
         std::thread::Builder::new()
             .name("broomie-tui-clipboard-mock".to_string())
             .spawn(move || {
@@ -647,8 +666,14 @@ impl PersistentClipboard {
     }
 
     pub(crate) fn copy_async(&self, text: String) {
-        if let Err(err) = self.tx.send(text) {
-            tracing::debug!(%err, "clipboard worker channel closed");
+        match self.tx.try_send(text) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("clipboard worker queue full; dropping copy request");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("clipboard worker channel closed");
+            }
         }
     }
 }

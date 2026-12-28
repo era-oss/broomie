@@ -310,7 +310,7 @@ pub(crate) fn is_temp_entry_aged_at_least(
     meta: &std::fs::Metadata,
     min_age: Duration,
 ) -> bool {
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(meta) {
         return false;
     }
     let now = SystemTime::now();
@@ -345,6 +345,9 @@ pub(crate) fn is_temp_entry_aged_at_least(
         let Ok(emeta) = entry.metadata() else {
             return false;
         };
+        if is_symlink_or_reparse_point(&emeta) {
+            return false;
+        }
         let Ok(mtime) = emeta.modified() else {
             return false;
         };
@@ -440,14 +443,18 @@ where
                 && m.is_file()
             {
                 #[cfg(unix)]
-                {
+                let bytes = {
                     use std::os::unix::fs::MetadataExt;
                     if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
                         continue;
                     }
-                }
-                let entry_path = entry.path();
-                let bytes = allocated_regular_file_bytes(&entry_path, &m);
+                    allocated_regular_file_bytes(Path::new(""), &m)
+                };
+                #[cfg(not(unix))]
+                let bytes = {
+                    let entry_path = entry.path();
+                    allocated_regular_file_bytes(&entry_path, &m)
+                };
                 file_count += 1;
                 batch_files += 1;
                 total_bytes = total_bytes.saturating_add(bytes);
@@ -557,18 +564,21 @@ pub(crate) fn measure_path_hardlink_stats(
             if is_symlink_or_reparse_point(&m) || !m.is_file() {
                 continue;
             }
-            let entry_path = entry.path();
             stats.apparent_bytes = stats.apparent_bytes.saturating_add(m.len());
 
             #[cfg(unix)]
-            {
+            let allocated = {
                 use std::os::unix::fs::MetadataExt;
                 if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
                     continue;
                 }
-            }
-
-            let allocated = allocated_regular_file_bytes(&entry_path, &m);
+                allocated_regular_file_bytes(Path::new(""), &m)
+            };
+            #[cfg(not(unix))]
+            let allocated = {
+                let entry_path = entry.path();
+                allocated_regular_file_bytes(&entry_path, &m)
+            };
             stats.file_count += 1;
             stats.dedup_bytes = stats.dedup_bytes.saturating_add(allocated);
         }
@@ -768,10 +778,7 @@ pub(crate) fn expand_glob_path_with_cancel_and_cache(
         }
     }
 
-    let unique: BTreeSet<PathBuf> = roots
-        .into_iter()
-        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !is_symlink_or_reparse_point(&m)))
-        .collect();
+    let unique: BTreeSet<PathBuf> = roots.into_iter().collect();
     Ok(unique.into_iter().collect())
 }
 

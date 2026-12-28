@@ -6,9 +6,7 @@
 //! - Safely inspects dirty state, untracked files, branch, and stash count using
 //!   `GIT_OPTIONAL_LOCKS=0` without ever mutating repository state.
 
-#[cfg(unix)]
-use std::collections::HashMap;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -349,55 +347,183 @@ pub fn plan_git_repo_optimize_commands(
     cmds
 }
 
-/// Returns PIDs of active `git` processes whose working directory or command arguments reference `target_root`.
+fn looks_like_absolute_path_str(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.starts_with('/') || raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn looks_like_absolute_path(path: &Path) -> bool {
+    path.to_str().is_some_and(looks_like_absolute_path_str) || path.is_absolute()
+}
+
+struct CachedProcessPaths {
+    pid: u32,
+    is_git: bool,
+    cwd: Vec<PathBuf>,
+    exe: Vec<PathBuf>,
+    cmd_abs: Vec<PathBuf>,
+}
+
+struct ProcessPathSnapshot {
+    entries: Vec<CachedProcessPaths>,
+}
+
+impl ProcessPathSnapshot {
+    fn new(processes: &[ProcessInfo]) -> Self {
+        let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut resolve_pair = |raw: &Path| -> Vec<PathBuf> {
+            let norm = normalize_lexical_path(raw);
+            let mut out = vec![norm];
+            if looks_like_absolute_path(raw) {
+                let canon_opt = canon_cache
+                    .entry(raw.to_path_buf())
+                    .or_insert_with(|| std::fs::canonicalize(raw).ok());
+                if let Some(canon) = canon_opt
+                    && !out.iter().any(|p| p == canon)
+                {
+                    out.push(canon.clone());
+                }
+            }
+            out
+        };
+
+        let mut entries = Vec::with_capacity(processes.len());
+        for proc_info in processes {
+            let exe_name = proc_info
+                .exe
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&proc_info.name);
+            let norm_proc = normalize_proc_token(&proc_info.name);
+            let norm_exe = normalize_proc_token(exe_name);
+            let is_git = norm_proc == "git"
+                || norm_proc.starts_with("git-")
+                || norm_exe == "git"
+                || norm_exe.starts_with("git-");
+
+            let cwd = proc_info
+                .cwd
+                .as_deref()
+                .filter(|p| looks_like_absolute_path(p))
+                .map(&mut resolve_pair)
+                .unwrap_or_default();
+            let exe = proc_info
+                .exe
+                .as_deref()
+                .filter(|p| looks_like_absolute_path(p))
+                .map(&mut resolve_pair)
+                .unwrap_or_default();
+            let mut cmd_abs = Vec::new();
+            for arg in &proc_info.cmd {
+                if looks_like_absolute_path_str(arg) {
+                    cmd_abs.extend(resolve_pair(Path::new(arg)));
+                }
+            }
+
+            entries.push(CachedProcessPaths {
+                pid: proc_info.pid,
+                is_git,
+                cwd,
+                exe,
+                cmd_abs,
+            });
+        }
+        Self { entries }
+    }
+
+    fn matches_root(candidate: &Path, target_root: &Path, canon_root: Option<&Path>) -> bool {
+        broomie_platform::path_starts_with(candidate, target_root)
+            || canon_root.is_some_and(|rc| broomie_platform::path_starts_with(candidate, rc))
+    }
+
+    fn active_git_pids_for_path(&self, target_root: &Path) -> Vec<u32> {
+        if target_root.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let canon_root = std::fs::canonicalize(target_root).ok();
+        let canon_ref = canon_root.as_deref();
+        let mut pids = Vec::new();
+        for entry in &self.entries {
+            if !entry.is_git {
+                continue;
+            }
+            let matched = entry
+                .cwd
+                .iter()
+                .chain(entry.cmd_abs.iter())
+                .any(|cand| Self::matches_root(cand, target_root, canon_ref));
+            if matched {
+                pids.push(entry.pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn active_worktree_pids(&self, worktree_path: &Path, admin_dir: Option<&Path>) -> Vec<u32> {
+        if worktree_path.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let canon_wt = std::fs::canonicalize(worktree_path).ok();
+        let canon_wt_ref = canon_wt.as_deref();
+        let canon_admin = admin_dir.and_then(|d| std::fs::canonicalize(d).ok());
+        let canon_admin_ref = canon_admin.as_deref();
+
+        let mut pids = Vec::new();
+        for entry in &self.entries {
+            let matched = entry
+                .cwd
+                .iter()
+                .chain(entry.exe.iter())
+                .chain(entry.cmd_abs.iter())
+                .any(|cand| {
+                    Self::matches_root(cand, worktree_path, canon_wt_ref)
+                        || admin_dir.is_some_and(|ad| Self::matches_root(cand, ad, canon_admin_ref))
+                });
+            if matched {
+                pids.push(entry.pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn pid_in_child_checkout(&self, proc_idx: usize, child_checkout_roots: &[&PathBuf]) -> bool {
+        if child_checkout_roots.is_empty() {
+            return false;
+        }
+        let entry = &self.entries[proc_idx];
+        entry
+            .cwd
+            .iter()
+            .chain(entry.exe.iter())
+            .chain(entry.cmd_abs.iter())
+            .any(|cand| {
+                child_checkout_roots
+                    .iter()
+                    .any(|child_root| broomie_platform::path_starts_with(cand, child_root))
+            })
+    }
+}
+
+/// Returns PIDs of active `git` processes whose working directory or absolute command arguments reference `target_root`.
 pub fn find_active_git_pids_for_path(processes: &[ProcessInfo], target_root: &Path) -> Vec<u32> {
     if target_root.as_os_str().is_empty() {
         return Vec::new();
     }
-    let canon_root = std::fs::canonicalize(target_root).ok();
-    let mut pids = Vec::new();
-    for proc_info in processes {
-        let exe_name = proc_info
-            .exe
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or(&proc_info.name);
-        let norm_proc = normalize_proc_token(&proc_info.name);
-        let norm_exe = normalize_proc_token(exe_name);
-        let is_git = norm_proc == "git"
-            || norm_proc.starts_with("git-")
-            || norm_exe == "git"
-            || norm_exe.starts_with("git-");
-        if !is_git {
-            continue;
-        }
-        let matches_path = |candidate: &Path| -> bool {
-            if candidate == target_root || candidate.starts_with(target_root) {
-                return true;
-            }
-            if let Some(root_c) = &canon_root {
-                if candidate == root_c || candidate.starts_with(root_c) {
-                    return true;
-                }
-                if let Ok(cand_c) = std::fs::canonicalize(candidate) {
-                    return cand_c == *root_c || cand_c.starts_with(root_c);
-                }
-            }
-            false
-        };
-        let cwd_match = proc_info.cwd.as_deref().is_some_and(matches_path);
-        let arg_match = proc_info
-            .cmd
-            .iter()
-            .any(|arg| !arg.is_empty() && matches_path(Path::new(arg)));
-        if cwd_match || arg_match {
-            pids.push(proc_info.pid);
-        }
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    ProcessPathSnapshot::new(processes).active_git_pids_for_path(target_root)
 }
 
 /// Checks whether a `.git` or `.git/worktrees/<name>` directory currently holds active lock or operation markers.
@@ -429,12 +555,13 @@ pub fn inspect_single_git_repo(
     processes: &[ProcessInfo],
     cancel: &CancellationToken,
 ) -> Option<GitRepoBloatInfo> {
-    inspect_single_git_repo_with_worktrees(repo_root, processes, cancel).map(|(repo, _)| repo)
+    let proc_snap = ProcessPathSnapshot::new(processes);
+    inspect_single_git_repo_with_worktrees(repo_root, &proc_snap, cancel).map(|(repo, _)| repo)
 }
 
 fn inspect_single_git_repo_with_worktrees(
     repo_root: &Path,
-    processes: &[ProcessInfo],
+    proc_snap: &ProcessPathSnapshot,
     cancel: &CancellationToken,
 ) -> Option<(GitRepoBloatInfo, Vec<GitWorktreeInfo>)> {
     let git_dir = repo_root.join(".git");
@@ -442,7 +569,7 @@ fn inspect_single_git_repo_with_worktrees(
         return None;
     }
 
-    let repo_worktrees = inspect_worktrees(repo_root, &git_dir, processes, cancel);
+    let repo_worktrees = inspect_worktrees(repo_root, &git_dir, proc_snap, cancel);
     let has_orphaned_worktrees = repo_worktrees
         .iter()
         .any(|w| w.is_orphaned && w.is_prunable);
@@ -461,7 +588,7 @@ fn inspect_single_git_repo_with_worktrees(
     let has_commit_graph = dir_metrics.has_commit_graph;
     let has_active_lock =
         has_git_lock_markers(&git_dir) || repo_worktrees.iter().any(|wt| wt.has_active_lock);
-    let mut active_git_pids = find_active_git_pids_for_path(processes, repo_root);
+    let mut active_git_pids = proc_snap.active_git_pids_for_path(repo_root);
     for wt in &repo_worktrees {
         active_git_pids.extend(wt.active_git_pids.iter().copied());
     }
@@ -627,6 +754,8 @@ pub fn scan_git_hygiene_with_processes_and_excludes(
             .min(repo_roots.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::channel();
+        let proc_snap = ProcessPathSnapshot::new(processes);
+        let proc_snap_ref = &proc_snap;
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 let tx_w = tx.clone();
@@ -642,7 +771,7 @@ pub fn scan_git_hygiene_with_processes_and_excludes(
                             break;
                         };
                         if let Some(item) =
-                            inspect_single_git_repo_with_worktrees(repo_root, processes, cancel)
+                            inspect_single_git_repo_with_worktrees(repo_root, proc_snap_ref, cancel)
                             && tx_w.send(item).is_err()
                         {
                             break;
@@ -1145,7 +1274,7 @@ fn resolve_linked_git_repo_root(dot_git_file: &Path) -> Option<PathBuf> {
 fn inspect_worktrees(
     repo_root: &Path,
     git_dir: &Path,
-    processes: &[ProcessInfo],
+    proc_snap: &ProcessPathSnapshot,
     cancel: &CancellationToken,
 ) -> Vec<GitWorktreeInfo> {
     let worktrees_dir = git_dir.join("worktrees");
@@ -1240,9 +1369,9 @@ fn inspect_worktrees(
         };
 
         let has_active_lock = has_git_lock_markers(&admin_dir);
-        let mut active_git_pids = find_active_git_pids_for_path(processes, &worktree_path);
+        let mut active_git_pids = proc_snap.active_git_pids_for_path(&worktree_path);
         if is_orphaned {
-            active_git_pids.extend(find_active_git_pids_for_path(processes, &admin_dir));
+            active_git_pids.extend(proc_snap.active_git_pids_for_path(&admin_dir));
             active_git_pids.sort_unstable();
             active_git_pids.dedup();
         }
@@ -1753,7 +1882,7 @@ fn is_active_cwd(worktree_path: &Path) -> bool {
     let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let wt_canon =
         std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
-    cwd_canon.starts_with(&wt_canon)
+    broomie_platform::path_starts_with(&cwd_canon, &wt_canon)
 }
 
 fn is_head_ancestor_of_main(repo_root: &Path, wt_head: &str) -> bool {
@@ -1832,43 +1961,7 @@ pub fn find_active_worktree_pids(
     if worktree_path.as_os_str().is_empty() {
         return Vec::new();
     }
-    let canon_wt = std::fs::canonicalize(worktree_path).ok();
-    let canon_admin = admin_dir.and_then(|d| std::fs::canonicalize(d).ok());
-
-    let matches_any = |candidate: &Path| -> bool {
-        let check_root = |root: &Path, canon_opt: Option<&PathBuf>| -> bool {
-            if candidate == root || candidate.starts_with(root) {
-                return true;
-            }
-            if let Some(rc) = canon_opt {
-                if candidate == rc || candidate.starts_with(rc) {
-                    return true;
-                }
-                if let Ok(cc) = std::fs::canonicalize(candidate) {
-                    return cc == *rc || cc.starts_with(rc);
-                }
-            }
-            false
-        };
-        check_root(worktree_path, canon_wt.as_ref())
-            || admin_dir.is_some_and(|ad| check_root(ad, canon_admin.as_ref()))
-    };
-
-    let mut pids = Vec::new();
-    for proc_info in processes {
-        let cwd_match = proc_info.cwd.as_deref().is_some_and(matches_any);
-        let exe_match = proc_info.exe.as_deref().is_some_and(matches_any);
-        let arg_match = proc_info
-            .cmd
-            .iter()
-            .any(|arg| !arg.is_empty() && matches_any(Path::new(arg)));
-        if cwd_match || exe_match || arg_match {
-            pids.push(proc_info.pid);
-        }
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    ProcessPathSnapshot::new(processes).active_worktree_pids(worktree_path, admin_dir)
 }
 
 fn has_active_cargo_lock_under_worktree(wt_path: &Path) -> bool {
@@ -1937,6 +2030,7 @@ pub fn discover_worktree_shared_dependency_clusters_with_home(
     }
     repo_roots.sort();
 
+    let proc_snap = ProcessPathSnapshot::new(processes);
     let mut clusters = Vec::new();
 
     for repo_root in repo_roots {
@@ -1948,7 +2042,7 @@ pub fn discover_worktree_shared_dependency_clusters_with_home(
             continue;
         }
         let common_dir = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
-        let linked_worktrees = inspect_worktrees(&repo_root, &git_dir, processes, cancel);
+        let linked_worktrees = inspect_worktrees(&repo_root, &git_dir, &proc_snap, cancel);
 
         // Candidate checkouts sharing `common_dir`: primary checkout + all non-orphaned linked worktrees.
         struct CheckoutSpec {
@@ -2023,36 +2117,29 @@ pub fn discover_worktree_shared_dependency_clusters_with_home(
             let child_checkout_roots: Vec<&PathBuf> = all_checkout_roots
                 .iter()
                 .enumerate()
-                .filter(|(i, other)| *i != co_idx && other.starts_with(co_canon))
+                .filter(|(i, other)| {
+                    *i != co_idx && broomie_platform::path_starts_with(other, co_canon)
+                })
                 .map(|(_, p)| p)
                 .collect();
 
             let mut scoped_processes: Vec<ProcessInfo> = Vec::new();
-            for p in processes {
-                let in_child_checkout = |candidate: &Path| -> bool {
-                    let cand_norm = std::fs::canonicalize(candidate)
-                        .unwrap_or_else(|_| normalize_lexical_path(candidate));
-                    child_checkout_roots
-                        .iter()
-                        .any(|child_root| cand_norm.starts_with(child_root))
-                };
-                let belongs_to_child = p.cwd.as_deref().is_some_and(in_child_checkout)
-                    || p.exe.as_deref().is_some_and(in_child_checkout)
-                    || p.cmd
-                        .iter()
-                        .any(|a| !a.is_empty() && in_child_checkout(Path::new(a)));
-                if !belongs_to_child {
+            for (p_idx, p) in processes.iter().enumerate() {
+                if !proc_snap.pid_in_child_checkout(p_idx, &child_checkout_roots) {
                     scoped_processes.push(p.clone());
                 }
             }
 
-            let mut active_pids =
-                find_active_git_pids_for_path(&scoped_processes, &co.worktree_path);
-            active_pids.extend(find_active_worktree_pids(
-                &scoped_processes,
-                &co.worktree_path,
-                Some(&co.admin_or_git_dir),
-            ));
+            let scoped_snap = if scoped_processes.len() == processes.len() {
+                None
+            } else {
+                Some(ProcessPathSnapshot::new(&scoped_processes))
+            };
+            let active_snap = scoped_snap.as_ref().unwrap_or(&proc_snap);
+            let mut active_pids = active_snap.active_git_pids_for_path(&co.worktree_path);
+            active_pids.extend(
+                active_snap.active_worktree_pids(&co.worktree_path, Some(&co.admin_or_git_dir)),
+            );
             active_pids.sort_unstable();
             active_pids.dedup();
 
@@ -2564,7 +2651,8 @@ pub fn prune_stale_agent_worktrees_plan(
             ..Default::default()
         };
     }
-    let worktrees = inspect_worktrees(repo_root, &git_dir, processes, cancel);
+    let proc_snap = ProcessPathSnapshot::new(processes);
+    let worktrees = inspect_worktrees(repo_root, &git_dir, &proc_snap, cancel);
     prune_stale_agent_worktrees_plan_for_infos(repo_root, &worktrees, processes)
 }
 

@@ -48,9 +48,20 @@ pub struct WindowsHelperServicePlan {
 }
 
 /// Renders a hardened systemd service unit file for the opt-in `broomie-helper` daemon.
+///
+/// Fails closed (panics) if `helper_bin` contains `\r`, `\n`, or `\0`; prefer
+/// [`try_render_systemd_unit`] when accepting untrusted paths.
 pub fn render_systemd_unit(helper_bin: &Path, allowed_uid: u32) -> String {
-    let bin_escaped = escape_systemd_arg(&helper_bin.display().to_string());
-    format!(
+    match try_render_systemd_unit(helper_bin, allowed_uid) {
+        Ok(unit) => unit,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+/// Fallible variant of [`render_systemd_unit`] that rejects paths containing `\r`, `\n`, or `\0`.
+pub fn try_render_systemd_unit(helper_bin: &Path, allowed_uid: u32) -> Result<String, HelperError> {
+    let bin_escaped = escape_systemd_arg(&helper_bin.display().to_string())?;
+    Ok(format!(
         "\
 [Unit]
 Description=Broomie Minimal-Privilege Opt-In Helper
@@ -86,7 +97,7 @@ SystemCallArchitectures=native
 [Install]
 WantedBy=multi-user.target
 "
-    )
+    ))
 }
 
 /// Renders a hardened macOS LaunchDaemon plist compatible with `launchd` and `SMAppService`.
@@ -204,12 +215,18 @@ pub fn render_windows_service_install_plan(
     })
 }
 
-fn escape_systemd_arg(raw: &str) -> String {
-    if raw.contains([' ', '\t', '"', '\\']) {
-        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
+fn escape_systemd_arg(raw: &str) -> Result<String, HelperError> {
+    if raw.contains(['\r', '\n', '\0']) {
+        return Err(HelperError::InvalidEndpoint(
+            "systemd ExecStart path must not contain CR, LF, or NUL bytes".to_string(),
+        ));
+    }
+    let escaped = raw.replace('%', "%%").replace('$', "$$");
+    if escaped.contains([' ', '\t', '"', '\\']) {
+        let quoted = escaped.replace('\\', "\\\\").replace('"', "\\\"");
+        Ok(format!("\"{quoted}\""))
     } else {
-        raw.to_string()
+        Ok(escaped)
     }
 }
 
@@ -244,5 +261,43 @@ mod tests {
 
         let bad_bin = Path::new(r#"C:\Program Files\Broomie\helper.exe" & calc.exe"#);
         assert!(render_windows_service_install_plan(bad_bin, "S-1-5-32-544").is_err());
+    }
+
+    #[test]
+    fn escape_systemd_arg_rejects_control_breaks_and_escapes_specifiers() {
+        assert_eq!(
+            escape_systemd_arg("/usr/local/bin/broomie-helper").ok(),
+            Some("/usr/local/bin/broomie-helper".to_string())
+        );
+        assert_eq!(
+            escape_systemd_arg("/opt/bin/helper%u$HOME").ok(),
+            Some("/opt/bin/helper%%u$$HOME".to_string())
+        );
+        assert_eq!(
+            escape_systemd_arg("/opt/my app/helper \"%i\" \\ $VAR").ok(),
+            Some("\"/opt/my app/helper \\\"%%i\\\" \\\\ $$VAR\"".to_string())
+        );
+
+        for bad in [
+            "/usr/bin/helper\nExecStartPost=/bin/sh",
+            "/usr/bin/helper\rInjected=yes",
+            "/usr/bin/helper\0evil",
+        ] {
+            assert!(
+                escape_systemd_arg(bad).is_err(),
+                "must reject injected control byte in {bad:?}"
+            );
+            assert!(
+                try_render_systemd_unit(Path::new(bad), 1000).is_err(),
+                "try_render_systemd_unit must reject {bad:?}"
+            );
+        }
+
+        let unit = try_render_systemd_unit(Path::new("/opt/broomie/%u/$PATH/helper"), 1000);
+        let unit = match unit {
+            Ok(u) => u,
+            Err(err) => panic!("expected valid unit, got {err}"),
+        };
+        assert!(unit.contains("ExecStart=/opt/broomie/%%u/$$PATH/helper --allowed-uid 1000"));
     }
 }

@@ -5745,12 +5745,9 @@ pub fn probe_smart_extended_diagnostics(device_id: Option<&str>) -> Vec<SmartExt
     {
         let deadline = Instant::now() + HARDWARE_BUDGET;
         let rem = deadline.saturating_duration_since(Instant::now());
-        let Some(scan_raw) = run_command_bounded(
-            "smartctl",
-            &["--scan", "-j"],
-            rem.min(HARDWARE_CMD_TIMEOUT),
-            MAX_CMD_OUTPUT_BYTES,
-        ) else {
+        let Some(scan_raw) =
+            cached_smartctl_command(&["--scan", "-j"], rem.min(HARDWARE_CMD_TIMEOUT))
+        else {
             return Vec::new();
         };
 
@@ -5766,12 +5763,8 @@ pub fn probe_smart_extended_diagnostics(device_id: Option<&str>) -> Vec<SmartExt
                 break;
             }
             let args = smartctl_extended_readonly_args(&dev_name, dev_type.as_deref());
-            if let Some(raw) = run_command_bounded(
-                "smartctl",
-                &args,
-                rem.min(HARDWARE_CMD_TIMEOUT),
-                MAX_CMD_OUTPUT_BYTES,
-            ) && let Some(parsed) = parse_smartctl_extended_json(&dev_name, &raw)
+            if let Some(raw) = cached_smartctl_command(&args, rem.min(HARDWARE_CMD_TIMEOUT))
+                && let Some(parsed) = parse_smartctl_extended_json(&dev_name, &raw)
             {
                 out.push(parsed);
             }

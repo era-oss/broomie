@@ -2604,6 +2604,11 @@ pub fn apply_github_release_update_for_package(
     {
         let cancel = tokio_util::sync::CancellationToken::new();
 
+        let allowed_redirect_hosts: Vec<String> = ALLOWED_UPDATE_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect();
+
         let mut sha_opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
         sha_opts.timeout = Duration::from_secs(30);
         sha_opts.connect_timeout = Some(Duration::from_secs(10));
@@ -2611,6 +2616,7 @@ pub fn apply_github_release_update_for_package(
         sha_opts.max_redirects = 5;
         sha_opts.https_only = true;
         sha_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        sha_opts.allowed_redirect_hosts = Some(allowed_redirect_hosts.clone());
         sha_opts.user_agent = Some("broomie".to_string());
 
         let checksum_resp =
@@ -2635,6 +2641,7 @@ pub fn apply_github_release_update_for_package(
         asset_opts.max_redirects = 5;
         asset_opts.https_only = true;
         asset_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        asset_opts.allowed_redirect_hosts = Some(allowed_redirect_hosts);
         asset_opts.user_agent = Some("broomie".to_string());
 
         let archive_resp =
